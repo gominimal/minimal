@@ -53,6 +53,12 @@ pub(crate) const ATTACH_ENV_BASH_RC: &str =
 
 const ATTACH_ENV_POSIX_NAME: &str = "attach-env-posix.sh";
 
+/// Stand for the in-box paths of the per-attach environment files in a hook body, until
+/// [`AttachEnvFiles::fill`] puts the paths the box host gives in their place.
+const ATTACH_ENV_SH_SLOT: &str = "@attach-env.sh@";
+const ATTACH_ENV_FISH_SLOT: &str = "@attach-env.fish@";
+const ATTACH_ENV_JSON_SLOT: &str = "@attach-env.json@";
+
 /// In-sandbox absolute path of the POSIX fallback, named by `$ENV`.
 ///
 /// dash, the BusyBox and BSD ashes, ksh and mksh source `$ENV` at interactive startup. bash does so
@@ -71,9 +77,9 @@ const ATTACH_ENV_HOOK_POSIX: &str = constcat::concat!(
     "# ",
     ATTACH_ENV_HOOK_MARKER,
     "\n[ -r ",
-    crate::box_runtime::ATTACH_ENV_SH,
+    ATTACH_ENV_SH_SLOT,
     " ] && . ",
-    crate::box_runtime::ATTACH_ENV_SH,
+    ATTACH_ENV_SH_SLOT,
     "\n: \n",
 );
 
@@ -85,9 +91,9 @@ const ATTACH_ENV_HOOK_BASH: &str = constcat::concat!(
     "# ",
     ATTACH_ENV_HOOK_MARKER,
     "\n__minimal_attach_env() {\n    [ -r ",
-    crate::box_runtime::ATTACH_ENV_SH,
+    ATTACH_ENV_SH_SLOT,
     " ] && . ",
-    crate::box_runtime::ATTACH_ENV_SH,
+    ATTACH_ENV_SH_SLOT,
     "\n    return 0\n}\ntrap '__minimal_attach_env' DEBUG\n",
 );
 
@@ -118,9 +124,9 @@ const ATTACH_ENV_HOOK_ZSH: &str = constcat::concat!(
     "# ",
     ATTACH_ENV_HOOK_MARKER,
     "\nautoload -Uz add-zsh-hook\n__minimal_attach_env() {\n    [ -r ",
-    crate::box_runtime::ATTACH_ENV_SH,
+    ATTACH_ENV_SH_SLOT,
     " ] && . ",
-    crate::box_runtime::ATTACH_ENV_SH,
+    ATTACH_ENV_SH_SLOT,
     "\n}\nadd-zsh-hook precmd __minimal_attach_env\nadd-zsh-hook preexec __minimal_attach_env\n",
 );
 
@@ -128,13 +134,13 @@ const ATTACH_ENV_HOOK_FISH: &str = constcat::concat!(
     "# ",
     ATTACH_ENV_HOOK_MARKER,
     "\nfunction __minimal_attach_env --on-event fish_prompt\n    test -r ",
-    crate::box_runtime::ATTACH_ENV_FISH,
+    ATTACH_ENV_FISH_SLOT,
     "\n    and source ",
-    crate::box_runtime::ATTACH_ENV_FISH,
+    ATTACH_ENV_FISH_SLOT,
     "\nend\nfunction __minimal_attach_env_preexec --on-event fish_preexec\n    test -r ",
-    crate::box_runtime::ATTACH_ENV_FISH,
+    ATTACH_ENV_FISH_SLOT,
     "\n    and source ",
-    crate::box_runtime::ATTACH_ENV_FISH,
+    ATTACH_ENV_FISH_SLOT,
     "\nend\n",
 );
 
@@ -144,9 +150,9 @@ const ATTACH_ENV_HOOK_NU: &str = constcat::concat!(
     "# ",
     ATTACH_ENV_HOOK_MARKER,
     "\n$env.config.hooks.pre_prompt ++= [{||\n    let p = \"",
-    crate::box_runtime::ATTACH_ENV_JSON,
+    ATTACH_ENV_JSON_SLOT,
     "\"\n    if ($p | path exists) { load-env (open $p) }\n}]\n$env.config.hooks.pre_execution ++= [{||\n    let p = \"",
-    crate::box_runtime::ATTACH_ENV_JSON,
+    ATTACH_ENV_JSON_SLOT,
     "\"\n    if ($p | path exists) { load-env (open $p) }\n}]\n",
 );
 
@@ -156,6 +162,184 @@ pub(crate) const WORKSPACE_ROOT: &str = constcat::concat!("/", sandbox::SESSION_
 
 /// Where the session's home directory appears inside the sandbox, backed by [`BoxChannel::home`].
 pub(crate) const HOME_ROOT: &str = constcat::concat!("/", sandbox::SESSION_HOME);
+
+/// A future a [`BoxHost`] answers with.
+pub(crate) type HostFuture<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// What the in-box helper needs from the box it serves.
+///
+/// The box runtime implements it for the box's handle. The helper names no code that creates, runs
+/// or ends boxes, so a test can serve the helper from a stand-in.
+pub(crate) trait BoxHost: std::fmt::Debug + Send + Sync + 'static {
+    /// Whether the box still runs. A request that needs the box is refused while it does not.
+    fn is_running(&self) -> bool;
+
+    /// The box's record as it is now.
+    fn record(&self) -> HostFuture<'_, std::io::Result<boxes::Record>>;
+
+    /// The network of a task started from inside the box. `leaf` is the box's classifier leaf,
+    /// when the host placed the box in one, and a host-address task follows its verdict.
+    fn task_network(
+        &self,
+        leaf: Option<ClassifierLeaf>,
+    ) -> HostFuture<'_, std::io::Result<Arc<dyn sandbox::Network>>>;
+
+    /// Decides the box's own `min net expose <port>` and publishes the port when it is allowed.
+    fn expose(
+        &self,
+        port: u16,
+    ) -> HostFuture<'_, Result<minimald_rpc::LiveMapping, crate::net::policy::ExposeFailure>>;
+
+    /// Starts a `min check` with the arguments the helper sent.
+    ///
+    /// # Errors
+    ///
+    /// The text of the refusal: arguments that do not parse, or a box that cannot start the check.
+    fn start_check(&self, args: String) -> HostFuture<'_, Result<SideOpSteps, String>>;
+
+    /// Starts a `min build` of `pkgs`, from scratch when `rebuild` is set.
+    ///
+    /// # Errors
+    ///
+    /// The text of the refusal when the box cannot start the build.
+    fn start_build(
+        &self,
+        rebuild: bool,
+        pkgs: Vec<String>,
+    ) -> HostFuture<'_, Result<SideOpSteps, String>>;
+
+    /// Starts a `min materialize` of the output `output_name`, for `arch` when it is set.
+    ///
+    /// # Errors
+    ///
+    /// The text of the refusal when the box cannot start the materialize.
+    fn start_materialize(
+        &self,
+        output_name: String,
+        arch: Option<String>,
+    ) -> HostFuture<'_, Result<SideOpSteps, String>>;
+
+    /// Starts a task run of the box `box_id`. A stop of the box waits for the run's hold to drop.
+    fn begin_task_run(&self, box_id: boxes::SessionId) -> TaskRunHold;
+
+    /// Pins the task container whose supervisor is `supervisor`, so a signal reaches it safely
+    /// later.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of a container that cannot be pinned.
+    fn pin_task_container(&self, supervisor: u32) -> std::io::Result<PinnedContainer>;
+
+    /// Makes `span` non-recording for a helper that opted out of telemetry.
+    fn adopt_opt_out(&self, span: &tracing::Span);
+
+    /// Makes `span` a child of `client`, and returns the `TRACEPARENT` a task of the request may be
+    /// given: `None` unless the span is recorded.
+    fn adopt_trace(
+        &self,
+        span: &tracing::Span,
+        client: Option<minimald_rpc::trace::TraceContext>,
+    ) -> Option<String>;
+
+    /// Adds the trust variables of a box with `any_ca` added CAs to `vars`, below the variables it
+    /// holds. Returns whether the variables name a CA bundle, which they do when one of `layers`
+    /// ships one.
+    fn layer_trust_env(
+        &self,
+        vars: &mut BTreeMap<String, String>,
+        any_ca: bool,
+        layers: &[&Path],
+    ) -> bool;
+
+    /// Adds the PEM-encoded `pems` to the trust store of the rootfs at `rootfs`.
+    ///
+    /// # Errors
+    ///
+    /// A certificate that does not parse, or a store that cannot be written.
+    fn install_trust_cas(&self, rootfs: &Path, pems: &[String]) -> std::io::Result<TrustedCas>;
+
+    /// The in-box paths of the per-attach environment files the shell hooks re-read.
+    fn attach_env_files(&self) -> AttachEnvFiles;
+}
+
+/// The in-box paths of the per-attach environment files, one for each form.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AttachEnvFiles {
+    /// The POSIX-shell form.
+    pub(crate) sh: &'static str,
+    /// The fish form.
+    pub(crate) fish: &'static str,
+    /// The JSON form, for nushell.
+    pub(crate) json: &'static str,
+}
+
+impl AttachEnvFiles {
+    /// `body` with each path slot replaced by its path.
+    fn fill(&self, body: &str) -> String {
+        body.replace(ATTACH_ENV_SH_SLOT, self.sh)
+            .replace(ATTACH_ENV_FISH_SLOT, self.fish)
+            .replace(ATTACH_ENV_JSON_SLOT, self.json)
+    }
+}
+
+/// What [`BoxHost::install_trust_cas`] added to a box's trust store.
+#[derive(Debug)]
+pub(crate) struct TrustedCas {
+    /// The name of each certificate's link in the hashed directory.
+    pub(crate) links: Vec<String>,
+    /// Whether the store has a CA bundle with the certificates in it.
+    pub(crate) bundle: bool,
+}
+
+/// A task run the box knows of.
+pub(crate) struct TaskRunHold {
+    /// Held until the run's exit is sent.
+    pub(crate) hold: Box<dyn std::any::Any + Send>,
+    /// The spawn hook that records each container of the run for a stop of the box.
+    pub(crate) hook: sandbox::SpawnHook,
+}
+
+/// A pinned task container. Calling it sends the signal to the container's processes and returns
+/// how many it reached.
+pub(crate) type PinnedContainer = Box<dyn Fn(i32) -> usize + Send>;
+
+/// One step of a `min check`, `min build` or `min materialize` that the box runs for the helper.
+#[derive(Debug)]
+pub(crate) enum SideOpStep {
+    /// Lines to show the user.
+    Lines(Vec<String>),
+    /// A build event, which the helper renders as verbosely as the user asked.
+    Build(orchestrator::BuildEvent),
+    /// The next bytes of the artifact a materialize streams.
+    Chunk(Vec<u8>),
+    /// The end of the operation, the last step.
+    End(SideOpEnd),
+}
+
+/// How a side operation ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SideOpEnd {
+    /// True only for an operation that succeeded.
+    pub(crate) ok: bool,
+    /// The line that says how it ended.
+    pub(crate) message: String,
+    /// The unix mode of a raw-file artifact, which the byte stream does not carry.
+    pub(crate) mode: Option<u32>,
+}
+
+impl SideOpEnd {
+    /// The end of an operation `op` whose steps stopped before its end.
+    fn unreported(op: &str) -> Self {
+        Self {
+            ok: false,
+            message: format!("{op} ended without reporting an outcome"),
+            mode: None,
+        }
+    }
+}
+
+/// The steps of a side operation, ending with [`SideOpStep::End`].
+pub(crate) type SideOpSteps = futures::stream::BoxStream<'static, SideOpStep>;
 
 /// The file name of the per-box identity socket. No host this daemon runs on has an identity plane,
 /// so the daemon puts none in a box, and only tests use the name to check that.
@@ -204,7 +388,8 @@ pub struct EnvArgs {
     env_vars: Option<BTreeMap<String, EnvVarValue>>,
     ot: Option<OpTracker>,
     network: sandbox::NetPlan,
-    session: crate::box_actor::WeakBoxHandle,
+    /// The box the environment is built for.
+    host: Arc<dyn BoxHost>,
     /// Recorded as `session.id` on the helper channel's request spans.
     session_id: Option<boxes::SessionId>,
     /// When true (default), [`Env::build`] takes package `env_vars` and `fs_mappings` from
@@ -223,12 +408,12 @@ pub struct EnvArgs {
 }
 
 impl EnvArgs {
-    pub fn new(
+    pub(crate) fn new(
         name: impl Into<String>,
         cwd: impl Into<DaemonAbsPath>,
         home: impl Into<DaemonAbsPath>,
         state_base_dir: impl Into<DaemonAbsPath>,
-        session: crate::box_actor::WeakBoxHandle,
+        host: impl BoxHost,
     ) -> Self {
         Self {
             name: name.into(),
@@ -241,7 +426,7 @@ impl EnvArgs {
             env_vars: None,
             ot: None,
             network: sandbox::NetPlan::host(),
-            session,
+            host: Arc::new(host),
             session_id: None,
             include_package_attr_wiring: true,
             classifier_leaf: None,
@@ -544,9 +729,10 @@ impl Env {
         // because the box's variables are fixed before its rootfs exists. The condition is the one
         // the store write below takes.
         let any_ca = !args.trust_cas.is_empty();
-        let ships_bundle = any_ca
-            && crate::trust_store::layers_ship_ca_bundle(rootfs_dirs.iter().map(|ce| ce.path()));
-        crate::box_runtime::layer_trust_env(&mut pkg_env_vars, any_ca, ships_bundle);
+        let layers: Vec<&Path> = rootfs_dirs.iter().map(|ce| ce.path()).collect();
+        let ships_bundle = args
+            .host
+            .layer_trust_env(&mut pkg_env_vars, any_ca, &layers);
 
         let home = args.home.as_utf8_path().as_std_path();
         let fs_mappings = match &args.attachments {
@@ -621,10 +807,12 @@ impl Env {
             std::fs::create_dir_all(args.state_base_dir.as_utf8_path().join(want_dir))
                 .map_err(std::io::Error::other)?;
         }
-        install_min_helpers(&sandbox.rootfs()).map_err(std::io::Error::other)?;
+        install_min_helpers(&sandbox.rootfs(), &args.host.attach_env_files())
+            .map_err(std::io::Error::other)?;
         if any_ca {
-            let installed =
-                crate::trust_store::install_trust_cas(&sandbox.rootfs(), &args.trust_cas)?;
+            let installed = args
+                .host
+                .install_trust_cas(&sandbox.rootfs(), &args.trust_cas)?;
             if installed.bundle {
                 tracing::debug!(
                     session_id = ?args.session_id,
@@ -670,7 +858,7 @@ impl Env {
             classifier_leaf,
             session_id: args.session_id,
             ot: args.ot.clone(),
-            session: args.session.clone(),
+            host: args.host.clone(),
             ctx,
             graph,
             rx,
@@ -754,14 +942,15 @@ impl Env {
 
     /// The working directory and variables a command runs with now, including anything `min add`
     /// has installed since launch.
+    /// The value is the working directory and the variables, in the type the caller asks for.
     #[cfg_attr(test, allow(dead_code))]
-    pub(crate) fn command_environment(&self) -> crate::box_runtime::BoxEnvironment {
+    pub(crate) fn command_environment<E>(&self) -> E
+    where
+        E: From<(String, BTreeMap<String, String>)>,
+    {
         let mut vars = self.sandbox.command_env();
         vars.extend(self.runtime_env.snapshot());
-        crate::box_runtime::BoxEnvironment {
-            cwd: self.command_cwd.clone(),
-            vars,
-        }
+        E::from((self.command_cwd.clone(), vars))
     }
 }
 
@@ -783,13 +972,13 @@ fn sandbox_err_to_io(e: sandbox::Error) -> std::io::Error {
     std::io::Error::other(e.to_string())
 }
 
-fn install_min_helpers(rootfs: &Path) -> std::io::Result<()> {
+fn install_min_helpers(rootfs: &Path, files: &AttachEnvFiles) -> std::io::Result<()> {
     let usr_bin = rootfs.join("usr").join("bin");
     std::fs::create_dir_all(&usr_bin)?;
     std::fs::write(usr_bin.join("min"), MIN_SCRIPT)?;
     std::fs::set_permissions(usr_bin.join("min"), Permissions::from_mode(0o0755))?;
     std::fs::create_dir_all(rootfs.join("etc"))?;
-    install_attach_env_hooks(rootfs)?;
+    install_attach_env_hooks(rootfs, files)?;
     Ok(())
 }
 
@@ -804,7 +993,7 @@ fn install_min_helpers(rootfs: &Path) -> std::io::Result<()> {
 /// the first command typed at a prompt drawn before the attach sees the new terminal. bash needs
 /// only its `DEBUG` trap, which fires before every command. bash's file is also the session
 /// shell's rc, see [`ATTACH_ENV_BASH_RC`].
-fn install_attach_env_hooks(rootfs: &Path) -> std::io::Result<()> {
+fn install_attach_env_hooks(rootfs: &Path, files: &AttachEnvFiles) -> std::io::Result<()> {
     // (integration dir, file name, contents)
     let hooks: [(&Path, &str, &str); 5] = [
         (
@@ -840,7 +1029,7 @@ fn install_attach_env_hooks(rootfs: &Path) -> std::io::Result<()> {
         if existing.contains(ATTACH_ENV_HOOK_MARKER) {
             continue;
         }
-        std::fs::write(&path, format!("{existing}{body}"))?;
+        std::fs::write(&path, format!("{existing}{}", files.fill(body)))?;
     }
     Ok(())
 }
@@ -925,9 +1114,8 @@ struct BoxChannel {
     /// an env built without one (tests).
     session_id: Option<boxes::SessionId>,
     ot: Option<OpTracker>,
-    /// Weak handle to the owning session actor, used by session-scoped commands
-    /// (e.g. `min build`) to drive side-ops.
-    session: crate::box_actor::WeakBoxHandle,
+    /// The box this channel serves, which runs the box-scoped commands (e.g. `min build`).
+    host: Arc<dyn BoxHost>,
     /// Accumulates env vars of newly-installed packages, shared with the owning [`Env`].
     runtime_env: RuntimeEnv,
     rx: mpsc::Receiver<ChannelRequest>,
@@ -944,7 +1132,7 @@ enum TaskTrace {
     OptedOut,
     /// The `TRACEPARENT` the task may be given: the request span's own
     /// context, only when the helper sent a context for the span to join and
-    /// the span is recorded ([`crate::exec::box_traceparent`]).
+    /// the span is recorded ([`BoxHost::adopt_trace`]).
     Parent(Option<String>),
 }
 
@@ -960,9 +1148,9 @@ const OTEL_PREFIX: &str = "otel";
 /// The helper (`env_min_helper.sh`, `__min_rpc`) sends `otel%off%<method>%<data>` when the box has
 /// `MINIMAL_OTEL=off`, else `traceparent%<w3c traceparent>%<method>%<data>` when the box has a
 /// `TRACEPARENT`, else the bare `<method>%<data>`. The request gets a root span of its own that
-/// adopts the forwarded context ([`crate::exec::adopt_trace`]), so the mailbox messages sent while
+/// adopts the forwarded context ([`BoxHost::adopt_trace`]), so the mailbox messages sent while
 /// handling it join the exec that ran the helper instead of the actor's `session.env` root. An
-/// opted-out request's root is non-recording ([`crate::exec::adopt_opt_out`]): nothing under it is
+/// opted-out request's root is non-recording ([`BoxHost::adopt_opt_out`]): nothing under it is
 /// exported or spooled.
 ///
 /// A task gets a `TRACEPARENT` only from a request that carried one. A bare request mints a root
@@ -977,6 +1165,7 @@ fn channel_request_span<'a>(
     line: &'a str,
     box_id: &str,
     session_id: Option<boxes::SessionId>,
+    host: &dyn BoxHost,
 ) -> (tracing::Span, &'a str, TaskTrace) {
     let (traceparent, opted_out, request) = match line.split_once('%') {
         Some(("traceparent", rest)) => match rest.split_once('%') {
@@ -1002,13 +1191,12 @@ fn channel_request_span<'a>(
         parent_span_id = tracing::field::Empty,
     );
     if opted_out {
-        crate::exec::adopt_opt_out(&span);
+        host.adopt_opt_out(&span);
         return (span, request, TaskTrace::OptedOut);
     }
     let client_ctx = traceparent.and_then(minimald_rpc::trace::TraceContext::parse_traceparent);
     let sent = client_ctx.is_some();
-    let adopted = crate::exec::adopt_trace(&span, client_ctx);
-    let traceparent = task_traceparent(sent, crate::exec::box_traceparent(&adopted));
+    let traceparent = task_traceparent(sent, host.adopt_trace(&span, client_ctx));
     (span, request, TaskTrace::Parent(traceparent))
 }
 
@@ -1070,7 +1258,8 @@ impl BoxChannel {
             mut stream,
         }) = self.rx.recv().await
         {
-            let (span, request, trace) = channel_request_span(&line, &self.box_id, self.session_id);
+            let (span, request, trace) =
+                channel_request_span(&line, &self.box_id, self.session_id, &*self.host);
             // An opted-out request keeps its command line out of the records,
             // the file log's included.
             if trace != TaskTrace::OptedOut {
@@ -1434,45 +1623,40 @@ impl BoxChannel {
     /// kicks off a session side-op check run and streams each object's results
     /// back to the client until the run completes.
     async fn run_check(&mut self, stream: &mut UnixStream, args: &str) {
-        use crate::box_ops::{CheckOpts, CheckOutcome, CheckUpdate};
+        use futures::StreamExt as _;
 
-        let Some(session) = self.session.upgrade() else {
+        if !self.host.is_running() {
             let _ = writeln!(stream, "error: session is gone");
             return;
-        };
+        }
 
-        let opts = match CheckOpts::from_args(args) {
-            Ok(opts) => opts,
+        let mut steps = match self.host.start_check(args.to_string()).await {
+            Ok(steps) => steps,
             Err(msg) => {
                 let _ = writeln!(stream, "error: {msg}");
                 return;
             }
         };
 
-        let mut updates = match session.start_check(opts).await {
-            Ok(rx) => rx,
-            Err(e) => {
-                let _ = writeln!(stream, "error: {e}");
-                return;
-            }
-        };
-
-        let mut outcome = None;
-        while let Some(update) = updates.recv().await {
-            if let CheckUpdate::Finished(o) = &update {
-                outcome = Some(o.clone());
-            }
-            for line in update.render() {
-                let _ = writeln!(stream, "msg:{line}");
+        let mut end = None;
+        while let Some(step) = steps.next().await {
+            match step {
+                SideOpStep::Lines(lines) => {
+                    for line in lines {
+                        let _ = writeln!(stream, "msg:{line}");
+                    }
+                }
+                SideOpStep::End(e) => end = Some(e),
+                SideOpStep::Build(_) | SideOpStep::Chunk(_) => {}
             }
         }
 
         // Report the propagated outcome; only a clean run claims success.
-        let (status, message) = CheckOutcome::summarize(outcome.as_ref());
-        if status == 0 {
-            let _ = writeln!(stream, "msg:{message}");
+        let end = end.unwrap_or_else(|| SideOpEnd::unreported("check"));
+        if end.ok {
+            let _ = writeln!(stream, "msg:{}", end.message);
         } else {
-            let _ = writeln!(stream, "error: {message}");
+            let _ = writeln!(stream, "error: {}", end.message);
         }
     }
 
@@ -1686,10 +1870,10 @@ impl BoxChannel {
             }
         };
 
-        let Some(session) = self.session.upgrade() else {
+        if !self.host.is_running() {
             let _ = writeln!(stream, "error: session is gone");
             return relay_refusal_exit(stream, relays, task_name, EXIT_MIN_FAILURE);
-        };
+        }
 
         // A helper whose stdin is a pipe or a file forwards it. The
         // task's first invocation gets it on its stdin pipe.
@@ -1699,30 +1883,29 @@ impl BoxChannel {
             stdin_forwarded = forward_stdin,
             "in-box task run starts",
         );
-        let mut forwarded: Option<crate::exec::ForwardedStdin> = None;
-        // Held until the run's exit is sent, so a stop of the box waits for that before it signals the
-        // in-box helper.
-        let task_run = self.session_id.map(crate::box_runtime::begin_task_run);
+        let mut forwarded: Option<ForwardedStdin> = None;
+        // The hold is kept until the run's exit is sent, so a stop of the box waits for that before
+        // it signals the in-box helper.
+        let (task_run, task_run_hook) = self
+            .session_id
+            .map(|id| {
+                let run = self.host.begin_task_run(id);
+                (run.hold, run.hook)
+            })
+            .unzip();
 
         // `Ok(false)`: the run was refused and the refusal, with its exit
         // code for a relaying helper, is already sent.
         let result: Result<bool, Error> = async {
             // A task started from inside the session is a PTask of that session's mode too.
             let gone = |e: std::io::Error| Error::IO("reading the session", Default::default(), e);
-            // Two statements: `mctx::Error` is not `Send`, and one expression
-            // would hold it across the second await in a spawned future.
-            let record = session.record().await.map_err(gone)?;
-            let switch = session.net_switch().await.map_err(gone)?;
-            let opt_out = session.deny_all_opt_out().await.map_err(gone)?;
             // A host-address task runs in the leaf of its box, so its plan follows the verdict of that
             // leaf.
-            let network = crate::exec::task_network_in_box_leaf(
-                &record,
-                &switch,
-                boxes::EGRESS_DEFAULT_PHASE,
-                opt_out,
-                ctx.classifier_leaf(),
-            );
+            let network = self
+                .host
+                .task_network(ctx.classifier_leaf().cloned())
+                .await
+                .map_err(gone)?;
             let mut env = ctx
                 .make_env_with_network(
                     task_name,
@@ -1768,7 +1951,8 @@ impl BoxChannel {
                 start_dir.clone(),
                 forward_stdin,
                 &mut forwarded,
-                task_run.as_ref().map(crate::box_runtime::TaskRun::id),
+                &self.host,
+                task_run_hook,
                 HELPER_HANGUP_GRACE,
             )
             .await
@@ -1822,7 +2006,7 @@ impl BoxChannel {
         note_tag: &str,
         task_name: &str,
         result: Result<bool, Error>,
-        forwarded: Option<&mut crate::exec::ForwardedStdin>,
+        forwarded: Option<&mut ForwardedStdin>,
     ) {
         if matches!(result, Ok(false)) {
             return;
@@ -1870,54 +2054,53 @@ impl BoxChannel {
             }
         }
 
-        let Some(session) = self.session.upgrade() else {
+        if !self.host.is_running() {
             let _ = writeln!(stream, "error: session is gone");
             return;
-        };
+        }
 
-        let mut events = match session.start_build(flag_rebuild, pkgs).await {
-            Ok(rx) => rx,
-            Err(e) => {
-                let _ = writeln!(stream, "error: {e}");
+        let steps = match self.host.start_build(flag_rebuild, pkgs).await {
+            Ok(steps) => steps,
+            Err(msg) => {
+                let _ = writeln!(stream, "error: {msg}");
                 return;
             }
         };
 
-        use crate::box_ops::{BuildOutcome, BuildUpdate};
         let mut renderer = orchestrator::BuildRenderer::new(flag_verbose);
-        let mut outcome = None;
+        let mut end = None;
         // The same meter as `min add`. Unscoped: this build runs on the
         // session's own side-op, so every package row on the tree is its.
         let progress = crate::sandbox_progress::SandboxProgress::new(self.ctx.op_tracker(), None);
-        let updates = futures::stream::poll_fn(|cx| events.poll_recv(cx));
-        crate::sandbox_progress::relay(stream, progress, updates, |update, progress, stream| {
-            match update {
-                BuildUpdate::Event(event) => {
+        crate::sandbox_progress::relay(
+            stream,
+            progress,
+            steps,
+            |step, progress, stream| match step {
+                SideOpStep::Build(event) => {
                     if let Some(line) = renderer.render(event) {
                         progress.message(stream, &line.text);
                     }
                 }
-                BuildUpdate::Finished(o) => outcome = Some(o),
-            }
-        })
+                SideOpStep::Lines(lines) => {
+                    for line in lines {
+                        progress.message(stream, &line);
+                    }
+                }
+                SideOpStep::End(e) => end = Some(e),
+                SideOpStep::Chunk(_) => {}
+            },
+        )
         .await;
 
-        // Report the propagated outcome; only success claims completion.
-        match outcome {
-            Some(BuildOutcome::Success) => {
-                let _ = writeln!(stream, "msg:build finished");
-            }
-            Some(BuildOutcome::Failed(e)) => {
-                let _ = writeln!(stream, "error: build failed: {e}");
-            }
-            Some(BuildOutcome::Cancelled) => {
-                let _ = writeln!(stream, "error: build cancelled");
-            }
-            // The channel closed without a terminal update — the side-op died
-            // before reporting (e.g. the actor was torn down mid-build).
-            None => {
-                let _ = writeln!(stream, "error: build ended without reporting an outcome");
-            }
+        // Report the propagated outcome; only success claims completion. Steps that stop before
+        // their end are a side-op that died before reporting (e.g. the actor was torn down
+        // mid-build).
+        let end = end.unwrap_or_else(|| SideOpEnd::unreported("build"));
+        if end.ok {
+            let _ = writeln!(stream, "msg:{}", end.message);
+        } else {
+            let _ = writeln!(stream, "error: {}", end.message);
         }
     }
 
@@ -1929,23 +2112,26 @@ impl BoxChannel {
     /// where the user typed it and lands under `/workbench` or `/home` — the
     /// two directories the daemon and the sandbox share ([`create_artifact`]).
     async fn run_materialize(&mut self, stream: &mut UnixStream, request: &str) {
-        use crate::box_ops::{MaterializeOutcome, MaterializeUpdate};
+        use futures::StreamExt as _;
         use tokio::io::AsyncWriteExt as _;
 
         let prepared: Result<_, String> = async {
-            let MaterializeArgs { opts, output } = MaterializeArgs::from_request(request)?;
-            let session = self.session.upgrade().ok_or("session is gone")?;
+            let MaterializeArgs {
+                output_name,
+                arch,
+                output,
+            } = MaterializeArgs::from_request(request)?;
+            if !self.host.is_running() {
+                return Err("session is gone".to_string());
+            }
             let file = create_artifact(&self.working, &self.home, &output)
                 .await
                 .map_err(|e| format!("creating {output}: {e}"))?;
-            let updates = session
-                .start_materialize(opts)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok((output, file, updates))
+            let steps = self.host.start_materialize(output_name, arch).await?;
+            Ok((output, file, steps))
         }
         .await;
-        let (output, mut file, mut updates) = match prepared {
+        let (output, mut file, mut steps) = match prepared {
             Ok(prepared) => prepared,
             Err(msg) => {
                 let _ = writeln!(stream, "error: {msg}");
@@ -1953,24 +2139,26 @@ impl BoxChannel {
             }
         };
 
-        let mut outcome = None;
+        let mut end = None;
         let mut write_err = None;
-        while let Some(update) = updates.recv().await {
-            match &update {
-                MaterializeUpdate::Chunk(bytes) => {
-                    if let Err(e) = file.write_all(bytes).await {
-                        // Returning drops the receiver, which poisons the
+        while let Some(step) = steps.next().await {
+            match step {
+                SideOpStep::Chunk(bytes) => {
+                    if let Err(e) = file.write_all(&bytes).await {
+                        // Returning drops the steps, which poisons the
                         // assembly's writer — no point building the rest of an
                         // artifact that has nowhere to land.
                         write_err = Some(e.to_string());
                         break;
                     }
                 }
-                MaterializeUpdate::Finished(o) => outcome = Some(o.clone()),
-                MaterializeUpdate::Event(_) => {}
-            }
-            for line in update.render() {
-                let _ = writeln!(stream, "msg:{line}");
+                SideOpStep::Lines(lines) => {
+                    for line in lines {
+                        let _ = writeln!(stream, "msg:{line}");
+                    }
+                }
+                SideOpStep::End(e) => end = Some(e),
+                SideOpStep::Build(_) => {}
             }
         }
 
@@ -1978,8 +2166,9 @@ impl BoxChannel {
             let _ = writeln!(stream, "error: writing {output}: {msg}");
             return;
         }
-        let (status, message) = MaterializeOutcome::summarize(outcome.as_ref());
-        if status != 0 {
+        let SideOpEnd { ok, message, mode } =
+            end.unwrap_or_else(|| SideOpEnd::unreported("materialize"));
+        if !ok {
             let _ = writeln!(stream, "error: {message}");
             return;
         }
@@ -1993,9 +2182,7 @@ impl BoxChannel {
         // The byte stream carries no mode, so a raw-file output needs the
         // source's back or an extracted binary arrives without its executable
         // bit. On the fd, so it cannot land on a path swapped underneath us.
-        if let Some(MaterializeOutcome::Completed {
-            mode: Some(mode), ..
-        }) = outcome
+        if let Some(mode) = mode
             && let Err(e) = file
                 .set_permissions(Permissions::from_mode(mode & 0o777))
                 .await
@@ -2043,28 +2230,25 @@ impl BoxChannel {
                 return;
             }
         };
-        let session = match self.session.upgrade() {
-            Some(session) => session,
-            None => {
-                tracing::info!(
-                    name = %self.name,
-                    port = %port,
-                    outcome = "refused",
-                    // `%format_args!` keeps the reason unquoted, the shape the
-                    // other expose lines print.
-                    reason = %format_args!("the session is gone"),
-                    "dynamic ingress expose"
-                );
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "the reply channel is best-effort: a peer may be gone before \
-                              the reply lands, and there is nowhere to report that to"
-                )]
-                let _ = writeln!(stream, "error: session is gone");
-                return;
-            }
-        };
-        match session.expose_dynamic(port_number).await {
+        if !self.host.is_running() {
+            tracing::info!(
+                name = %self.name,
+                port = %port,
+                outcome = "refused",
+                // `%format_args!` keeps the reason unquoted, the shape the
+                // other expose lines print.
+                reason = %format_args!("the session is gone"),
+                "dynamic ingress expose"
+            );
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the reply channel is best-effort: a peer may be gone before \
+                          the reply lands, and there is nowhere to report that to"
+            )]
+            let _ = writeln!(stream, "error: session is gone");
+            return;
+        }
+        match self.host.expose(port_number).await {
             Ok(mapping) => {
                 // The publish admitted the port at the box's relay gate
                 // before it answered, so the port is reachable
@@ -2113,7 +2297,7 @@ impl BoxChannel {
                     // published: each is the goal met rather than an error,
                     // so it is a plain message and the helper exits 0.
                     crate::net::policy::ExposeFailure::Refused(refusal) => {
-                        let (box_name, network) = match session.record().await {
+                        let (box_name, network) = match self.host.record().await {
                             Ok(record) => (
                                 record.name.unwrap_or_else(|| self.name.clone()),
                                 record.network,
@@ -2266,7 +2450,10 @@ fn install_scope(graph: &Graph, pkgs: &[(&str, BuildSpecRef)]) -> HashSet<String
 /// the session to put it.
 #[derive(Debug, PartialEq)]
 struct MaterializeArgs {
-    opts: crate::box_ops::MaterializeOpts,
+    /// The output to materialize.
+    output_name: String,
+    /// Overrides the output's own architecture, as `mip materialize --arch`.
+    arch: Option<String>,
     /// Where the artifact lands, as an absolute path in the *sandbox* —
     /// resolved against the sandbox cwd, and not yet tied to a daemon
     /// directory. [`sandbox_to_daemon`] decides which one it names.
@@ -2338,7 +2525,8 @@ impl MaterializeArgs {
         };
 
         Ok(Self {
-            opts: crate::box_ops::MaterializeOpts { output_name, arch },
+            output_name,
+            arch,
             output,
         })
     }
@@ -2882,9 +3070,10 @@ impl InvocationRunner for mctx::Env<'_> {
 /// relayed to `stream` as `msg:` and `<note_tag>:` lines. `start_dir` and
 /// `forward_stdin` set the run options. A forwarded stdin that started is
 /// left in `forwarded`. `Ok(true)` is a run that passed. The caller sends
-/// the exit line with [`BoxChannel::end_task_run`]. With `task_run`, each
+/// the exit line with [`BoxChannel::end_task_run`]. With `task_run_hook`, each
 /// invocation's container is recorded against that run of its box while it
-/// runs ([`task_container_hook`]), so `min box stop` ends it with the box.
+/// runs ([`BoxHost::begin_task_run`]), so `min box stop` ends it with the box.
+/// `host` pins each container for the stop on hang-up.
 ///
 /// A helper that hangs up before the run ends, as an interrupted
 /// `min task run` does, stops the task: its containers get SIGTERM, then
@@ -2903,8 +3092,9 @@ async fn run_invocations_relayed<R: InvocationRunner>(
     invocations: Vec<sandbox::config::Invocation>,
     start_dir: Option<String>,
     forward_stdin: bool,
-    forwarded: &mut Option<crate::exec::ForwardedStdin>,
-    task_run: Option<crate::box_runtime::TaskRunId>,
+    forwarded: &mut Option<ForwardedStdin>,
+    host: &Arc<dyn BoxHost>,
+    task_run_hook: Option<sandbox::SpawnHook>,
     hangup_grace: std::time::Duration,
 ) -> Result<bool, Error> {
     tracing::debug!(
@@ -2926,7 +3116,7 @@ async fn run_invocations_relayed<R: InvocationRunner>(
     }
     let started: StartedStdin = Arc::new(Mutex::new(None));
     let cancel = tokio_util::sync::CancellationToken::new();
-    let hangup_stop = HangupStop::default();
+    let hangup_stop = HangupStop::new(host.clone());
     let options = sandbox::RunOptions {
         cancel: cancel.clone(),
         current_dir: start_dir,
@@ -2935,7 +3125,7 @@ async fn run_invocations_relayed<R: InvocationRunner>(
         } else {
             None
         },
-        on_spawn: Some(hangup_stop.hook(task_run.map(task_container_hook))),
+        on_spawn: Some(hangup_stop.hook(task_run_hook)),
     };
     let (mut stdout_writer, mut stderr_writer) = StreamWriter::pair_tagged(stream, note_tag)
         .map_err(|e| Error::IO("creating writers", Default::default(), e))?;
@@ -3110,9 +3300,11 @@ impl Drop for HangupWatch {
 /// What an in-box task run stops when its helper hangs up: the
 /// containers the run spawned, pinned as it spawns them. Once the helper
 /// hung up, the run spawns no container again.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 struct HangupStop {
     state: Arc<Mutex<HangupState>>,
+    /// The box the run's containers run in, which pins each one.
+    host: Arc<dyn BoxHost>,
 }
 
 #[derive(Default)]
@@ -3121,7 +3313,7 @@ struct HangupState {
     next: u64,
     /// The containers of the run's live invocations, each under the key
     /// its spawn guard removes it by.
-    containers: Vec<(u64, crate::box_runtime::TaskContainer)>,
+    containers: Vec<(u64, PinnedContainer)>,
 }
 
 /// Holds one invocation's container in its run's [`HangupStop`] while the
@@ -3144,6 +3336,13 @@ impl Drop for HangupPin {
 }
 
 impl HangupStop {
+    fn new(host: Arc<dyn BoxHost>) -> Self {
+        Self {
+            state: Arc::default(),
+            host,
+        }
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, HangupState> {
         self.state
             .lock()
@@ -3170,9 +3369,7 @@ impl HangupStop {
             // A container that cannot be pinned could not be signalled
             // safely once its helper hangs up, so it is refused, as a stop
             // of the box refuses it, with the same words.
-            let container = crate::box_runtime::pin_task_container(supervisor).map_err(|e| {
-                std::io::Error::other(crate::box_runtime::TaskContainerRefused::Unpinned(e))
-            })?;
+            let container = stop.host.pin_task_container(supervisor)?;
             let key = state.next;
             state.next += 1;
             state.containers.push((key, container));
@@ -3188,7 +3385,7 @@ impl HangupStop {
     fn signal(&self, task_name: &str, signal: i32) {
         let mut state = self.state();
         state.hung_up = true;
-        let reached: usize = state.containers.iter().map(|(_, c)| c.signal(signal)).sum();
+        let reached: usize = state.containers.iter().map(|(_, c)| c(signal)).sum();
         tracing::info!(
             task = %task_name,
             signal_number = signal,
@@ -3198,22 +3395,129 @@ impl HangupStop {
     }
 }
 
-/// The spawn hook that records each task container of task run `run`
-/// for as long as the run holds it. While a stop of the box is
-/// under way, or when the container cannot be pinned, the record is
-/// refused, so the sandbox kills that container and the run starts no later
-/// invocation.
-fn task_container_hook(run: crate::box_runtime::TaskRunId) -> sandbox::SpawnHook {
-    Box::new(move |supervisor| {
-        crate::box_runtime::record_task_container(run, supervisor)
-            .map(|record| Box::new(record) as Box<dyn std::any::Any + Send>)
-            .map_err(std::io::Error::other)
-    })
+/// The stdin that the in-box `min task run` forwards over its minenv connection, as it goes to
+/// the task's stdin pipe.
+///
+/// A thread copies the connection to the pipe and closes the pipe at the connection's EOF. When the
+/// task closes its stdin or ends first, the thread reads on and drops the rest until the helper
+/// closes its side, so the helper's writes never fail and the run's last lines (its `exit:` line
+/// among them) reach it.
+struct ForwardedStdin {
+    connection: std::os::unix::net::UnixStream,
+    done: std::sync::mpsc::Receiver<std::io::Result<()>>,
+    ended: bool,
+    task_ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ForwardedStdin {
+    fn start(
+        connection: &std::os::unix::net::UnixStream,
+        task_stdin: impl std::io::Write + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let reader = connection.try_clone()?;
+        let connection = connection.try_clone()?;
+        let (tx, done) = std::sync::mpsc::channel();
+        let task_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended_flag = task_ended.clone();
+        std::thread::Builder::new()
+            .name("task-stdin".to_string())
+            .spawn(move || {
+                let _ = tx.send(copy_forwarded_stdin(reader, task_stdin, &ended_flag));
+            })?;
+        Ok(Self {
+            connection,
+            done,
+            ended: false,
+            task_ended,
+        })
+    }
+
+    /// Records that the task ended. A read of the connection that fails
+    /// after this is not an error: the task no longer reads its stdin.
+    fn task_ended(&self) {
+        self.task_ended
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Waits for the copy to end, and keeps its result for [`Self::failure`].
+    #[cfg(test)]
+    fn wait_for_copy_end(&mut self) {
+        let result = self.done.recv().unwrap_or(Ok(()));
+        let (tx, done) = std::sync::mpsc::channel();
+        let _ = tx.send(result);
+        self.done = done;
+    }
+
+    /// The error that stopped the copy while the task still read its
+    /// stdin, if the copy ended with one. Does not wait.
+    fn failure(&mut self) -> Option<std::io::Error> {
+        match self.done.try_recv() {
+            Ok(Err(error)) => {
+                self.ended = true;
+                Some(error)
+            }
+            Ok(Ok(())) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ended = true;
+                None
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        }
+    }
+
+    /// Waits, up to `wait`, for the helper to close its side once the run
+    /// sent its last line. Past `wait`, the connection's read side closes
+    /// and the copy ends. Blocks, so call it off the runtime.
+    fn finish(self, wait: std::time::Duration) {
+        if self.ended {
+            return;
+        }
+        if self.done.recv_timeout(wait).is_err() {
+            tracing::warn!(
+                wait_secs = wait.as_secs(),
+                "the in-box min task run did not close its forwarded stdin; closed it"
+            );
+            let _ = self.connection.shutdown(std::net::Shutdown::Read);
+            let _ = self.done.recv();
+        }
+    }
+}
+
+/// Copies `from` to `to` until `from` ends, and closes `to` then. A write
+/// that fails means the task closed its stdin or ended. The copy then
+/// drops the rest of `from` and reads on to its end. Only a read that
+/// fails while the task reads its stdin is an error. A read that fails
+/// once `task_ended` is set is not.
+fn copy_forwarded_stdin(
+    mut from: impl std::io::Read,
+    to: impl std::io::Write,
+    task_ended: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<()> {
+    let mut to = Some(to);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if to.is_some() && !task_ended.load(std::sync::atomic::Ordering::SeqCst) => {
+                return Err(e);
+            }
+            Err(_) => return Ok(()),
+        };
+        if let Some(pipe) = to.as_mut()
+            && pipe
+                .write_all(&buf[..n])
+                .and_then(|()| pipe.flush())
+                .is_err()
+        {
+            to = None;
+        }
+    }
 }
 
 /// Where the stdin slot of a run leaves the forwarded stdin it started, or
 /// the error that stopped it.
-type StartedStdin = Arc<Mutex<Option<std::io::Result<crate::exec::ForwardedStdin>>>>;
+type StartedStdin = Arc<Mutex<Option<std::io::Result<ForwardedStdin>>>>;
 
 /// The stdin slot of a run whose helper forwards its stdin. The slot
 /// gets the first invocation's stdin pipe, starts the copy of the forwarded
@@ -3228,7 +3532,7 @@ fn forwarded_stdin_slot(
         .try_clone()
         .map_err(|e| Error::IO("creating writers", Default::default(), e))?;
     Ok(Box::new(move |pipe: std::fs::File| {
-        let result = crate::exec::ForwardedStdin::start(&connection, pipe);
+        let result = ForwardedStdin::start(&connection, pipe);
         let failure = result.as_ref().err().map(|e| e.to_string());
         if result.is_ok() {
             // The sandbox reads no output of the task before the slot
@@ -3503,6 +3807,16 @@ fn egress_rules_refuse(box_name: &str, host: Option<&str>) -> String {
 mod tests {
     use super::*;
 
+    /// The host of a box that is gone, for a test whose request never reaches the box.
+    fn gone_host() -> Arc<dyn BoxHost> {
+        Arc::new(crate::box_actor::WeakBoxHandle::dangling())
+    }
+
+    /// The per-attach environment files a box's hooks re-read.
+    fn attach_env_files() -> AttachEnvFiles {
+        crate::box_actor::WeakBoxHandle::dangling().attach_env_files()
+    }
+
     /// A build whose source download could not connect reports the
     /// package, the host and the reason, in the words of the user-facing
     /// line. Any other failure is left as the build reported it.
@@ -3618,15 +3932,17 @@ mod tests {
     fn channel_request_span_strips_the_traceparent_prefix() {
         let tp = "00-af79b928d8ae574b659f1fbf40208758-ed105930ec67df47-01";
         let expose = format!("traceparent%{tp}%net-expose%8770");
-        let (_, request, _) = super::channel_request_span(&expose, "b", None);
+        let (_, request, _) = super::channel_request_span(&expose, "b", None, &*gone_host());
         assert_eq!(request, "net-expose%8770");
         let materialize = format!("traceparent%{tp}%materialize%/workbench%--output o o717b");
-        let (_, request, _) = super::channel_request_span(&materialize, "b", None);
+        let (_, request, _) = super::channel_request_span(&materialize, "b", None, &*gone_host());
         assert_eq!(request, "materialize%/workbench%--output o o717b");
-        let (_, request, _) = super::channel_request_span("net-expose%8770", "b", None);
+        let (_, request, _) =
+            super::channel_request_span("net-expose%8770", "b", None, &*gone_host());
         assert_eq!(request, "net-expose%8770");
         // A prefix with no request after it is handed on as-is for the dispatcher to refuse.
-        let (_, request, _) = super::channel_request_span("traceparent%garbage", "b", None);
+        let (_, request, _) =
+            super::channel_request_span("traceparent%garbage", "b", None, &*gone_host());
         assert_eq!(request, "garbage");
     }
 
@@ -3644,7 +3960,8 @@ mod tests {
             boxes::SessionId::parse_str("7b3e1f2a-9c4d-4e5f-8a6b-1c2d3e4f5a6b").unwrap();
         let tp = "00-af79b928d8ae574b659f1fbf40208758-ed105930ec67df47-01";
         let line = format!("traceparent%{tp}%net-expose%8770");
-        let (span, request, _) = super::channel_request_span(&line, "leaf-7", Some(session_id));
+        let (span, request, _) =
+            super::channel_request_span(&line, "leaf-7", Some(session_id), &*gone_host());
         assert_eq!(request, "net-expose%8770");
         drop(span);
         let served = log.one("session.channel", "method", "net-expose");
@@ -3660,7 +3977,8 @@ mod tests {
             "the line's traceparent parents the span"
         );
 
-        let (span, _, _) = super::channel_request_span("net-expose%8770", "solo", None);
+        let (span, _, _) =
+            super::channel_request_span("net-expose%8770", "solo", None, &*gone_host());
         drop(span);
         let bare = log.find("session.channel", "box.id", "solo");
         assert_eq!(bare.len(), 1);
@@ -3688,7 +4006,7 @@ mod tests {
             (long.clone(), "other"),
             (format!("traceparent%{tp}%{long}"), "other"),
         ] {
-            let (span, _, _) = super::channel_request_span(&line, "m", None);
+            let (span, _, _) = super::channel_request_span(&line, "m", None, &*gone_host());
             drop(span);
             let served = log.find("session.channel", "box.id", "m");
             let last = served.last().expect("a session.channel span");
@@ -3760,7 +4078,7 @@ mod tests {
 
         let log = crate::test_harness::SpanLog::default();
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
-        let (span, request, _) = super::channel_request_span(&line, "inner", None);
+        let (span, request, _) = super::channel_request_span(&line, "inner", None, &*gone_host());
         assert_eq!(request, "net-expose%8770");
         drop(span);
         let served = log.one("session.channel", "box.id", "inner");
@@ -3945,7 +4263,7 @@ mod tests {
     fn every_session_rootfs_carries_the_attach_env_hooks() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
 
         // (path in the rootfs, a fragment only that shell's hook contains)
         // Two hooks per shell. The pre-execution one is needed because a prompt-only hook has
@@ -4005,7 +4323,7 @@ mod tests {
     #[test]
     fn the_bash_rc_installs_the_hook_before_the_users_startup_file() {
         let tmp = tempfile::tempdir().unwrap();
-        install_min_helpers(tmp.path()).unwrap();
+        install_min_helpers(tmp.path(), &attach_env_files()).unwrap();
 
         let body =
             std::fs::read_to_string(tmp.path().join("usr/share/minimal/attach-env.bash")).unwrap();
@@ -4067,7 +4385,7 @@ mod tests {
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&rootfs).unwrap();
         std::fs::create_dir_all(&home).unwrap();
-        install_min_helpers(&rootfs).unwrap();
+        install_min_helpers(&rootfs, &attach_env_files()).unwrap();
         (tmp, rootfs, home)
     }
 
@@ -4163,8 +4481,8 @@ mod tests {
         )
         .unwrap();
 
-        install_min_helpers(rootfs).unwrap();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
 
         let body = std::fs::read_to_string(rootfs.join("etc/zsh/zshrc")).unwrap();
         assert!(body.contains("# shipped by the zsh package"), "{body}");
@@ -4212,7 +4530,7 @@ exit $rc
     fn patched_build_help_prints_usage_without_rpc() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
 
         let Some((stdout, stderr, code)) = run_min_helper(rootfs, "--help") else {
             return;
@@ -4235,7 +4553,7 @@ exit $rc
     fn patched_build_rejects_missing_or_flag_like_names() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
 
         for args in ["", "--bogus"] {
             let Some((stdout, stderr, code)) = run_min_helper(rootfs, args) else {
@@ -4306,7 +4624,7 @@ exit $rc
     fn help_spellings_print_usage_without_rpc() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
 
         for (args, code, stream, usage) in [
             ("--help", 0, "stdout", "Usage: min <command> [args]"),
@@ -4502,7 +4820,7 @@ exit $rc
     fn help_is_grouped_and_each_command_has_an_example() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
 
         let Some((stdout, stderr, code)) = run_min_command(rootfs, "--help") else {
             return;
@@ -4559,7 +4877,7 @@ exit $rc
     fn materialize_help_names_both_directories_an_output_may_land_in() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
 
         let roots = format!("under {WORKSPACE_ROOT} or {HOME_ROOT}");
         for args in ["materialize --help", "--help"] {
@@ -4585,7 +4903,7 @@ exit $rc
     fn min_add_box_sends_add_session() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
 
         for args in [
             &["add", "--box", "jq", "ripgrep"][..],
@@ -4609,7 +4927,7 @@ exit $rc
     fn min_add_session_still_works_and_prints_hint() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
 
         let Some((stdout, stderr, code, request)) = run_min_against(
             rootfs,
@@ -4635,7 +4953,7 @@ exit $rc
     fn min_add_unknown_flag_names_box_build_runtime() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
 
         let Some((stdout, stderr, code, request)) =
             run_min_against(rootfs, rootfs, &["add", "--bogus", "jq"], &[], "done:\n")
@@ -4714,7 +5032,7 @@ exit $rc
 
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
         let bin = rootfs.join("signalbin");
         std::fs::create_dir_all(&bin).unwrap();
         let socat = bin.join("socat");
@@ -4831,7 +5149,7 @@ exit $rc
 
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
         let bin = rootfs.join("hangbin");
         std::fs::create_dir_all(&bin).unwrap();
         let pidfile = rootfs.join("socat.pid");
@@ -4984,7 +5302,7 @@ exit $rc
     fn min_helper_run_acts_on_a_signal_held_back_while_socat_starts() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
         let pidfile = rootfs.join("socat.pid");
         for (name, code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
             let _ = std::fs::remove_file(&pidfile);
@@ -5045,7 +5363,7 @@ exit $rc
 
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
         let bin = rootfs.join("refusedbin");
         std::fs::create_dir_all(&bin).unwrap();
         let socat = bin.join("socat");
@@ -5269,7 +5587,7 @@ exit $rc
     fn min_helper_run_against_channel_fails_fast_when_stdin_never_ends() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
         if host_socat().is_none() {
             eprintln!("no socat to run the min helper with — skipping");
             return;
@@ -5323,7 +5641,7 @@ exit $rc
     fn minenv_run_forwards_stdin_to_the_task() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
 
         let input = b"select 1;\nselect 2;\n".to_vec();
         let expected = input.clone();
@@ -5358,7 +5676,7 @@ exit $rc
 
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
         let Some((stdout, stderr, code)) = run_min_against_channel(
             rootfs,
             &["task", "run", "nope"],
@@ -5389,7 +5707,7 @@ exit $rc
     }
 
     /// The channel side of a forwarded `run`, built from the pieces the channel's `run_task`
-    /// uses, including [`crate::exec::ForwardedStdin`].
+    /// uses, including [`ForwardedStdin`].
     fn serve_task(script: &'static str) -> impl FnOnce(UnixStream, String) + Send + 'static {
         move |stream, line| {
             assert!(run_request_data(&line).stdin, "{line:?}");
@@ -5400,8 +5718,7 @@ exit $rc
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            let mut forwarded =
-                crate::exec::ForwardedStdin::start(&stream, task.stdin.take().unwrap()).unwrap();
+            let mut forwarded = ForwardedStdin::start(&stream, task.stdin.take().unwrap()).unwrap();
             let shared = Arc::new(Mutex::new(stream.try_clone().unwrap()));
             writeln!(shared.lock().unwrap(), "stdin:").unwrap();
             let (stdout, stderr) = (task.stdout.take().unwrap(), task.stderr.take().unwrap());
@@ -5442,7 +5759,7 @@ exit $rc
     fn task_run_pipes_stdin_through_the_in_box_helper() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
         let Some((stdout, stderr, code)) = run_min_against_channel(
             rootfs,
             &["task", "run", "query"],
@@ -5460,7 +5777,7 @@ exit $rc
         // the task's code.
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
         let Some((stdout, stderr, code)) = run_min_against_channel(
             rootfs,
             &["task", "run", "query"],
@@ -5480,8 +5797,7 @@ exit $rc
     fn end_run_after_a_stdin_reset(result: Result<bool, Error>, after_task_ended: bool) -> String {
         use std::io::Read as _;
         let (connection, helper) = UnixStream::pair().unwrap();
-        let mut forwarded =
-            crate::exec::ForwardedStdin::start(&connection, std::io::sink()).unwrap();
+        let mut forwarded = ForwardedStdin::start(&connection, std::io::sink()).unwrap();
         if after_task_ended {
             forwarded.task_ended();
         }
@@ -5594,7 +5910,7 @@ exit $rc
 
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
         for (args, code) in [
             (&["task", "run", "lint"][..], 3),
             (&["task", "run", "lint"][..], 0),
@@ -5779,7 +6095,7 @@ exit $rc
     fn an_unrecorded_request_span_gives_the_task_no_traceparent() {
         let tp = "00-af79b928d8ae574b659f1fbf40208758-ed105930ec67df47-01";
         let line = format!("traceparent%{tp}%run%/workbench{RUN_GROUP_SEP}t");
-        let (_, request, trace) = super::channel_request_span(&line, "b", None);
+        let (_, request, trace) = super::channel_request_span(&line, "b", None, &*gone_host());
         assert_eq!(request, format!("run%/workbench{RUN_GROUP_SEP}t"));
         assert_eq!(trace, TaskTrace::Parent(None));
     }
@@ -5813,7 +6129,7 @@ exit $rc
 
         let run = format!("run%/workbench{RUN_GROUP_SEP}t");
         let line = format!("otel%off%{run}");
-        let (span, request, trace) = super::channel_request_span(&line, "off", None);
+        let (span, request, trace) = super::channel_request_span(&line, "off", None, &*gone_host());
         assert_eq!(request, run);
         assert_eq!(trace, TaskTrace::OptedOut);
         span.in_scope(|| drop(tracing::info_span!("under").entered()));
@@ -5824,13 +6140,14 @@ exit $rc
         assert!(served.field("trace_id").is_some(), "ids for the file log");
         assert_eq!(exported(), Vec::<String>::new(), "nothing exported");
 
-        let (span, request, trace) = super::channel_request_span(&run, "on", None);
+        let (span, request, trace) = super::channel_request_span(&run, "on", None, &*gone_host());
         assert_eq!(request, run);
         assert_eq!(trace, TaskTrace::Parent(None));
         drop(span);
         assert_eq!(exported(), vec!["session.channel".to_string()]);
 
-        let (_, request, trace) = super::channel_request_span("otel%on%net-expose%8770", "b", None);
+        let (_, request, trace) =
+            super::channel_request_span("otel%on%net-expose%8770", "b", None, &*gone_host());
         assert_eq!(request, "net-expose%8770");
         assert_eq!(trace, TaskTrace::Parent(None));
 
@@ -5861,7 +6178,8 @@ exit $rc
             Some(span_tp.to_string())
         );
 
-        let (_, request, trace) = super::channel_request_span("run%lint a b", "old", None);
+        let (_, request, trace) =
+            super::channel_request_span("run%lint a b", "old", None, &*gone_host());
         assert_eq!(request, "run%lint a b");
         assert_eq!(trace, TaskTrace::Parent(None));
         let line_form = TaskRunRequest::parse("lint a b");
@@ -5875,7 +6193,7 @@ exit $rc
     fn task_entrypoint_carries_env_cwd_and_args() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
         let cwd = rootfs.join("some dir");
         std::fs::create_dir_all(&cwd).unwrap();
 
@@ -6106,7 +6424,7 @@ exit $rc
     fn help_word_in_argument_slot_reaches_rpc() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs).unwrap();
+        install_min_helpers(rootfs, &attach_env_files()).unwrap();
 
         for args in [
             "search help",
@@ -6140,7 +6458,7 @@ exit $rc
     /// [`setup_channel`] bound to the session that owns the channel: its weak handle and the box's
     /// name.
     fn setup_channel_with(
-        session: crate::box_actor::WeakBoxHandle,
+        session: impl BoxHost,
         name: &str,
     ) -> (TempDir, TempDir, TempDir, BoxChannel) {
         let (state, rootfs, cwd, channel, _sender) = setup_channel_sender(session, name);
@@ -6150,7 +6468,7 @@ exit $rc
     /// [`setup_channel_with`] keeping the request sender, to drive [`BoxChannel::run`]. The loop
     /// ends when the sender is dropped.
     fn setup_channel_sender(
-        session: crate::box_actor::WeakBoxHandle,
+        session: impl BoxHost,
         name: &str,
     ) -> (
         TempDir,
@@ -6169,7 +6487,7 @@ exit $rc
 
     /// [`setup_channel_sender`] for the project at `repo`.
     fn setup_channel_in(
-        session: crate::box_actor::WeakBoxHandle,
+        session: impl BoxHost,
         name: &str,
         repo: &Path,
     ) -> (
@@ -6184,7 +6502,7 @@ exit $rc
 
     /// [`setup_channel_in`] with the channel's directories under `base`.
     fn setup_channel_under(
-        session: crate::box_actor::WeakBoxHandle,
+        session: impl BoxHost,
         name: &str,
         repo: &Path,
         base: &Path,
@@ -6234,13 +6552,199 @@ exit $rc
             classifier_leaf: None,
             session_id: None,
             ot: None,
-            session,
+            host: Arc::new(session),
             runtime_env: RuntimeEnv::default(),
             ctx,
             graph,
             rx,
         };
         (state, rootfs, cwd, channel, tx)
+    }
+
+    /// A box that answers the helper from a script: a check that passed, with the arguments it
+    /// was sent, a build that failed, and a refusal of every port.
+    #[derive(Debug, Default)]
+    struct StandInBox {
+        stopped: bool,
+    }
+
+    impl BoxHost for StandInBox {
+        fn is_running(&self) -> bool {
+            !self.stopped
+        }
+
+        fn record(&self) -> HostFuture<'_, std::io::Result<boxes::Record>> {
+            Box::pin(async { Err(std::io::Error::other("a stand-in box has no record")) })
+        }
+
+        fn task_network(
+            &self,
+            _leaf: Option<ClassifierLeaf>,
+        ) -> HostFuture<'_, std::io::Result<Arc<dyn sandbox::Network>>> {
+            Box::pin(async { Err(std::io::Error::other("a stand-in box has no network")) })
+        }
+
+        fn expose(
+            &self,
+            port: u16,
+        ) -> HostFuture<'_, Result<minimald_rpc::LiveMapping, crate::net::policy::ExposeFailure>>
+        {
+            Box::pin(async move { Err(crate::net::policy::ExposeFailure::ActorGone { port }) })
+        }
+
+        fn start_check(&self, args: String) -> HostFuture<'_, Result<SideOpSteps, String>> {
+            let steps = vec![
+                SideOpStep::Lines(vec![String::new(), format!("checked {args}")]),
+                SideOpStep::Lines(vec!["lint...pass".to_string()]),
+                SideOpStep::End(SideOpEnd {
+                    ok: true,
+                    message: "check finished".to_string(),
+                    mode: None,
+                }),
+            ];
+            Box::pin(async move {
+                use futures::StreamExt as _;
+                Ok(futures::stream::iter(steps).boxed())
+            })
+        }
+
+        fn start_build(
+            &self,
+            _rebuild: bool,
+            pkgs: Vec<String>,
+        ) -> HostFuture<'_, Result<SideOpSteps, String>> {
+            let end = SideOpStep::End(SideOpEnd {
+                ok: false,
+                message: format!("build failed: {} did not build", pkgs.join(" ")),
+                mode: None,
+            });
+            Box::pin(async move {
+                use futures::StreamExt as _;
+                Ok(futures::stream::iter([end]).boxed())
+            })
+        }
+
+        fn start_materialize(
+            &self,
+            _output_name: String,
+            _arch: Option<String>,
+        ) -> HostFuture<'_, Result<SideOpSteps, String>> {
+            Box::pin(async { Err("a stand-in box materializes nothing".to_string()) })
+        }
+
+        fn begin_task_run(&self, _box_id: boxes::SessionId) -> TaskRunHold {
+            TaskRunHold {
+                hold: Box::new(()),
+                hook: Box::new(|_| Ok(Box::new(()) as Box<dyn std::any::Any + Send>)),
+            }
+        }
+
+        fn pin_task_container(&self, _supervisor: u32) -> std::io::Result<PinnedContainer> {
+            Ok(Box::new(|_| 0))
+        }
+
+        fn adopt_opt_out(&self, _span: &tracing::Span) {}
+
+        fn adopt_trace(
+            &self,
+            _span: &tracing::Span,
+            _client: Option<minimald_rpc::trace::TraceContext>,
+        ) -> Option<String> {
+            None
+        }
+
+        fn layer_trust_env(
+            &self,
+            _vars: &mut BTreeMap<String, String>,
+            _any_ca: bool,
+            _layers: &[&Path],
+        ) -> bool {
+            false
+        }
+
+        fn install_trust_cas(
+            &self,
+            _rootfs: &Path,
+            _pems: &[String],
+        ) -> std::io::Result<TrustedCas> {
+            Ok(TrustedCas {
+                links: Vec::new(),
+                bundle: false,
+            })
+        }
+
+        fn attach_env_files(&self) -> AttachEnvFiles {
+            AttachEnvFiles {
+                sh: "/home/.attach-env.sh",
+                fish: "/home/.attach-env.fish",
+                json: "/home/.attach-env.json",
+            }
+        }
+    }
+
+    /// The reply lines of `request` sent to `channel`.
+    async fn reply_to(channel: &mut BoxChannel, request: &str) -> Vec<String> {
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        #[expect(
+            clippy::large_futures,
+            reason = "the handle future carries the harness's whole channel; the test awaits \
+                      it to completion"
+        )]
+        channel.handle(request, &mut ours).await;
+        drop(ours);
+        read_lines(&theirs)
+    }
+
+    /// The helper's channel serves `min check`, `min build` and `min net expose` from a stand-in
+    /// for the box, with the lines it sends for a real box, and refuses each one once the box is
+    /// gone. The shell hooks it installs name the files the box gives.
+    #[tokio::test]
+    async fn in_box_helper_runs_on_a_stand_in_box() {
+        let (_state, _rootfs, _cwd, mut channel) = setup_channel_with(StandInBox::default(), "web");
+
+        assert_eq!(
+            reply_to(&mut channel, "check%--packages web").await,
+            [
+                "msg:",
+                "msg:checked --packages web",
+                "msg:lint...pass",
+                "msg:check finished"
+            ],
+        );
+        assert_eq!(
+            reply_to(&mut channel, "build%--verbose web").await,
+            ["error: build failed: web did not build"],
+        );
+        assert_eq!(
+            reply_to(&mut channel, "net-expose%3000").await,
+            ["error: port 3000 was not opened: the box is stopping or stopped"],
+        );
+
+        let (_state, _rootfs, _cwd, mut gone) =
+            setup_channel_with(StandInBox { stopped: true }, "web");
+        for request in ["check%", "build%web", "net-expose%3000"] {
+            assert_eq!(
+                reply_to(&mut gone, request).await,
+                ["error: session is gone"],
+                "{request}"
+            );
+        }
+
+        let rootfs = tempdir().unwrap();
+        let files = StandInBox::default().attach_env_files();
+        install_min_helpers(rootfs.path(), &files).unwrap();
+        let bash = std::fs::read_to_string(
+            rootfs
+                .path()
+                .join(ATTACH_ENV_BASH_RC_DIR)
+                .join(ATTACH_ENV_BASH_RC_NAME),
+        )
+        .unwrap();
+        assert!(
+            bash.contains("[ -r /home/.attach-env.sh ] && . /home/.attach-env.sh"),
+            "{bash}"
+        );
+        assert!(!bash.contains(ATTACH_ENV_SH_SLOT), "{bash}");
     }
 
     #[test]
@@ -6680,6 +7184,7 @@ exit $rc
             start_dir,
             helper_stdin.is_some(),
             &mut forwarded,
+            &gone_host(),
             None,
             HELPER_HANGUP_GRACE,
         )
@@ -6891,6 +7396,7 @@ exit $rc
             false
         });
         let mut forwarded = None;
+        let host = gone_host();
         let relay = run_invocations_relayed(
             runner,
             &mut ours,
@@ -6900,6 +7406,7 @@ exit $rc
             None,
             forward_stdin,
             &mut forwarded,
+            &host,
             None,
             grace,
         );
@@ -6987,6 +7494,7 @@ exit $rc
             None,
             false,
             &mut forwarded,
+            &gone_host(),
             None,
             HELPER_HANGUP_GRACE,
         )
@@ -7051,6 +7559,7 @@ exit $rc
             None,
             helper_stdin.is_some(),
             &mut forwarded,
+            &gone_host(),
             None,
             HELPER_HANGUP_GRACE,
         )
@@ -7086,6 +7595,7 @@ exit $rc
             None,
             false,
             &mut forwarded,
+            &gone_host(),
             None,
             HELPER_HANGUP_GRACE,
         )
@@ -7148,6 +7658,7 @@ exit $rc
             None,
             false,
             &mut forwarded,
+            &gone_host(),
             None,
             HELPER_HANGUP_GRACE,
         )
@@ -7164,7 +7675,7 @@ exit $rc
             .ok()
             .and_then(|max| max.trim().parse().ok())
             .unwrap_or(4_194_304);
-        let stop = HangupStop::default();
+        let stop = HangupStop::new(gone_host());
         let mut hook = stop.hook(None);
         // No process has a pid above the kernel's maximum.
         let Err(refused) = hook(pid_max + 1) else {
@@ -7182,7 +7693,7 @@ exit $rc
 
     #[test]
     fn hangup_hook_releases_a_container_when_its_invocation_ends() {
-        let stop = HangupStop::default();
+        let stop = HangupStop::new(gone_host());
         let mut hook = stop.hook(None);
         // This test's own process stands in for an invocation's container.
         let first = hook(std::process::id()).expect("pin this process");
@@ -8252,10 +8763,8 @@ exit $rc
     #[test]
     fn materialize_args_parse_both_flag_forms() {
         let expected = MaterializeArgs {
-            opts: crate::box_ops::MaterializeOpts {
-                output_name: "image".to_string(),
-                arch: Some("arm64".to_string()),
-            },
+            output_name: "image".to_string(),
+            arch: Some("arm64".to_string()),
             output: SandboxAbsPath::try_new("/workbench/dist/image.tar").unwrap(),
         };
 
@@ -8512,7 +9021,7 @@ exit $rc
     fn materialize_args_require_an_output_path_and_a_name() {
         let cwd = wd("");
         let args = MaterializeArgs::from_args(&cwd, "-o image.tar image").unwrap();
-        assert_eq!(args.opts.arch, None);
+        assert_eq!(args.arch, None);
 
         for (args, want) in [
             ("image", "--output"),
