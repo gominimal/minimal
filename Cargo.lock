@@ -687,9 +687,11 @@ version = "0.0.1"
 dependencies = [
  "client-config",
  "indoc",
+ "paths",
  "proptest",
  "serde",
  "serde_json_lenient",
+ "thiserror 2.0.21",
  "toml",
  "tracing",
  "uuid",
