@@ -1522,14 +1522,61 @@ for name in ("ascii_form", "ascii_form_of", "list_holds"):
     if not re.search(r"\bpub fn " + name + r"\b", owner_text):
         print(f"{owner}: no definition of {name}")
 
+def without_comments(text, blank_strings=False):
+    """The text with each comment blanked to spaces, and each string too when asked. Line breaks are kept."""
+    def literal(chunk):
+        return re.sub(r"[^\n]", " ", chunk) if blank_strings else chunk
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i)); i = j
+        elif text.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith("/*", j): depth, j = depth + 1, j + 2
+                elif text.startswith("*/", j): depth, j = depth - 1, j + 2
+                else: j += 1
+            out.append(re.sub(r"[^\n]", " ", text[i:j])); i = j
+        elif (m := re.compile(r'b?r(#*)"').match(text, i)) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            end = text.find('"' + m.group(1), m.end())
+            j = n if end < 0 else end + 1 + len(m.group(1))
+            out.append(literal(text[i:j])); i = j
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(literal(text[i:j + 1])); i = j + 1
+        elif c == "'" and (m := re.compile(r"'(\\.[^']*|[^\\'])'").match(text, i)):
+            out.append(literal(m.group(0))); i = m.end()
+        else:
+            out.append(c); i += 1
+    return "".join(out)
+
 def source_lines(path):
-    """The lines before the file's test module, with comments removed."""
+    """The lines outside the file's test modules, with comments removed."""
     lines = path.read_text(errors="replace").splitlines()
-    for number, line in enumerate(lines, 1):
-        following = lines[number].lstrip() if number < len(lines) else ""
-        if line.startswith("#[cfg(test)]") and re.match(r"(pub(\([^)]*\))?\s+)?mod\b", following):
-            return
-        code = line.split("//", 1)[0] if not line.lstrip().startswith("//") else ""
+    code_lines = without_comments("\n".join(lines)).split("\n")
+    bare_lines = without_comments("\n".join(lines), blank_strings=True).split("\n")
+    skip_depth, depth, in_test = None, 0, False
+    for number, (code, bare, line) in enumerate(zip(code_lines, bare_lines, lines), 1):
+        before = depth
+        depth += bare.count("{") - bare.count("}")
+        if skip_depth is not None:
+            if depth <= skip_depth:
+                skip_depth = None
+            continue
+        if in_test:
+            in_test = False
+            if re.match(r"\s*(pub(\([^)]*\))?\s+)?mod\b", code):
+                if depth > before:
+                    skip_depth = before
+                continue
+        if code.strip().startswith("#[cfg(test)]"):
+            in_test = True
+            continue
         yield number, code, line.strip()
 
 for daemon in daemons:
@@ -1577,6 +1624,26 @@ crates/minvmd/src/net/dns_pins.rs:5: fn ascii_form_of(name: &str) -> String {" ]
     out="$(allowed_name_second_readings "$fixture" | grep -v '^crates/minimald/')"
     [ "$out" = "crates/minvmd/src: no call of dns_name::list_holds" ] \
         && ok "a daemon that does not call the rule is reported" || bad "missing call: '$out'"
+    # Code after an early test module, a reading after "//" inside a string, and a block comment.
+    cat > "$fixture/crates/minvmd/src/net/dns_pins.rs" <<'RS'
+#[cfg(test)]
+mod tests {
+    fn brace() -> char { '{' }
+}
+
+fn admits(list: &[String], host: &str) -> bool {
+    dns_name::list_holds(list, host)
+}
+
+fn hidden(host: &str) -> bool {
+    /* a note
+       name.to_ascii() */
+    host.starts_with("https://") && host.contains("xn--")
+}
+RS
+    out="$(allowed_name_second_readings "$fixture" | grep -v '^crates/minimald/')"
+    [ "$out" = 'crates/minvmd/src/net/dns_pins.rs:13: host.starts_with("https://") && host.contains("xn--")' ] \
+        && ok "code after a test module and a reading after a string with // are reported" || bad "late readings: '$out'"
 }
 
 # -------------------------------------------------------------------- run
