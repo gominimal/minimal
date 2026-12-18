@@ -5905,6 +5905,11 @@ fn stand_in_classifier_tree() -> (TempDir, std::path::PathBuf, String) {
         .expect("the step writes the table's marker");
     std::fs::create_dir_all(root.join("ct-mark-mask-0x30000000"))
         .expect("the step records the ct-mark mask beside the marker");
+    std::fs::create_dir_all(root.join(format!(
+        "rules-version-{}",
+        crate::net::classifier::RULES_VERSION
+    )))
+    .expect("the step records the rules version beside the marker");
     let mountinfo = format!(
         "35 30 0:26 / {} rw,relatime shared:2 - cgroup2 cgroup2 rw,nsdelegate\n",
         root.display()

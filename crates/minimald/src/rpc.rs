@@ -700,11 +700,11 @@ fn refuse_unhanded_vm_box(
     Ok(())
 }
 
-/// The advisory a create owes the start it answers, only for a host-address box on a native host
-/// whose egress declares rules. In the guest the start-up line and each launch's record already
-/// say the interim's state. An own-address box's verdict is decided on address leases, and a box
-/// that declared nothing asked for no enforcement. The text is [`classifier::advisory_text`], the
-/// same the daemon's log line for an advisory-carrying create carries.
+/// The advisory a create owes the start it answers, only for a host-address box on a native host.
+/// In the guest the start-up line and each launch's record already say the interim's state. An
+/// own-address box's verdict is decided on address leases. Which causes a box that declared nothing
+/// is told about is [`classifier::create_advisory`]'s, the text the daemon's log line for an
+/// advisory-carrying create carries.
 fn create_classifier_advisory(
     in_microvm: bool,
     network: minimald_rpc::NetworkMode,
@@ -714,8 +714,7 @@ fn create_classifier_advisory(
     if in_microvm || network != minimald_rpc::NetworkMode::HostNet {
         return None;
     }
-    let egress = egress?;
-    cause.map(|cause| classifier::advisory_text(cause, egress))
+    cause.and_then(|cause| classifier::create_advisory(cause, egress))
 }
 
 /// The bind probe over the reserved local range, on the blocking pool. It costs 254 binds with

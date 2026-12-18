@@ -346,6 +346,15 @@ pub fn advisory_text(cause: Cause, declaration: &boxes::EgressPolicy) -> String 
     format!("note: {asked}, but this machine can't enforce it yet, {outcome}.\n  {enforce}")
 }
 
+/// The advisory a native host-address create owes over `cause`, or `None` when it owes none. Out-of-date box network
+/// rules are named for every box, a box that declares nothing included, because their refusals apply to every box. Any
+/// other cause is named only for a box that declares egress ([`advisory_text`]), because a box that declared nothing
+/// asked for no enforcement.
+pub fn create_advisory(cause: Cause, declaration: Option<&boxes::EgressPolicy>) -> Option<String> {
+    out_of_date_rules_advisory(cause, verdict_of(declaration))
+        .or_else(|| declaration.map(|declaration| advisory_text(cause, declaration)))
+}
+
 /// The advisory for a host that decides per box over out-of-date box network rules, or `None` for any other cause.
 /// A deny-all box is refused everything but its resolver by the deny chain of any table, so its note names no gap.
 fn out_of_date_rules_advisory(cause: Cause, verdict: sandbox::config::Verdict) -> Option<String> {
@@ -3192,10 +3201,13 @@ pub enum InstalledRules {
 /// Reads which rules the table under `root` carries, against the DNS servers in `/etc/resolv.conf`. A missing or
 /// unreadable resolv.conf names no server, as the installer reads it.
 pub fn installed_rules(root: &Path) -> InstalledRules {
-    installed_rules_over(
-        root,
-        &std::fs::read_to_string(HOST_RESOLV_CONF).unwrap_or_default(),
-    )
+    // A unit test reads no host resolver, so a stand-in tree reads the same on every test host.
+    let resolv_conf = if cfg!(test) {
+        String::new()
+    } else {
+        std::fs::read_to_string(HOST_RESOLV_CONF).unwrap_or_default()
+    };
+    installed_rules_over(root, &resolv_conf)
 }
 
 /// [`installed_rules`] against the resolv.conf text `resolv_conf`. A marker with no ct-mark mask record is an
@@ -5222,6 +5234,13 @@ mod tests {
         // the listing is handed in (see `guest_decide_rechecks_table_not_only_marker`).
         std::fs::create_dir_all(root.join(sandbox::classifier::TABLE_MARKER))
             .expect("the step writes the table's marker");
+        assert_eq!(
+            decide(root, Some(&mountinfo(root, true)), false, refused_reading).cause(),
+            Some(Cause::RulesOutOfDate),
+            "a decided native host whose table records no rules version names it"
+        );
+        std::fs::create_dir_all(root.join(format!("{RULES_VERSION_RECORD_PREFIX}{RULES_VERSION}")))
+            .expect("the step records the rules version");
         let decided = decide(root, Some(&mountinfo(root, true)), false, refused_reading);
         assert!(
             decided.can_decide_per_box(),
