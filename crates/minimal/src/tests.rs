@@ -35054,19 +35054,110 @@ async fn an_edit_of_a_hook_during_a_dashboard_create_changes_no_hook_of_the_box(
     assert!(!hooks.contains("90"), "{stored}");
 }
 
+/// A project file and box records that release 0.8.0 wrote open in this release, and each
+/// spelling that 0.8.0 warned about is refused with the spelling to use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_and_box_from_0_8_open_in_0_9() {
+    let kept = include_str!("../../mfile/tests/v0_8/sessions.toml");
+    let mut doc: toml::Table = toml::from_str(kept).expect("the 0.8 project file parses");
+    let legacy = mfile::legacy::canonicalize(&mut doc, "0.9.0")
+        .expect("the 0.8 project file: 0.9.0 refused it");
+    assert!(
+        legacy.is_empty(),
+        "the 0.8 project file: 0.9.0 found old spellings {legacy:?}"
+    );
+    let project = tempfile::tempdir().expect("a temp project dir");
+    std::fs::write(project.path().join("minimal.toml"), kept).expect("minimal.toml writes");
+    mfile::File::from_dir_quiet(project.path())
+        .unwrap_or_else(|refusal| panic!("the 0.8 project file: {}", refusal.error()));
+
+    let fixture: serde_json_lenient::Value = serde_json_lenient::from_str(include_str!(
+        "../../minimald/src/box_manager/testdata/records_0_8.json"
+    ))
+    .expect("the 0.8 box records fixture");
+    let state = tempfile::tempdir().expect("a temp daemon state dir");
+    for (rel, text) in fixture["files"].as_object().expect("the fixture's files") {
+        let path = state.path().join("sessions").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text.as_str().expect("a record's text")).unwrap();
+    }
+    let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
+    let (_server, global) = native_box_daemon(minimal_dir.path(), state).await;
+    let hosts = local_hosts(&global).expect("the local hosts");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    typed_list_on_hosts(boxes::SESSION_BOX_TYPE, hosts, None, &mut out, &mut err)
+        .await
+        .expect("the 0.8 box record: the session list failed");
+    assert!(
+        err.is_empty(),
+        "the 0.8 box record: {}",
+        String::from_utf8_lossy(&err)
+    );
+    let text = String::from_utf8(out).unwrap();
+    let rows: Vec<&str> = table_lines(&text).skip(1).collect();
+    let project_cell = format!(
+        "session  default  proj ({})",
+        display_with_home_tilde(
+            camino::Utf8Path::new("/home/alice/proj"),
+            std::env::home_dir()
+                .and_then(|home| camino::Utf8PathBuf::from_path_buf(home).ok())
+                .as_deref(),
+        )
+    );
+    for name in ["webapp", "notes"] {
+        assert!(
+            rows.iter().any(|row| {
+                let cells: Vec<&str> = row.split_whitespace().collect();
+                cells.get(1..3) == Some(&[name, "stopped"][..]) && row.contains(&project_cell)
+            }),
+            "the 0.8 box record: {name} is not listed as a stopped session of proj:\n{text}"
+        );
+    }
+
+    let err = mfile::legacy::canonicalize(
+        &mut toml::from_str("[session]\npackages = [\"git\"]\n").unwrap(),
+        "0.9.0",
+    )
+    .expect_err("the old spelling: 0.9.0 accepted `[session]`");
+    assert!(
+        err.to_string()
+            .contains("Rename `[session]` to `[defaults.session]`"),
+        "the old spelling: {err}"
+    );
+    let packages = ["ripgrep".to_owned()];
+    assert_eq!(
+        cmd::add_session_flag_at(&packages, "0.9.0"),
+        Err("min add --session is now --box. Run min add --box ripgrep".to_owned()),
+        "the old spelling: min add --session"
+    );
+    let err = clap::Command::new("min")
+        .arg(
+            clap::Arg::new("provider")
+                .long("provider")
+                .value_parser(crate::cli::provider_value_parser_at("0.9.0")),
+        )
+        .try_get_matches_from(["min", "--provider", "local-minimald"])
+        .expect_err("the old spelling: 0.9.0 accepted --provider local-minimald");
+    assert!(
+        err.to_string()
+            .contains("local-minimald is now called local. Use --provider local."),
+        "the old spelling: {err}"
+    );
+}
+
 /// The network mode and policy the start of `argv` sends when every check passes, or the
-/// refusal it gives before it creates a box, as the command prints it. `min box start` and `min session start` go
+/// refusal it gives before it creates a box. `min box start` and `min session start` go
 /// through the checks `activate_box` runs, and `min box run` and `min task run` through the
 /// checks of the box their run creates.
 fn start_outcome(
     global: &GlobalArgs,
     argv: &[&str],
-) -> Result<(boxes::NetworkMode, boxes::BoxPolicy), String> {
+) -> anyhow::Result<(boxes::NetworkMode, boxes::BoxPolicy)> {
     let root = camino::Utf8PathBuf::from_path_buf(global.repo_dir.clone().unwrap()).unwrap();
     if argv[2] == "run" {
         return match run_network(&root, &parsed_run(argv), crate::daemon_host_kind(global)) {
             Ok(network) => Ok((network.mode, network.policy)),
-            Err(error) => Err(format!("{error:#}")),
+            Err(error) => Err(error),
         };
     }
     let start = parsed_start(argv);
@@ -35095,10 +35186,7 @@ fn start_outcome(
     });
     match checked {
         Ok(checks) => Ok((args.network_mode().into(), checks.policy)),
-        Err(error) => Err(format!(
-            "{:#}",
-            crate::start_refusal(error, start.verb, &entry)
-        )),
+        Err(error) => Err(crate::start_refusal(error, start.verb, &entry)),
     }
 }
 
@@ -35230,7 +35318,8 @@ async fn every_start_uses_the_previewed_settings() {
 }
 
 /// An entry that cannot start because of its settings gets one refusal: `min box spec` prints
-/// the words the command that starts the entry prints.
+/// the words the command that starts the entry prints. A `network.ingress` in the file on a box
+/// that is not `own_ip` ends both commands with exit 3.
 #[tokio::test]
 async fn unstartable_entry_gets_one_refusal_message() {
     let cases: [(&str, &str, &[&str]); 7] = [
@@ -35293,10 +35382,11 @@ async fn unstartable_entry_gets_one_refusal_message() {
             "start"
         };
         let start_argv: Vec<&str> = ["min", "box", verb].iter().chain(words).copied().collect();
-        let start = match start_outcome(&global, &start_argv) {
+        let start_error = match start_outcome(&global, &start_argv) {
             Ok(settings) => panic!("{kind}: the start accepts {settings:?}"),
             Err(refusal) => refusal,
         };
+        let start = format!("{start_error:#}");
         let spec_argv: Vec<&str> = ["min", "box", "spec"]
             .iter()
             .chain(words)
@@ -35304,8 +35394,16 @@ async fn unstartable_entry_gets_one_refusal_message() {
             .collect();
         let spec = match box_spec_text(&global, &spec_argv).await {
             Ok(text) => panic!("{kind}: min box spec shows the entry\n{text}\nthe start: {start}"),
-            Err(error) => format!("{error:#}"),
+            Err(error) => error,
         };
+        let file_ingress = kind.starts_with("file ingress");
+        for (command, error) in [(verb, &start_error), ("spec", &spec)] {
+            let code = error
+                .downcast_ref::<FileIngressRefusal>()
+                .map(|_| FileIngressRefusal::EXIT_CODE);
+            assert_eq!(code, file_ingress.then_some(3), "{kind}: min box {command}");
+        }
+        let spec = format!("{spec:#}");
         assert_eq!(spec, start, "{kind}");
         if verb == "start"
             && let Some((entry, network)) = dashboard_form_of(words)
@@ -35379,7 +35477,7 @@ async fn preview_and_start_build_one_spec() {
         let start_argv: Vec<&str> = ["min", "box", verb].iter().chain(words).copied().collect();
         let (mode, policy) = match start_outcome(&global, &start_argv) {
             Ok(settings) => settings,
-            Err(refusal) => panic!("{kind}: the start refuses: {refusal}"),
+            Err(refusal) => panic!("{kind}: the start refuses: {refusal:#}"),
         };
         let spec_argv: Vec<&str> = ["min", "box", "spec"]
             .iter()
