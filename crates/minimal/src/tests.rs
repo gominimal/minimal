@@ -456,6 +456,7 @@ fn every_create_session_asserts_the_daemon_build() {
             "tests.rs::start_and_run_take_every_network_key_flag = asserts nothing",
             "tests.rs::start_attach_resume_end_to_end = asserts",
             "tests.rs::start_no_hooks_stores_no_hooks = asserts nothing",
+            "tests.rs::start_settings = asserts nothing",
             "tests.rs::task_create = asserts nothing",
             "tests.rs::vpn_network_names_without_a_spec_is_refused = asserts nothing",
         ]
@@ -2382,9 +2383,11 @@ fn provider_local_minvmd_selects_the_vm_backend() {
 
 #[test]
 fn provider_local_minimald_is_the_host_backend() {
-    use clap::Parser as _;
-    let cli = Cli::try_parse_from(["min", "--provider", "local-minimald", "ls"]).unwrap();
-    assert!(!cli.global_args.use_minvmd());
+    let global = GlobalArgs {
+        provider: Some(Provider::LocalMinimald),
+        ..GlobalArgs::default()
+    };
+    assert!(!global.use_minvmd());
 }
 
 #[test]
@@ -5897,9 +5900,7 @@ fn task_run_help_describes_the_task_box_network() {
                  takes the network.mode that minimal.toml declares for the entry, else \
                  host_ip.\n\n\
                  On a host that runs boxes in a VM, min task run and min box run take own_ip \
-                 only with --name or the entry's [box] name.\n\n\
-                 min still accepts the old spellings no-net, host-net and own-ip. Each one \
-                 prints a one-line hint with the new spelling."
+                 only with --name or the entry's [box] name."
             )),
         );
 
@@ -6074,12 +6075,16 @@ fn legacy_network_spellings_parse_with_hint() {
         ("host-net", "host_ip", CliNetworkMode::HostNet),
         ("own-ip", "own_ip", CliNetworkMode::OwnIp),
     ] {
+        let err = parse_network_mode_at(legacy, "0.9.0").expect_err("refused from 0.9.0");
+        assert!(
+            err.contains(&format!("{legacy} is now called {current}")),
+            "{err}"
+        );
         let hint = legacy_network_hint(legacy).expect("a legacy spelling carries a hint");
-        let (stderr, args) =
-            capture_stderr(|| activate_args(&["min", "session", "activate", "--network", legacy]));
+        let (stderr, parsed) = capture_stderr(|| parse_network_mode_at(legacy, "0.8.0"));
         assert_eq!(
-            args.network,
-            Some(mode),
+            parsed,
+            Ok(mode),
             "--network {legacy} must parse to {current}'s mode"
         );
         assert_eq!(
@@ -9870,14 +9875,81 @@ fn local_provider_and_host_names() {
 }
 
 #[test]
+fn local_minimald_is_refused_from_0_9() {
+    use clap::Parser as _;
+    use cmd::hosts::{ProviderSource, refuse_old_provider};
+    // The flag is parsed before any command runs, so a command that reads no provider is
+    // refused too.
+    let parse_at = |release| {
+        clap::Command::new("min")
+            .arg(
+                clap::Arg::new("provider")
+                    .long("provider")
+                    .value_parser(crate::cli::provider_value_parser_at(release)),
+            )
+            .subcommand(clap::Command::new("doctor"))
+            .try_get_matches_from(["min", "--provider", "local-minimald", "doctor"])
+    };
+    let err = parse_at("0.9.0").expect_err("the old name is refused");
+    assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        err.to_string()
+            .contains("local-minimald is now called local. Use --provider local."),
+        "{err}"
+    );
+    assert!(parse_at("0.8.0").is_ok());
+    assert!(Cli::try_parse_from(["min", "--provider", "local", "doctor"]).is_ok());
+    let provider = Provider::LocalMinimald;
+    let path = std::path::Path::new("/c/config.toml");
+    for (source, refusal) in [
+        (
+            ProviderSource::Flag,
+            "local-minimald is now called local. Use --provider local.",
+        ),
+        (
+            ProviderSource::Env,
+            "local-minimald is now called local. Set MIN_PROVIDER=local.",
+        ),
+        (
+            ProviderSource::Config(path),
+            "local-minimald is now called local. Set provider = \"local\" in /c/config.toml.",
+        ),
+    ] {
+        for release in ["0.9.0", "0.9.0-dev.1.gabc", "1.0.0"] {
+            let err = refuse_old_provider(provider, source, release).expect_err("refused");
+            assert_eq!(err.to_string(), refusal);
+            // `min doctor` reads no provider, and the refusal still ends it.
+            let doctor = Cli::try_parse_from(["min", "doctor"]).unwrap().command;
+            assert!(cmd::provider_error_ends_run(doctor.as_ref(), &err));
+        }
+        for release in ["0.8.0", "0.8.4"] {
+            assert_eq!(
+                refuse_old_provider(provider, source, release).unwrap(),
+                Provider::LocalMinimald
+            );
+        }
+        for current in [Provider::Local, Provider::LocalMinvmd] {
+            assert_eq!(
+                refuse_old_provider(current, source, "0.9.0").unwrap(),
+                current
+            );
+        }
+    }
+}
+
+#[test]
 fn local_minimald_alias_reads_as_local() {
     use clap::Parser as _;
     use clap::ValueEnum as _;
-    let mut cli = Cli::try_parse_from(["min", "--provider", "local-minimald", "ls"]).unwrap();
-    let hint = cmd::hosts::read_provider_alias(&mut cli.global_args);
+    let mut global = GlobalArgs {
+        provider: Some(Provider::LocalMinimald),
+        ..GlobalArgs::default()
+    };
+    let hint = cmd::hosts::read_provider_alias(&mut global);
     assert_eq!(hint, Some("local-minimald is now called local."));
-    assert_eq!(cli.global_args.provider, Some(Provider::Local));
-    assert!(!cli.global_args.use_minvmd());
+    assert_eq!(global.provider, Some(Provider::Local));
+    assert!(!global.use_minvmd());
 
     for provider in ["local", "local-minvmd"] {
         let mut cli = Cli::try_parse_from(["min", "--provider", provider, "ls"]).unwrap();
@@ -34631,4 +34703,355 @@ fn box_help_matches_the_proposal() {
              \x20 rm  prune\n"
         )
     );
+}
+
+/// The spec, project name and entries a start would read for the project at `root`, and the spec
+/// of a start of its task `show`.
+fn start_settings(root: &camino::Utf8Path) -> (String, Option<String>, Vec<String>, String) {
+    let spec = |entry: Option<&str>| {
+        let mut request = minimald_rpc::CreateSessionRequest::new(
+            String::new(),
+            paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
+            boxes::NetworkMode::HostNet,
+            boxes::BoxPolicy::default(),
+        );
+        stamp_box_spec_as(&mut request, root, entry, None, None).unwrap();
+        (
+            request.spec.expect("the start stores a spec").to_string(),
+            request.config.project_name,
+        )
+    };
+    let (default_spec, project_name) = spec(None);
+    let (task_spec, _) = spec(Some("show"));
+    let entries = crate::project_entries(root)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    (default_spec, project_name, entries, task_spec)
+}
+
+/// An edit of `minimal.toml` while a start runs changes no setting the start reads: each reader
+/// inside the start answers from the start's one reading, and a read outside it sees the edit.
+#[tokio::test]
+async fn an_edit_during_a_start_mixes_no_settings() {
+    let project = tempfile::tempdir().unwrap();
+    let root = camino::Utf8Path::from_path(project.path())
+        .unwrap()
+        .to_path_buf();
+    let file = root.join(mfile::MFILE_NAME);
+    std::fs::write(
+        &file,
+        "[project]\nname = \"web\"\n\n[sessions.default]\nenv_vars = { EDITOR = \"hx\" }\n\n\
+         [args.who]\ntype = \"string\"\ndefault = \"first-who\"\n\n\
+         [tasks.show]\nexec = [\"echo\", \"%{who}\"]\n",
+    )
+    .unwrap();
+    let edit = "[project]\nname = \"api\"\n\n[sessions.default]\nenv_vars = { EDITOR = \"vim\" }\n\n\
+                [sessions.other]\n\n\
+                [args.who]\ntype = \"string\"\ndefault = \"second-who\"\n\n\
+                [tasks.show]\nexec = [\"echo\", \"%{who}\"]\n";
+
+    let (first, during) = crate::with_one_project_reading(async {
+        let first = start_settings(&root);
+        std::fs::write(&file, edit).unwrap();
+        // A step of the start that runs after an await reads the same file.
+        tokio::task::yield_now().await;
+        Ok((first, start_settings(&root)))
+    })
+    .await
+    .unwrap();
+    assert!(first.0.contains("hx"), "{}", first.0);
+    assert_eq!(first.1.as_deref(), Some("web"));
+    assert!(first.3.contains("first-who"), "{}", first.3);
+    assert_eq!(during, first, "the start read the edited file");
+
+    let after = start_settings(&root);
+    assert!(after.0.contains("vim"), "{}", after.0);
+    assert_eq!(after.1.as_deref(), Some("api"));
+    assert_eq!(after.2, ["default", "other", "show"]);
+    assert!(after.3.contains("second-who"), "{}", after.3);
+}
+
+/// An edit of a lifecycle hook in `minimal.toml` while a start runs changes no hook of the box
+/// that starts: the hook checks, the hook budget and the file the box gets come from the file as
+/// the start first read it, on the start's task and on a blocking thread of the start.
+#[tokio::test]
+async fn an_edit_of_a_hook_during_a_start_changes_no_hook_of_the_box() {
+    let project = tempfile::tempdir().unwrap();
+    let root = camino::Utf8Path::from_path(project.path())
+        .unwrap()
+        .to_path_buf();
+    let file = root.join(mfile::MFILE_NAME);
+    std::fs::write(
+        &file,
+        "[[defaults.session.lifecycle_hooks]]\n\
+         on_activate = { type = \"inline\", value = \"echo first\", timeout = 30 }\n",
+    )
+    .unwrap();
+    let edit = "[[defaults.session.lifecycle_hooks]]\n\
+                on_activate = { type = \"inline\", value = \" \", timeout = 90 }\n";
+    let abs = paths::HostAbsPath::try_new(root.clone()).unwrap();
+    let hooks_of_the_start = |abs: &paths::HostAbsPath| {
+        let active = crate::loadouts::ActiveLoadouts {
+            loadouts: Vec::new(),
+            loadouts_dir: abs.clone(),
+            legacy_hints: Vec::new(),
+        };
+        let mut diagnostics = crate::FileDiagnostics::default();
+        let checked = crate::loadouts::check_project_hooks(abs, None).is_ok();
+        let budget = crate::loadouts::activate_hook_budget(
+            &active,
+            abs.as_utf8_path(),
+            None,
+            true,
+            &mut diagnostics,
+        );
+        let bytes = crate::project_file_bytes(abs.as_utf8_path())
+            .unwrap()
+            .expect("the project has a file");
+        (checked, budget, String::from_utf8(bytes).unwrap())
+    };
+
+    let (first, during, on_a_thread) = crate::with_one_project_reading(async {
+        let first = hooks_of_the_start(&abs);
+        std::fs::write(&file, edit).unwrap();
+        tokio::task::yield_now().await;
+        let during = hooks_of_the_start(&abs);
+        let on_a_thread = {
+            let abs = abs.clone();
+            crate::spawn_blocking_in_one_project_reading(move || hooks_of_the_start(&abs)).await?
+        };
+        Ok((first, during, on_a_thread))
+    })
+    .await
+    .unwrap();
+    assert!(first.0, "the first hook has a script");
+    assert_eq!(first.1, std::time::Duration::from_secs(30));
+    assert!(first.2.contains("echo first"), "{}", first.2);
+    assert_eq!(during, first, "the start read the edited hook");
+    assert_eq!(
+        on_a_thread, first,
+        "a blocking step of the start read the edited hook"
+    );
+
+    let after = hooks_of_the_start(&abs);
+    assert!(!after.0, "the edited hook's script is empty");
+    assert_eq!(after.1, std::time::Duration::from_secs(90));
+}
+
+/// A `min box start` whose `minimal.toml` is edited right after the start first reads it creates
+/// its box with the hooks of the file as it first read it: the stored spec holds the first hook and
+/// its timeout, and none of the edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_of_a_hook_during_a_box_start_changes_no_hook_of_the_box() {
+    let project = tempfile::tempdir().unwrap();
+    let root =
+        camino::Utf8PathBuf::from_path_buf(std::fs::canonicalize(project.path()).unwrap()).unwrap();
+    let file = root.join(mfile::MFILE_NAME);
+    std::fs::write(
+        &file,
+        "[[sessions.default.lifecycle_hooks]]\n\
+         on_activate = { type = \"inline\", value = \"echo first\", timeout = 30 }\n",
+    )
+    .unwrap();
+    let edit = "[[sessions.default.lifecycle_hooks]]\n\
+                on_activate = { type = \"inline\", value = \"echo second\", timeout = 90 }\n";
+    let config = tempfile::tempdir().unwrap();
+    let (_state, mut global, server) = show_network_daemon().await;
+    // This host cannot run the hook, so the start fails after the daemon files the box. A daemon
+    // that refuses the destroy keeps the box for the test to read.
+    {
+        use minimald_rpc::OneshotSshRpc as _;
+        server
+            .set_unserved_rpcs(vec![minimald_rpc::DestroySession::NAME])
+            .await;
+    }
+    global.repo_dir = Some(root.clone().into_std_path_buf());
+    global.config_dir = Some(config.path().to_path_buf());
+    let policy_dir = config.path().join("minimal");
+    std::fs::create_dir_all(&policy_dir).unwrap();
+    std::fs::write(
+        policy_dir.join("user_policy.toml"),
+        format!("[hooks]\nallow = [\"{root}\"]\n"),
+    )
+    .unwrap();
+
+    let edited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::after_first_reading::set(&root, {
+        let file = file.clone();
+        let edited = edited.clone();
+        move || {
+            std::fs::write(&file, edit).unwrap();
+            edited.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let start = parsed_start(&[
+        "min",
+        "box",
+        "start",
+        "--detach",
+        "--no-loadouts",
+        "--network",
+        "host_ip",
+    ]);
+    let started = crate::start_entry(&global, start).await;
+    assert!(
+        edited.load(std::sync::atomic::Ordering::SeqCst),
+        "the start read the file"
+    );
+
+    let listed = server
+        .connect()
+        .await
+        .call::<minimald_rpc::ListSessions>(&())
+        .await;
+    let [created] = listed.sessions.as_slice() else {
+        panic!("the start creates one box: {started:?} {listed:?}");
+    };
+    let id = created.id.to_string();
+    let stored = box_spec_text(&global, &["min", "box", "spec", &id, "-o", "json"])
+        .await
+        .expect("the stored spec renders");
+    assert!(stored.contains("echo first"), "{stored}");
+    assert!(!stored.contains("echo second"), "{stored}");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&stored).unwrap();
+    let hooks = doc["spec"]["lifecycle_hooks"].to_string();
+    assert!(hooks.contains("30"), "{stored}");
+    assert!(!hooks.contains("90"), "{stored}");
+}
+
+/// A task start reads `minimal.toml` once: the task it runs and the entry checks come from the
+/// file as the start first read it, though the file changes in the middle of the start.
+#[tokio::test]
+async fn a_task_start_reads_the_project_file_once() {
+    let project = tempfile::tempdir().unwrap();
+    let root = camino::Utf8Path::from_path(project.path())
+        .unwrap()
+        .to_path_buf();
+    let file = root.join(mfile::MFILE_NAME);
+    std::fs::write(
+        &file,
+        "[tasks.x]\nexec = [\"true\"]\nstate_key = \"first\"\n",
+    )
+    .unwrap();
+
+    let (state_key, refused) = crate::with_one_project_reading(async {
+        let loaded = crate::project_file(&root).expect("the file loads");
+        std::fs::write(&file, "[tasks.y]\nexec = [\"true\"]\n").unwrap();
+        tokio::task::yield_now().await;
+        let refused =
+            crate::refuse_run_entry_verb(&root, Some(&loaded), "x", "min task run", true).is_err();
+        let declared = task::declared_task(&root, "x", true)?;
+        Ok((declared.state_key, refused))
+    })
+    .await
+    .expect("the start finds the task it first read");
+    assert_eq!(state_key.as_deref(), Some("first"));
+    assert!(!refused, "the task's entry fits a run");
+
+    let error = task::declared_task(&root, "x", true).expect_err("the edited file has no x");
+    assert!(
+        error.downcast_ref::<task::TaskNotFound>().is_some(),
+        "{error:#}"
+    );
+}
+
+/// A dashboard create whose `minimal.toml` is edited right after the create first reads it
+/// creates its box with the hooks of the file as it first read it: the stored spec holds the
+/// first hook and its timeout, and none of the edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_of_a_hook_during_a_dashboard_create_changes_no_hook_of_the_box() {
+    let project = tempfile::tempdir().unwrap();
+    let root =
+        camino::Utf8PathBuf::from_path_buf(std::fs::canonicalize(project.path()).unwrap()).unwrap();
+    let file = root.join(mfile::MFILE_NAME);
+    std::fs::write(
+        &file,
+        "[[sessions.default.lifecycle_hooks]]\n\
+         on_activate = { type = \"inline\", value = \"echo first\", timeout = 30 }\n",
+    )
+    .unwrap();
+    let edit = "[[sessions.default.lifecycle_hooks]]\n\
+                on_activate = { type = \"inline\", value = \"echo second\", timeout = 90 }\n";
+    let config = tempfile::tempdir().unwrap();
+    let (_state, mut global, server) = show_network_daemon().await;
+    // The dashboard cannot approve the hook, so the create fails after the daemon files the box.
+    // A daemon that refuses the abort keeps the box for the test to read.
+    {
+        use minimald_rpc::OneshotSshRpc as _;
+        server
+            .set_unserved_rpcs(vec![minimald_rpc::AbortSession::NAME])
+            .await;
+    }
+    global.config_dir = Some(config.path().to_path_buf());
+    let policy_dir = config.path().join("minimal");
+    std::fs::create_dir_all(&policy_dir).unwrap();
+    std::fs::write(
+        policy_dir.join("user_policy.toml"),
+        format!("[hooks]\nallow = [\"{root}\"]\n"),
+    )
+    .unwrap();
+    let (client_config, _) = crate::config::read_client_config_with_diagnostics(&global).unwrap();
+    let user_policy = crate::config::read_user_policy(&global).unwrap();
+    let sock = client::resolve_socket_path(global.minimal_dir.as_deref(), global.use_minvmd())
+        .expect("the native daemon's socket path");
+
+    let edited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::after_first_reading::set(&root, {
+        let file = file.clone();
+        let edited = edited.clone();
+        move || {
+            std::fs::write(&file, edit).unwrap();
+            edited.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let answers = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if let crate::dash::app::Msg::CreateUploadConfirm { reply, .. } = msg {
+                let _ = reply.send(crate::dash::app::UploadAnswer::Upload);
+            }
+        }
+    });
+    let created = crate::dash::app::create_from_form(
+        crate::dash::app::CreateRequest {
+            sock,
+            name: None,
+            path: root.to_string(),
+            entry: "default".to_string(),
+            network: boxes::NetworkMode::HostNet,
+        },
+        global.clone(),
+        client_config,
+        user_policy,
+        crate::loadouts::LoadoutSelection::None,
+        tx,
+    )
+    .await
+    .map(|_| ());
+    answers.await.unwrap();
+    assert!(
+        edited.load(std::sync::atomic::Ordering::SeqCst),
+        "the create read the file"
+    );
+
+    let listed = server
+        .connect()
+        .await
+        .call::<minimald_rpc::ListSessions>(&())
+        .await;
+    let [box_record] = listed.sessions.as_slice() else {
+        panic!("the create files one box: {created:?} {listed:?}");
+    };
+    let id = box_record.id.to_string();
+    let stored = box_spec_text(&global, &["min", "box", "spec", &id, "-o", "json"])
+        .await
+        .expect("the stored spec renders");
+    assert!(stored.contains("echo first"), "{stored}");
+    assert!(!stored.contains("echo second"), "{stored}");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&stored).unwrap();
+    let hooks = doc["spec"]["lifecycle_hooks"].to_string();
+    assert!(hooks.contains("30"), "{stored}");
+    assert!(!hooks.contains("90"), "{stored}");
 }

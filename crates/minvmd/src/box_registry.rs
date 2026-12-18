@@ -3211,23 +3211,20 @@ fn exchange_control(
     op: &str,
     request: &serde_json::Value,
 ) -> std::io::Result<serde_json::Value> {
-    use std::io::{BufRead as _, Write as _};
-
-    let stream = std::os::unix::net::UnixStream::connect(path)?;
+    let mut stream = std::os::unix::net::UnixStream::connect(path)?;
     stream.set_read_timeout(Some(PROXY_CONTROL_TIMEOUT))?;
     stream.set_write_timeout(Some(PROXY_CONTROL_TIMEOUT))?;
-    let mut reader = std::io::BufReader::new(stream.try_clone()?);
-    let mut writer = stream;
-    let mut line = request.to_string();
-    line.push('\n');
-    writer.write_all(line.as_bytes())?;
-    let mut reply = String::new();
-    if reader.read_line(&mut reply)? == 0 {
+    minimald_rpc::lines::write_json_line(&mut stream, request)?;
+    let Some(reply) = minimald_rpc::lines::read_line(
+        &mut std::io::BufReader::new(&mut stream),
+        minimald_rpc::lines::MAX_REPLY_LINE_BYTES,
+    )?
+    else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "the proxy closed the control connection",
         ));
-    }
+    };
     let reply: serde_json::Value = serde_json::from_str(&reply).map_err(std::io::Error::other)?;
     if reply.get("ok") != Some(&serde_json::Value::Bool(true)) {
         let why = reply
