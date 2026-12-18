@@ -2912,8 +2912,8 @@ if [ -n "${MINVMD_GVPROXY_BIN:-}" ] || [ -n "$E2E_NATIVE_SWITCH" ]; then
   mkdir "$OWNIP_SEED_DIR/.git"
 
   ownip_sid="$(cd "$OWNIP_SEED_DIR" && mnl session start --detach --no-input \
-    --name e2e-own-ip --network own-ip 2>"$WORK/ownip.err")" || {
-    echo "::error::'min session start --network own-ip' failed"
+    --name e2e-own-ip --network own_ip 2>"$WORK/ownip.err")" || {
+    echo "::error::'min session start --network own_ip' failed"
     echo "--- stderr ---"; cat "$WORK/ownip.err" 2>/dev/null || true
     fail
   }
@@ -6557,12 +6557,10 @@ fresh_install_range_lands_on_macos() {
 #   * the chooser is findable: `min session start --help` carries
 #     `--network` with its none|host_ip|own_ip values and `--ingress`
 #     (NET-035), the CLI reference documents both (NET-036), and the old
-#     hyphenated spellings still parse, each printing a one-line hint
-#     naming the current one (NET-037) — `no-net` is driven for real (a
-#     box activated through it), `host-net` and `own-ip` at the parser,
-#     through an invocation whose only failure is the bogus project path
-#     it is given, so acceptance is visible: the hint prints and no clap
-#     error does. The current spellings print no hint.
+#     hyphenated spellings `no-net`, `host-net` and `own-ip` are refused at
+#     the parser with a message naming the current spelling. Each is driven
+#     through an invocation with a bogus project path, so the only refusal
+#     that can print before the path is resolved is the parser's.
 #   * a `--network none` box accepts attach — a REAL pty attach, and the
 #     exec probes below which ride the same session channel — and reaches
 #     nothing outside itself (NET-038, NET-039): its namespace holds no
@@ -6843,92 +6841,48 @@ STUB
     if ! grep -q -- '--network' "$POSTURE_HELP" \
       || ! grep -q -- 'none|host_ip|own_ip' "$POSTURE_HELP" \
       || ! grep -q -- '--ingress' "$POSTURE_HELP" \
-      || ! grep -q -- 'EXT:INT' "$POSTURE_HELP" \
-      || ! grep -q -- 'no-net' "$POSTURE_HELP"; then
-      echo "::error::'min session start --help' does not carry the network posture flags (NET-035): --network with its none|host_ip|own_ip values, --ingress, and the legacy spellings named"
+      || ! grep -q -- 'EXT:INT' "$POSTURE_HELP"; then
+      echo "::error::'min session start --help' does not carry the network posture flags (NET-035): --network with its none|host_ip|own_ip values and --ingress"
       exit 1
     fi
-    echo "help carries --network <none|host_ip|own_ip>, --ingress <EXT:INT[/PROTO]>, and the legacy spellings"
+    echo "help carries --network <none|host_ip|own_ip> and --ingress <EXT:INT[/PROTO]>"
 
     # ---- NET-036: the reference documents the chooser -----------------------
     if ! grep -q -- '--network <none' "$ROOT/docs/reference/cli-min.md" \
       || ! grep -q -- '--ingress <EXT:INT' "$ROOT/docs/reference/cli-min.md" \
       || ! grep -Eq 'no-net.*host-net.*own-ip' "$ROOT/docs/reference/cli-min.md"; then
-      echo "::error::the CLI reference (docs/reference/cli-min.md) does not document --network and --ingress with the legacy spellings (NET-036)"
+      echo "::error::the CLI reference (docs/reference/cli-min.md) does not document --network and --ingress with the refused old spellings (NET-036)"
       grep -n -- '--network' "$ROOT/docs/reference/cli-min.md" | head -5 || true
       exit 1
     fi
-    echo "step: reference check (docs/reference/cli-min.md carries --network, --ingress, legacy spellings) → exit 0"
+    echo "step: reference check (docs/reference/cli-min.md carries --network, --ingress, refused old spellings) → exit 0"
 
-    # ---- NET-037: the legacy spellings parse, each with a rename hint -------
-    # `no-net` is driven for real: a box activated THROUGH the legacy
-    # spelling is the acceptance the requirement names, and its stderr must
-    # carry the hint. `host-net` and `own-ip` are driven at the parser,
-    # through an invocation whose only failure is the bogus project path it
-    # is given: the hint prints while the arguments parse, before any path
-    # is resolved, and a refusal to accept the spelling would be a clap
-    # error instead.
-    local np_hint_seed="$np_root/seeds/hint" np_hint_err="$np_root/hint.err"
-    local np_hint_sid np_hint_rc
-    mkdir -p "$np_hint_seed"
-    hook_seed_preamble >"$np_hint_seed/minimal.toml"
-    mkdir "$np_hint_seed/.git"
-    np_hint_sid="$(cd "$np_hint_seed" && mnl session start --detach --no-input \
-      --name e2e-posture-hint --network no-net 2>"$np_hint_err")"
-    np_hint_rc=$?
-    echo "step: min session start --network no-net (a real activation through the legacy spelling) → exit $np_hint_rc"
-    if [ "$np_hint_rc" -ne 0 ]; then
-      echo "::error::the legacy spelling --network no-net did not activate a session (NET-037)"
-      echo "--- stderr ---"
-      cat "$np_hint_err" 2>/dev/null || true
-      exit 1
-    fi
-    np_hint_sid="$(printf '%s\n' "$np_hint_sid" | tail -n1 | tr -d '\r')"
-    case "$(cat "$np_hint_err")" in
-      *"note: --network no-net"*"--network none"*) ;;
-      *)
-        echo "::error::the legacy spelling --network no-net did not print the rename hint naming the current spelling (NET-037)"
-        echo "--- stderr ---"
-        cat "$np_hint_err" 2>/dev/null || true
-        exit 1
-        ;;
-    esac
-    echo "hint: $(head -n1 "$np_hint_err")"
-    box_ids 2>/dev/null | grep -Fqx "$np_hint_sid" || {
-      echo "::error::the session activated through --network no-net is not listed"
-      exit 1
-    }
-    echo "step: min box list --all lists the legacy-spelling session → exit 0"
-    mnl box rm --force "$np_hint_sid" >/dev/null 2>&1 || true
-    echo "step: min box rm --force (the hint probe's throwaway) → exit 0"
-
-    local np_legacy np_probe_err np_probe_rc
-    for np_legacy in host-net own-ip; do
-      # The path below must NOT exist: the activation's only failure is the
-      # path resolution, after the arguments (the hint) have parsed.
+    # ---- the old hyphenated spellings are refused, naming the current one ---
+    local np_legacy np_current np_probe_err np_probe_rc
+    for np_legacy in no-net:none host-net:host_ip own-ip:own_ip; do
+      np_current="${np_legacy#*:}"
+      np_legacy="${np_legacy%%:*}"
+      # The path below must NOT exist, so a run that got past the parser
+      # still fails, and only the parser can print the refusal.
       np_probe_err="$np_root/legacy-$np_legacy.err"
       mnl session start --detach -C "$np_root/seeds/no-such-dir-$np_legacy" \
         --network "$np_legacy" >/dev/null 2>"$np_probe_err"
       np_probe_rc=$?
       echo "step: min session start <absent-dir> --network $np_legacy → exit $np_probe_rc (parser-level probe)"
       case "$(cat "$np_probe_err")" in
-        *"note: --network $np_legacy"*) ;;
+        *"$np_legacy is now called $np_current. Use --network $np_current."*) ;;
         *)
-          echo "::error::the legacy spelling --network $np_legacy did not print the rename hint (NET-037)"
+          echo "::error::the old spelling --network $np_legacy was not refused with the current spelling $np_current"
           echo "--- stderr ---"
           cat "$np_probe_err" 2>/dev/null || true
           exit 1
           ;;
       esac
-      case "$(cat "$np_probe_err")" in
-        *"invalid value"*)
-          echo "::error::the legacy spelling --network $np_legacy was refused by the parser (NET-037)"
-          echo "--- stderr ---"
-          cat "$np_probe_err" 2>/dev/null || true
-          exit 1
-          ;;
-      esac
-      echo "  hint: $(head -n1 "$np_probe_err")"
+      if [ "$np_probe_rc" -eq 0 ]; then
+        echo "::error::min session start --network $np_legacy exited 0"
+        exit 1
+      fi
+      echo "  refusal: $(grep -m1 'is now called' "$np_probe_err")"
     done
 
     # ---- the stock posture reaches the network (NET-107) ---------------------
@@ -7286,7 +7240,7 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
     fi
     fail
   fi
-  echo "network posture from a stock install OK (chooser in help+reference+hints, none box isolated, own-ip answered on the host, live postures reached the network)"
+  echo "network posture from a stock install OK (chooser in help+reference, old spellings refused, none box isolated, own-ip answered on the host, live postures reached the network)"
   echo "::endgroup::"
 }
 

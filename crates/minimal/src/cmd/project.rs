@@ -1205,6 +1205,45 @@ pub(crate) fn add_session_renamed_hint(packages: &[String]) -> String {
     )
 }
 
+/// The refusal of `min add --session` from the refusing release on. It names the `--box`
+/// command with the packages filled in.
+pub(crate) fn add_session_refusal(packages: &[String]) -> String {
+    format!(
+        "min add --session is now --box. Run min add --box {}",
+        packages.join(" ")
+    )
+}
+
+/// `min add --session` typed from the refusing release on. It is a usage error, so the run ends
+/// with exit 2 (`main.rs`), as `min add --session` inside a box does.
+#[derive(Debug)]
+pub struct AddSessionRefusal {
+    /// The refusal, with the `min add --box` command to run.
+    pub message: String,
+}
+
+impl AddSessionRefusal {
+    pub const EXIT_CODE: u8 = 2;
+}
+
+impl std::fmt::Display for AddSessionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AddSessionRefusal {}
+
+/// What a typed `min add --session` does at `release`: the hint line to print before the add
+/// inside the grace window, or the refusal from the refusing release on.
+pub(crate) fn add_session_flag_at(packages: &[String], release: &str) -> Result<String, String> {
+    if mfile::legacy::past_grace(release) {
+        Err(add_session_refusal(packages))
+    } else {
+        Ok(add_session_renamed_hint(packages))
+    }
+}
+
 /// The line `min add --box` prints on stderr after it writes the packages
 /// to `minimal.toml`. The host-side add does not install into a running
 /// box. Inside a box, the helper's `min add` with no flag adds to the box
@@ -1232,7 +1271,15 @@ pub async fn cmd_add(global: &GlobalArgs, args: AddArgs) -> Result<(), mctx::Err
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     if args.kind.in_box && typed_add_session_flag(&typed, &args.packages) {
-        eprintln!("{}", add_session_renamed_hint(&args.packages));
+        match add_session_flag_at(&args.packages, mfile::legacy::this_release()) {
+            Ok(hint) => eprintln!("{hint}"),
+            Err(refusal) => {
+                tracing::info!(spelling = "--session", "refused the old min add flag");
+                return Err(mctx::Error::Other(anyhow::Error::new(AddSessionRefusal {
+                    message: refusal,
+                })));
+            }
+        }
     }
     let config = build_config(global)?;
     let mut ctx = match mctx::Context::new(config) {
@@ -2000,6 +2047,23 @@ mod add_tests {
             add_box_result(crate::human_output::Style::detect(true, |_| None), &added),
             "\x1b[32m✓\x1b[0m Added jq to new session boxes in /srv/ux-proj/minimal.toml"
         );
+    }
+
+    #[test]
+    fn add_session_flag_is_refused_from_0_9() {
+        let packages = ["ripgrep".to_owned(), "jq".to_owned()];
+        for release in ["0.9.0", "0.9.0-dev.1.gabc", "1.0.0"] {
+            assert_eq!(
+                add_session_flag_at(&packages, release),
+                Err("min add --session is now --box. Run min add --box ripgrep jq".to_owned())
+            );
+        }
+        for release in ["0.8.0", "0.8.4"] {
+            assert_eq!(
+                add_session_flag_at(&packages, release),
+                Ok(add_session_renamed_hint(&packages))
+            );
+        }
     }
 
     #[test]
