@@ -527,7 +527,6 @@ mod slot_wait_tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-    use tracing::Instrument as _;
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Id, Record};
     use tracing_subscriber::layer::{Context, SubscriberExt as _};
