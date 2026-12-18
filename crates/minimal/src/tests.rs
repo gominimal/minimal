@@ -35101,6 +35101,133 @@ fn start_outcome(
     }
 }
 
+/// The network mode and policy the dashboard's create sends for `entry` with `network` in its
+/// form, or its refusal as the dashboard shows it. With no `network` the form is left as it
+/// opened, with the entry's own mode.
+fn dashboard_outcome(
+    global: &GlobalArgs,
+    entry: &str,
+    network: Option<boxes::NetworkMode>,
+) -> Result<(boxes::NetworkMode, boxes::BoxPolicy), String> {
+    let root = camino::Utf8PathBuf::from_path_buf(global.repo_dir.clone().unwrap()).unwrap();
+    let form_network = match network {
+        Some(network) => network,
+        None => crate::dash::rpc::entry_network_mode(&root, entry)
+            .map_err(|error| format!("{error:#}"))?,
+    };
+    let mut request = minimald_rpc::CreateSessionRequest::new(
+        String::new(),
+        paths::HostAbsPath::try_new(root.clone()).unwrap(),
+        form_network,
+        boxes::BoxPolicy::default(),
+    );
+    let mut contribution = boxes::wire::request::WireContribution::default();
+    let picked = crate::dash::rpc::PickedEntry {
+        name: Some(entry.to_string()),
+        global: Some(global.clone()),
+        ..Default::default()
+    };
+    match crate::dash::rpc::put_picked_entry_with(
+        &mut request,
+        &mut contribution,
+        &root,
+        &picked,
+        &EveryItemStore,
+    ) {
+        Ok(_) => Ok((request.config.network, request.config.policy)),
+        Err(error) => Err(format!("{error:#}")),
+    }
+}
+
+/// The entry and the form's network mode a dashboard create of `words` uses, when the words name
+/// an entry and at most a `--network` flag, the only flag the form sets.
+fn dashboard_form_of<'a>(words: &[&'a str]) -> Option<(&'a str, Option<boxes::NetworkMode>)> {
+    match words {
+        [entry] => Some((entry, None)),
+        [entry, "--network", mode] => {
+            let mode = crate::cli::parse_network_mode(mode).ok()?;
+            Some((entry, Some(mode.into())))
+        }
+        _ => None,
+    }
+}
+
+/// Starting an entry from the command line and from the dashboard with its form unchanged sends
+/// the network mode, egress and ingress that `min box spec` shows for the entry.
+#[tokio::test]
+async fn every_start_uses_the_previewed_settings() {
+    let cases: [(&str, &str, &str); 6] = [
+        (
+            "an entry with no network table",
+            "[sessions.dev]\npackages = [\"git\"]\n",
+            "dev",
+        ),
+        (
+            "an own_ip entry with ingress and egress",
+            "[sessions.dev.network]\nmode = \"own_ip\"\ningress = [{ port = 8080 }]\n\
+             egress = { allow_dns_hosts = [\"a.example\"] }\n",
+            "dev",
+        ),
+        (
+            "an entry with no network",
+            "[sessions.dev.network]\nmode = \"none\"\n",
+            "dev",
+        ),
+        (
+            "a host_ip entry with egress",
+            "[sessions.dev.network]\nmode = \"host_ip\"\n\
+             egress = { allow_dns_hosts = [\"h.example\"] }\n",
+            "dev",
+        ),
+        (
+            "a mode from [defaults.session]",
+            "[defaults.session.network]\nmode = \"own_ip\"\n\n[sessions.dev]\n",
+            "dev",
+        ),
+        (
+            "an entry of a project Box Type",
+            "[box_types.ci]\nextends = \"session\"\n\n\
+             [box_types.ci.defaults.network]\nmode = \"own_ip\"\n\
+             egress = { allow_dns_hosts = [\"c.example\"] }\n\n\
+             [boxes.check]\ntype = \"ci\"\n",
+            "check",
+        ),
+    ];
+    for (kind, file, entry) in cases {
+        let (_project, global) = spec_project(file);
+        let text = box_spec_text(&global, &["min", "box", "spec", entry])
+            .await
+            .unwrap_or_else(|error| panic!("{kind}: min box spec refuses: {error:#}"));
+        let parsed: toml::Table = toml::from_str(&text).expect("the render is TOML");
+        let network = parsed["network"].as_table().expect("a network table");
+        let previewed_mode = network["mode"].as_str().map(str::to_string);
+        let previewed_egress: Option<boxes::EgressPolicy> = network
+            .get("egress")
+            .map(|egress| egress.clone().try_into().expect("an egress policy"));
+        let previewed_ingress: Option<boxes::IngressPolicy> = network
+            .get("ingress")
+            .map(|ingress| ingress.clone().try_into().expect("an ingress policy"));
+
+        let started = start_outcome(&global, &["min", "box", "start", entry])
+            .unwrap_or_else(|refusal| panic!("{kind}: the start refuses: {refusal}"));
+        let dashboard = dashboard_outcome(&global, entry, None)
+            .unwrap_or_else(|refusal| panic!("{kind}: the dashboard refuses: {refusal}"));
+        for (surface, (mode, policy)) in [("min box start", started), ("the dashboard", dashboard)]
+        {
+            assert_eq!(
+                previewed_mode.as_deref(),
+                Some(mode.word()),
+                "{kind}: {surface}\n{text}"
+            );
+            assert_eq!(previewed_egress, policy.egress, "{kind}: {surface}\n{text}");
+            assert_eq!(
+                previewed_ingress, policy.ingress,
+                "{kind}: {surface}\n{text}"
+            );
+        }
+    }
+}
+
 /// An entry that cannot start because of its settings gets one refusal: `min box spec` prints
 /// the words the command that starts the entry prints.
 #[tokio::test]
@@ -35179,6 +35306,15 @@ async fn unstartable_entry_gets_one_refusal_message() {
             Err(error) => format!("{error:#}"),
         };
         assert_eq!(spec, start, "{kind}");
+        if verb == "start"
+            && let Some((entry, network)) = dashboard_form_of(words)
+        {
+            let dashboard = match dashboard_outcome(&global, entry, network) {
+                Ok(settings) => panic!("{kind}: the dashboard accepts {settings:?}"),
+                Err(refusal) => refusal,
+            };
+            assert_eq!(dashboard, start, "{kind}: the dashboard");
+        }
     }
 }
 
