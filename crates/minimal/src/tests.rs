@@ -34831,3 +34831,102 @@ async fn a_task_start_reads_the_project_file_once() {
         "{error:#}"
     );
 }
+
+/// A dashboard create whose `minimal.toml` is edited right after the create first reads it
+/// creates its box with the hooks of the file as it first read it: the stored spec holds the
+/// first hook and its timeout, and none of the edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_of_a_hook_during_a_dashboard_create_changes_no_hook_of_the_box() {
+    let project = tempfile::tempdir().unwrap();
+    let root =
+        camino::Utf8PathBuf::from_path_buf(std::fs::canonicalize(project.path()).unwrap()).unwrap();
+    let file = root.join(mfile::MFILE_NAME);
+    std::fs::write(
+        &file,
+        "[[sessions.default.lifecycle_hooks]]\n\
+         on_activate = { type = \"inline\", value = \"echo first\", timeout = 30 }\n",
+    )
+    .unwrap();
+    let edit = "[[sessions.default.lifecycle_hooks]]\n\
+                on_activate = { type = \"inline\", value = \"echo second\", timeout = 90 }\n";
+    let config = tempfile::tempdir().unwrap();
+    let (_state, mut global, server) = show_network_daemon().await;
+    // The dashboard cannot approve the hook, so the create fails after the daemon files the box.
+    // A daemon that refuses the abort keeps the box for the test to read.
+    {
+        use minimald_rpc::OneshotSshRpc as _;
+        server
+            .set_unserved_rpcs(vec![minimald_rpc::AbortSession::NAME])
+            .await;
+    }
+    global.config_dir = Some(config.path().to_path_buf());
+    let policy_dir = config.path().join("minimal");
+    std::fs::create_dir_all(&policy_dir).unwrap();
+    std::fs::write(
+        policy_dir.join("user_policy.toml"),
+        format!("[hooks]\nallow = [\"{root}\"]\n"),
+    )
+    .unwrap();
+    let (client_config, _) = crate::config::read_client_config_with_diagnostics(&global).unwrap();
+    let user_policy = crate::config::read_user_policy(&global).unwrap();
+    let sock = client::resolve_socket_path(global.minimal_dir.as_deref(), global.use_minvmd())
+        .expect("the native daemon's socket path");
+
+    let edited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::after_first_reading::set(&root, {
+        let file = file.clone();
+        let edited = edited.clone();
+        move || {
+            std::fs::write(&file, edit).unwrap();
+            edited.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let answers = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if let crate::dash::app::Msg::CreateUploadConfirm { reply, .. } = msg {
+                let _ = reply.send(crate::dash::app::UploadAnswer::Upload);
+            }
+        }
+    });
+    let created = crate::dash::app::create_from_form(
+        crate::dash::app::CreateRequest {
+            sock,
+            name: None,
+            path: root.to_string(),
+            entry: "default".to_string(),
+            network: boxes::NetworkMode::HostNet,
+        },
+        global.clone(),
+        client_config,
+        user_policy,
+        crate::loadouts::LoadoutSelection::None,
+        tx,
+    )
+    .await
+    .map(|_| ());
+    answers.await.unwrap();
+    assert!(
+        edited.load(std::sync::atomic::Ordering::SeqCst),
+        "the create read the file"
+    );
+
+    let listed = server
+        .connect()
+        .await
+        .call::<minimald_rpc::ListSessions>(&())
+        .await;
+    let [box_record] = listed.sessions.as_slice() else {
+        panic!("the create files one box: {created:?} {listed:?}");
+    };
+    let id = box_record.id.to_string();
+    let stored = box_spec_text(&global, &["min", "box", "spec", &id, "-o", "json"])
+        .await
+        .expect("the stored spec renders");
+    assert!(stored.contains("echo first"), "{stored}");
+    assert!(!stored.contains("echo second"), "{stored}");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&stored).unwrap();
+    let hooks = doc["spec"]["lifecycle_hooks"].to_string();
+    assert!(hooks.contains("30"), "{stored}");
+    assert!(!hooks.contains("90"), "{stored}");
+}
