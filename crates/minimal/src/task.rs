@@ -3318,8 +3318,23 @@ mod tests {
             pair(&work, "read-write", "dir", &via_link, "read-only"),
             &via_link,
         );
-        // The same path as a directory and as a file.
-        refused(pair(&work, "read-write", "file", &work, "read-only"), &work);
+        // The same path as a directory and as a file: the judge refuses a directory declared as a
+        // file before the pair is looked at.
+        let both = gate_entries(
+            &pair(&work, "read-write", "file", &work, "read-only"),
+            &allow,
+        )
+        .expect_err("a directory declared as a file entry");
+        assert!(
+            both.downcast_ref::<TaskAttachmentsRefused>().is_some(),
+            "{both:?}"
+        );
+        let both = both.to_string();
+        assert!(
+            both.contains("is a directory, and the entry declares a file")
+                && both.ends_with("No box was created."),
+            "{both}"
+        );
 
         // The holder of a read-only mount cannot change what a path inside it names.
         gate_entries(
