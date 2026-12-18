@@ -1012,12 +1012,24 @@ impl HostAsks {
     /// `None` once the subscription ended.
     fn next_line(&mut self) -> Option<String> {
         self.held.pop_front().or_else(|| {
-            minimald_rpc::lines::read_line(
+            match minimald_rpc::lines::read_line(
                 &mut self.subscription,
                 minimald_rpc::lines::MAX_REPLY_LINE_BYTES,
-            )
-            .ok()
-            .flatten()
+            ) {
+                Ok(line) => line,
+                Err(error @ minimald_rpc::lines::LineError::Io(_)) => {
+                    tracing::debug!(%error, "the ask subscription ended");
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        control_sock = %self.control_sock.display(),
+                        %error,
+                        "the ask subscription ended on a line it could not read"
+                    );
+                    None
+                }
+            }
         })
     }
 
