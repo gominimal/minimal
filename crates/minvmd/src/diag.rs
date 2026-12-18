@@ -62,7 +62,7 @@ fn dump_loop(registry: BoxRegistry) {
 /// Writes through a temp file in the same directory and renames it over the dump, so a reader
 /// never sees a torn table.
 fn write_table(registry: &BoxRegistry) -> io::Result<()> {
-    let rows: Vec<ZoneRowDump> = crate::net::answerer::own_zone_view(registry)
+    let rows: Vec<ZoneRowDump> = zoneanswerer::answerer::own_zone_view(registry)
         .rows()
         .map(|(name, row)| ZoneRowDump {
             name: name.to_string(),

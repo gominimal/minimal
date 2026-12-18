@@ -73,6 +73,13 @@ pub fn own_zone_view(rows: &dyn OwnRows) -> ZoneView {
 /// to an OS-assigned port.
 pub const DEFAULT_ANSWERER_PORT: u16 = 7656;
 
+/// The name launchd hands the installed service's listener socket over by, so the plist's entry
+/// must use it exactly. systemd hands unnamed fds.
+pub const LISTENER_SOCKET_NAME: &str = "Listener";
+
+/// The name launchd hands the installed service's channel socket over by.
+pub const CHANNEL_SOCKET_NAME: &str = "Channel";
+
 #[cfg(test)]
 pub const CHANNEL_SOCK_FILE: &str = "answerer.sock";
 
@@ -260,10 +267,21 @@ impl ChannelPaths {
     /// The paths this host's nodes use.
     #[must_use]
     pub fn on_this_host() -> Self {
+        Self::at(
+            resolve_channel_sock(),
+            interim_channel_sock(),
+            resolve_install_marker(),
+        )
+    }
+
+    /// The given installed-service channel `global`, the operator's interim channel `interim`, and
+    /// the install marker `marker`, whose presence says the service is installed.
+    #[must_use]
+    pub fn at(global: PathBuf, interim: PathBuf, marker: PathBuf) -> Self {
         Self {
-            global: resolve_channel_sock(),
-            interim: interim_channel_sock(),
-            marker: resolve_install_marker(),
+            global,
+            interim,
+            marker,
             release_window: RELEASE_WINDOW,
         }
     }

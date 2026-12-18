@@ -4445,6 +4445,7 @@ dependencies = [
  "uuid",
  "version",
  "vmhost",
+ "zoneanswerer",
 ]
 
 [[package]]
@@ -4453,10 +4454,14 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "clap",
- "minvmd",
+ "libc",
+ "minimald-rpc",
+ "serde_json_lenient",
  "switch",
+ "tempfile",
  "tracing-subscriber",
  "version",
+ "zoneanswerer",
 ]
 
 [[package]]

@@ -46,6 +46,9 @@ use vmhost::names::{
     BUILD_ROWS_FILE_VERSION, BuildRowEntry, BuildRowsFile, Creation, KEPT_BOXES_FILE_VERSION,
     KeptBoxEntry, KeptBoxesFile, REGISTRY_FILE_VERSION, RegistryFile, parse_kept_boxes,
 };
+pub(crate) use zoneanswerer::names::canonical_box_name;
+use zoneanswerer::names::{in_reserved_local_range, zone_name};
+use zoneanswerer::names::{is_host_answerable, node_zone_name};
 
 /// The per-row cap on runtime-admitted ports. An admit that names a new port at the cap is
 /// refused. A re-admit of a held port is answered as recorded, so a retried lost reply never
@@ -273,15 +276,6 @@ impl Drop for RevocationHold {
 
 /// Read from the sessions zone so the registry and the store's reserved names spell one label.
 const NODE_NAMESPACE: &str = zone_answer::NODE_ROW_LABEL;
-
-/// The node namespace's row name under the zone, as [`BoxRegistry::zone_view`] holds it:
-/// `minimald.min.internal`. The row never travels the answerer channel, because every VM's table
-/// holds the same name and a second VM's registration would clash with the first writer's. The
-/// holder's own node row answers host-side.
-#[must_use]
-pub fn node_zone_name() -> String {
-    zone_name(NODE_NAMESPACE)
-}
 
 /// The published rows, keyed by switch address in wire octets. A `BTreeMap` because the order
 /// escapes to diagnostics and to [`BoxTable::rows`] and must not vary run to run.
@@ -2607,7 +2601,7 @@ pub struct BoxRegistry {
     /// [`KEPT_BOX_RECONCILE_GRACE`] has passed since. Not persisted.
     kept_since: Arc<Mutex<BTreeMap<boxes::BoxId, Instant>>>,
     /// One `()` to every live subscriber whenever a row lands, goes, or is marked stopped. The
-    /// host answerer ([`crate::net::answerer`]) and the zone-table dump ([`crate::diag`])
+    /// host answerer ([`zoneanswerer::answerer`]) and the zone-table dump ([`crate::diag`])
     /// subscribe. Senders whose subscriber is gone are pruned on the next ping.
     table_pings: Arc<Mutex<Vec<std::sync::mpsc::Sender<()>>>>,
     /// Cloned into every [`BoxTable`]: one channel for the whole registry, whatever handle files
@@ -8585,46 +8579,6 @@ fn take_next(cursor: &AtomicU32, first: u32, last: u32) -> Option<Ipv4Addr> {
     (first <= next && next <= last).then(|| Ipv4Addr::from(next))
 }
 
-/// A namespace's name under the zone apex, as the zone view holds it: `<name>.min.internal`. The
-/// name passes through as declared, because the view normalizes what it is given.
-fn zone_name(name: &str) -> String {
-    format!("{name}.{}", zone_answer::ZONE_APEX)
-}
-
-/// The one form a box's registry name is compared in wherever it keys the box's published address:
-/// the answerer's allocations and releases ([`crate::net::answerer::box_zone_name`]), in-flight
-/// registrations ([`BoxRegistry::begin_registration`]), row name lookups
-/// ([`BoxRegistry::row_by_name`]), name-collision refusals ([`AllocationError::NameAlreadyHeld`])
-/// and withdrawal name proofs. Names are DNS labels, so the fold is ASCII lower-case: "Web" and
-/// "web" are one box to the answerer, and must be one to everything its hold is checked against.
-pub(crate) fn canonical_box_name(name: &str) -> String {
-    name.to_ascii_lowercase()
-}
-
-/// Whether `addr` is one an A answer in the box zone may carry: the host's shared loopback address,
-/// or an address from the reserved local range boxes are published at. Anything else, a box's
-/// switch lease inside the guest's fabric or an address another host holds, is not reachable from
-/// the host OS, so a name held only there answers NODATA. The same gate the native daemon's
-/// registry applies (`minimald::net::dns::is_host_answerable`), restated against the range's one
-/// definition in the switch crate so the two cannot drift.
-pub(crate) fn is_host_answerable(addr: Ipv4Addr) -> bool {
-    addr == Ipv4Addr::LOCALHOST || in_reserved_local_range(addr)
-}
-
-/// Whether `addr` falls in the reserved local range the address plan
-/// publishes boxes at.
-fn in_reserved_local_range(addr: Ipv4Addr) -> bool {
-    let (network, prefix) = switch::RESERVED_LOCAL_RANGE;
-    let host_bits = 32 - u32::from(prefix);
-    // A /0 range would mean "every address"; the shift below needs a
-    // network part to keep.
-    if host_bits >= 32 {
-        return true;
-    }
-    let mask = u32::MAX << host_bits;
-    u32::from(network) & mask == u32::from(addr) & mask
-}
-
 /// The read-only view of the published rows the egress gate decides by: the lookup a frame's source
 /// address resolves through. The view cannot add, replace or withdraw a row, so the component that
 /// reads guest frames never fills the table.
@@ -9436,7 +9390,7 @@ fn host_address_answers(registry: &BoxRegistry) -> BTreeMap<String, HostAddressA
                 (true, Some(address)) => HostAddressAnswer::Address(address),
             };
             (
-                crate::net::answerer::canonical(&format!("{name}.{}", zone_answer::ZONE_APEX)),
+                zoneanswerer::answerer::canonical(&format!("{name}.{}", zone_answer::ZONE_APEX)),
                 answer,
             )
         })
@@ -9457,7 +9411,7 @@ fn log_host_address_answer_changes(answers: &BTreeMap<String, HostAddressAnswer>
     for (name, answer) in answers {
         if last.get(name) != Some(answer) {
             tracing::debug!(
-                component = crate::net::answerer::COMPONENT,
+                component = zoneanswerer::answerer::COMPONENT,
                 name = %name,
                 answer = %answer.describe(),
                 "a host-address box's name answers anew"
@@ -9466,7 +9420,7 @@ fn log_host_address_answer_changes(answers: &BTreeMap<String, HostAddressAnswer>
     }
     for name in last.keys().filter(|name| !answers.contains_key(*name)) {
         tracing::debug!(
-            component = crate::net::answerer::COMPONENT,
+            component = zoneanswerer::answerer::COMPONENT,
             name = %name,
             "a host-address box's name is no longer held; it answers nothing"
         );
@@ -9515,16 +9469,16 @@ fn published_rows(registry: &BoxRegistry) -> Vec<zone_answer::RegisteredRow> {
             live: row.live,
             address_only: false,
             node_address: matches!(
-                host_address.get(&crate::net::answerer::canonical(name)),
+                host_address.get(&zoneanswerer::answerer::canonical(name)),
                 Some(HostAddressAnswer::Address(_))
             ),
         })
         .collect();
     for (name, address) in registry.dormant_creation_rows() {
-        if !crate::net::answerer::in_box_range(address) {
+        if !zoneanswerer::answerer::in_box_range(address) {
             continue;
         }
-        let row_name = crate::net::answerer::canonical(&name);
+        let row_name = zoneanswerer::answerer::canonical(&name);
         // A row that carries this address holds it already: a second claim
         // at it would put two boxes on one loopback address. A row of the
         // same name that carries an address holds the name's book entry.
@@ -9532,7 +9486,8 @@ fn published_rows(registry: &BoxRegistry) -> Vec<zone_answer::RegisteredRow> {
         // the dormant creation's claim.
         if rows.iter().any(|row| {
             row.address == Some(address)
-                || (row.address.is_some() && crate::net::answerer::canonical(&row.name) == row_name)
+                || (row.address.is_some()
+                    && zoneanswerer::answerer::canonical(&row.name) == row_name)
         }) {
             continue;
         }
@@ -9547,7 +9502,7 @@ fn published_rows(registry: &BoxRegistry) -> Vec<zone_answer::RegisteredRow> {
     rows
 }
 
-impl crate::net::answerer::OwnRows for BoxRegistry {
+impl zoneanswerer::answerer::OwnRows for BoxRegistry {
     fn answer_view(&self) -> zone_answer::ZoneView {
         own_zone_view_with(self, &host_address_answers(self))
     }
@@ -14940,7 +14895,7 @@ mod tests {
         assert_eq!(binder.open(), vec![(node, web)]);
         assert_eq!(registry.node_mirror().bound_ports(), vec![web]);
 
-        for port in [proxy, crate::net::answerer::DEFAULT_ANSWERER_PORT] {
+        for port in [proxy, zoneanswerer::answerer::DEFAULT_ANSWERER_PORT] {
             assert_eq!(
                 registry.mirror_notice(listening(port)),
                 MirrorOutcome::RefusedInfrastructure,
@@ -14965,7 +14920,7 @@ mod tests {
         );
         assert!(
             !binder.calls().iter().any(|(call, _, port)| *call == "bind"
-                && *port == crate::net::answerer::DEFAULT_ANSWERER_PORT),
+                && *port == zoneanswerer::answerer::DEFAULT_ANSWERER_PORT),
             "the in-VM daemon's socket is never bound"
         );
     }
@@ -17047,5 +17002,249 @@ mod tests {
         registry.table().adopt_node_baseline(&mixed);
         assert_eq!(blocks(&mixed), 2);
         assert_eq!(kernel_of(&registry).config().baseline.len(), blocks(&mixed));
+    }
+
+    fn client_box(name: &str) -> ClientBoxSpec {
+        ClientBoxSpec {
+            name: name.into(),
+            ingress_ports: vec![],
+            egress: None,
+            credentialed_upstream: None,
+            dynamic_ingress: None,
+            dynamic_allowed_range: None,
+        }
+    }
+
+    fn own_rows(registry: &BoxRegistry) -> Vec<zone_answer::RegisteredRow> {
+        zoneanswerer::answerer::OwnRows::published_rows(registry)
+    }
+
+    /// The address `name.min.internal` answers from the node's own rows, `None` for a name the
+    /// rows hold with no address, which answers NODATA.
+    fn own_answer(registry: &BoxRegistry, name: &str) -> Option<Option<Ipv4Addr>> {
+        let view = zoneanswerer::answerer::own_zone_view(registry);
+        view.rows()
+            .find(|(held, _)| *held == zone_name(name))
+            .map(|(_, row)| row.address)
+    }
+
+    /// A withdrawn box whose creation the registry keeps publishes its loopback address as an
+    /// address-only row, so the name service keeps the address claimed for the box's resume.
+    #[test]
+    fn a_dormant_creation_keeps_its_loopback_in_the_zone_view() {
+        let registry = BoxRegistry::new(SUBNET);
+        let web = registry
+            .register_client_box(client_box("web"))
+            .expect("the plan has an address for the box");
+        assert!(registry.withdraw(web.switch_addr()).is_some());
+        assert!(registry.row_by_name("web").is_none(), "the row is gone");
+
+        let rows = own_rows(&registry);
+        assert!(
+            rows.contains(&zone_answer::RegisteredRow {
+                name: "web.min.internal".to_string(),
+                address: Some(web.loopback_addr()),
+                live: false,
+                address_only: true,
+                node_address: false,
+            }),
+            "{rows:?}"
+        );
+    }
+
+    /// A dormant creation's row claims its address and holds no name. A row that already carries
+    /// the address stops the claim, because two rows on one loopback address would each answer for
+    /// it.
+    #[test]
+    fn a_dormant_creation_claims_only_an_address_no_row_carries() {
+        let registry = BoxRegistry::new(SUBNET);
+        let web = registry
+            .register_client_box(client_box("web"))
+            .expect("the plan has an address for the box");
+        assert!(registry.withdraw(web.switch_addr()).is_some());
+        registry.hold_box_name("web", None);
+        let dormant = zone_answer::RegisteredRow {
+            name: "web.min.internal".to_string(),
+            address: Some(web.loopback_addr()),
+            live: false,
+            address_only: true,
+            node_address: false,
+        };
+        assert!(
+            own_rows(&registry).contains(&dormant),
+            "a name hold with no address does not stop the dormant claim"
+        );
+
+        registry
+            .register_client_box_at(client_box("peer"), web.loopback_addr())
+            .expect("a fresh box takes the dormant creation's address");
+        let rows = own_rows(&registry);
+        assert!(
+            !rows.contains(&dormant),
+            "a row that carries the address keeps it alone: {rows:?}"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.address == Some(web.loopback_addr()))
+                .count(),
+            1
+        );
+    }
+
+    /// After the creator renames a box, the rows the node publishes carry the box under the new
+    /// name at the same address, and the old name is gone.
+    #[test]
+    fn a_renamed_box_publishes_under_its_new_name() {
+        let registry = BoxRegistry::new(SUBNET);
+        let web = registry
+            .register_client_box(client_box("web"))
+            .expect("the plan has an address for the box");
+        registry
+            .rename_client_box(
+                "front",
+                web.switch_addr(),
+                web.loopback_addr(),
+                web.box_id(),
+            )
+            .expect("the creator's rename moves the row");
+
+        let rows = own_rows(&registry);
+        assert!(
+            rows.iter().any(|row| row.name == "front.min.internal"
+                && row.address == Some(web.loopback_addr())
+                && row.live
+                && !row.address_only),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().all(|row| row.name != "web.min.internal"),
+            "{rows:?}"
+        );
+    }
+
+    fn host_address_node() -> (BoxRegistry, Ipv4Addr) {
+        let registry =
+            BoxRegistry::new(SUBNET).with_mirror_binder(Arc::new(TestMirrorBinder::default()));
+        registry.register_node_namespace(7654);
+        (registry, Ipv4Addr::new(127, 0, 64, 200))
+    }
+
+    fn host_address_session(n: u8) -> boxes::SessionId {
+        boxes::SessionId::parse_str(&format!("00000000-0000-4000-8000-0000000001{n:02}"))
+            .expect("a session id")
+    }
+
+    #[test]
+    fn host_address_name_answers_node_loopback_on_vm_host() {
+        let (registry, node) = host_address_node();
+        let web = host_address_session(1);
+
+        registry.hold_box_name("web", Some(web));
+        assert_eq!(
+            own_answer(&registry, "web"),
+            Some(None),
+            "a held name whose box is not running answers NODATA",
+        );
+
+        assert!(registry.admit_host_ip_box(web, None));
+        assert_eq!(
+            own_answer(&registry, "web"),
+            Some(None),
+            "a running box whose node's binds are not mirrored answers NODATA",
+        );
+
+        registry.open_node_mirror(node).expect("the mirror opens");
+        assert_eq!(
+            own_answer(&registry, "web"),
+            Some(None),
+            "the binds are not mirrored until the range probe passes",
+        );
+        registry.node_mirror().set_range_probe(true);
+        assert_eq!(
+            own_answer(&registry, "web"),
+            Some(Some(node)),
+            "a running host-address box answers its node's address"
+        );
+
+        let rows = own_rows(&registry);
+        let row = rows
+            .iter()
+            .find(|row| row.name == "web.min.internal")
+            .expect("the held name publishes");
+        assert_eq!(row.address, Some(node));
+        assert!(row.live && row.node_address, "{row:?}");
+
+        // A failing probe pings a table change, so the installed service drops the node's address
+        // without waiting for a recheck.
+        let pings = registry.subscribe_table_pings();
+        registry.set_node_range_probe(false);
+        assert!(
+            pings.try_recv().is_ok(),
+            "a failing range probe pinged no table change"
+        );
+        assert_eq!(
+            own_answer(&registry, "web"),
+            Some(None),
+            "a failing range probe unbinds, so the name answers NODATA",
+        );
+        while pings.try_recv().is_ok() {}
+        registry.set_node_range_probe(false);
+        assert!(
+            pings.try_recv().is_err(),
+            "a repeated failing verdict changed nothing, yet pinged"
+        );
+        registry.set_node_range_probe(true);
+        assert!(
+            pings.try_recv().is_ok(),
+            "a passing range probe pinged no table change"
+        );
+        assert_eq!(own_answer(&registry, "web"), Some(Some(node)));
+
+        assert!(registry.retire_host_ip_box(web, HostIpBoxEnd::Destroyed));
+        assert_eq!(
+            own_answer(&registry, "web"),
+            Some(None),
+            "the node's last running host-address box ended, so its name answers NODATA",
+        );
+        let rows = own_rows(&registry);
+        let row = rows
+            .iter()
+            .find(|row| row.name == "web.min.internal")
+            .expect("the held name still publishes");
+        assert_eq!(row.address, None);
+        assert!(!row.node_address, "{row:?}");
+    }
+
+    #[test]
+    fn two_host_address_boxes_answer_one_node_address() {
+        let (registry, node) = host_address_node();
+        let (web, api) = (host_address_session(1), host_address_session(2));
+        registry.open_node_mirror(node).expect("the mirror opens");
+        registry.node_mirror().set_range_probe(true);
+        registry.hold_box_name("web", Some(web));
+        registry.hold_box_name("api", Some(api));
+        assert!(registry.admit_host_ip_box(web, None));
+        assert!(registry.admit_host_ip_box(api, None));
+
+        assert_eq!(own_answer(&registry, "web"), Some(Some(node)));
+        assert_eq!(own_answer(&registry, "api"), Some(Some(node)));
+        let rows = own_rows(&registry);
+        for name in ["web.min.internal", "api.min.internal"] {
+            assert!(
+                rows.iter().any(|row| row.name == name
+                    && row.address == Some(node)
+                    && row.live
+                    && row.node_address),
+                "{name} publishes the node's address: {rows:?}"
+            );
+        }
+
+        assert!(registry.retire_host_ip_box(web, HostIpBoxEnd::Destroyed));
+        assert_eq!(
+            own_answer(&registry, "web"),
+            Some(None),
+            "the ended box's name answers NODATA"
+        );
+        assert_eq!(own_answer(&registry, "api"), Some(Some(node)));
     }
 }

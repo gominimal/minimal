@@ -79,3 +79,44 @@ pub fn set_socket_access(socket_path: &Path, mode: u32, gid: Option<u32>) -> io:
     }
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(mode))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_uds_path_len_accepts_short_and_rejects_long() {
+        check_uds_path_len(Path::new("/tmp/x/ssh.sock")).unwrap();
+
+        let long = format!("/tmp/{}/ssh.sock", "x".repeat(SUN_PATH_MAX));
+        let err = check_uds_path_len(Path::new(&long)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("unix socket limit"), "{err}");
+    }
+
+    #[test]
+    fn remove_stale_socket_missing_is_ok() {
+        let tmp = tempfile::tempdir().unwrap();
+        remove_stale_socket(&tmp.path().join("absent.sock")).unwrap();
+    }
+
+    #[test]
+    fn remove_stale_socket_unlinks_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("live.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(path.exists());
+        remove_stale_socket(&path).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn remove_stale_socket_refuses_non_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("regular");
+        std::fs::File::create(&path).unwrap();
+        let err = remove_stale_socket(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(path.exists(), "non-socket must be left in place");
+    }
+}

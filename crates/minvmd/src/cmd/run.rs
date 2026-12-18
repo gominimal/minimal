@@ -638,7 +638,7 @@ fn node_mirror_pass(
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 fn spawn_node_mirror(
     boxes: crate::box_registry::BoxRegistry,
-    answerer: crate::net::answerer::AnswererStatus,
+    answerer: zoneanswerer::answerer::AnswererStatus,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("node-mirror".to_string())
@@ -790,8 +790,8 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     use crate::cmd::MARKER_SOCK_ENV;
     use crate::image::resolve_boot_images;
     use crate::lifecycle::{Action, Lifecycle, next_state};
-    use crate::net::answerer::DEFAULT_ANSWERER_PORT;
     use crate::state::{StartingGuard, State, StateDir};
+    use zoneanswerer::answerer::DEFAULT_ANSWERER_PORT;
     // Every record the supervisor emits carries `vm` through a per-phase span, so lines in the
     // shared log stay attributable. `supervisor.start` parents the switch start and `vm.boot`,
     // and ends with the process root at READY below.
@@ -926,7 +926,7 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     // The answerer's state, created here so both halves that move it share it: the acquisition
     // loop writes it every pass, and the control socket reads it for the read-only status verb.
     // `starting` is its pre-acquisition value, which the CLI reads as nothing to say yet.
-    let answerer_status = crate::net::answerer::AnswererStatus::starting();
+    let answerer_status = zoneanswerer::answerer::AnswererStatus::starting();
     // A box's row goes with its shuttle connection. This drainer detaches the rows of the
     // addresses a relay carried when it ends and withdraws them once their grace passes with no
     // relay carrying them. Each withdrawal hands the address back to the machine's answerer unless
@@ -982,9 +982,9 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     // It starts before the guest boots, so the node row answers from the moment the VM does. A
     // thread that could not spawn is warned and the VM still boots.
     let mirror_answerer = answerer_status.clone();
-    if let Err(error) = crate::net::answerer::spawn(
+    if let Err(error) = zoneanswerer::answerer::spawn(
         std::sync::Arc::new(boxes.clone()),
-        crate::net::answerer::ChannelPaths::on_this_host(),
+        zoneanswerer::answerer::ChannelPaths::on_this_host(),
         DEFAULT_ANSWERER_PORT,
         answerer_status,
     ) {
@@ -2409,7 +2409,7 @@ const SKIP_NODE_RESERVED: &str = "the node reserves it for its own daemons";
 /// boot binds on the host. The in-guest defaults (:7654/:7655) are not here: a VM's guest daemons
 /// bind them inside the VM, not on the host.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
-const NODE_RESERVED_PORTS: &[u16] = &[crate::net::answerer::DEFAULT_ANSWERER_PORT];
+const NODE_RESERVED_PORTS: &[u16] = &[zoneanswerer::answerer::DEFAULT_ANSWERER_PORT];
 
 /// The mode every ports directory is created with, and the widest mode an
 /// existing one may carry: per user, so another user's VMs never hold a
@@ -3226,7 +3226,7 @@ fn draw_publish_generation() -> u64 {
 fn bind_box_doors(
     control_sock_path: &std::path::Path,
     boxes: &crate::box_registry::BoxRegistry,
-    answerer: &crate::net::answerer::AnswererStatus,
+    answerer: &zoneanswerer::answerer::AnswererStatus,
     proxy_publish: &crate::control::ProxyPublishStatus,
     bep_listening: &crate::control::BepListening,
 ) -> Result<(
@@ -3279,7 +3279,7 @@ fn bind_box_doors(
 fn guest_report_door_env(
     control_sock_path: &std::path::Path,
     boxes: &crate::box_registry::BoxRegistry,
-    answerer: &crate::net::answerer::AnswererStatus,
+    answerer: &zoneanswerer::answerer::AnswererStatus,
     proxy_publish: &crate::control::ProxyPublishStatus,
     bep_listening: &crate::control::BepListening,
 ) -> std::io::Result<(&'static str, std::path::PathBuf)> {
@@ -4450,7 +4450,7 @@ mod tests {
              the window) nor any of {fresh_attempts} fresh freed ports after it"
         );
 
-        let reserved = crate::net::answerer::DEFAULT_ANSWERER_PORT;
+        let reserved = zoneanswerer::answerer::DEFAULT_ANSWERER_PORT;
         let err = super::configured_node_port(ports.path(), reserved)
             .unwrap_err()
             .to_string();
@@ -4732,7 +4732,7 @@ mod tests {
         // The hook port is the node's own whatever any probe says, so the draw never hands it even
         // while nothing binds it. A VM handed it would publish on the port the host's zone answerer
         // serves from.
-        let hook = crate::net::answerer::DEFAULT_ANSWERER_PORT;
+        let hook = zoneanswerer::answerer::DEFAULT_ANSWERER_PORT;
         assert!(
             !super::loopback_answers(hook),
             "nothing binds the answerer's hook port while this test runs"
@@ -4927,7 +4927,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let control_sock = dir.path().join(crate::control::CONTROL_SOCK_FILE);
         let boxes = crate::box_registry::BoxRegistry::new(switch::DEFAULT_SUBNET);
-        let answerer = crate::net::answerer::AnswererStatus::starting();
+        let answerer = zoneanswerer::answerer::AnswererStatus::starting();
         let proxy_publish = crate::control::ProxyPublishStatus::new();
 
         let (name, door) = super::guest_report_door_env(
@@ -4979,7 +4979,7 @@ mod tests {
     #[test]
     fn box_door_bind_failure_is_a_startup_error() {
         let boxes = crate::box_registry::BoxRegistry::new(switch::DEFAULT_SUBNET);
-        let answerer = crate::net::answerer::AnswererStatus::starting();
+        let answerer = zoneanswerer::answerer::AnswererStatus::starting();
         let proxy_publish = crate::control::ProxyPublishStatus::new();
 
         let dir = tempfile::tempdir().expect("tempdir");
