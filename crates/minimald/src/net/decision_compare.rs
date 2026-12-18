@@ -391,10 +391,16 @@ fn decision_comparison_lists_each_difference() {
 fn decision_comparison_fails_on_an_unnamed_difference() {
     let found = differences();
     let mut expected = expected();
+    let unnamed_before: Vec<Difference> =
+        unnamed(&found, &expected).0.into_iter().cloned().collect();
     let Some(dropped) = expected.pop() else {
         panic!("the list of expected differences is empty, so no difference can go unnamed");
     };
     let (unnamed, _) = unnamed(&found, &expected);
+    let unnamed: Vec<&Difference> = unnamed
+        .into_iter()
+        .filter(|difference| !unnamed_before.contains(*difference))
+        .collect();
     assert!(
         !unnamed.is_empty(),
         "dropping the entry {dropped:?} left every difference named"
