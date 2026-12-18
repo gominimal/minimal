@@ -2872,6 +2872,13 @@ fi
 mnl box rm --force "$ato_name" </dev/null >/dev/null 2>&1 || true
 rm -rf "$ATO_SEED_DIR"; ATO_SEED_DIR=""
 ato_restore_log
+# The daemon stop above also stopped the shared session, and a stopped box
+# runs no command. Replace it with a running one for the proofs after this.
+if hook_log_readable && [ -n "${sid:-}" ]; then
+  mnl box rm --force "$SESSION_NAME" </dev/null >/dev/null 2>&1 || true
+  sid=""
+  proof_shared_session
+fi
 echo "attached-timeout proof OK (the attach ended $((ato_t1 - ato_t0)) s after the start with exit 0, listed as exited (timeout))"
 echo "::endgroup::"
 }
