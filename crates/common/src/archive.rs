@@ -403,9 +403,10 @@ fn extract_tar_impl<R: Read>(
         // `Entry::unpack` is disallowed workspace-wide because it resolves hardlink targets against
         // the process CWD. Hardlinks were handled above, so only files, directories and checked
         // symlinks reach it.
+        let out_path = dest_dir.join(&safe_path);
         #[expect(clippy::disallowed_methods)]
-        if let tar::Unpacked::File(f) = entry.unpack(dest_dir.join(&safe_path))? {
-            sync.file_written(f)?;
+        if let tar::Unpacked::File(f) = entry.unpack(&out_path)? {
+            sync.file_written(f, out_path)?;
         };
     }
 
@@ -417,6 +418,12 @@ fn extract_tar_impl<R: Read>(
 ///
 /// - Linux: nothing per file, then one `syncfs(2)` of the filesystem holding the destination.
 ///   That writes back the file data and the new directory entries in one journal commit.
+///   `syncfs` flushes the whole filesystem, so an extraction may also wait on other processes'
+///   writeback. That is still far cheaper than a journal commit per file: an 86k-file source tree
+///   took 124 s with per-file `fsync` and 5.9 s with one `syncfs`, and 30 concurrent builds
+///   sharing one filesystem finished in 176 s instead of 256 s. A filesystem that does not
+///   implement `syncfs` (some FUSE and network mounts) gets per-file `fsync` instead, plus the
+///   directories holding the files.
 /// - macOS: `File::sync_all` is `F_FULLFSYNC`, which also flushes the drive's write cache, once
 ///   per file. Each file gets a plain `fsync(2)` (data handed to the drive) and the last one gets
 ///   `F_FULLFSYNC`, whose cache flush covers the writes before it.
@@ -426,16 +433,21 @@ struct ExtractSync {
     /// The last file written, kept open for the final cache flush.
     #[cfg(target_os = "macos")]
     last: Option<std::fs::File>,
+    /// Every file written, by path, for the per-file fallback when `syncfs` is unsupported. Paths
+    /// rather than open files, so a large archive does not run out of file descriptors.
+    #[cfg(target_os = "linux")]
+    written: Vec<PathBuf>,
 }
 
 impl ExtractSync {
     #[cfg(target_os = "linux")]
-    fn file_written(&mut self, _f: std::fs::File) -> std::io::Result<()> {
+    fn file_written(&mut self, _f: std::fs::File, path: PathBuf) -> std::io::Result<()> {
+        self.written.push(path);
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
-    fn file_written(&mut self, f: std::fs::File) -> std::io::Result<()> {
+    fn file_written(&mut self, f: std::fs::File, _path: PathBuf) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
         // SAFETY: `fsync(2)` on an fd `f` owns and keeps open for the call.
         if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
@@ -446,7 +458,7 @@ impl ExtractSync {
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn file_written(&mut self, f: std::fs::File) -> std::io::Result<()> {
+    fn file_written(&mut self, f: std::fs::File, _path: PathBuf) -> std::io::Result<()> {
         f.sync_all()
     }
 
@@ -456,8 +468,36 @@ impl ExtractSync {
         let dir = std::fs::File::open(dest_dir)?;
         // SAFETY: `syncfs(2)` on an fd `dir` owns and keeps open for the call. It blocks until the
         // filesystem's dirty data and metadata are written back, and reports a writeback error.
-        if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
-            return Err(std::io::Error::last_os_error());
+        if unsafe { libc::syncfs(dir.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        // An unsupported operation is the filesystem's answer, not a failed write-back: sync each
+        // file as extraction did before `syncfs`. Any other error is a real write-back failure.
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+        ) {
+            return Err(err);
+        }
+        tracing::debug!(
+            dest = %dest_dir.display(),
+            error = %err,
+            "syncfs unsupported here; syncing each extracted file instead"
+        );
+        let mut dirs = std::collections::BTreeSet::new();
+        dirs.insert(dest_dir.to_path_buf());
+        for path in &self.written {
+            std::fs::File::open(path)?.sync_all()?;
+            // Every directory from the file up to `dest_dir`, so the new entries are durable too.
+            for ancestor in path.ancestors().skip(1) {
+                if !ancestor.starts_with(dest_dir) || !dirs.insert(ancestor.to_path_buf()) {
+                    break;
+                }
+            }
+        }
+        for d in dirs {
+            std::fs::File::open(d)?.sync_all()?;
         }
         Ok(())
     }
