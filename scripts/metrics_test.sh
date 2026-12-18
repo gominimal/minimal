@@ -31,6 +31,7 @@ layers="$here/metrics/layers.py"
 schema="$here/metrics/schema.py"
 prune="$here/metrics/prune.py"
 dashboard="$here/metrics/dashboard.py"
+parts="$here/metrics/parts.py"
 command -v python3 >/dev/null 2>&1 || { echo "python3 required" >&2; exit 1; }
 
 tmp="$(mktemp -d 2>/dev/null || mktemp -d -t minimal-metrics)"
@@ -1363,6 +1364,140 @@ PY
     grep -q 'changed crates not covered here: graph' "$tmp/strict-pinned.err" && ok "a pinned scope says which changed crate it leaves out" || bad "pinned: $(cat "$tmp/strict-pinned.err")"
 }
 
+named_parts_stay_outside_the_largest_cycle() {   # parts.py over a crate root with inline parts
+    local status=0 out
+    out="$(cd "$root" && python3 "$parts" --root scripts/metrics/testdata/parts/cycle.rs)" || status=$?
+    [ "$status" -eq 2 ] && ok "a named part in the largest cycle exits 2" || bad "cycle exit $status: $out"
+    grep -q '^parts: `net` (networking) is in the daemon'"'"'s largest import cycle, with 3 parts: `audit`, `net`, `server`$' <<<"$out" \
+        && ok "the networking part is named with the cycle" || bad "net not named: $out"
+    grep -q '^parts: `audit` (audit) is in the daemon' <<<"$out" && ok "the audit part is named" || bad "audit not named: $out"
+    grep -q '^  scripts/metrics/testdata/parts/cycle.rs:7: `net` imports `server`$' <<<"$out" \
+        && ok "an import in the cycle is shown with its file and line" || bad "no site: $out"
+    grep -q '`hooks` (hooks)' <<<"$out" && bad "an import from tests put hooks in the cycle" || ok "imports in tests make no cycle"
+    grep -q 'creates, runs or ends boxes' <<<"$out" && bad "a test-only or string import was counted: $out" || ok "imports in tests and strings are not counted"
+    # Without the imports from `net` and `audit` into the cycle, `server` imports them and nothing closes.
+    sed -e 's/use crate::server::Listener;/use crate::audit::Log as Listener;/' \
+        -e 's/super::net::route(&crate::server::Listener);//' "$data/parts/cycle.rs" > "$tmp/no-cycle.rs"
+    status=0
+    out="$(python3 "$parts" --rules "$root/metrics/parts.toml" --root "$tmp/no-cycle.rs")" || status=$?
+    [ "$status" -eq 0 ] && ok "a sample whose named parts are in no cycle exits 0" || bad "no-cycle exit $status: $out"
+}
+
+networking_imports_no_box_running_part() {   # parts.py over a crate whose parts are files
+    local crate="$tmp/parts-crate"
+    mkdir -p "$crate/net" "$crate/box_runtime"
+    cat > "$crate/lib.rs" <<'EOF'
+pub mod audit;
+pub mod box_actor;
+pub mod box_manager;
+pub mod box_runtime;
+pub mod build_boxes;
+pub mod env;
+pub mod hooks;
+pub mod net;
+EOF
+    for m in audit box_actor box_manager build_boxes env hooks; do : > "$crate/$m.rs"; done
+    printf 'pub mod pty;\n' > "$crate/box_runtime.rs"
+    printf 'pub struct Pty;\n' > "$crate/box_runtime/pty.rs"
+    cat > "$crate/net.rs" <<'EOF'
+mod proxy;
+#[cfg(test)]
+mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+fn seed() {
+    crate::box_actor::start();
+}
+EOF
+    cat > "$crate/net/proxy.rs" <<'EOF'
+//! Forwards a box's connections.
+
+use crate::box_runtime::pty::Pty;
+
+pub fn forward(_: &Pty) {}
+EOF
+    printf 'use crate::box_manager::track;\n' > "$crate/net/tests.rs"
+    local status=0 out
+    out="$(cd "$tmp" && python3 "$parts" --rules "$root/metrics/parts.toml" --root parts-crate/lib.rs)" || status=$?
+    [ "$status" -eq 2 ] && ok "networking that imports a box part exits 2" || bad "forbidden exit $status: $out"
+    grep -q '^parts: `net` (networking) imports `box_runtime`, a part that creates, runs or ends boxes$' <<<"$out" \
+        && ok "the report names both parts" || bad "parts not named: $out"
+    grep -q '^  parts-crate/net/proxy.rs:3: `net` imports `box_runtime`$' <<<"$out" \
+        && ok "the import is shown with its file and line" || bad "no site: $out"
+    grep -q 'box_manager\|box_actor' <<<"$out" && bad "an import in tests was counted: $out" || ok "imports in tests are not counted"
+    printf 'pub fn forward() {}\n' > "$crate/net/proxy.rs"
+    status=0
+    out="$(cd "$tmp" && python3 "$parts" --rules "$root/metrics/parts.toml" --root parts-crate/lib.rs)" || status=$?
+    [ "$status" -eq 0 ] && ok "networking that imports no box part exits 0" || bad "clean exit $status: $out"
+    sed 's/^kept_from = .*/kept_from = ["dns"]/' "$root/metrics/parts.toml" > "$tmp/parts-unknown.toml"
+    status=0
+    out="$(cd "$tmp" && python3 "$parts" --rules parts-unknown.toml --root parts-crate/lib.rs 2>&1)" || status=$?
+    [ "$status" -eq 1 ] && grep -qF "parts-unknown.toml: [box_running].kept_from names 'dns', which is not in [named]" <<<"$out" \
+        && ok "an unknown part in kept_from is named with its file" || bad "unknown kept_from exit $status: $out"
+}
+
+nested_inline_modules_are_not_parts() {   # an inline module inside another inline module
+    local status=0 out
+    out="$(cd "$root" && python3 "$parts" --json --root scripts/metrics/testdata/parts/nested.rs)" || status=$?
+    [ "$status" -eq 0 ] && ok "a sample with a nested inline module exits 0" || bad "nested exit $status: $out"
+    printf '%s' "$out" > "$tmp/nested.json"
+    [ "$(py "$tmp/nested.json" '"inner" in s["parts"]')" = False ] \
+        && ok "a nested inline module is not a part" || bad "inner listed as a part: $out"
+    [ "$(py "$tmp/nested.json" '[e["from"] for e in s["edges"]]')" = "['net']" ] \
+        && ok "an import in a nested inline module counts for its top-level part" || bad "edges: $out"
+    sed -e 's/^hooks = "hooks"$/hooks = "inner"/' "$root/metrics/parts.toml" > "$tmp/nested-parts.toml"
+    status=0
+    out="$(cd "$root" && python3 "$parts" --rules "$tmp/nested-parts.toml" --root scripts/metrics/testdata/parts/nested.rs)" || status=$?
+    [ "$status" -eq 2 ] && ok "a rule naming a nested inline module exits 2" || bad "nested rule exit $status: $out"
+    grep -q '^parts: `inner` is named in metrics/parts.toml, but the crate has no top-level module with that name$' <<<"$out" \
+        && ok "a nested inline module named in the rules is reported missing" || bad "inner not missing: $out"
+}
+
+# The messages on the box-name channel are defined once, in boxes, and every
+# program reads and writes them through that definition. A second `struct` or
+# `enum` of one of their names anywhere under crates/ fails the case.
+box_name_messages_owner="crates/boxes/src/core/zone_answer.rs"
+box_name_message_definitions() {   # prints each definition outside the owner as path:line: text
+    python3 - "$1" "$box_name_messages_owner" <<'PY'
+import pathlib, re, sys
+root, owner = pathlib.Path(sys.argv[1]), sys.argv[2]
+names = ["Hello", "RegisteredRow", "PublishRequest", "AllocateRequest",
+         "ReleaseAddressRequest", "NodeLine", "RefusedRow", "RegistrationReply"]
+pattern = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum)\s+(" + "|".join(names) + r")\b")
+found = {name: [] for name in names}
+for path in sorted((root / "crates").rglob("*.rs")):
+    if "target" in path.relative_to(root).parts:
+        continue
+    for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+        match = pattern.match(line)
+        if match:
+            found[match.group(1)].append((str(path.relative_to(root)), number, line.strip()))
+for name in names:
+    if [where for where, _, _ in found[name]] != [owner]:
+        for where, number, text in found[name]:
+            if where != owner:
+                print(f"{where}:{number}: {text}")
+        if owner not in [where for where, _, _ in found[name]]:
+            print(f"{owner}: no definition of {name}")
+PY
+}
+
+box_name_messages_have_one_definition() {
+    local out
+    out="$(box_name_message_definitions "$root")"
+    [ -z "$out" ] && ok "every box-name channel message is defined once, in $box_name_messages_owner" \
+        || bad "box-name channel messages defined outside $box_name_messages_owner: $out"
+    # A copy of a message in another crate is reported with its place.
+    local fixture="$tmp/one-definition"
+    mkdir -p "$fixture/crates/boxes/src/core" "$fixture/crates/minvmd/src/net"
+    cp "$root/$box_name_messages_owner" "$fixture/$box_name_messages_owner"
+    printf 'use serde::Deserialize;\n\n#[derive(Deserialize)]\nstruct RegisteredRow {\n    name: String,\n}\n' \
+        > "$fixture/crates/minvmd/src/net/answerer.rs"
+    out="$(box_name_message_definitions "$fixture")"
+    [ "$out" = "crates/minvmd/src/net/answerer.rs:4: struct RegisteredRow {" ] \
+        && ok "a second definition of a box-name channel message is reported" || bad "second definition: '$out'"
+}
+
 # -------------------------------------------------------------------- run
 
 # The hotspot cases share a tiny layers file.
@@ -1412,6 +1547,10 @@ all_cases=(
     darwin_scope_lists_uncovered_crates_in_report
     gate_fits_probe_budget
     clippy_strict_unchanged
+    named_parts_stay_outside_the_largest_cycle
+    networking_imports_no_box_running_part
+    nested_inline_modules_are_not_parts
+    box_name_messages_have_one_definition
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")
