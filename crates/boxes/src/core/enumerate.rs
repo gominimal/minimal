@@ -172,8 +172,8 @@ fn walk_entries(
     walk_root_path: &Utf8PathBuf,
     follow_symlinks: bool,
     plain_directory: bool,
-) -> Box<dyn Iterator<Item = walkdir::Result<walkdir::DirEntry>>> {
-    let walker = walkdir::WalkDir::new(walk_root_path.as_std_path())
+) -> Box<dyn Iterator<Item = Result<walkdir::DirEntry, walkdir::Error>>> {
+    let walker = common::walk::new(walk_root_path.as_std_path())
         .follow_links(follow_symlinks)
         .into_iter();
     if plain_directory {
@@ -548,5 +548,101 @@ mod tests {
         std::fs::write(small.as_std_path(), vec![0u8; 2]).unwrap();
         let err = accumulate_size(&mut total, &small, &root).unwrap_err();
         assert!(matches!(err, AttachmentError::SizeCapExceeded { .. }));
+    }
+
+    // =================================================================
+    // Symlink loops, dangling links and unreadable directories
+    // =================================================================
+
+    fn walked_glob(root: &Utf8PathBuf, follow_symlinks: bool) -> ExpandedProvenancedAttachment {
+        use crate::core::primitives::{AttachmentDest, FileSet};
+        use crate::core::source::Source;
+        ExpandedProvenancedAttachment {
+            source: FileSet::try_new(format!("{}/**/*", root.as_str())).unwrap(),
+            dest: AttachmentDest::try_new("dest").unwrap(),
+            provenance: Source::UserLoadout {
+                name: "walked".to_string(),
+            },
+            follow_symlinks,
+            plain_directory: false,
+        }
+    }
+
+    /// A followed link back to an ancestor fails the attachment with the loop
+    /// named, and the walk does not go round it.
+    #[test]
+    fn a_followed_symlink_loop_fails_the_attachment_and_names_the_loop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        std::fs::create_dir(root.join("a").as_std_path()).unwrap();
+        std::fs::write(root.join("a/f.txt").as_std_path(), "x").unwrap();
+        std::os::unix::fs::symlink("..", root.join("a/back").as_std_path()).unwrap();
+
+        let files = enumerate_attachment_files(vec![walked_glob(&root, false)]).unwrap();
+        assert_eq!(files.len(), 1, "unfollowed, the loop is one link");
+
+        let Err(ComposeError::AttachmentWalk { sources }) =
+            enumerate_attachment_files(vec![walked_glob(&root, true)])
+        else {
+            panic!("a followed loop must fail the attachment");
+        };
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        assert_eq!(
+            sources[0].to_string(),
+            format!(
+                "Failed to walk {root}: File system loop found: {} points to an ancestor {root}",
+                root.join("a/back")
+            )
+        );
+    }
+
+    /// A followed link to nothing is dropped like a missing source: the
+    /// attachment keeps its other files and fails nothing.
+    #[test]
+    fn a_followed_dangling_symlink_is_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        std::fs::write(root.join("real.txt").as_std_path(), "x").unwrap();
+        std::os::unix::fs::symlink("missing", root.join("gone.txt").as_std_path()).unwrap();
+
+        for follow in [false, true] {
+            let files = enumerate_attachment_files(vec![walked_glob(&root, follow)]).unwrap();
+            let dests: Vec<_> = files.iter().map(|f| f.dest.as_str().to_owned()).collect();
+            assert_eq!(dests, ["dest/real.txt"], "follow_symlinks = {follow}");
+        }
+    }
+
+    /// A directory the walk cannot read fails the attachment, naming the
+    /// directory and the reason. Skipped when the process reads it anyway
+    /// (it runs as root).
+    #[test]
+    fn an_unreadable_directory_fails_the_attachment_and_names_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let locked = root.join("locked");
+        std::fs::create_dir(locked.as_std_path()).unwrap();
+        std::fs::write(locked.join("f.txt").as_std_path(), "x").unwrap();
+        std::fs::set_permissions(locked.as_std_path(), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let privileged = std::fs::read_dir(locked.as_std_path()).is_ok();
+        let result = enumerate_attachment_files(vec![walked_glob(&root, false)]);
+        std::fs::set_permissions(locked.as_std_path(), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        if privileged {
+            return;
+        }
+        let Err(ComposeError::AttachmentWalk { sources }) = result else {
+            panic!("an unreadable directory must fail the attachment");
+        };
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        let text = sources[0].to_string();
+        assert!(
+            text.starts_with(&format!(
+                "Failed to walk {root}: IO error for operation on {locked}: "
+            )),
+            "{text}"
+        );
+        assert!(text.contains("ermission denied"), "{text}");
     }
 }

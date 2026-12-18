@@ -35,4 +35,6 @@ disallowed-methods = [
     # name against the process CWD, not the destination root.
     { path = "tar::Entry::unpack", reason = "resolves hardlink targets against the process CWD, escaping the destination root; use `Archive::unpack` or intercept hardlinks (see `common::archive::extract_tar_impl`)" },
     { path = "async_tar::Entry::unpack", reason = "resolves hardlink targets against the process CWD, escaping the destination root; use `Archive::unpack` or intercept hardlinks (see `common::archive::extract_tar_impl`)" },
+    # Restated from /clippy.toml: walkdir 3 holds a directory open per level.
+    { path = "walkdir::WalkDir::new", reason = "holds one directory open per level, so a tree deeper than the open-file limit fails part way down; use `common::walk::new`, which bounds it" },
 ]
