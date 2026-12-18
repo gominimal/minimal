@@ -941,10 +941,12 @@ fn watch(
                 continue;
             }
             // End-of-file: the daemon is gone, or done with the command.
+            // The group is ended first: a command that has ended names it
+            // only until it is reaped.
+            signal_command(launch, launch_pidfd, libc::SIGKILL);
             if ended.revents != 0 && !stopping {
                 reap(launch, lifeline_r);
             }
-            signal_command(launch, launch_pidfd, libc::SIGKILL);
             let mut status: libc::c_int = 0;
             // SAFETY: waitpid on this process's own child, writing into a
             // stack variable that outlives the call; async-signal-safe.

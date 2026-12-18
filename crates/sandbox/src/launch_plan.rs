@@ -3013,6 +3013,29 @@ mod tests {
     }
 
     #[test]
+    fn an_attachment_three_attachments_deep_is_bound_in_the_one_that_holds_it() {
+        let outer = tempfile::TempDir::new().unwrap();
+        let inner = tempfile::TempDir::new().unwrap();
+        let deep = tempfile::TempDir::new().unwrap();
+        fs::create_dir(outer.path().join("inner")).unwrap();
+        fs::create_dir(inner.path().join("deep")).unwrap();
+        let (_dirs, config) = session_config(
+            "plan-attachment-nested-thrice",
+            vec![
+                mapping(outer.path(), "/opt/outer", false),
+                mapping(inner.path(), "/opt/outer/inner", false),
+                mapping(deep.path(), "/opt/outer/inner/deep", false),
+            ],
+        );
+        let (_tmp, sandbox) = make_sandbox(config, |_| {});
+        let t = translate(&sandbox, &NetPlan::none()).unwrap();
+        assert_eq!(
+            mount(&t, "/opt/outer/inner/deep"),
+            Some(&bind(deep.path().to_path_buf(), true, Origin::Attachment))
+        );
+    }
+
+    #[test]
     fn an_attachment_inside_proc_is_refused() {
         let source = tempfile::TempDir::new().unwrap();
         let (_dirs, config) = session_config(
@@ -4240,8 +4263,12 @@ int main(int argc, char **argv) {
             Ok(planned) => planned,
         };
         let ends = planned.take_pipe_ends().expect("the pipe ends");
-        let Ok(mut launching) = planned.spawn() else {
-            return;
+        let mut launching = match planned.spawn() {
+            Ok(launching) => launching,
+            Err(e) => {
+                skip(name, &format!("this host refuses the spawn: {e}"));
+                return;
+            }
         };
         let mut events: Vec<String> = Vec::new();
         let reading = launching.drive(&mut events).expect("driving the launch");

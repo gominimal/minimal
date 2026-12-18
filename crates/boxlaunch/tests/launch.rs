@@ -1429,11 +1429,15 @@ fn a_box_does_not_outlive_its_lifeline() {
         "the supervisor ended with its lifeline open"
     );
     launching.cut_lifeline();
+    let deadline = Instant::now() + Duration::from_secs(2);
     assert!(
         launching.exited_within(Duration::from_secs(2)).unwrap(),
         "the supervisor outlived its lifeline by two seconds"
     );
-    let left = remaining_after(&namespace, Duration::from_secs(2));
+    let left = remaining_after(
+        &namespace,
+        deadline.saturating_duration_since(Instant::now()),
+    );
     assert!(left.is_empty(), "processes of the box remain: {left:?}");
     let exit = launching.wait().unwrap();
     assert_eq!(
@@ -4176,8 +4180,9 @@ fn a_boxs_mounts_are_in_no_peer_group_and_slaves_of_none() {
         Launch::Started,
         "{events:?}"
     );
-    assert!(launching.wait().unwrap().success());
+    // Read while the box runs: a long table fills the pipe.
     let table = read_to_the_end(ends.output);
+    assert!(launching.wait().unwrap().success());
     assert!(!table.is_empty(), "the box said no mount table");
     for line in table.lines() {
         // The optional fields lie between the options and the "-".

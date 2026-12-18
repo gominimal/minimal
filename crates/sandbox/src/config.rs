@@ -1116,6 +1116,7 @@ mod tests {
     }
 
     /// Both launchers give a box's `/dev/pts` the same options.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_devpts_remount_has_the_options_the_launch_kernel_plans() {
         let number = |text: &str| u32::from_str_radix(text, 8).expect("an octal number");
