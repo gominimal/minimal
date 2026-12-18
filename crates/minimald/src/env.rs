@@ -7721,6 +7721,11 @@ exit $rc
         )
         .await;
         let ended = std::time::Instant::now();
+        if result.is_err() {
+            // The relay's blocking half still holds a clone: the helper
+            // reads its end only once the socket itself is shut.
+            let _ = ours.shutdown(std::net::Shutdown::Both);
+        }
         drop(ours);
         helper.join().unwrap();
         if boxes.unstartable {

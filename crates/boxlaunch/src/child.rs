@@ -876,7 +876,11 @@ impl ChildPlan {
 /// that ends after one is not reaped at once: unreaped, its number still
 /// names its group and the session it leads, so the daemon can find what
 /// the signal did not end, and a later `SIGKILL` for the group still has a
-/// group to reach. That `SIGKILL`, or the lifeline's close, ends the wait.
+/// group to reach. That `SIGKILL`, or the lifeline's close, ends the wait:
+/// a command the `SIGKILL` finds still running is reaped when it ends.
+///
+/// A signal already on the lifeline is read before the command's end is
+/// acted on, so a stop sent as the command ended still keeps it.
 fn watch(
     lifeline_r: libc::c_int,
     launch: libc::pid_t,
@@ -910,15 +914,6 @@ fn watch(
             leave(EXIT_WATCH_FAILED);
         }
         let [lifeline, ended] = &mut watched;
-        if ended.revents != 0 {
-            if !(command && stopping) {
-                reap(launch, lifeline_r);
-            }
-            // Kept: poll passes over an entry whose descriptor is
-            // negative, so only the lifeline is watched from here on.
-            kept = true;
-            ended.fd = -1;
-        }
         if lifeline.revents != 0 && command {
             let mut byte = 0_u8;
             // SAFETY: read writes at most one byte into a stack variable
@@ -928,10 +923,14 @@ fn watch(
                 stopping |= (byte & STOP) != 0;
                 let signal = libc::c_int::from(byte & !STOP);
                 signal_command(launch, launch_pidfd, signal);
-                if kept && signal == libc::SIGKILL {
+                if signal == libc::SIGKILL {
                     // The stop is over: what was left of the group has
                     // been ended while the command still named it.
-                    reap(launch, lifeline_r);
+                    if kept {
+                        reap(launch, lifeline_r);
+                    }
+                    // A command still running is reaped when it ends.
+                    stopping = false;
                 }
                 continue;
             }
@@ -939,12 +938,24 @@ fn watch(
                 continue;
             }
             // End-of-file: the daemon is gone, or done with the command.
+            if ended.revents != 0 && !stopping {
+                reap(launch, lifeline_r);
+            }
             signal_command(launch, launch_pidfd, libc::SIGKILL);
             let mut status: libc::c_int = 0;
             // SAFETY: waitpid on this process's own child, writing into a
             // stack variable that outlives the call; async-signal-safe.
             unsafe { libc::waitpid(launch, &raw mut status, 0) };
             leave(EXIT_LIFELINE_CLOSED);
+        }
+        if ended.revents != 0 {
+            if !(command && stopping) {
+                reap(launch, lifeline_r);
+            }
+            // Kept: poll passes over an entry whose descriptor is
+            // negative, so only the lifeline is watched from here on.
+            kept = true;
+            ended.fd = -1;
         }
         if lifeline.revents != 0 {
             // End-of-file: the daemon is gone.

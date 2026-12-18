@@ -2831,6 +2831,42 @@ fn a_stopped_command_is_kept_until_the_rest_of_its_group_is_ended() {
     assert!(Path::new(&format!("/proc/{first}")).exists());
 }
 
+/// A stop whose command ignores it is over at `end`: the supervisor reaps
+/// the command when the `SIGKILL` ends it, and `wait` returns its end.
+#[test]
+fn a_stopped_command_that_ignores_the_stop_is_reaped_at_its_end() {
+    let name = "a_stopped_command_that_ignores_the_stop_is_reaped_at_its_end";
+    if !a_command_may_join(name) {
+        return;
+    }
+    let Some(the_box) = a_running_box(name) else {
+        return;
+    };
+    let script = "trap '' TERM; echo ignoring; while :; do sleep 0.05; done";
+    let (streams, ends) = Streams::pipes().unwrap();
+    let mut command = the_box.join(&shell_spec(script), streams).unwrap();
+    let mut events: Vec<String> = Vec::new();
+    assert_eq!(
+        command.drive(&mut events).unwrap(),
+        Launch::Started,
+        "{events:?}"
+    );
+    read_terminal_until(&ends.output, "ignoring");
+    command.stop(libc::SIGTERM).unwrap();
+    assert!(
+        !command.exited_within(Duration::from_millis(200)).unwrap(),
+        "the command ignores the stop"
+    );
+    command.end(&mut events).unwrap();
+    assert!(
+        command.exited_within(Duration::from_secs(10)).unwrap(),
+        "the supervisor reaps the command the SIGKILL ended"
+    );
+    let exit = command.wait().unwrap();
+    assert_eq!(exit.code(), Some(128 + libc::SIGKILL), "{exit:?}");
+    assert_eq!(command.first_exit(), Some(FirstExit::Signal(libc::SIGKILL)));
+}
+
 /// A terminal made on this side, as minimal makes a box's today: its
 /// master, and the end a box is given.
 fn a_terminal_of_the_daemons() -> (OwnedFd, OwnedFd) {
