@@ -39,19 +39,9 @@ use tokio::task::JoinHandle;
 
 const MIN_SCRIPT: &str = include_str!("env_min_helper.sh");
 
-/// The line of [`MIN_SCRIPT`] that [`min_script`] fills in.
-const REFUSES_OLD_SPELLINGS_LINE: &str =
-    "__min_refuses_old_spellings=__MIN_REFUSES_OLD_SPELLINGS__\n";
-
-/// [`MIN_SCRIPT`] for `release`: from the release that refuses the old spellings on, the
-/// helper refuses `min add --session` with the `min add --box` command to run.
+/// [`MIN_SCRIPT`] for `release`, as [`commands::helper_for_release`] fills it in.
 fn min_script(release: &str) -> String {
-    let refuses = u8::from(mfile::legacy::past_grace(release));
-    MIN_SCRIPT.replacen(
-        REFUSES_OLD_SPELLINGS_LINE,
-        &format!("__min_refuses_old_spellings={refuses}\n"),
-        1,
-    )
+    commands::helper_for_release(MIN_SCRIPT, release)
 }
 
 /// Marks a hook file as ours, so a file the rootfs already carries (zsh's global rc) is appended to
@@ -4530,7 +4520,7 @@ exit $rc
     /// the host, and makes no request.
     #[test]
     fn in_box_add_session_flag_is_refused_from_0_9() {
-        assert!(MIN_SCRIPT.contains(REFUSES_OLD_SPELLINGS_LINE));
+        assert!(MIN_SCRIPT.contains(commands::REFUSES_OLD_SPELLINGS_LINE));
         assert!(min_script("0.9.0").contains("__min_refuses_old_spellings=1\n"));
         assert!(min_script("0.8.0").contains("__min_refuses_old_spellings=0\n"));
 

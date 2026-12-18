@@ -1810,7 +1810,10 @@ fn install_min_helpers(rootfs: PathBuf) -> Result<(), std::io::Error> {
     let usr_bin = rootfs.join("usr").join("bin");
     std::fs::create_dir_all(&usr_bin)?;
 
-    std::fs::write(usr_bin.join("min"), MIN_SCRIPT)?;
+    std::fs::write(
+        usr_bin.join("min"),
+        commands::helper_for_release(MIN_SCRIPT, mfile::legacy::this_release()),
+    )?;
     std::fs::set_permissions(
         rootfs.join("usr").join("bin").join("min"),
         Permissions::from_mode(0o0755),
@@ -3384,6 +3387,49 @@ mod tests {
             read_lines(&theirs),
             [commands::unknown_command("net-expose%8080", BoxKind::Task)]
         );
+    }
+
+    /// From release 0.9.0 the task box's `min add --session` prints the `min add --box` command
+    /// to run, exits 2, and sends no request, as the session box's helper does.
+    #[cfg(unix)]
+    #[test]
+    fn task_box_refuses_add_session_from_0_9() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempdir().unwrap();
+        let helper = tmp.path().join("min_helper.sh");
+        std::fs::write(&helper, commands::helper_for_release(MIN_SCRIPT, "0.9.0")).unwrap();
+        let sent = tmp.path().join("sent");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let socat = bin.join("socat");
+        std::fs::write(
+            &socat,
+            format!("#!/bin/sh\ncat > '{}'\nprintf 'done:\\n'\n", sent.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        let out = std::process::Command::new("bash")
+            .arg(&helper)
+            .args(["add", "--session", "jq", "ripgrep"])
+            .env("PATH", &path)
+            .output();
+        let Ok(out) = out else {
+            eprintln!("no bash to run the min helper with — skipping");
+            return;
+        };
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "min add --session is now --box. Run min add --box jq ripgrep\n"
+        );
+        assert!(!sent.exists(), "the helper sent a request");
     }
 
     /// A `set_env:` variable name began as package metadata. Bash evaluates the name of a

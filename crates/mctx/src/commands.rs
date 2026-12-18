@@ -209,6 +209,22 @@ pub fn shared() -> impl Iterator<Item = &'static str> {
 /// The `min` helper script installed in a task's sandbox.
 pub const TASK_BOX_HELPER: &str = include_str!("min_helper.sh");
 
+/// The line of each in-box `min` helper that [`helper_for_release`] fills in.
+pub const REFUSES_OLD_SPELLINGS_LINE: &str =
+    "__min_refuses_old_spellings=__MIN_REFUSES_OLD_SPELLINGS__\n";
+
+/// The in-box `min` helper `script` for `release`: from the release that refuses the old
+/// spellings on, the helper refuses `min add --session` with the `min add --box` command to run.
+#[must_use]
+pub fn helper_for_release(script: &str, release: &str) -> String {
+    let refuses = u8::from(mfile::legacy::past_grace(release));
+    script.replacen(
+        REFUSES_OLD_SPELLINGS_LINE,
+        &format!("__min_refuses_old_spellings={refuses}\n"),
+        1,
+    )
+}
+
 impl InBoxCommand {
     /// This request's entry in [`IN_BOX_COMMANDS`].
     ///
