@@ -384,8 +384,9 @@ fn extract_tar_impl<R: Read>(
 
         if let Some(rel_src) = hardlink_src {
             let link_src = dest_dir.join(&rel_src);
-            match std::fs::hard_link(&link_src, dest_dir.join(&safe_path)) {
-                Ok(()) => {}
+            let link_dst = dest_dir.join(&safe_path);
+            match std::fs::hard_link(&link_src, &link_dst) {
+                Ok(()) => sync.link_written(link_dst),
                 Err(e) => {
                     // The target is often not extracted yet or absent from the archive. Like an
                     // escaping link, this is skipped instead of aborting.
@@ -462,6 +463,16 @@ impl ExtractSync {
         f.sync_all()
     }
 
+    /// Records a hard link. If a later entry replaces the name it links to, the link is the only
+    /// name left for the original inode, so the per-file fallback must sync it by this path.
+    #[cfg(target_os = "linux")]
+    fn link_written(&mut self, path: PathBuf) {
+        self.written.push(path);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn link_written(&mut self, _path: PathBuf) {}
+
     #[cfg(target_os = "linux")]
     fn finish(self, dest_dir: &Path) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
@@ -488,7 +499,7 @@ impl ExtractSync {
         let mut dirs = std::collections::BTreeSet::new();
         dirs.insert(dest_dir.to_path_buf());
         for path in &self.written {
-            std::fs::File::open(path)?.sync_all()?;
+            sync_by_path(path)?;
             // Every directory from the file up to `dest_dir`, so the new entries are durable too.
             for ancestor in path.ancestors().skip(1) {
                 if !ancestor.starts_with(dest_dir) || !dirs.insert(ancestor.to_path_buf()) {
@@ -513,6 +524,30 @@ impl ExtractSync {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn finish(self, _dest_dir: &Path) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+/// Syncs the regular file at `path` for the Linux per-file fallback. Extraction has already
+/// applied the archive's mode, which may deny the owner read (`0o000`, write-only). The file was
+/// created by this extraction, so the owner may lend itself read for the sync and then restore the
+/// mode. A name that a later entry replaced with something other than a regular file is skipped.
+#[cfg(target_os = "linux")]
+fn sync_by_path(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Ok(());
+    }
+    match std::fs::File::open(path) {
+        Ok(f) => f.sync_all(),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let mode = meta.permissions().mode() & 0o7777;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o400))?;
+            let synced = std::fs::File::open(path).and_then(|f| f.sync_all());
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+            synced
+        }
+        Err(e) => Err(e),
     }
 }
 
