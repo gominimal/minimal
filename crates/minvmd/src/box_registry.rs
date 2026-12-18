@@ -877,35 +877,14 @@ struct HostIpRulesEntry {
     credentialed_upstream: bool,
 }
 
-/// Writes `file` to a sibling temporary file created afresh with mode 0600 (it names this user's
-/// boxes and sessions), synced, then renamed over `path`, and syncs the directory, so a crash
-/// leaves the old file or the new one whole.
+/// Replaces the file at `path` with `file` as JSON, owner-only because it names this user's boxes
+/// and sessions, so a crash leaves the old file or the new one whole.
 pub(crate) fn write_registry_file(
     path: &std::path::Path,
     file: &impl serde::Serialize,
 ) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let bytes = serde_json_lenient::to_vec_pretty(file).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    match std::fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    {
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        out.write_all(&bytes)?;
-        out.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
+    paths::replace::replace_file(path, &bytes, 0o600)?;
     Ok(())
 }
 
@@ -10607,12 +10586,10 @@ mod tests {
         before
             .register_build_row(client_spec("build-web-1"), BuildRow::Grant)
             .expect("the plan has an address for the grant row");
-        // A directory at the temporary path stops the registry write from replacing it.
-        let blocker = dir.path().join(REGISTRY_FILE).with_extension("json.tmp");
-        std::fs::create_dir(&blocker).expect("block the registry write");
+        let taken = block_replacement(&dir.path().join(REGISTRY_FILE));
         assert!(before.withdraw_build_row("build-web-1").is_some());
         drop(before);
-        std::fs::remove_dir(&blocker).expect("unblock the registry write");
+        unblock_replacement(taken);
         let registry = std::fs::read_to_string(dir.path().join(REGISTRY_FILE))
             .expect("the registry file reads");
         assert!(registry.contains("build-web-1"), "the creation stays");
@@ -10720,6 +10697,103 @@ mod tests {
 
     fn persisted_registry(dir: &tempfile::TempDir) -> BoxRegistry {
         BoxRegistry::new(SUBNET).persisting_to(dir.path().join(REGISTRY_FILE))
+    }
+
+    /// Takes the staging names the next replacements of `path` in this process use, so those
+    /// replacements fail and leave `path` as it was. A staging name is
+    /// `.<file name>.<process id>.<number>.tmp`, and the number counts up per process.
+    fn block_replacement(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let probe_dir = tempfile::tempdir().expect("a temp dir");
+        let staged = paths::replace::StagedFile::write(&probe_dir.path().join("probe"), b"", 0o600)
+            .expect("a probe staging file");
+        let probe = std::fs::read_dir(probe_dir.path())
+            .expect("the probe dir reads")
+            .next()
+            .expect("the probe staging file is listed")
+            .expect("the entry reads")
+            .file_name();
+        drop(staged);
+        let probe = probe.to_string_lossy();
+        let next: u64 = probe
+            .trim_end_matches(".tmp")
+            .rsplit('.')
+            .next()
+            .and_then(|number| number.parse().ok())
+            .expect("the staging name ends in its number");
+        let name = path
+            .file_name()
+            .expect("a file path")
+            .to_string_lossy()
+            .into_owned();
+        (next + 1..next + 4097)
+            .map(|number| {
+                let taken =
+                    path.with_file_name(format!(".{name}.{}.{number}.tmp", std::process::id()));
+                std::fs::write(&taken, b"").expect("take a staging name");
+                taken
+            })
+            .collect()
+    }
+
+    fn unblock_replacement(taken: Vec<std::path::PathBuf>) {
+        for path in taken {
+            std::fs::remove_file(path).expect("free a staging name");
+        }
+    }
+
+    fn file_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("the dir reads")
+            .map(|entry| {
+                entry
+                    .expect("the entry reads")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn registry_file_is_whole_or_untouched() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join(REGISTRY_FILE);
+        let registry = persisted_registry(&dir);
+        registry
+            .register_client_box(client_spec("web"))
+            .expect("the plan has an address for the box");
+        let written = std::fs::read(&path).expect("the registry file reads");
+        let file: RegistryFile =
+            serde_json_lenient::from_slice(&written).expect("the file parses whole");
+        assert_eq!(file.boxes.len(), 1);
+
+        let taken = block_replacement(&path);
+        registry
+            .register_client_box(client_spec("api"))
+            .expect("the plan has an address for the box");
+        assert_eq!(
+            std::fs::read(&path).expect("the registry file reads"),
+            written,
+            "a failed replacement leaves the file as it was"
+        );
+        unblock_replacement(taken);
+
+        registry
+            .register_client_box(client_spec("db"))
+            .expect("the plan has an address for the box");
+        let file: RegistryFile =
+            serde_json_lenient::from_slice(&std::fs::read(&path).expect("the file reads"))
+                .expect("the file parses whole");
+        assert_eq!(file.boxes.len(), 3);
+        assert!(
+            file_names(dir.path())
+                .iter()
+                .all(|name| !name.ends_with(".tmp")),
+            "no staging file is left: {:?}",
+            file_names(dir.path())
+        );
     }
 
     #[test]
@@ -11059,10 +11133,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("a temp dir");
         let path = dir.path().join(REGISTRY_FILE);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, b"half a file").expect("a stale temporary file");
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
-            .expect("a world-readable stale file");
 
         let registry = persisted_registry(&dir);
         registry
@@ -11075,8 +11145,10 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600, "the registry is its owner's alone");
         assert!(
-            !tmp.exists(),
-            "the temporary file was renamed over the registry"
+            file_names(dir.path())
+                .iter()
+                .all(|name| !name.ends_with(".tmp")),
+            "the staging file was renamed over the registry"
         );
         let file: RegistryFile =
             serde_json_lenient::from_slice(&std::fs::read(&path).expect("the file reads"))
@@ -15676,14 +15748,11 @@ mod tests {
         assert!(before.admit_host_ip_box(retired, None));
         let path = dir.path().join(HOST_IP_RULES_FILE);
         assert!(path.exists(), "the admit persists the rules");
-        // A directory where the write puts its temporary file makes the
-        // write fail.
-        let blocker = path.with_extension("json.tmp");
-        std::fs::create_dir(&blocker).unwrap();
+        let taken = block_replacement(&path);
         assert!(before.retire_host_ip_box(retired, HostIpBoxEnd::Stopped));
         assert!(!path.exists(), "a failed write removes the stale file");
         drop(before);
-        std::fs::remove_dir(&blocker).unwrap();
+        unblock_replacement(taken);
 
         let after = persisted_registry(&dir);
         let outcome = after.reconcile_host_ip_boxes(

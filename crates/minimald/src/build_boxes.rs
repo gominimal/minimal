@@ -52,23 +52,17 @@ fn table_path(state_dir: &Path, id: boxes::BoxId) -> PathBuf {
     state_dir.join("build-tables").join(format!("{id}.json"))
 }
 
-/// Written to a temp file and renamed into place, so a reader sees the old table or the new one
-/// whole.
+/// Replaces the table whole and owner-only, so a reader sees the old table or the new one whole.
 pub(crate) fn file_table(
     state_dir: &Path,
     id: boxes::BoxId,
     table: &minimald_rpc::BuildGrantTable,
 ) -> std::io::Result<()> {
-    use std::io::Write as _;
-
     let path = table_path(state_dir, id);
     let dir = path.parent().unwrap_or(state_dir);
     std::fs::create_dir_all(dir)?;
     let bytes = serde_json_lenient::to_vec(table).map_err(std::io::Error::other)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(&bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(&path).map_err(|error| error.error)?;
+    paths::replace::replace_file(&path, &bytes, 0o600)?;
     Ok(())
 }
 
