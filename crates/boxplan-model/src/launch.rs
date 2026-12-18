@@ -15,12 +15,14 @@ use std::hash::{Hash, Hasher};
 pub struct Keyed<T>(pub T);
 
 impl Keyed<CredState> {
-    fn key(&self) -> (u8, [bool; 18]) {
+    fn key(&self) -> (u8, [bool; 20]) {
         let CredState {
             uid_is_box,
             gid_is_box,
             groups,
             capabilities,
+            permitted,
+            keep_capabilities,
             sets_cleared,
             bounding_dropped,
             no_new_privs,
@@ -48,6 +50,8 @@ impl Keyed<CredState> {
                 uid_is_box,
                 gid_is_box,
                 capabilities,
+                permitted,
+                keep_capabilities,
                 sets_cleared,
                 bounding_dropped,
                 no_new_privs,

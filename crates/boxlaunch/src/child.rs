@@ -342,6 +342,7 @@ impl ChildPlan {
                 DropStep::ClearGroups => self.clear_groups(),
                 DropStep::SetGid => self.set_gid(),
                 DropStep::SetUid => self.set_uid(),
+                DropStep::KeepCapabilities => self.keep_capabilities(),
                 DropStep::ClearDumpable => self.clear_dumpable(),
                 DropStep::ClearCapabilitySets => self.clear_capability_sets(),
                 DropStep::ArmParentDeathSignal => {
@@ -494,6 +495,15 @@ impl ChildPlan {
         // SAFETY: setresuid with three ids; a raw system call,
         // async-signal-safe.
         if unsafe { libc::syscall(libc::SYS_setresuid, uid, uid, uid) } == -1 {
+            self.fail(Stage::Dropped, errno());
+        }
+    }
+
+    /// Sets keep-caps: the permitted set stays across the switch to the
+    /// box's user id.
+    fn keep_capabilities(&self) {
+        // SAFETY: prctl with valid arguments; async-signal-safe.
+        if unsafe { libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) } == -1 {
             self.fail(Stage::Dropped, errno());
         }
     }
