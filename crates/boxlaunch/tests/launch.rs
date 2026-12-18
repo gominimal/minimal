@@ -79,7 +79,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -301,24 +301,43 @@ fn host_refuses() -> Option<String> {
     None
 }
 
+/// Why `error` is this host refusing the spawn, if it is that.
+fn clone_refused(error: &io::Error) -> Option<String> {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EPERM | libc::ENOSPC | libc::ENOSYS)
+    )
+    .then(|| format!("this host refuses clone3 with a new user namespace: {error}"))
+}
+
 /// The launch, or `None` after saying why this host refused it.
 fn launched_or_skip(test: &str, launched: io::Result<Launching>) -> Option<Launching> {
     match launched {
         Ok(launching) => Some(launching),
-        Err(error)
-            if matches!(
-                error.raw_os_error(),
-                Some(libc::EPERM | libc::ENOSPC | libc::ENOSYS)
-            ) =>
-        {
-            skip(
-                test,
-                &format!("this host refuses clone3 with a new user namespace: {error}"),
-            );
-            None
-        }
-        Err(error) => panic!("{test}: the launch could not be created: {error}"),
+        Err(error) => match clone_refused(&error) {
+            Some(why) => {
+                skip(test, &why);
+                None
+            }
+            None => panic!("{test}: the launch could not be created: {error}"),
+        },
     }
+}
+
+/// Why this host refuses to spawn a box its sysctls allow, if it does: what
+/// one spawn of `spec` met, tried once for the whole run. Any other error is
+/// left for the test's own spawn to meet.
+fn spawn_refused(spec: &LaunchSpec) -> Option<String> {
+    static REFUSED: OnceLock<Option<String>> = OnceLock::new();
+    REFUSED
+        .get_or_init(|| match spawn(spec, no_streams()) {
+            Ok(launching) => {
+                drop(launching);
+                None
+            }
+            Err(error) => clone_refused(&error),
+        })
+        .clone()
 }
 
 /// The streams of a box with nothing to read and nobody to hear it: the null
@@ -1753,7 +1772,8 @@ fn a_box_with_an_id_range_owns_the_streams_made_for_it() {
 
 /// `spec` with an identity this process may give a box: the box mapped onto
 /// this process's own ids where the planner plans that, and a range of ids
-/// otherwise. `None`, after saying why, where neither can be.
+/// otherwise. `None`, after saying why, where neither can be or this host
+/// refuses the spawn.
 fn with_an_identity_of_ours(test: &str, spec: LaunchSpec) -> Option<LaunchSpec> {
     if let Some(refused) = self_map_refused() {
         let Some((base, len)) = id_range() else {
@@ -1763,9 +1783,14 @@ fn with_an_identity_of_ours(test: &str, spec: LaunchSpec) -> Option<LaunchSpec> 
             );
             return None;
         };
-        return Some(spec.with_id_range(base, len));
+        let spec = spec.with_id_range(base, len);
+        if let Some(why) = spawn_refused(&spec) {
+            skip(test, &why);
+            return None;
+        }
+        return Some(spec);
     }
-    if let Some(why) = host_refuses() {
+    if let Some(why) = host_refuses().or_else(|| spawn_refused(&spec)) {
         skip(test, &why);
         return None;
     }
