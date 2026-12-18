@@ -6,6 +6,9 @@
 //! so a change to any byte of it makes the value fail to open. [`open`] compares the box, host and
 //! module and checks the expiry. It does not compare the mode or the host-set version.
 //!
+//! A member's `breadth` is `full`, or `narrow` for a sign-in reference whose signed handle names
+//! the repositories and permissions of the token.
+//!
 //! The envelope gives confidentiality and binding, not origin. [`seal`] needs only the public key,
 //! so any holder of it, a box included, can seal a value that [`open`] accepts. An opened member
 //! carries no authority of its own: the caller must verify the member's signed handle, its expiry
@@ -73,6 +76,9 @@ pub enum MemberKind {
 pub enum Breadth {
     /// Everything the module's registration permits.
     Full,
+    /// The repositories and permissions that the member's signed handle
+    /// names. The proxy gets a token narrowed to them from GitHub.
+    Narrow,
 }
 
 /// The context a sealed value carries in its protected header. Every field is authenticated: a
@@ -691,12 +697,14 @@ impl Breadth {
     fn as_wire(self) -> &'static str {
         match self {
             Self::Full => "full",
+            Self::Narrow => "narrow",
         }
     }
 
     fn from_wire(wire: Option<&str>) -> Option<Self> {
         match wire? {
             "full" => Some(Self::Full),
+            "narrow" => Some(Self::Narrow),
             _ => None,
         }
     }
@@ -1063,6 +1071,27 @@ mod tests {
         for gone in ["box_id", "host", "module", "host_set_version"] {
             assert!(header.get(gone).is_none(), "{gone} is in the header");
         }
+    }
+
+    // A `narrow` member opens with its breadth.
+    #[test]
+    fn a_narrow_member_opens_as_narrow() {
+        let key = ProxyKey::from_bytes(&[7u8; 32]).unwrap();
+        let context = Context {
+            box_id: "b1".into(),
+            host: "node-1".into(),
+            module: "github".into(),
+            host_set_version: 1,
+            mode: Mode::User,
+            iat: 0,
+            expiry: 1_900_000_000,
+            kid: key.public().kid(),
+        };
+        let mut list = members("a.b.c");
+        list.members[0].breadth = Breadth::Narrow;
+        let sealed = seal(&key.public(), &context, &list).unwrap();
+        let opened = open(&key, &sealed, &binding(&context)).unwrap();
+        assert_eq!(opened.member.breadth, Breadth::Narrow);
     }
 
     #[test]
