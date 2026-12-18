@@ -285,15 +285,12 @@ pub(crate) fn entrypoint_relayed_refusal(task: &str, box_name: &str) -> String {
     )
 }
 
-/// The refusal of a task run whose box could not launch its entrypoint.
-/// A package that did not build is named with the build's own reason, and
-/// a state key that gives no state directory with the state directory's.
-/// An attachment entry of the task that the launch refuses is refused in the
-/// words of [`crate::task_attachments::launch_attachments`]. A box
-/// whose network addresses the VM host released keeps that refusal's
-/// text, which tells the user to run the command again.
-/// Any other failure says only that the box could not start the command;
-/// the launcher's detail goes to the log.
+/// The refusal of a task run whose box could not launch its entrypoint. It names the build's
+/// reason for a package that did not build, and the state directory's for a state key. An attachment
+/// entry outside `~/` that the box's record does not hold as approved keeps the words of
+/// [`crate::task_attachments::launch_attachments`], and a box whose network addresses the VM
+/// host released keeps that refusal's text. Any other failure says only that the box could not
+/// start the command, and the launcher's detail goes to the log.
 pub(crate) fn entrypoint_launch_refusal(
     task: &str,
     box_name: &str,
@@ -327,10 +324,8 @@ pub(crate) fn entrypoint_launch_refusal(
     }
 }
 
-/// The exit code of a task run refused by [`entrypoint_launch_refusal`]: 3
-/// for an attachment entry the launch refuses, a refusal for the project's
-/// configuration; else [`RUN_START_FAILED_EXIT`]. For a launch that
-/// failed the box's actor set the record to `stopped`, and the box stays.
+/// The exit code of a task run refused by [`entrypoint_launch_refusal`]: 3 for an attachment entry that
+/// the launch refuses, a refusal for the project's configuration; else [`RUN_START_FAILED_EXIT`].
 pub(crate) fn entrypoint_launch_exit(error: &crate::box_actor::AttachError) -> i32 {
     match error {
         crate::box_actor::AttachError::SpawnFailed(err)

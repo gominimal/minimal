@@ -273,13 +273,9 @@ impl EnvArgs {
         self
     }
 
-    /// Mounts the own `attachment` table of task `task`, the box's first
-    /// process, in the session layout: `~/` is the box's home, as when the
-    /// daemon ran the task in its own sandbox (`mctx::session_attachment_mappings`).
-    /// The caller first refuses an entry that is not under `~/`, unless the
-    /// box's record holds it as approved
-    /// (`crate::task_attachments::launch_attachments`); such an entry is
-    /// mounted at the path it names.
+    /// Mounts the `attachment` table of `task`, the box's first process, with `~/` as the box's home. The
+    /// caller first refuses an entry outside `~/` that the box's record does not hold as approved
+    /// (`crate::task_attachments::launch_attachments`), and one it holds is mounted at the path it names.
     #[must_use]
     pub fn with_attachments(
         mut self,
