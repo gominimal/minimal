@@ -12,8 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::box_registry::BoxRegistry;
 
-/// The zone table's file name inside this daemon's state dir.
-pub const ZONE_TABLE_FILE: &str = "zone.json";
+pub use vmhost::names::ZONE_TABLE_FILE;
 
 /// This daemon's zone-table dump path.
 #[must_use]

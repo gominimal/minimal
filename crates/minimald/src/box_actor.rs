@@ -460,6 +460,9 @@ enum BoxMessage {
     /// in mailbox order, so a finalize ahead of it ends first.
     DestroyIfUnfinalized(oneshot::Sender<Result<Option<Vec<String>>, std::io::Error>>),
     GetRecord(oneshot::Sender<Record>),
+    /// The actor's handle to its record in the box store. The handle reads
+    /// through the store after the actor stops.
+    GetRecordHandle(oneshot::Sender<BoxRecordHandle>),
     /// The daemon's shared gvproxy switch, reached through the session because
     /// that is the handle the task path holds.
     GetNetSwitch(oneshot::Sender<Arc<Mutex<crate::net::SwitchClient>>>),
@@ -2990,6 +2993,9 @@ impl BoxActor {
             BoxMessage::GetRecord(r) => {
                 let _ = r.send(self.record.record().await.unwrap());
             }
+            BoxMessage::GetRecordHandle(r) => {
+                let _ = r.send(self.record.clone());
+            }
             BoxMessage::GetNetSwitch(r) => {
                 let _ = r.send(Arc::clone(&self.net_switch));
             }
@@ -3674,6 +3680,21 @@ pub(crate) mod listen_plan_seam {
 }
 
 impl BoxHandle {
+    /// The box's handle to its record in the box store. It reads the
+    /// record through the store, and keeps working after the actor stops.
+    ///
+    /// # Errors
+    ///
+    /// `NotConnected` when the actor is gone.
+    pub(crate) async fn record_handle(&self) -> Result<BoxRecordHandle, std::io::Error> {
+        let (send, recv) = oneshot::channel();
+        // Ignore send errors - the recv will also fail.
+        let _ = self.0.send(BoxMessage::GetRecordHandle(send)).await;
+        recv.await.map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "session actor is gone")
+        })
+    }
+
     /// Stops the box and keeps its record: SIGTERM to every
     /// process, `grace` to end, then SIGKILL to the rest, or SIGKILL at once
     /// with `force`. Answers how the box ended. The actor ends with the box.
