@@ -1134,10 +1134,8 @@ pub(crate) mod linux {
         /// beside it, the reading minimald's `table_marker_present` makes. A marker without its
         /// record is a step that did not finish.
         pub(crate) table_present: bool,
-        /// The table records [`RULES_VERSION`] beside its marker. A table with no record, or
-        /// another one, was loaded by an older step and lacks the box network rules this one
-        /// renders.
-        pub(crate) rules_current: bool,
+        /// Whether the box network rules the table records are the ones this step renders now.
+        pub(crate) rules: BoxRules,
         /// The mask in that record, when the table is present. The step's block passes it on when
         /// `--ct-mark-mask` does not name one, so a refresh and the boot unit keep the operator's
         /// earlier choice.
@@ -1206,7 +1204,7 @@ pub(crate) mod linux {
             .requested_mask
             .is_none_or(|mask| Some(mask) == facts.recorded_mask);
         if facts.table_present
-            && facts.rules_current
+            && facts.rules == BoxRules::Current
             && mask_matches
             && facts.copy_current
             && facts.units_enabled != Some(false)
@@ -1309,12 +1307,18 @@ pub(crate) mod linux {
                              machine's address: the step that enforces it is not \
                              installed, or did not finish"
                                 .to_string()
-                        } else if !facts.rules_current {
+                        } else if facts.rules == BoxRules::OlderVersion {
                             format!(
                                 "the box network rules on this machine are missing their \
                                  {RULES_VERSION} version, so a box that shares this machine's \
                                  address can still reach link-local and 100.64.0.0/10 \
                                  addresses. Run min finalize-install to update them."
+                            )
+                        } else if facts.rules == BoxRules::DnsServersChanged {
+                            format!(
+                                "the DNS servers in {RESOLV_CONF} changed after the box network \
+                                 rules were installed, so the rules admit DNS to the old \
+                                 servers. Run min finalize-install to update them."
                             )
                         } else if !mask_matches {
                             format!(
@@ -1560,10 +1564,77 @@ pub(crate) mod linux {
     /// scripts/install-host-classifier.sh.
     pub(crate) const RULES_VERSION: &str = "0.9";
 
-    /// Whether the table under `root` records [`RULES_VERSION`] beside its marker, as the step
-    /// writes it after its load succeeds.
-    pub(crate) fn rules_current(root: &std::path::Path) -> bool {
-        root.join(format!("rules-version-{RULES_VERSION}")).is_dir()
+    /// The file the step reads the host's DNS servers from.
+    pub(crate) const RESOLV_CONF: &str = "/etc/resolv.conf";
+
+    /// Whether the box network rules a table records are the ones the step renders now.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum BoxRules {
+        /// The table records [`RULES_VERSION`] and admits DNS to the servers resolv.conf names.
+        Current,
+        /// The table records no version, or another one: an older step loaded it, and it lacks
+        /// the rules this one renders.
+        OlderVersion,
+        /// The table records [`RULES_VERSION`], but the DNS servers it admits in the refused
+        /// ranges are not the ones resolv.conf names there now.
+        DnsServersChanged,
+    }
+
+    /// Reads the box network rules the step recorded beside the table under `root`, against the
+    /// resolv.conf text `resolv_conf`. The step records the version as `rules-version-<version>`
+    /// and each DNS server its table admits as `dns-server-<address>`.
+    pub(crate) fn box_rules(root: &std::path::Path, resolv_conf: &str) -> BoxRules {
+        if !root.join(format!("rules-version-{RULES_VERSION}")).is_dir() {
+            return BoxRules::OlderVersion;
+        }
+        let mut recorded: Vec<std::net::Ipv4Addr> = std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                entry
+                    .file_name()
+                    .to_str()?
+                    .strip_prefix("dns-server-")?
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        recorded.sort_unstable();
+        recorded.dedup();
+        let mut host = refused_range_dns_servers(resolv_conf);
+        host.sort_unstable();
+        if recorded == host {
+            BoxRules::Current
+        } else {
+            BoxRules::DnsServersChanged
+        }
+    }
+
+    /// The IPv4 DNS servers `resolv_conf` names that the box network rules refuse a box: those
+    /// in `169.254.0.0/16`, and those in `100.64.0.0/10` outside the box network
+    /// `100.64.0.0/16`. Each once. Must match `host_dns_servers` in
+    /// scripts/install-host-classifier.sh.
+    fn refused_range_dns_servers(resolv_conf: &str) -> Vec<std::net::Ipv4Addr> {
+        let mut servers = Vec::new();
+        for line in resolv_conf.lines() {
+            let mut words = line.split_whitespace();
+            if words.next() != Some("nameserver") {
+                continue;
+            }
+            let Some(address) = words
+                .next()
+                .and_then(|word| word.parse::<std::net::Ipv4Addr>().ok())
+            else {
+                continue;
+            };
+            let [a, b, ..] = address.octets();
+            let refused = (a == 169 && b == 254) || (a == 100 && b > 64 && b < 128);
+            if refused && !servers.contains(&address) {
+                servers.push(address);
+            }
+        }
+        servers
     }
 
     fn mask_hex(mask: Option<u32>) -> String {
@@ -1883,7 +1954,10 @@ pub(crate) mod linux {
         (
             ClassifierFacts {
                 table_present: recorded.is_some(),
-                rules_current: rules_current(root),
+                rules: box_rules(
+                    root,
+                    &std::fs::read_to_string(RESOLV_CONF).unwrap_or_default(),
+                ),
                 recorded_mask: recorded,
                 requested_mask: ct_mark_mask,
                 copy_current,
@@ -3393,7 +3467,7 @@ mod tests {
         let sock = "/home/alice/.local/state/minimal/providers/local-minimald0/ssh.sock";
         let classifier = ClassifierFacts {
             table_present: true,
-            rules_current: true,
+            rules: linux::BoxRules::Current,
             recorded_mask: Some(0x3000_0000),
             requested_mask: None,
             copy_current: true,
@@ -3538,7 +3612,7 @@ mod tests {
         };
         let facts = ClassifierFacts {
             table_present: false,
-            rules_current: true,
+            rules: linux::BoxRules::Current,
             recorded_mask: None,
             requested_mask: None,
             copy_current: false,
@@ -4019,7 +4093,7 @@ mod tests {
         };
         let facts = ClassifierFacts {
             table_present: false,
-            rules_current: true,
+            rules: linux::BoxRules::Current,
             recorded_mask: None,
             requested_mask: None,
             copy_current: false,
@@ -4057,25 +4131,47 @@ mod tests {
     #[test]
     fn finalize_install_names_out_of_date_box_rules() {
         use linux::{
-            Cgroup2Mount, ClassifierFacts, RULES_VERSION, classifier_item_over, rules_current,
+            BoxRules, Cgroup2Mount, ClassifierFacts, RULES_VERSION, box_rules, classifier_item_over,
         };
         let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
-        assert!(
-            !rules_current(tree.path()),
+        assert_eq!(
+            box_rules(tree.path(), ""),
+            BoxRules::OlderVersion,
             "a table with no version record is out of date"
         );
         std::fs::create_dir(tree.path().join("rules-version-0.8")).unwrap();
-        assert!(
-            !rules_current(tree.path()),
+        assert_eq!(
+            box_rules(tree.path(), ""),
+            BoxRules::OlderVersion,
             "a table with another version is out of date"
         );
         std::fs::create_dir(tree.path().join(format!("rules-version-{RULES_VERSION}"))).unwrap();
-        assert!(rules_current(tree.path()));
+        assert_eq!(box_rules(tree.path(), ""), BoxRules::Current);
+
+        // The step records each DNS server its table admits in a refused range. A resolver that
+        // moved to another one reads as out of date, and one outside those ranges changes nothing.
+        std::fs::create_dir(tree.path().join("dns-server-169.254.169.253")).unwrap();
+        assert_eq!(
+            box_rules(
+                tree.path(),
+                "nameserver 169.254.169.253\nnameserver 8.8.8.8\n"
+            ),
+            BoxRules::Current
+        );
+        assert_eq!(
+            box_rules(tree.path(), "nameserver 169.254.0.2\n"),
+            BoxRules::DnsServersChanged
+        );
+        assert_eq!(
+            box_rules(tree.path(), "nameserver 8.8.8.8\n"),
+            BoxRules::DnsServersChanged,
+            "a recorded server resolv.conf no longer names is out of date"
+        );
 
         let sock = "/home/alice/.local/state/minimal/providers/local-minimald0/ssh.sock";
         let current = ClassifierFacts {
             table_present: true,
-            rules_current: true,
+            rules: linux::BoxRules::Current,
             recorded_mask: Some(0x3000_0000),
             requested_mask: None,
             copy_current: true,
@@ -4092,7 +4188,7 @@ mod tests {
         );
         let older = classifier_item_over(
             &ClassifierFacts {
-                rules_current: false,
+                rules: BoxRules::OlderVersion,
                 ..current
             },
             "alice",
@@ -4111,13 +4207,38 @@ mod tests {
             older.script, fresh.script,
             "a new run of the step replaces the older table"
         );
-        let show = Plan { items: vec![older] }.summary();
+        let moved = classifier_item_over(
+            &ClassifierFacts {
+                rules: BoxRules::DnsServersChanged,
+                ..current
+            },
+            "alice",
+            sock,
+        );
+        assert_eq!(moved.state, ItemState::Missing, "{moved:?}");
+        assert_eq!(
+            moved.script, fresh.script,
+            "a new run of the step renders the table over the servers resolv.conf names"
+        );
+        let show = Plan {
+            items: vec![older, moved],
+        }
+        .summary();
         assert!(
             show.contains("the box network rules on this machine are missing their 0.9 version"),
             "{show}"
         );
         assert!(
-            show.contains("Run min finalize-install to update them."),
+            show.contains(
+                "the DNS servers in /etc/resolv.conf changed after the box network rules were \
+                 installed"
+            ),
+            "{show}"
+        );
+        assert_eq!(
+            show.matches("Run min finalize-install to update them.")
+                .count(),
+            2,
             "{show}"
         );
     }
@@ -4146,7 +4267,7 @@ mod tests {
         let sock = "/home/alice/.local/state/minimal/providers/local-minimald0/ssh.sock";
         let installed = ClassifierFacts {
             table_present: true,
-            rules_current: true,
+            rules: linux::BoxRules::Current,
             recorded_mask: Some(0x3000_0000),
             requested_mask: None,
             copy_current: true,
@@ -4389,7 +4510,7 @@ mod tests {
         let sock = "/home/alice/.local/state/minimal/providers/local-minimald0/ssh.sock";
         let installed = ClassifierFacts {
             table_present: true,
-            rules_current: true,
+            rules: linux::BoxRules::Current,
             recorded_mask: Some(0x0c00_0000),
             requested_mask: None,
             copy_current: true,
@@ -4465,7 +4586,7 @@ mod tests {
         let sock = "/home/alice/.local/state/minimal/providers/local-minimald0/ssh.sock";
         let installed = ClassifierFacts {
             table_present: true,
-            rules_current: true,
+            rules: linux::BoxRules::Current,
             recorded_mask: Some(0x3000_0000),
             requested_mask: None,
             copy_current: true,
@@ -4705,7 +4826,7 @@ mod tests {
         );
         let facts = ClassifierFacts {
             table_present: false,
-            rules_current: true,
+            rules: linux::BoxRules::Current,
             recorded_mask: None,
             requested_mask: None,
             copy_current: false,
@@ -4741,7 +4862,7 @@ mod tests {
         let item = classifier_item_over(
             &ClassifierFacts {
                 table_present: false,
-                rules_current: true,
+                rules: linux::BoxRules::Current,
                 recorded_mask: None,
                 requested_mask: None,
                 copy_current: false,
@@ -4952,7 +5073,7 @@ mod tests {
             let item = classifier_item_over(
                 &ClassifierFacts {
                     table_present: false,
-                    rules_current: true,
+                    rules: linux::BoxRules::Current,
                     recorded_mask: None,
                     requested_mask: None,
                     copy_current: false,
