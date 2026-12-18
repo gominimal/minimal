@@ -35406,3 +35406,121 @@ async fn preview_and_start_build_one_spec() {
         assert_eq!(ingress, policy.ingress, "{kind}\n{text}");
     }
 }
+
+/// The network mode, egress and ingress of `settings` that differ from the preview, each as
+/// `<setting>: preview <value>, start <value>`.
+fn settings_that_differ(
+    preview: &(
+        Option<String>,
+        Option<boxes::EgressPolicy>,
+        Option<boxes::IngressPolicy>,
+    ),
+    settings: &(boxes::NetworkMode, boxes::BoxPolicy),
+) -> Vec<String> {
+    let (mode, policy) = settings;
+    let mut differ = Vec::new();
+    if preview.0.as_deref() != Some(mode.word()) {
+        differ.push(format!(
+            "network.mode: preview {:?}, start {:?}",
+            preview.0,
+            mode.word()
+        ));
+    }
+    if preview.1 != policy.egress {
+        differ.push(format!(
+            "network.egress: preview {:?}, start {:?}",
+            preview.1, policy.egress
+        ));
+    }
+    if preview.2 != policy.ingress {
+        differ.push(format!(
+            "network.ingress: preview {:?}, start {:?}",
+            preview.2, policy.ingress
+        ));
+    }
+    differ
+}
+
+/// Every entry of one project starts from each place with the settings `min box spec` prints
+/// for it: a session entry from `min box start`, `min session start` and the dashboard with its
+/// form unchanged, an entry of a project Box Type from `min box start` and the dashboard, and a
+/// task entry from `min box run` and `min task run`.
+#[tokio::test]
+async fn one_project_starts_the_same_from_everywhere() {
+    let file = "[defaults.session.network]\nmode = \"own_ip\"\n\n\
+                [sessions.dev]\npackages = [\"git\"]\n\n\
+                [sessions.web.network]\nmode = \"own_ip\"\ningress = [{ port = 8080 }]\n\
+                egress = { allow_dns_hosts = [\"a.example\"] }\n\n\
+                [sessions.quiet.network]\nmode = \"none\"\n\n\
+                [sessions.shared.network]\nmode = \"host_ip\"\n\
+                egress = { allow_dns_hosts = [\"h.example\"] }\n\n\
+                [box_types.ci]\nextends = \"session\"\n\n\
+                [box_types.ci.defaults.network]\nmode = \"own_ip\"\n\
+                egress = { allow_dns_hosts = [\"c.example\"] }\n\n\
+                [boxes.check]\ntype = \"ci\"\n\n\
+                [tasks.build]\nexec = [\"make\"]\n\
+                network = { mode = \"host_ip\", egress = { allow_dns_hosts = [\"t.example\"] } }\n";
+    let (_project, global) = spec_project(file);
+    let entries: [(&str, &[&str]); 6] = [
+        (
+            "dev",
+            &["min box start", "min session start", "the dashboard"],
+        ),
+        (
+            "web",
+            &["min box start", "min session start", "the dashboard"],
+        ),
+        (
+            "quiet",
+            &["min box start", "min session start", "the dashboard"],
+        ),
+        (
+            "shared",
+            &["min box start", "min session start", "the dashboard"],
+        ),
+        ("check", &["min box start", "the dashboard"]),
+        ("build", &["min box run", "min task run"]),
+    ];
+    let mut failures = Vec::new();
+    for (entry, places) in entries {
+        let text = box_spec_text(&global, &["min", "box", "spec", entry])
+            .await
+            .unwrap_or_else(|error| panic!("{entry}: min box spec refuses: {error:#}"));
+        let parsed: toml::Table = toml::from_str(&text).expect("the render is TOML");
+        let network = parsed["network"].as_table().expect("a network table");
+        let preview = (
+            network["mode"].as_str().map(str::to_string),
+            network
+                .get("egress")
+                .map(|egress| egress.clone().try_into().expect("an egress policy")),
+            network
+                .get("ingress")
+                .map(|ingress| ingress.clone().try_into().expect("an ingress policy")),
+        );
+        for place in places.iter().copied() {
+            let outcome = match place {
+                "the dashboard" => dashboard_outcome(&global, entry, None),
+                command => {
+                    let mut argv: Vec<&str> = command.split(' ').collect();
+                    argv.push(entry);
+                    start_outcome(&global, &argv)
+                }
+            };
+            match outcome {
+                Ok(settings) => {
+                    for differ in settings_that_differ(&preview, &settings) {
+                        failures.push(format!("entry {entry}, started from {place}: {differ}"));
+                    }
+                }
+                Err(refusal) => failures.push(format!(
+                    "entry {entry}, started from {place}: refused: {refusal}"
+                )),
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a start differs from its preview:\n{}",
+        failures.join("\n")
+    );
+}
