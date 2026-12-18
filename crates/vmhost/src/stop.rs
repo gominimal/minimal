@@ -273,6 +273,7 @@ fn signal_and_wait(pid: u32, grace: Duration) -> Result<()> {
     Ok(())
 }
 
+/// A cap on the response body, so a wedged or hostile guest cannot make the host buffer without
 /// bound. The real payloads are small JSON status objects.
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -439,22 +440,27 @@ async fn call_oneshot<R: OneshotSshRpc>(
 }
 
 /// The current span's context as a W3C `traceparent`, when telemetry is on and the span is
-/// exported.
-fn traceparent() -> Option<String> {
+/// exported. `None` otherwise.
+#[must_use]
+pub fn traceparent() -> Option<String> {
     let (trace, span, flags) = mlog::otel::align(&tracing::Span::current(), None)?;
     Some(minimald_rpc::trace::TraceContext::from_parts(trace, span, flags).traceparent())
 }
 
 /// Marks a span failed (`otel.status_code = ERROR`) when dropped, unless [`ErrorUnlessOk::ok`] was
-/// called first. The span must declare `otel.status_code`.
-struct ErrorUnlessOk<'a>(Option<&'a tracing::Span>);
+/// called first, so every early return (`?`, `bail!`) fails it and only the path that reaches the
+/// end clears it. The span must declare `otel.status_code`.
+pub struct ErrorUnlessOk<'a>(Option<&'a tracing::Span>);
 
 impl<'a> ErrorUnlessOk<'a> {
-    fn new(span: &'a tracing::Span) -> Self {
+    /// Guards `span`, which is marked failed unless [`ErrorUnlessOk::ok`] is called.
+    #[must_use]
+    pub fn new(span: &'a tracing::Span) -> Self {
         Self(Some(span))
     }
 
-    fn ok(mut self) {
+    /// Clears the guard, so the span is not marked failed.
+    pub fn ok(mut self) {
         self.0 = None;
     }
 }
