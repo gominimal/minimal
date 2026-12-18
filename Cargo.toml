@@ -45,6 +45,7 @@ members = [
     "crates/switch",
     "crates/version",
     "crates/vmhost",
+    "crates/zoneanswerer",
 ]
 # Local checkout of our ChrisTitusTech/vt100-rust fork (vt100-ctt); built and
 # published standalone.
@@ -309,6 +310,7 @@ boxtypes = { path = "crates/boxtypes" }
 switch = { path = "crates/switch" }
 version = { path = "crates/version" }
 vmhost = { path = "crates/vmhost" }
+zoneanswerer = { path = "crates/zoneanswerer" }
 
 stdlib = { path = "crates/stdlib" }
 

@@ -48,7 +48,14 @@ build = [
     "sandbox",
 ]
 # The session plane's library crates.
-session = ["bep", "boxes", "minimal-client", "minimald-rpc", "vmhost"]
+session = [
+    "bep",
+    "boxes",
+    "minimal-client",
+    "minimald-rpc",
+    "vmhost",
+    "zoneanswerer",
+]
 # The build-plane facade the product crates embed.
 facade = ["mctx"]
 # The product surface: the binaries users run.
