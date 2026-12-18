@@ -333,6 +333,9 @@ fn every_daemon_connection_is_classified() {
             // The proxy's control socket, not the daemon: a replaced client
             // key is revoked there, and no daemon version applies to it.
             "mint.rs::local_client_key_at = ungated",
+            // Test-only: the reader test sends cut and overlong replies from a proxy control socket it
+            // serves itself, so no daemon is involved.
+            "mint.rs::mint_reads_lines_through_the_shared_reader = ungated",
             // Test-only: the owner test registers a box with a proxy control socket it serves itself, so
             // no daemon is involved.
             "mint.rs::register_box_keeps_the_owner_the_client_names = ungated",
