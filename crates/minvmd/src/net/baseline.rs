@@ -1,43 +1,12 @@
-//! The node-plane baseline set: the helper's built-in enumeration of the
-//! categories the node plane's own traffic may reach, for the host that is
-//! un-enrolled.
+//! The node-plane baseline set: the built-in registry and cache categories that the in-VM daemon's
+//! own traffic may reach on a host that is un-enrolled.
 //!
-//! A box's egress is decided by the rules its own declaration compiled into
-//! its row. The in-VM daemon's own traffic — its registry and cache fetches
-//! — is not a box's: it wears the daemon's own address on the
-//! fabric, the address the plan reserves for it, and the row the run path
-//! registers for it is an allow-all interim. On a host un-enrolled, the node
-//! plane's allowance is this enumeration instead: the design's categories,
-//! built in from the switch fabric's own address plan, each carrying the
-//! subnets its traffic reaches — the registry and the cache configurable as
-//! to which, never absent — and the in-VM daemon's own address, the one
-//! source identity the set's verdict accepts.
+//! The registry and cache entries are named endpoints, so the set admits a name's addresses only
+//! as the node plane's own lookups resolve them, pinned by [`crate::net::dns_pins`]. An endpoint
+//! spelled as a subnet (`a.b.c.d/n`) is admitted as it stands.
 //!
-//! The host-side egress gate decides a frame from the daemon's address by
-//! this set beside the boxes' rows: a deny-all box cannot clip the daemon's
-//! own fetches, because the set is decided before the box's row is
-//! consulted, and a frame wearing the daemon's address to reach somewhere
-//! else is bounded by the enumeration, not by the interim row.
-//! The gate decides by the set from VM start ([`NODE_BASELINE_PHASE`] is
-//! [`NodeBaselinePhase::InForce`]).
-//!
-//! The registry and cache entries are named endpoints: the hosts the
-//! daemon's own fetches go to ([`DAEMON_REGISTRY_ENDPOINT`],
-//! [`DAEMON_CACHE_ENDPOINT`]). A name is not an address, so the set admits a
-//! name's addresses only as the node plane's own lookups resolve them: the
-//! host-side DNS admission table pins each answer against the entry that
-//! named it ([`crate::net::dns_pins`]), under the same window and per-name
-//! cap a box's pins hold. An endpoint spelled as a subnet (`a.b.c.d/n`) is
-//! admitted as it stands. Which registry and which cache the node plane
-//! uses is the deployment's to say (`MINVMD_BASELINE_REGISTRY`,
-//! `MINVMD_BASELINE_CACHE`), every change is logged, and neither category is
-//! ever dropped from the enumeration by saying it.
-//!
-//! A frame from the node address that wears the box mark is not the node
-//! plane's: the gate decides it by the union of the resident `host_ip`
-//! boxes' rules, and drops it when no `host_ip` box is resident
-//! ([`crate::net::egress_gate`]). The set never decides a marked frame, and
-//! the node row never does either.
+//! A frame from the node address that wears the box mark is not decided by this set
+//! ([`crate::net::egress_gate`]).
 
 use crate::net::host_exposures::{Holder, HostExposure, HostExposures, PortRange};
 #[cfg(test)]
@@ -46,24 +15,15 @@ use boxes::core::egress::Ipv4Cidr;
 use std::sync::Arc;
 use switch::SwitchSubnet;
 
-/// A category of the node-plane baseline enumeration: one of the design's
-/// named service planes the node plane's own traffic may reach. The set is
-/// bounded to these categories and never a general-purpose allowance for
-/// the switch fabric itself — a frame the node plane sends to a box is the
-/// target box's ingress rules to decide, not this set's, so the categories
-/// name nothing of the boxes' leases.
+/// The set never covers the switch fabric itself: a frame the node plane sends to a box is the
+/// target box's ingress rules to decide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaselineCategory {
-    /// The package registry the node plane resolves and fetches from.
     Registry,
-    /// The content cache the node plane fetches package content from.
     Cache,
 }
 
 impl BaselineCategory {
-    /// The category's name as the policy display and the daemon log spell
-    /// it: the display lists the set one term per category under the
-    /// category's own name, and the start-up line logs the same terms.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -73,12 +33,8 @@ impl BaselineCategory {
     }
 }
 
-/// One category's entry in the enumeration: the category and the endpoints
-/// it admits. An endpoint is a host name (`cache.minimal.dev`), whose
-/// addresses the node plane's own lookups pin, or a subnet spelled the way an
-/// egress policy declares one (`a.b.c.d/n`), admitted as it stands. The set
-/// a host sees in its log and its policy display is the set the gate decides
-/// by.
+/// An endpoint is a host name, whose addresses the node plane's own lookups pin, or a subnet
+/// (`a.b.c.d/n`) admitted as it stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaselineEntry {
     category: BaselineCategory,
@@ -86,22 +42,17 @@ pub struct BaselineEntry {
 }
 
 impl BaselineEntry {
-    /// The entry's category.
     #[must_use]
     pub fn category(&self) -> BaselineCategory {
         self.category
     }
 
-    /// The entry's endpoints, as the host names and the subnet spellings
-    /// the entry was configured with.
     #[must_use]
     pub fn endpoints(&self) -> &[String] {
         &self.endpoints
     }
 
-    /// The entry's subnet endpoints in the matchable form the compiled rules
-    /// hold. An endpoint that does not parse as a subnet is a host name, and
-    /// [`Self::names`] carries it instead.
+    /// An endpoint that does not parse as a subnet is a host name, carried by [`Self::names`].
     fn cidrs(&self) -> Vec<Ipv4Cidr> {
         self.endpoints
             .iter()
@@ -109,9 +60,7 @@ impl BaselineEntry {
             .collect()
     }
 
-    /// The entry's host-name endpoints, normalized to the form DNS names are
-    /// matched in (ASCII-lowercased, the root dot stripped): the names whose
-    /// answers the node plane's own lookups pin against this entry.
+    /// Normalized to the form DNS names are matched in: ASCII-lowercased, root dot stripped.
     pub(crate) fn names(&self) -> impl Iterator<Item = String> + '_ {
         self.endpoints
             .iter()
@@ -124,31 +73,17 @@ impl BaselineEntry {
     }
 }
 
-/// The posture the node plane's own traffic is decided under: whether the
-/// host-side gate decides a frame from the in-VM daemon's address by this
-/// enumeration, or leaves the node plane to the run path's interim node row.
+/// Whether the gate decides a frame from the in-VM daemon's address by the enumeration, or leaves
+/// it to the run path's interim node row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeBaselinePhase {
-    /// The enumeration is carried, logged at VM start, and shown beside the
-    /// box's rules; the node plane's frames are decided by the interim node
-    /// row.
-    ///
-    /// Constructed today only by the tests that pin the phase's other arm
-    /// ([`NodePlaneBaseline::announced`]). The gate's decision reads the arm
-    /// by path, so the variant is carried live even unconstructed.
+    /// Only tests construct it ([`NodePlaneBaseline::announced`]), but the gate's decision reads
+    /// the arm by path, so the variant is live.
     Announced,
-    /// The gate decides node-plane frames by the enumeration: the addresses
-    /// the node plane's own lookups pinned for an entry, the entries' subnet
-    /// endpoints, the host alias at the configured host exposures, and the
-    /// resolver carve-out.
     InForce,
 }
 
 impl NodeBaselinePhase {
-    /// The phase as the value the gate's start-up line logs and the policy
-    /// display spells beside the set: one spelling for the posture, so a
-    /// host reading its policy output reads the same terms its daemon log
-    /// wrote at VM start.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Announced => "announced (node row's allow-all interim)",
@@ -157,47 +92,27 @@ impl NodeBaselinePhase {
     }
 }
 
-/// The phase this build ships: in force. The registry and cache entries name
-/// the hosts the daemon's own fetches go to, and the node plane's own lookups
-/// pin their addresses, so the gate deciding by the set keeps those fetches
-/// passing and bounds everything else the node's address sends.
-/// The gate's decision reads the phase off the baseline it was
-/// built with ([`NodePlaneBaseline::phase`]), and the start-up line logs it.
 pub(crate) const NODE_BASELINE_PHASE: NodeBaselinePhase = NodeBaselinePhase::InForce;
 
-/// The registry the daemon's own fetches resolve packages against: the host
-/// of the package source repository a project's `[upstream]` names (`op`'s
-/// default, `https://github.com/gominimal/pkgs`). Before a box launches, the
-/// in-VM daemon git-fetches that repository at its locked commit to build
-/// the package graph, so the fetch is node-plane traffic and the host must
-/// be a member. The package index and the package content the daemon reads
-/// next are objects in the cache ([`DAEMON_CACHE_ENDPOINT`]). Nothing on a
-/// VM host configures another location for the guest daemon, so the
-/// daemon's configured registry is this default. A deployment re-points the
-/// category with [`BASELINE_REGISTRY_ENV`].
+/// The host of the package source repository that `[upstream]` names by default, which the in-VM
+/// daemon git-fetches before a box launches. A deployment re-points the category with
+/// [`BASELINE_REGISTRY_ENV`].
 pub const DAEMON_REGISTRY_ENDPOINT: &str = "github.com";
 
-/// The cache the daemon's own fetches read package content from: the host of
-/// its default remote cache read location (`mctx`'s
-/// `DEFAULT_REMOTE_CACHE_READ_URL`, `https://cache.minimal.dev/`). A
-/// deployment re-points the category with [`BASELINE_CACHE_ENV`].
+/// The host of the daemon's default remote cache read location (`mctx`'s
+/// `DEFAULT_REMOTE_CACHE_READ_URL`). A deployment re-points the category with
+/// [`BASELINE_CACHE_ENV`].
 pub const DAEMON_CACHE_ENDPOINT: &str = "cache.minimal.dev";
 
-/// The environment variable that re-points the registry category: a
-/// comma-separated list of host names (`pkgs.example.com`) and subnets
-/// (`a.b.c.d/n`). Absent, the category keeps [`DAEMON_REGISTRY_ENDPOINT`].
-/// Set and empty, the category stays carried and admits nothing. Read from
-/// the reading process's own environment each time the set is built.
+/// A comma-separated list of host names (`pkgs.example.com`) and subnets (`a.b.c.d/n`). Absent,
+/// the category keeps [`DAEMON_REGISTRY_ENDPOINT`]. Set and empty, the category admits nothing.
 pub(crate) const BASELINE_REGISTRY_ENV: &str = "MINVMD_BASELINE_REGISTRY";
 
-/// The environment variable that re-points the cache category, spelled the
-/// way [`BASELINE_REGISTRY_ENV`] is. Absent, the category keeps
-/// [`DAEMON_CACHE_ENDPOINT`].
+/// Spelled like [`BASELINE_REGISTRY_ENV`]. Absent, the category keeps [`DAEMON_CACHE_ENDPOINT`].
 pub(crate) const BASELINE_CACHE_ENV: &str = "MINVMD_BASELINE_CACHE";
 
-/// One category's endpoints as the deployment spelled them in `var`, or
-/// `None` when the variable is absent. A value that is not Unicode keeps the
-/// built-in endpoints and logs a warning that names the variable.
+/// A value that is not Unicode keeps the built-in endpoints and logs a warning that names the
+/// variable.
 fn baseline_endpoints_from_env(var: &str) -> Option<Vec<String>> {
     match std::env::var(var) {
         Ok(raw) => Some(baseline_endpoints_from_raw(var, &raw)),
@@ -213,12 +128,10 @@ fn baseline_endpoints_from_env(var: &str) -> Option<Vec<String>> {
     }
 }
 
-/// Parses one category's endpoint list: comma-separated terms, whitespace
-/// trimmed, empty terms skipped. A term with a `/` must be an IPv4 subnet,
-/// and any other term must be a host name of letters, digits, `-` and `.`.
-/// A term that is neither is skipped with a warning that names it, so a typo
-/// narrows the set and never widens it. A bare IPv4 address is not a host
-/// name: it is skipped with a warning that names its `/32` subnet form.
+/// A term with a `/` must be an IPv4 subnet, and any other term must be a host name of letters,
+/// digits, `-` and `.`. A term that is neither is skipped with a warning that names it, so a typo
+/// narrows the set and never widens it. A bare IPv4 address is skipped with a warning that names
+/// its `/32` subnet form.
 fn baseline_endpoints_from_raw(var: &str, raw: &str) -> Vec<String> {
     raw.split(',')
         .map(str::trim)
@@ -258,86 +171,44 @@ fn baseline_endpoints_from_raw(var: &str, raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// The name every box and the node plane resolve the host alias by.
 pub(crate) const HOST_ALIAS_NAME: &str = "host.min.internal";
 
-/// The IP protocol the node plane reaches a baseline endpoint at the host
-/// alias over: TCP, the protocol of the registry and cache fetches.
 pub(crate) const ALIAS_FETCH_PROTOCOL: u8 = boxes::core::egress::IPPROTO_TCP;
 
-/// The ports the node plane reaches a baseline endpoint at the host alias
-/// at: the HTTPS port of the registry and cache fetches. The gate pins these
-/// to its own fetch ports, so the two cannot drift.
+/// The gate pins these to its own fetch ports, so the two cannot drift.
 pub(crate) const ALIAS_FETCH_PORTS: [u16; 1] = [443];
 
-/// The node-plane baseline set: the categories in force, each with the
-/// endpoints it admits, the ports they open at the host alias, and the host
-/// exposures over it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodePlaneBaseline {
-    /// The in-VM daemon's own address on the fabric — the one source
-    /// identity the set's verdict accepts, carried as the compiled rules'
-    /// lease.
     node_addr: [u8; 4],
-    /// The switch's resolver, carried into every recompilation of the tests'
-    /// compiled rules so the resolver carve-out survives a re-pointed
-    /// category.
     #[cfg(test)]
     resolver: [u8; 4],
-    /// The categories in force, in the order the display spells them.
     entries: Vec<BaselineEntry>,
-    /// The categories' subnet endpoints compiled into an allow list, every
-    /// IP protocol within them, keyed to the daemon's own address as its
-    /// lease: what the tests check the set's verdict by. A named endpoint is
-    /// not in it: its addresses are the node plane's own pins. The network
-    /// kernel's adoption of the baseline takes its names and blocks itself.
+    /// A named endpoint is not in it: its addresses are the node plane's own pins.
     #[cfg(test)]
     rules: EgressRules,
-    /// The posture the gate decides the set under: the shipped constant.
     phase: NodeBaselinePhase,
-    /// The host alias on this fabric: the address [`Self::alias_ports`]
-    /// opens for the node plane.
     alias: [u8; 4],
-    /// The ports the set's own endpoints open at the host alias, for the
-    /// node-plane identity alone ([`Self::alias_ports`]).
     alias_ports: Vec<PortRange>,
-    /// The configured host exposures over the alias: the current
-    /// `[host-exposures]` table of the client `config.toml`. The gate opens
-    /// the alias at these ports for every row, and the row's own rules
-    /// decide the flow from there.
+    /// The gate opens the alias at these ports for every row, and the row's own rules decide the
+    /// flow from there.
     host_exposure: HostExposures,
 }
 
 impl NodePlaneBaseline {
-    /// The built-in enumeration for one switch fabric. The categories are
-    /// the design's, in the order the display spells them, and each names
-    /// the host the daemon's own fetches go to:
+    /// The built-in enumeration for one switch fabric: the registry at
+    /// [`DAEMON_REGISTRY_ENDPOINT`] and the cache at [`DAEMON_CACHE_ENDPOINT`], each replaced by
+    /// [`BASELINE_REGISTRY_ENV`] or [`BASELINE_CACHE_ENV`] when set. The VM host daemon reads them
+    /// at VM start and the policy display reads them from its own environment, so the two show
+    /// one set only when both run with the same environment.
     ///
-    /// - `registry`: [`DAEMON_REGISTRY_ENDPOINT`], where the daemon fetches
-    ///   the package source repository its package graph is built from.
-    /// - `cache`: [`DAEMON_CACHE_ENDPOINT`], where the daemon reads the
-    ///   package index and package content.
+    /// The set carries no row for the switch fabric itself. A node-plane frame aimed at a box's
+    /// lease is the target box's ingress to decide, and the gate's in-force arm passes it on to
+    /// the switch.
     ///
-    /// Which registry and which cache the node plane uses is the
-    /// deployment's to say: [`BASELINE_REGISTRY_ENV`] and
-    /// [`BASELINE_CACHE_ENV`], when set, replace these endpoints within their
-    /// category through [`with_registry`](Self::with_registry) and
-    /// [`with_cache`](Self::with_cache), and each change is logged. A category
-    /// is replaced, never absent. The VM host daemon reads them at VM start,
-    /// and the policy display reads them from its own environment, so the two
-    /// show one set when both run with the same environment.
-    ///
-    /// The set carries no row for the switch fabric itself: the categories
-    /// are the design's named service planes, and the plane the node lives
-    /// on is no allowance of its own. A node-plane frame aimed at a box's
-    /// lease is the target box's ingress to decide, and the gate's in-force
-    /// arm passes it on to the switch for that decision.
-    ///
-    /// The compiled set allows every IP protocol within the admitted
-    /// subnets, and is keyed to the in-VM daemon's own address as its lease:
-    /// the verdict rejects any frame wearing another source, so the set
-    /// decides node-plane frames and only those. The resolver's carve-out
-    /// keeps the node resolving, which is how its named endpoints get pinned.
+    /// The compiled set is keyed to the in-VM daemon's own address as its lease, so the verdict
+    /// rejects any frame wearing another source. The resolver's carve-out keeps the node
+    /// resolving, which is how its named endpoints get pinned.
     #[must_use]
     pub fn built_in(subnet: SwitchSubnet) -> Self {
         let mut baseline = Self::from_entries(
@@ -362,40 +233,28 @@ impl NodePlaneBaseline {
         baseline
     }
 
-    /// The in-VM daemon's own address on the fabric: the one source identity
-    /// the compiled set's verdict accepts, and the address the gate
-    /// attributes node-plane frames by.
     #[must_use]
     pub(crate) fn node_addr(&self) -> [u8; 4] {
         self.node_addr
     }
 
-    /// The categories in force, in the order they were carried.
     #[must_use]
     pub fn entries(&self) -> &[BaselineEntry] {
         &self.entries
     }
 
-    /// The set's entries compiled into frame rules, keyed to the resolver and
-    /// the node's address.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn rules(&self) -> &EgressRules {
         &self.rules
     }
 
-    /// The posture the gate decides the set under. In force, the shipped
-    /// posture: the set decides the node plane's frames. Announced: the run
-    /// path's allow-all interim node row does.
     #[must_use]
     pub fn phase(&self) -> NodeBaselinePhase {
         self.phase
     }
 
-    /// The host-name endpoints of every entry, each with the categories that
-    /// name it, in the order the entries carry them: the names whose answers
-    /// the node plane's own lookups pin ([`crate::net::dns_pins`]). One name
-    /// can serve two categories, the built-in registry and cache among them.
+    /// One name can serve two categories, the built-in registry and cache among them.
     #[must_use]
     pub(crate) fn named_endpoints(&self) -> Vec<(String, Vec<BaselineCategory>)> {
         let mut named: Vec<(String, Vec<BaselineCategory>)> = Vec::new();
@@ -413,61 +272,41 @@ impl NodePlaneBaseline {
         named
     }
 
-    /// The host exposures the current table opens at the alias while the
-    /// listeners in `held` hold their ports, each a protocol and a port:
-    /// empty unless the client `config.toml` names entries in
-    /// `[host-exposures]`. The gate reads them at each flow.
     #[must_use]
     pub(crate) fn host_exposure_ports(&self, held: &[Holder]) -> Arc<[HostExposure]> {
         self.host_exposure.current(held)
     }
 
-    /// The ports the set's own endpoints open at the host alias, over
-    /// [`ALIAS_FETCH_PROTOCOL`]: [`ALIAS_FETCH_PORTS`] when an entry names
-    /// the alias, as a subnet that covers it or as `host.min.internal`, and
-    /// none otherwise. The gate reads this set for the node-plane identity
-    /// alone. A box row and the host-address cohort never get it.
+    /// The gate reads this for the node-plane identity alone. A box row and the host-address
+    /// cohort never get it.
     #[must_use]
     pub(crate) fn alias_ports(&self) -> &[PortRange] {
         &self.alias_ports
     }
 
-    /// Points the host exposures at a fixed list, replacing the current
-    /// table: a cleared list is an alias with no opening. The compiled set
-    /// is untouched: the list scopes the alias alone. For the tests: the run
-    /// path hands a live table to [`Self::with_host_exposures`].
+    /// The compiled set is untouched: the list scopes the alias alone.
     #[cfg(test)]
     #[must_use]
     pub fn with_host_exposure(self, ports: Vec<HostExposure>) -> Self {
         self.with_host_exposures(HostExposures::fixed(ports))
     }
 
-    /// Points the host exposures at a live table, so the gate decides each
-    /// flow by the table as it is at that flow.
     #[must_use]
     pub fn with_host_exposures(mut self, exposures: HostExposures) -> Self {
         self.host_exposure = exposures;
         self
     }
 
-    /// The current host-exposure table as the daemon log spells it: one
-    /// `proto/port` term per exposure, and `(none)` for no exposure.
     #[must_use]
     pub(crate) fn render_host_exposure(&self) -> String {
         self.host_exposure.render()
     }
 
-    /// One entry's endpoints as the policy display spells them:
-    /// each host name and each subnet as the entry holds it.
     #[must_use]
     pub fn display_endpoints(&self, entry: &BaselineEntry) -> Vec<String> {
         entry.endpoints.clone()
     }
 
-    /// The set as the daemon's start-up line spells it: one
-    /// `category=endpoints` term per category, in the order the categories
-    /// are carried, so the line names the set in force with each entry's
-    /// category. An entry with no endpoint is spelled `(none)`.
     #[must_use]
     pub(crate) fn render(&self) -> String {
         self.entries
@@ -484,41 +323,28 @@ impl NodePlaneBaseline {
             .join(", ")
     }
 
-    /// Points the registry category at `endpoints`, replacing the built-in:
-    /// which registry the node plane uses is the host's to configure, within
-    /// the category. The category stays carried — an empty list is a
-    /// registry that admits nothing, not an absent one — the
-    /// compiled set is rebuilt from every category's endpoints, and the
-    /// change is logged.
+    /// An empty list is a registry that admits nothing, not an absent one, so the category stays
+    /// carried.
     #[must_use]
     pub fn with_registry(mut self, endpoints: Vec<String>) -> Self {
         self.replace(BaselineCategory::Registry, endpoints);
         self
     }
 
-    /// Points the cache category at `endpoints`, the way
-    /// [`with_registry`](Self::with_registry) points the registry: replaced
-    /// within its category, never absent, the compiled set rebuilt, the
-    /// change logged.
     #[must_use]
     pub fn with_cache(mut self, endpoints: Vec<String>) -> Self {
         self.replace(BaselineCategory::Cache, endpoints);
         self
     }
 
-    /// Pins the phase's other arm ([`NodeBaselinePhase::Announced`]): the
-    /// run path's interim node row decides node-plane frames. Kept so the
-    /// tests can pin both arms of the phase.
     #[cfg(test)]
     pub(crate) fn announced(mut self) -> Self {
         self.phase = NodeBaselinePhase::Announced;
         self
     }
 
-    /// Re-points one category's endpoints, rebuilds the compiled set, and
-    /// logs the change with the endpoints before and after it. A category
-    /// the enumeration does not carry is added rather than skipped, so
-    /// configuring a category can never make it absent.
+    /// A category the enumeration does not carry is added rather than skipped, so configuring a
+    /// category can never make it absent.
     fn replace(&mut self, category: BaselineCategory, endpoints: Vec<String>) {
         let previous = match self
             .entries
@@ -547,10 +373,7 @@ impl NodePlaneBaseline {
         self.alias_ports = Self::compile_alias_ports(&self.entries, self.alias);
     }
 
-    /// Assembles the set from its parts: the categories carried, and the
-    /// switch's addresses: the node's, the host alias's and, for the tests'
-    /// compiled rules, the resolver's. The host exposures start empty, the
-    /// alias closed; the run path hands the live table in.
+    /// The host exposures start empty, the alias closed. The run path hands the live table in.
     fn from_entries(subnet: SwitchSubnet, entries: Vec<BaselineEntry>) -> Self {
         let node_addr = subnet.daemon_ip().octets();
         let alias = subnet.host_alias().octets();
@@ -568,11 +391,6 @@ impl NodePlaneBaseline {
         }
     }
 
-    /// The set's own openings at the host alias: [`ALIAS_FETCH_PORTS`] when
-    /// an entry names the alias, as a subnet that covers it or by the name
-    /// [`HOST_ALIAS_NAME`], and none otherwise. The node plane reaches a
-    /// registry or a cache on the host this way, and only at the fetch
-    /// ports.
     fn compile_alias_ports(entries: &[BaselineEntry], alias: [u8; 4]) -> Vec<PortRange> {
         let names_alias = entries.iter().any(|entry| {
             entry.cidrs().iter().any(|cidr| cidr.contains(alias))
@@ -585,10 +403,6 @@ impl NodePlaneBaseline {
         }
     }
 
-    /// Compiles the categories' subnet endpoints into the allow list the
-    /// gate decides node-plane frames by: every category's subnets, every IP
-    /// protocol within them, the daemon's own address as the lease the
-    /// verdict checks the frame's source against.
     #[cfg(test)]
     fn compile_rules(
         entries: &[BaselineEntry],
@@ -616,12 +430,8 @@ mod tests {
     use std::str::FromStr;
     use switch::SwitchSubnet;
 
-    /// The switch fabric these tests build the enumeration against: the
-    /// default subnet the run path serves box addresses on.
     const SUBNET: SwitchSubnet = switch::DEFAULT_SUBNET;
 
-    /// An Ethernet II frame carrying an IPv4 TCP payload — the shape the
-    /// host-side gate reads a node-plane frame out of.
     fn tcp_frame(src: [u8; 4], dst: [u8; 4], port: u16) -> Vec<u8> {
         let mut frame = Vec::with_capacity(14 + 24);
         frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x00, 0x01]); // dst MAC
@@ -639,7 +449,6 @@ mod tests {
         frame
     }
 
-    /// The built-in entry for one category.
     fn entry(baseline: &NodePlaneBaseline, category: BaselineCategory) -> &BaselineEntry {
         baseline
             .entries()
@@ -648,8 +457,6 @@ mod tests {
             .expect("the enumeration carries every category")
     }
 
-    /// The first endpoint of one category's entry, parsed back to the
-    /// address the compiled set admits.
     fn first_endpoint(baseline: &NodePlaneBaseline, category: BaselineCategory) -> [u8; 4] {
         let cidr = entry(baseline, category)
             .endpoints()
@@ -664,22 +471,11 @@ mod tests {
             .octets()
     }
 
-    /// NET-130: on a host un-enrolled, the node-plane baseline set comes
-    /// from the helper's built-in enumeration — and the enumeration keeps
-    /// the registry and the cache categories, each named by the host the
-    /// daemon's own fetches go to, configurable as to which registry and
-    /// which cache, never absent: re-pointing one leaves the other carried
-    /// with its built-in endpoints, every re-pointing is logged, and the
-    /// compiled set carries the replacement beside the survivors.
     #[test]
     fn baseline_enumeration_always_carries_registry_and_cache() {
         let (log, _guard) = crate::net::egress_gate::test_support::capture_log();
         let baseline = NodePlaneBaseline::built_in(SUBNET);
 
-        // The built-in enumeration carries every category — the registry and
-        // the cache, the two the design names — each a named endpoint: the
-        // host the daemon's own fetches go to, never an address the fabric
-        // plan made up.
         assert_eq!(baseline.entries().len(), 2);
         assert_eq!(
             entry(&baseline, BaselineCategory::Registry).endpoints(),
@@ -689,9 +485,6 @@ mod tests {
             entry(&baseline, BaselineCategory::Cache).endpoints(),
             &[DAEMON_CACHE_ENDPOINT.to_string()]
         );
-        // Both names are the ones the node plane's own lookups pin against,
-        // each against its own category: the package source repository's
-        // host for the registry, the cache's host for the cache.
         assert_eq!(
             baseline.named_endpoints(),
             vec![
@@ -702,20 +495,10 @@ mod tests {
                 ),
             ]
         );
-        // And it carries the in-VM daemon's own address, the one source
-        // identity the set's verdict accepts.
         assert_eq!(baseline.node_addr(), SUBNET.daemon_ip().octets());
-        // The shipped posture is in force: the set decides the node plane's
-        // own frames, and a marked frame is the resident `host_ip` boxes'
-        // to decide, never the node row's. The posture carries no caveat.
         assert_eq!(baseline.phase(), NodeBaselinePhase::InForce);
         assert_eq!(baseline.phase().as_str(), "in force");
 
-        // The deployment's spelling of an entry: host names and subnets,
-        // whitespace trimmed, and a term that is neither skipped, so a typo
-        // narrows the set and never widens it. A bare address is skipped
-        // too: its subnet form is `/32`. Set and empty, the category
-        // is carried with no endpoint.
         assert_eq!(
             baseline_endpoints_from_raw(
                 BASELINE_REGISTRY_ENV,
@@ -733,14 +516,10 @@ mod tests {
                 .is_empty(),
             "an emptied cache is carried and admits nothing, never absent"
         );
-        // Absent, the built-in endpoints stand: this run sets neither
-        // variable, which is how the built-in assertions above hold.
+        // This run sets neither variable, so the built-in endpoints stand.
         assert_eq!(baseline_endpoints_from_env(BASELINE_REGISTRY_ENV), None);
         assert_eq!(baseline_endpoints_from_env(BASELINE_CACHE_ENV), None);
 
-        // Which registry the node plane uses is the host's to say. The
-        // registry category is replaced within itself, and the cache is
-        // carried still, with its built-in endpoints.
         let cache_endpoints = entry(&baseline, BaselineCategory::Cache)
             .endpoints()
             .to_vec();
@@ -754,9 +533,6 @@ mod tests {
             cache_endpoints,
         );
 
-        // The same for the cache: replaced, with the registry carried still —
-        // the re-pointed registry, exactly as the previous configuration left
-        // it.
         let registry_endpoints = entry(&re_registered, BaselineCategory::Registry)
             .endpoints()
             .to_vec();
@@ -770,8 +546,6 @@ mod tests {
             registry_endpoints,
         );
 
-        // Every change is logged, naming the entry and its endpoints before
-        // and after.
         let logged = log.contents();
         for line in [
             "entry=\"registry\" previous=github.com endpoints=10.9.0.0/16",
@@ -783,7 +557,6 @@ mod tests {
             );
         }
 
-        // An empty list keeps the category, admitting nothing: never absent.
         let emptied = re_cached.clone().with_registry(Vec::new());
         assert_eq!(emptied.entries().len(), 2);
         assert!(
@@ -793,9 +566,6 @@ mod tests {
         );
         assert_eq!(emptied.render(), "registry=(none), cache=10.8.0.0/16");
 
-        // The compiled set decides by what the categories carry: the
-        // replaced registry's subnets are admitted beside the surviving
-        // cache's, and a destination no category names is not.
         let node_addr = re_cached.node_addr();
         for admitted in [
             first_endpoint(&re_cached, BaselineCategory::Registry),
@@ -814,13 +584,6 @@ mod tests {
         );
     }
 
-    /// The built-in set's compiled rules carry no address of their own: the
-    /// named endpoints are admitted by the node plane's pins, not by a
-    /// subnet, so a frame from the daemon's own address to any destination
-    /// is the undeclared drop here and the pins decide it at the gate. A
-    /// frame wearing another source is rejected by the lease the set is
-    /// keyed to. The set opens the host alias only when an entry names it,
-    /// and then at the fetch ports alone.
     #[test]
     fn baseline_rules_admit_the_enumerated_categories_alone() {
         let baseline = NodePlaneBaseline::built_in(SUBNET);
@@ -863,8 +626,6 @@ mod tests {
             FrameVerdict::Admit => panic!("the compiled set admits no address of its own"),
         }
 
-        // A frame wearing another source is rejected by the lease the set
-        // is keyed to: the set decides node-plane frames, and only those.
         let summary = summarize(&tcp_frame([100, 64, 0, 9], [8, 8, 8, 8], 443));
         match verdict(&summary, baseline.rules()) {
             FrameVerdict::Drop(reason) => assert_eq!(reason.rule(), "egress-foreign-source"),
@@ -872,9 +633,6 @@ mod tests {
         }
     }
 
-    /// The baseline carries no exposure until the deployment's spelling
-    /// replaces the list: the builder replaces rather than merges, and a
-    /// cleared list reaches the accessor empty.
     #[test]
     fn baseline_carries_the_configured_host_exposures() {
         let built_in = NodePlaneBaseline::built_in(SUBNET);
@@ -895,8 +653,6 @@ mod tests {
         );
     }
 
-    /// NET-061: the policy display spells each endpoint as the set holds
-    /// it, a host name as a name and a subnet as a subnet.
     #[test]
     fn display_endpoints_spell_the_entries() {
         let baseline =

@@ -538,9 +538,13 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
 
             let mut unmatched: Vec<&str> =
                 output_globs.iter().map(|(name, _)| name.as_str()).collect();
-            for entry in walkdir::WalkDir::new(out_dir.path()) {
-                let entry = entry
-                    .map_err(|e| Error::Other(anyhow!("failed to walk output directory: {}", e)))?;
+            for entry in common::walk::new(out_dir.path()) {
+                let entry = entry.map_err(|e| {
+                    Error::Other(anyhow!(
+                        "failed to walk output directory: {}",
+                        common::walk::error_text(&e)
+                    ))
+                })?;
                 if entry.file_type().is_dir() {
                     continue;
                 }

@@ -1180,7 +1180,7 @@ fn configure_loadout_response_pending_round_trips() {
         response: ContributionResponse {
             session_id: id,
             vars: vec![],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![],
         },
     };
@@ -2459,4 +2459,265 @@ fn errorable_reads_a_string_error_as_a_refusal() {
     assert_eq!(read, fault, "a fault step is a response: {wire}");
     let vec_ok: Errorable<Vec<u32>> = serde_json_lenient::from_str("[1,2]").expect("decodes");
     assert_eq!(vec_ok, Errorable::Ok(vec![1, 2]));
+}
+
+/// Decodes `kept` as a `T` and encodes the value again.
+fn reencode<T: Serialize + DeserializeOwned>(kept: &str) -> Result<String, String> {
+    let value: T = serde_json_lenient::from_str(kept).map_err(|e| format!("decode: {e}"))?;
+    serde_json_lenient::to_string(&value).map_err(|e| format!("encode: {e}"))
+}
+
+type Reencode = fn(&str) -> Result<String, String>;
+
+/// Each message the command line and the daemon exchange, by subsystem and
+/// by its part in the exchange: `request`, `response` or `update`.
+fn wire_messages() -> Vec<(&'static str, &'static str, Reencode)> {
+    macro_rules! oneshot {
+        ($($rpc:ty),* $(,)?) => {
+            vec![$(
+                (<$rpc as OneshotSshRpc>::NAME, "request",
+                    reencode::<<$rpc as OneshotSshRpc>::Request<'static>> as Reencode),
+                (<$rpc as OneshotSshRpc>::NAME, "response",
+                    reencode::<<$rpc as OneshotSshRpc>::Response> as Reencode),
+            )*]
+        };
+    }
+    let mut messages = oneshot![
+        GetVersion,
+        ListSessions,
+        GetSessionRecord,
+        GetSessionScreen,
+        CreateSession,
+        PrepareBuildBoxes,
+        ConfigureLoadout,
+        FinalizeSession,
+        RenameSession,
+        StopBox,
+        RestartBox,
+        ResumeDetached,
+        ListBoxes,
+        ShowBox,
+        GetBoxSpec,
+        ClaimExports,
+        ReportExport,
+        ReapBox,
+        PruneBoxes,
+        PreviewPrune,
+        DestroySession,
+        SessionDelta,
+        Shutdown,
+        SubmitVerdict,
+        AbortSession,
+        GetSessionPolicy,
+        GetEffectiveSessionPolicy,
+        GetLiveIngress,
+        GetSessionRuntimeFacts,
+        GetSessionHooks,
+        DynamicPortMap,
+        GetMeshStatus,
+    ];
+    messages.extend([
+        (
+            DIAG_BUNDLE_SUBSYSTEM,
+            "request",
+            reencode::<DiagBundleRequest> as Reencode,
+        ),
+        (
+            CLEAN_CACHE_SUBSYSTEM,
+            "request",
+            reencode::<CleanCacheRequest> as Reencode,
+        ),
+        (
+            CLEAN_CACHE_SUBSYSTEM,
+            "update",
+            reencode::<CleanCacheUpdate> as Reencode,
+        ),
+        (
+            READ_EVENTS_SUBSYSTEM,
+            "request",
+            reencode::<ReadEventsRequest> as Reencode,
+        ),
+        (
+            READ_EVENTS_SUBSYSTEM,
+            "update",
+            reencode::<ReadEventsUpdate> as Reencode,
+        ),
+        (
+            READ_LOG_SUBSYSTEM,
+            "request",
+            reencode::<ReadLogRequest> as Reencode,
+        ),
+        (
+            READ_LOG_SUBSYSTEM,
+            "update",
+            reencode::<ReadLogUpdate> as Reencode,
+        ),
+    ]);
+    messages
+}
+
+/// One kept encoding from `testdata/messages.json`.
+#[derive(Deserialize)]
+struct KeptMessage {
+    subsystem: String,
+    message: String,
+    encoding: String,
+    #[serde(default)]
+    changed_since_0_8: Option<ChangedSince08>,
+}
+
+/// The spec and the requirement in it that accept a change to a message's
+/// encoding after release 0.8.0, the field that moved, and the encoding
+/// 0.8.0 gave the same message.
+#[derive(Deserialize)]
+struct ChangedSince08 {
+    spec: String,
+    requirement: String,
+    field: String,
+    encoding_0_8: String,
+}
+
+#[derive(Deserialize)]
+struct KeptMessages {
+    messages: Vec<KeptMessage>,
+}
+
+/// Each message decodes from its kept encoding and encodes to the same
+/// bytes, and each message the table lists has a kept encoding. An
+/// encoding that differs from release 0.8.0 names a requirement whose text
+/// names the field that moved, and today's types refuse the 0.8.0 encoding.
+#[test]
+fn message_encodings_are_unchanged() {
+    let kept: KeptMessages =
+        serde_json_lenient::from_str(include_str!("testdata/messages.json")).unwrap();
+    let table = wire_messages();
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for kept in &kept.messages {
+        let what = format!("{} {}", kept.subsystem, kept.message);
+        let reencode = table
+            .iter()
+            .find(|(subsystem, message, _)| {
+                *subsystem == kept.subsystem && *message == kept.message
+            })
+            .map(|(_, _, reencode)| *reencode)
+            .unwrap_or_else(|| panic!("{what}: no message of that name"));
+        let encoded = reencode(&kept.encoding).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(encoded, kept.encoding, "{what}: the encoding moved");
+        if let Some(changed) = &kept.changed_since_0_8 {
+            let spec = std::fs::read_to_string(repo_root.join(&changed.spec))
+                .unwrap_or_else(|e| panic!("{what}: cannot read the spec {}: {e}", changed.spec));
+            let bullet = format!("- **{}** ", changed.requirement);
+            let requirement = spec
+                .lines()
+                .find(|line| line.starts_with(&bullet))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{what}: the requirement {} is not in {}",
+                        changed.requirement, changed.spec
+                    )
+                });
+            assert!(
+                requirement.contains(&format!("`{}`", changed.field)),
+                "{what}: the requirement {} does not name the field {}",
+                changed.requirement,
+                changed.field
+            );
+            assert_ne!(
+                changed.encoding_0_8, kept.encoding,
+                "{what}: the 0.8.0 encoding is the same, so the message did not change"
+            );
+            let quoted = format!("\"{}\"", changed.field);
+            assert!(
+                kept.encoding.contains(&quoted) && !changed.encoding_0_8.contains(&quoted),
+                "{what}: the field {} is not in the kept encoding only",
+                changed.field
+            );
+            if let Ok(encoded) = reencode(&changed.encoding_0_8) {
+                panic!(
+                    "{what}: the 0.8.0 encoding decodes as {encoded}, so the field {} did not move",
+                    changed.field
+                );
+            }
+        }
+    }
+    for (subsystem, message, _) in &table {
+        assert!(
+            kept.messages
+                .iter()
+                .any(|kept| kept.subsystem == *subsystem && kept.message == *message),
+            "{subsystem} {message}: no kept encoding"
+        );
+    }
+}
+
+/// The subsystem names are the wire contract with every released client, so the list pins each one.
+#[test]
+fn request_names_are_unique_and_unchanged() {
+    let names: Vec<&str> = DaemonRequest::ALL.iter().map(|r| r.name()).collect();
+    assert_eq!(
+        names,
+        [
+            "minimald-v1-GetVersion",
+            "minimald-v1-ListSessions",
+            "minimald-v1-GetSessionRecord",
+            "minimald-v1-CreateSession",
+            "minimald-v1-ConfigureLoadout",
+            "minimald-v1-PrepareBuildBoxes",
+            "minimald-v1-SubmitVerdict",
+            "minimald-v1-FinalizeSession",
+            "minimald-v1-RenameSession",
+            "minimald-v1-DestroySession",
+            "minimald-v1-StopBox",
+            "minimald-v1-RestartBox",
+            "minimald-v1-ResumeDetached",
+            "minimald-v1-StopExec",
+            "minimald-v1-ReapBox",
+            "minimald-v1-PruneBoxes",
+            "minimald-v1-PreviewPrune",
+            "minimald-v1-ListBoxes",
+            "minimald-v1-ShowBox",
+            "minimald-v1-GetBoxSpec",
+            "minimald-v1-ClaimExports",
+            "minimald-v1-ReportExport",
+            "minimald-v1-Shutdown",
+            "minimald-v1-AbortSession",
+            "minimald-v1-GetSessionPolicy",
+            "minimald-v1-GetEffectiveSessionPolicy",
+            "minimald-v1-GetLiveIngress",
+            "minimald-v1-GetSessionRuntimeFacts",
+            "minimald-v1-GetSessionHooks",
+            "minimald-v1-SessionDelta",
+            "minimald-v1-GetSessionScreen",
+            "minimald-v1-GetMeshStatus",
+            "minimald-v1-WorkspaceFilesTarZst",
+            "minimald-v1-WorkspaceAttachmentsTarZst",
+            "minimald-v1-WorkspaceHookScriptsTarZst",
+            "minimald-v1-DiagBundleTarZst",
+            "minimald-v1-CleanCache",
+            "minimald-v1-ReadEvents",
+            "minimald-v1-ReadLog",
+            "minimald-v1-DynamicPortMap",
+        ]
+    );
+
+    let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+    assert_eq!(unique.len(), names.len(), "two requests share a name");
+
+    for request in DaemonRequest::ALL {
+        assert_eq!(DaemonRequest::from_name(request.name()), Some(*request));
+    }
+    assert_eq!(DaemonRequest::from_name("minimald-v1-NoSuchRequest"), None);
+
+    let unserved: Vec<DaemonRequest> = DaemonRequest::ALL
+        .iter()
+        .copied()
+        .filter(|r| !r.served())
+        .collect();
+    assert_eq!(unserved, [DaemonRequest::DynamicPortMap]);
+
+    assert_eq!(GetVersion::NAME, DaemonRequest::GetVersion.name());
+    assert_eq!(
+        DIAG_BUNDLE_SUBSYSTEM,
+        DaemonRequest::DiagBundleTarZst.name()
+    );
 }

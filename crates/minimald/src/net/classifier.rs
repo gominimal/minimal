@@ -20,31 +20,6 @@ use sandbox::config::Verdict;
 /// The rest of loopback is not admitted, because the host's own services and its forwarding resolver listen there.
 pub const ANSWERER_ADDRESS: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
-/// The leaf a task of a box runs in, and the verdict its plan follows. A task of a host-address box shares its
-/// box's namespace, so it joins the box's existing leaf. `None` for every other mode and for a box placed in no leaf.
-pub(crate) fn task_box_leaf(
-    mode: boxes::NetworkMode,
-    box_leaf: Option<&sandbox::config::ClassifierLeaf>,
-) -> Option<(sandbox::config::ClassifierLeaf, Verdict)> {
-    if mode != boxes::NetworkMode::HostNet {
-        return None;
-    }
-    let leaf = box_leaf?.clone();
-    let verdict = if leaf.is_deny() {
-        Verdict::Deny
-    } else {
-        Verdict::Allow
-    };
-    Some((leaf, verdict))
-}
-
-/// The decision a task in `leaf` plans over. A deny leaf of a running box exists only when its launch decided per
-/// box, so the decision is decided, with the carve-out the tree records now. `None` for an allow leaf.
-pub(crate) fn task_box_decision(leaf: &sandbox::config::ClassifierLeaf) -> Option<Decision> {
-    leaf.is_deny()
-        .then(|| Decision::decided().with_carve_out(recorded_carve_out(&leaf.tree_root())))
-}
-
 /// `Deny` only for the declaration that admits nothing. An absent section is the default's to decide, not a
 /// deny-all here.
 pub(crate) fn verdict_of(declaration: Option<&boxes::EgressPolicy>) -> Verdict {
@@ -195,6 +170,12 @@ pub enum Cause {
     /// [`Decision::over_daemon_placement`]. `min finalize-install` reinstalls the placement unit. Native only: a guest
     /// daemon outside its tree refuses every host-address box.
     DaemonNotPlaced,
+    /// The host decides per box, but its table was rendered by an older step, so it lacks the refusal of link-local
+    /// addresses and `100.64.0.0/10` to every box. `min finalize-install` loads the current rules.
+    RulesOutOfDate,
+    /// The host decides per box, but the DNS servers in the host's resolv.conf that the box network rules refuse are
+    /// not the ones the table admits on the DNS port. `min finalize-install` renders the table again over them.
+    DnsServersChanged,
 }
 
 impl Cause {
@@ -228,6 +209,15 @@ impl Cause {
                 "this daemon is not in its classifier leaf, so it cannot place a \
                  host-address box in one"
             }
+            Self::RulesOutOfDate => {
+                "the box network rules installed on this host are out of date, so a \
+                 box that shares the host's address is not refused link-local \
+                 addresses and 100.64.0.0/10"
+            }
+            Self::DnsServersChanged => {
+                "the DNS servers in /etc/resolv.conf changed after the box network \
+                 rules were installed, so the rules admit DNS to the old servers"
+            }
         }
     }
 
@@ -248,6 +238,9 @@ impl Cause {
                     "its deny-all host-address boxes are refused and its other \
                      host-address boxes run unenforced"
                 }
+                Self::RulesOutOfDate | Self::DnsServersChanged => {
+                    "its host-address boxes run over the box network rules it loaded"
+                }
             };
         }
         match self {
@@ -259,6 +252,9 @@ impl Cause {
                 "its deny-all host-address boxes are refused and its other \
                  host-address boxes run unenforced"
             }
+            Self::RulesOutOfDate | Self::DnsServersChanged => {
+                "its host-address boxes run over the box network rules it installed"
+            }
         }
     }
 
@@ -267,9 +263,10 @@ impl Cause {
     /// then a no-op, not a reload.
     pub fn install_command(self) -> Option<String> {
         match self {
-            Self::StepNotInstalled | Self::DaemonNotPlaced => {
-                Some(sandbox::classifier::install_hint())
-            }
+            Self::StepNotInstalled
+            | Self::DaemonNotPlaced
+            | Self::RulesOutOfDate
+            | Self::DnsServersChanged => Some(sandbox::classifier::install_hint()),
             Self::CannotConfine
             | Self::GuestTableNotLoaded
             | Self::TableNotEffective
@@ -284,6 +281,9 @@ impl Cause {
 /// its install refuses an unenforceable declaration ([`refuses_unenforceable_declaration`]).
 pub fn advisory_text(cause: Cause, declaration: &boxes::EgressPolicy) -> String {
     let verdict = verdict_of(Some(declaration));
+    if let Some(text) = out_of_date_rules_advisory(cause, verdict) {
+        return text;
+    }
     let unenforceable = !unenforceable_rules(Some(declaration)).is_empty();
     let asked = if verdict == sandbox::config::Verdict::Deny {
         "you asked this box for no network access"
@@ -319,6 +319,37 @@ pub fn advisory_text(cause: Cause, declaration: &boxes::EgressPolicy) -> String 
         }
     };
     format!("note: {asked}, but this machine can't enforce it yet, {outcome}.\n  {enforce}")
+}
+
+/// The advisory a native host-address create owes over `cause`, or `None` when it owes none. Out-of-date box network
+/// rules are named for every box, a box that declares nothing included, because their refusals apply to every box. Any
+/// other cause is named only for a box that declares egress ([`advisory_text`]), because a box that declared nothing
+/// asked for no enforcement.
+pub fn create_advisory(cause: Cause, declaration: Option<&boxes::EgressPolicy>) -> Option<String> {
+    out_of_date_rules_advisory(cause, verdict_of(declaration))
+        .or_else(|| declaration.map(|declaration| advisory_text(cause, declaration)))
+}
+
+/// The advisory for a host that decides per box over out-of-date box network rules, or `None` for any other cause.
+/// A deny-all box is refused everything but its resolver by the deny chain of any table, so its note names no gap.
+fn out_of_date_rules_advisory(cause: Cause, verdict: sandbox::config::Verdict) -> Option<String> {
+    let install = sandbox::classifier::install_hint();
+    let deny_all = verdict == sandbox::config::Verdict::Deny;
+    let situation = match cause {
+        Cause::RulesOutOfDate if deny_all => {
+            "the box network rules on this machine are out of date".to_string()
+        }
+        Cause::RulesOutOfDate => {
+            "the box network rules on this machine are out of date, so this box \
+             can still reach link-local addresses, such as 169.254.169.254, and 100.64.0.0/10"
+                .to_string()
+        }
+        Cause::DnsServersChanged => "the DNS servers in /etc/resolv.conf changed after the box \
+             network rules were installed, so the rules admit DNS to the old servers"
+            .to_string(),
+        _ => return None,
+    };
+    Some(format!("note: {situation}.\n  Update them: {install}"))
 }
 
 /// Whether this host can decide a host-address box's egress verdict per box, and why not when it cannot.
@@ -381,7 +412,22 @@ impl Decision {
         self.decided
     }
 
-    /// Why this host cannot decide per box, when it cannot.
+    /// This decision over the box network rules the table carries: a host that decides per box over rules that are
+    /// not current keeps deciding, and carries [`Cause::RulesOutOfDate`] or [`Cause::DnsServersChanged`].
+    #[must_use]
+    pub fn over_installed_rules(mut self, rules: &InstalledRules) -> Self {
+        if self.decided {
+            self.cause = match rules {
+                InstalledRules::OutOfDate { .. } => Some(Cause::RulesOutOfDate),
+                InstalledRules::DnsServersChanged { .. } => Some(Cause::DnsServersChanged),
+                InstalledRules::Current | InstalledRules::Absent => None,
+            };
+        }
+        self
+    }
+
+    /// Why this host cannot decide per box, when it cannot. On a host that decides, why its table lacks the current
+    /// box network rules, when it does.
     pub fn cause(&self) -> Option<Cause> {
         self.cause
     }
@@ -2367,7 +2413,7 @@ pub fn load_guest_table_over(
     Ok(GuestLoad { digest })
 }
 
-/// Removes the marker and every ct-mark mask record beside it, refusing a load that cannot take a stale one away. On
+/// Removes the marker and every ct-mark mask and rules version record beside it, refusing a load that cannot take a stale one away. On
 /// the guest these are cgroups this daemon made, so only a daemon still holding one keeps the removal from
 /// succeeding.
 fn clear_marker_records(root: &Path) -> Result<(), String> {
@@ -2385,10 +2431,9 @@ fn clear_marker_records(root: &Path) -> Result<(), String> {
     })? {
         let record = record.map_err(|cause| format!("reading a record's name: {cause}"))?;
         let name = record.file_name();
-        if name
-            .to_str()
-            .is_some_and(|name| name.strip_prefix(MASK_RECORD_PREFIX).is_some())
-        {
+        if name.to_str().is_some_and(|name| {
+            name.starts_with(MASK_RECORD_PREFIX) || name.starts_with(RULES_VERSION_RECORD_PREFIX)
+        }) {
             std::fs::remove_dir(record.path()).map_err(|cause| {
                 format!(
                     "removing the stale ct-mark record {}: {cause}",
@@ -2400,20 +2445,30 @@ fn clear_marker_records(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes the mask record and then the marker, the commit point, as the installer does. On real cgroupfs a directory
-/// is the cgroup, and both hold no process and are delegated to nobody.
+/// Writes the mask and rules version records and then the marker, the commit point, as the installer does. On real
+/// cgroupfs a directory is the cgroup, and each holds no process and is delegated to nobody.
 fn write_guest_marker(mask: u32, root: &Path) -> Result<(), String> {
-    let record = root.join(format!("{MASK_RECORD_PREFIX}0x{mask:08x}"));
-    std::fs::create_dir(&record).or_else(|cause| {
-        if cause.kind() == std::io::ErrorKind::AlreadyExists {
-            Ok(())
-        } else {
-            Err(format!(
-                "recording the table's ct-mark mask at {}: {cause}",
-                record.display()
-            ))
-        }
-    })?;
+    for (record, what) in [
+        (
+            root.join(format!("{MASK_RECORD_PREFIX}0x{mask:08x}")),
+            "ct-mark mask",
+        ),
+        (
+            root.join(format!("{RULES_VERSION_RECORD_PREFIX}{RULES_VERSION}")),
+            "rules version",
+        ),
+    ] {
+        std::fs::create_dir(&record).or_else(|cause| {
+            if cause.kind() == std::io::ErrorKind::AlreadyExists {
+                Ok(())
+            } else {
+                Err(format!(
+                    "recording the table's {what} at {}: {cause}",
+                    record.display()
+                ))
+            }
+        })?;
+    }
     let marker = root.join(sandbox::classifier::TABLE_MARKER);
     std::fs::create_dir(&marker).or_else(|cause| {
         if cause.kind() == std::io::ErrorKind::AlreadyExists {
@@ -2735,13 +2790,17 @@ fn read_filter_at_start(root: &Path) -> Reading {
 ///
 /// The guest answers the same questions, because its daemon is the microVM's pid 1 and the tree and table are its own
 /// work. Its cause is named for the image's builder: no installer exists inside a microVM, so no command is named.
+///
+/// A native host that decides reads its box network rules against `resolv_conf`, the text of the host's
+/// resolv.conf ([`host_resolv_conf`]).
 pub(crate) fn decide(
     root: &Path,
     mountinfo: Option<&str>,
     guest: bool,
+    resolv_conf: &str,
     read: impl FnOnce() -> Reading,
 ) -> Decision {
-    decide_over(root, mountinfo, guest, read, || {
+    decide_over(root, mountinfo, guest, resolv_conf, read, || {
         // The native host's facts are the installer's own artifacts, and the probe reads their effect directly. The
         // guest's kernel is the one the load was handed to, so its marker is read back against that kernel before
         // anything rests on it.
@@ -2759,6 +2818,7 @@ pub(crate) fn decide_over(
     root: &Path,
     mountinfo: Option<&str>,
     guest: bool,
+    resolv_conf: &str,
     read: impl FnOnce() -> Reading,
     list: impl FnOnce() -> Listing,
 ) -> Decision {
@@ -2797,7 +2857,9 @@ pub(crate) fn decide_over(
         // A native table's carve-out is read with the verdict, so the launch compares the target this table admits with
         // the live answerer bind. A guest's table carries none.
         Reading::Refused(_) if guest => Decision::decided(),
-        Reading::Refused(_) => Decision::decided().with_carve_out(recorded_carve_out(root)),
+        Reading::Refused(_) => Decision::decided()
+            .with_carve_out(recorded_carve_out(root))
+            .over_installed_rules(&installed_rules(root, resolv_conf)),
         Reading::NotRefused { .. } => Decision::undecidable(Cause::TableNotEffective),
         Reading::Inconclusive { because } => {
             tracing::info!(
@@ -2814,7 +2876,7 @@ pub(crate) fn decide_over(
 /// binds a listener per reading, held for the probe's duration. The guest connects to the listener its boot holds,
 /// because its reading is per launch. The probe connects and waits, so an async caller runs it on the blocking pool.
 pub fn decide_now(root: &Path, mountinfo: Option<&str>, guest: bool) -> Decision {
-    decide(root, mountinfo, guest, || {
+    decide(root, mountinfo, guest, &host_resolv_conf(), || {
         if guest {
             read_held_filter_with(root, Leg::Stream)
         } else {
@@ -3081,6 +3143,135 @@ pub(crate) fn stale_carve_out_refusal(
 /// Must match `MASK_RECORD_PREFIX` in scripts/install-host-classifier.sh.
 const MASK_RECORD_PREFIX: &str = "ct-mark-mask-";
 
+/// The version of the rules the installer renders. Must match `RULES_VERSION` in
+/// scripts/install-host-classifier.sh.
+pub(crate) const RULES_VERSION: &str = "0.9";
+
+/// Must match `RULES_VERSION_RECORD_PREFIX` in scripts/install-host-classifier.sh.
+const RULES_VERSION_RECORD_PREFIX: &str = "rules-version-";
+
+/// Must match `DNS_SERVER_RECORD_PREFIX` in scripts/install-host-classifier.sh.
+const DNS_SERVER_RECORD_PREFIX: &str = "dns-server-";
+
+/// The file the host's DNS servers are read from, as the installer reads it.
+const HOST_RESOLV_CONF: &str = "/etc/resolv.conf";
+
+/// Which rules the loaded table carries, as the records beside its marker say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstalledRules {
+    /// The table records [`RULES_VERSION`] and the host's DNS servers it admits are the ones resolv.conf names.
+    Current,
+    /// The table records another version, or none: an install from before the version was recorded.
+    OutOfDate {
+        /// The version the table records, if any.
+        recorded: Option<String>,
+    },
+    /// The table records [`RULES_VERSION`], but the DNS servers it admits in the refused ranges are not the ones the
+    /// host's resolv.conf names there now.
+    DnsServersChanged {
+        /// The servers the table admits, sorted.
+        recorded: Vec<Ipv4Addr>,
+        /// The servers resolv.conf names in the refused ranges, sorted.
+        host: Vec<Ipv4Addr>,
+    },
+    /// No table is marked loaded.
+    Absent,
+}
+
+/// The text of the host's `/etc/resolv.conf`, which the installer reads the host's DNS servers from. A missing or
+/// unreadable file reads as empty and names no server, as the installer reads it.
+pub fn host_resolv_conf() -> String {
+    std::fs::read_to_string(HOST_RESOLV_CONF).unwrap_or_default()
+}
+
+/// Reads which rules the table under `root` carries, against the resolv.conf text `resolv_conf`. A marker with no
+/// ct-mark mask record is an unfinished install and reads as [`InstalledRules::Absent`], as [`table_marker_present`]
+/// reads it.
+pub fn installed_rules(root: &Path, resolv_conf: &str) -> InstalledRules {
+    if !table_marker_present(root) {
+        return InstalledRules::Absent;
+    }
+    let mut version = None;
+    let mut recorded = Vec::new();
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(value) = name.strip_prefix(RULES_VERSION_RECORD_PREFIX) {
+            version = Some(value.to_string());
+        } else if let Some(address) = name
+            .strip_prefix(DNS_SERVER_RECORD_PREFIX)
+            .and_then(|value| value.parse::<Ipv4Addr>().ok())
+        {
+            recorded.push(address);
+        }
+    }
+    if version.as_deref() != Some(RULES_VERSION) {
+        return InstalledRules::OutOfDate { recorded: version };
+    }
+    recorded.sort_unstable();
+    recorded.dedup();
+    let mut host = refused_range_dns_servers(resolv_conf);
+    host.sort_unstable();
+    if recorded == host {
+        InstalledRules::Current
+    } else {
+        InstalledRules::DnsServersChanged { recorded, host }
+    }
+}
+
+/// The IPv4 DNS servers `resolv_conf` names that the box network rules refuse a box: those in `169.254.0.0/16`, and
+/// those in `100.64.0.0/10` outside the box network `100.64.0.0/16`. Each once, in file order. Must match
+/// `host_dns_servers` in scripts/install-host-classifier.sh.
+pub(crate) fn refused_range_dns_servers(resolv_conf: &str) -> Vec<Ipv4Addr> {
+    let mut servers = Vec::new();
+    for line in resolv_conf.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(address) = words.next().and_then(|word| word.parse::<Ipv4Addr>().ok()) else {
+            continue;
+        };
+        let [a, b, ..] = address.octets();
+        let refused = (a == 169 && b == 254) || (a == 100 && b > 64 && b < 128);
+        if refused && !servers.contains(&address) {
+            servers.push(address);
+        }
+    }
+    servers
+}
+
+/// Logs which rules the table under `root` carries, against the resolv.conf text `resolv_conf`. The daemon calls it
+/// once, at start.
+pub fn log_installed_rules(root: &Path, resolv_conf: &str) {
+    match installed_rules(root, resolv_conf) {
+        InstalledRules::Current => tracing::info!(
+            root = %root.display(),
+            version = RULES_VERSION,
+            "the installed box network rules are current"
+        ),
+        InstalledRules::OutOfDate { recorded } => tracing::warn!(
+            root = %root.display(),
+            version = RULES_VERSION,
+            recorded = recorded.as_deref().unwrap_or("none"),
+            "the installed box network rules are out of date: boxes start, and a box that shares the host's \
+             address is not refused link-local and shared addresses until the rules are installed again"
+        ),
+        InstalledRules::DnsServersChanged { recorded, host } => tracing::warn!(
+            root = %root.display(),
+            recorded = ?recorded,
+            host = ?host,
+            "the DNS servers in /etc/resolv.conf changed after the box network rules were installed: a box \
+             that shares the host's address is refused DNS to a new server in a refused range until the rules \
+             are installed again"
+        ),
+        InstalledRules::Absent => tracing::info!(
+            root = %root.display(),
+            "no box network rules are installed"
+        ),
+    }
+}
+
 /// The source identities the ruleset tests render the installer's table with, the installer's
 /// own harness pair.
 #[cfg(test)]
@@ -3251,6 +3442,25 @@ fn run_install_with(mount: &StandinMount, flags: &[&str], nft_dir: &Path) -> std
 pub(crate) fn rendered_ruleset() -> String {
     let mount = standin_mount();
     let printed = run_step(&mount, &["--print-ruleset"], None);
+    assert!(
+        printed.status.success(),
+        "the step's print mode renders its ruleset: {}",
+        String::from_utf8_lossy(&printed.stderr),
+    );
+    String::from_utf8(printed.stdout).expect("the rendered ruleset is text")
+}
+
+/// The installer's rendered table over a stand-in tree, with the host's DNS servers read from a
+/// resolv.conf that holds `resolv_conf`.
+#[cfg(test)]
+pub(crate) fn rendered_ruleset_with_resolv_conf(resolv_conf: &str) -> String {
+    let mount = standin_mount();
+    let file = mount.mountinfo.with_file_name("resolv.conf");
+    std::fs::write(&file, resolv_conf).expect("writing the stand-in resolv.conf");
+    let printed = step_command(&mount, &["--print-ruleset"], None)
+        .env("MINIMAL_OVERRIDE_RESOLV_CONF", &file)
+        .output()
+        .expect("running the privileged step over the stand-in mount");
     assert!(
         printed.status.success(),
         "the step's print mode renders its ruleset: {}",
@@ -3603,7 +3813,7 @@ mod tests {
             .join(Verdict::Deny.dir_name());
         std::fs::set_permissions(&deny, std::fs::Permissions::from_mode(0o555))
             .expect("the deny subtree refuses the probe its leaf");
-        let decision = decide(root, Some(&mountinfo(root, true)), false, || {
+        let decision = decide(root, Some(&mountinfo(root, true)), false, "", || {
             read_filter(root)
         });
         std::fs::set_permissions(&deny, std::fs::Permissions::from_mode(0o755))
@@ -4878,7 +5088,13 @@ mod tests {
         let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
         let root = tree.path();
 
-        let undelegated = decide(root, Some(&mountinfo(root, false)), false, refused_reading);
+        let undelegated = decide(
+            root,
+            Some(&mountinfo(root, false)),
+            false,
+            "",
+            refused_reading,
+        );
         assert!(
             !undelegated.can_decide_per_box(),
             "a cgroup2 without nsdelegate decides nothing per box"
@@ -4890,12 +5106,25 @@ mod tests {
             "no install command is named for a host that cannot confine a box"
         );
         assert_eq!(
-            decide(root, Some(&mountinfo(root, false)), true, refused_reading).cause(),
+            decide(
+                root,
+                Some(&mountinfo(root, false)),
+                true,
+                "",
+                refused_reading
+            )
+            .cause(),
             Some(Cause::CannotConfine),
             "the guest answers the confinement question the same way"
         );
 
-        let step_missing = decide(root, Some(&mountinfo(root, true)), false, refused_reading);
+        let step_missing = decide(
+            root,
+            Some(&mountinfo(root, true)),
+            false,
+            "",
+            refused_reading,
+        );
         let cause = step_missing
             .cause()
             .expect("a host with no step names the step");
@@ -4914,7 +5143,13 @@ mod tests {
 
         // A guest's missing table is its image's half, and no installer exists inside a microVM,
         // so no command is named.
-        let guest_unloaded = decide(root, Some(&mountinfo(root, true)), true, refused_reading);
+        let guest_unloaded = decide(
+            root,
+            Some(&mountinfo(root, true)),
+            true,
+            "",
+            refused_reading,
+        );
         assert_eq!(
             guest_unloaded.cause(),
             Some(Cause::GuestTableNotLoaded),
@@ -4947,12 +5182,26 @@ mod tests {
         std::fs::remove_dir_all(root.join(sandbox::classifier::TABLE_MARKER))
             .expect("removing the marker");
         assert_eq!(
-            decide(root, Some(&mountinfo(root, true)), false, refused_reading).cause(),
+            decide(
+                root,
+                Some(&mountinfo(root, true)),
+                false,
+                "",
+                refused_reading
+            )
+            .cause(),
             Some(Cause::StepNotInstalled),
             "the table's marker is the step's half too, on the native host"
         );
         assert_eq!(
-            decide(root, Some(&mountinfo(root, true)), true, refused_reading).cause(),
+            decide(
+                root,
+                Some(&mountinfo(root, true)),
+                true,
+                "",
+                refused_reading
+            )
+            .cause(),
             Some(Cause::GuestTableNotLoaded),
             "and the guest's subtrees alone do not decide anything per box \
              in it either"
@@ -4964,7 +5213,14 @@ mod tests {
         std::fs::create_dir_all(root.join(sandbox::classifier::TABLE_MARKER))
             .expect("the step writes the table's marker");
         assert_eq!(
-            decide(root, Some(&mountinfo(root, true)), false, refused_reading).cause(),
+            decide(
+                root,
+                Some(&mountinfo(root, true)),
+                false,
+                "",
+                refused_reading
+            )
+            .cause(),
             Some(Cause::StepNotInstalled),
             "a marker without the recorded mask beside it decides nothing \
              per box: the step did not finish"
@@ -4977,7 +5233,14 @@ mod tests {
         )
         .expect("malforming the recorded mask");
         assert_eq!(
-            decide(root, Some(&mountinfo(root, true)), false, refused_reading).cause(),
+            decide(
+                root,
+                Some(&mountinfo(root, true)),
+                false,
+                "",
+                refused_reading
+            )
+            .cause(),
             Some(Cause::StepNotInstalled),
             "a recorded mask the probe cannot parse is no classification"
         );
@@ -4989,7 +5252,14 @@ mod tests {
         std::fs::create_dir_all(root.join("ct-mark-mask-0x0000c000"))
             .expect("a second recorded mask");
         assert_eq!(
-            decide(root, Some(&mountinfo(root, true)), false, refused_reading).cause(),
+            decide(
+                root,
+                Some(&mountinfo(root, true)),
+                false,
+                "",
+                refused_reading
+            )
+            .cause(),
             Some(Cause::StepNotInstalled),
             "two recorded masks are no mask: the step did not finish"
         );
@@ -5000,7 +5270,27 @@ mod tests {
         // the listing is handed in (see `guest_decide_rechecks_table_not_only_marker`).
         std::fs::create_dir_all(root.join(sandbox::classifier::TABLE_MARKER))
             .expect("the step writes the table's marker");
-        let decided = decide(root, Some(&mountinfo(root, true)), false, refused_reading);
+        assert_eq!(
+            decide(
+                root,
+                Some(&mountinfo(root, true)),
+                false,
+                "",
+                refused_reading
+            )
+            .cause(),
+            Some(Cause::RulesOutOfDate),
+            "a decided native host whose table records no rules version names it"
+        );
+        std::fs::create_dir_all(root.join(format!("{RULES_VERSION_RECORD_PREFIX}{RULES_VERSION}")))
+            .expect("the step records the rules version");
+        let decided = decide(
+            root,
+            Some(&mountinfo(root, true)),
+            false,
+            "",
+            refused_reading,
+        );
         assert!(
             decided.can_decide_per_box(),
             "a confining native host with the step installed and its table \
@@ -5015,6 +5305,7 @@ mod tests {
             root,
             Some(&mountinfo(root, true)),
             true,
+            "",
             refused_reading,
             || Listing::Listed,
         );
@@ -5029,7 +5320,7 @@ mod tests {
             "a decided guest names no cause"
         );
 
-        let marker_only = decide(root, Some(&mountinfo(root, true)), false, || {
+        let marker_only = decide(root, Some(&mountinfo(root, true)), false, "", || {
             Reading::NotRefused {
                 because: "127.0.0.1 connected".to_string(),
                 families: vec![(Family::V4, Observed::Connected)],
@@ -5056,7 +5347,7 @@ mod tests {
              no-op here, not a reload: no command is named"
         );
 
-        let unreadable = decide(root, Some(&mountinfo(root, true)), false, || {
+        let unreadable = decide(root, Some(&mountinfo(root, true)), false, "", || {
             Reading::Inconclusive {
                 because: "the leg on 127.0.0.1 was not placed, errno 13".to_string(),
             }
@@ -5293,7 +5584,7 @@ mod tests {
             "the probe ends with its legs' answers, not with the deadline: \
              {elapsed:?} for {legs:?}"
         );
-        let decision = decide(root, Some(&mountinfo(root, true)), false, || {
+        let decision = decide(root, Some(&mountinfo(root, true)), false, "", || {
             reading.clone()
         });
         assert!(
@@ -5702,7 +5993,13 @@ mod tests {
         }
         assert_eq!(
             refusing,
-            ["output", "proxy_lane", "deny_out", "ipv6_refuse"],
+            [
+                "output",
+                "proxy_lane",
+                "deny_out",
+                "shared_refuse",
+                "ipv6_refuse"
+            ],
             "the guest's table refuses in these chains and no other: {ruleset}"
         );
 
@@ -5715,7 +6012,7 @@ mod tests {
             "a host-address box is placed in a classifier leaf"
         );
 
-        for base in ["output", "ipv6_out"] {
+        for base in ["output", "shared_out", "ipv6_out"] {
             let rules = chain_rules(&ruleset, base);
             assert!(
                 !rules.is_empty(),
@@ -6135,7 +6432,7 @@ mod tests {
             "the install records the carve-out it loaded beside the marker"
         );
         let table = std::fs::read_to_string(&mount.mountinfo).expect("the stand-in mount table");
-        let decision = decide(&mount.root, Some(&table), false, refused_reading);
+        let decision = decide(&mount.root, Some(&table), false, "", refused_reading);
         assert!(
             decision.can_decide_per_box(),
             "the stand-in install decides"
@@ -6671,7 +6968,7 @@ mod tests {
             "the subtrees stay: only the table's marker is the boot's half"
         );
 
-        let decision = decide(root, Some(&table), true, refused_reading);
+        let decision = decide(root, Some(&table), true, "", refused_reading);
         assert!(
             !decision.can_decide_per_box(),
             "a guest whose table never loaded decides nothing per box"
@@ -6734,6 +7031,7 @@ mod tests {
             root,
             Some(&table),
             true,
+            "",
             || {
                 probes.set(probes.get() + 1);
                 refused_reading()
@@ -6751,7 +7049,7 @@ mod tests {
         std::fs::remove_dir_all(root.join(sandbox::classifier::TABLE_MARKER))
             .expect("removing the marker");
         let listed = std::cell::Cell::new(0);
-        let still_unmarked = decide_over(root, Some(&table), true, refused_reading, || {
+        let still_unmarked = decide_over(root, Some(&table), true, "", refused_reading, || {
             listed.set(listed.get() + 1);
             Listing::Listed
         });
@@ -6768,6 +7066,7 @@ mod tests {
             root,
             Some(&table),
             true,
+            "",
             || {
                 probes.set(probes.get() + 1);
                 refused_reading()
@@ -6801,7 +7100,7 @@ mod tests {
             "the recheck is the guest's own read of its kernel"
         );
 
-        let bare = decide_over(root, Some(&table), true, refused_reading, || {
+        let bare = decide_over(root, Some(&table), true, "", refused_reading, || {
             Listing::Gone(
                 "nft lists the table inet minimal_class without its chain \
                      deny_out chain"
@@ -6814,13 +7113,13 @@ mod tests {
             "a table without its deny chain is not a table that refuses"
         );
 
-        let decided = decide_over(root, Some(&table), true, refused_reading, || {
+        let decided = decide_over(root, Some(&table), true, "", refused_reading, || {
             Listing::Listed
         });
         assert!(decided.can_decide_per_box());
         assert_eq!(decided.cause(), None, "a decided guest names no cause");
 
-        let native = decide_over(root, Some(&table), false, refused_reading, || {
+        let native = decide_over(root, Some(&table), false, "", refused_reading, || {
             panic!("the native decision does not read its kernel back")
         });
         assert!(
@@ -6841,6 +7140,7 @@ mod tests {
             root,
             Some(&table),
             true,
+            "",
             || {
                 probes.set(probes.get() + 1);
                 refused_reading()
@@ -6873,6 +7173,7 @@ mod tests {
             root,
             Some(&table),
             true,
+            "",
             || reading.clone(),
             || Listing::Listed,
         );
@@ -6886,7 +7187,7 @@ mod tests {
             "the effect is the verdict's whole second half"
         );
 
-        let decided = decide_over(root, Some(&table), true, refused_reading, || {
+        let decided = decide_over(root, Some(&table), true, "", refused_reading, || {
             Listing::Listed
         });
         assert!(decided.can_decide_per_box());
@@ -6919,6 +7220,7 @@ mod tests {
             root,
             Some(&table),
             true,
+            "",
             || unreadable.clone(),
             || Listing::Listed,
         );
@@ -8374,6 +8676,357 @@ mod tests {
         );
     }
 
+    /// The IPv4 addresses and prefixes of one `ip daddr` match: a `{ … }` set or a single one.
+    fn daddr_matches(rule: &str) -> Vec<String> {
+        let Some(after) = rule.split("ip daddr ").nth(1) else {
+            return Vec::new();
+        };
+        if let Some(set) = after.strip_prefix("{ ") {
+            let (set, _) = set.split_once(" }").expect("the set closes");
+            set.split(", ").map(str::to_string).collect()
+        } else {
+            vec![after.split(' ').next().unwrap_or_default().to_string()]
+        }
+    }
+
+    fn v4_in(prefix: &str, address: Ipv4Addr) -> bool {
+        let (network, length) = prefix.split_once('/').unwrap_or((prefix, "32"));
+        let network: Ipv4Addr = network.parse().expect("an IPv4 prefix");
+        let length: u32 = length.parse().expect("a prefix length");
+        let mask = u32::MAX.checked_shl(32 - length).unwrap_or(0);
+        u32::from(network) & mask == u32::from(address) & mask
+    }
+
+    /// Whether the rendered table refuses a box in the boxes subtree a new connection to
+    /// `address` with protocol `l4` at port `port`, as the shared-range chains decide it.
+    fn shared_range_refuses(ruleset: &str, address: Ipv4Addr, l4: &str, port: u16) -> bool {
+        let jump = chain_rules(ruleset, "shared_out");
+        let [jump] = jump.as_slice() else {
+            panic!("the shared-range chain holds one rule: {jump:?}");
+        };
+        assert!(jump.ends_with("jump shared_refuse"), "{jump}");
+        if !daddr_matches(jump)
+            .iter()
+            .any(|range| v4_in(range, address))
+        {
+            return false;
+        }
+        let admits = chain_rules(ruleset, "shared_refuse")
+            .into_iter()
+            .filter(|rule| rule.ends_with(" accept") && rule.contains("ip daddr "))
+            .any(|rule| {
+                let to = daddr_matches(rule).iter().any(|net| v4_in(net, address));
+                let on_port = if rule.contains("th dport ") {
+                    rule.contains(&format!("th dport {port} "))
+                        && rule.contains("meta l4proto { tcp, udp }")
+                } else if rule.contains(" dport ") {
+                    rule.contains(&format!("{l4} dport {port} "))
+                } else {
+                    true
+                };
+                to && on_port
+            });
+        !admits
+    }
+
+    #[test]
+    fn host_address_box_never_reaches_link_local_or_shared_range() {
+        let ruleset = rendered_ruleset_with_resolv_conf("nameserver 127.0.0.53\n");
+        let boxes = format!("{}/{}", tree_root_name(), sandbox::classifier::BOXES_DIR);
+        assert_eq!(
+            chain_rules(&ruleset, "shared_out"),
+            [format!(
+                "ip daddr {{ 169.254.0.0/16, 100.64.0.0/10 }} socket cgroupv2 level {} \"{boxes}\" jump shared_refuse",
+                boxes.split('/').count()
+            )
+            .as_str()],
+            "every box in the boxes subtree meets the shared-range refusal"
+        );
+        assert!(
+            ruleset.contains(
+                "chain shared_out {\n        type filter hook output priority filter; policy accept;"
+            ),
+            "the chain is a base chain of its own, so its accepts never admit what the deny \
+             chain refuses: {ruleset}"
+        );
+        let refuse = chain_rules(&ruleset, "shared_refuse");
+        assert_eq!(
+            refuse[refuse.len() - 3..],
+            [
+                "counter name \"refused\"",
+                "limit rate 1/second burst 4 packets log prefix \"minimal-classifier: refused \" level warn",
+                "reject with icmpx admin-prohibited",
+            ],
+            "the refusal is the deny chain's: one counter, one log prefix, an active reject"
+        );
+        let box_network = crate::net::DEFAULT_SUBNET.to_string();
+        assert!(
+            chain_rules(&ruleset, "shared_refuse")
+                .contains(&format!("ip daddr {box_network} accept").as_str()),
+            "the box network the switch serves stays reachable: {ruleset}"
+        );
+        for (address, port) in [
+            ("169.254.169.254", 80),
+            ("169.254.169.254", 443),
+            ("169.254.0.1", 22),
+            ("169.254.169.253", 53),
+            ("100.100.100.100", 53),
+            ("100.65.0.1", 443),
+            ("100.127.255.254", 80),
+        ] {
+            let address: Ipv4Addr = address.parse().expect("a test address");
+            for l4 in ["tcp", "udp"] {
+                assert!(
+                    shared_range_refuses(&ruleset, address, l4, port),
+                    "{l4} to {address}:{port} is refused"
+                );
+            }
+        }
+        for address in ["100.64.0.1", "100.64.255.254"] {
+            let address: Ipv4Addr = address.parse().expect("a test address");
+            assert!(
+                !shared_range_refuses(&ruleset, address, "tcp", 443),
+                "the box network's {address} stays reachable"
+            );
+        }
+        assert!(
+            !shared_range_refuses(
+                &ruleset,
+                ANSWERER_ADDRESS,
+                "udp",
+                crate::net::answerer::ANSWERER_PORT
+            ),
+            "the answerer stays reachable"
+        );
+    }
+
+    #[test]
+    fn ipv6_metadata_addresses_are_refused() {
+        let ruleset = rendered_ruleset();
+        let ipv6_out = chain_rules(&ruleset, "ipv6_out");
+        let named = ipv6_out
+            .iter()
+            .find(|rule| rule.starts_with("ip6 daddr {"))
+            .unwrap_or_else(|| panic!("the IPv6 chain names addresses: {ipv6_out:?}"));
+        for address in [
+            "fe80::/10",
+            "fd00:ec2::254",
+            "fd20:ce::254",
+            "fd00:c1::a9fe:a9fe",
+        ] {
+            assert!(
+                named.contains(&format!(" {address},"))
+                    || named.contains(&format!(" {address} }}")),
+                "{address} is refused by name: {named}"
+            );
+        }
+        assert!(
+            named.ends_with("jump ipv6_refuse"),
+            "the named addresses meet the IPv6 refusal: {named}"
+        );
+        assert!(
+            ipv6_out.iter().any(
+                |rule| rule.starts_with("meta nfproto ipv6 oifname != \"lo\"")
+                    && rule.ends_with("jump ipv6_refuse")
+            ),
+            "every other non-loopback IPv6 connection is still refused: {ipv6_out:?}"
+        );
+    }
+
+    #[test]
+    fn changed_dns_server_reads_as_out_of_date() {
+        assert_eq!(
+            refused_range_dns_servers(
+                "# comment\nnameserver 169.254.169.253\nnameserver 100.100.100.100\n\
+                 nameserver 100.64.0.1\nnameserver 8.8.8.8\nnameserver fe80::1\n\
+                 nameserver 169.254.169.253\n"
+            ),
+            [
+                Ipv4Addr::new(169, 254, 169, 253),
+                Ipv4Addr::new(100, 100, 100, 100)
+            ],
+            "only servers in a refused range outside the box network, each once"
+        );
+
+        let mount = standin_mount();
+        let resolv_conf = mount.mountinfo.with_file_name("resolv.conf");
+        let installed_over = "nameserver 169.254.169.253\nnameserver 1.1.1.1\n";
+        std::fs::write(&resolv_conf, installed_over).expect("the stand-in resolv.conf");
+        let stub = tempfile::tempdir().expect("a dir for the recording nft");
+        recording_nft(stub.path(), &[]);
+        let mut step = step_command(&mount, &GUEST_RESOLVER_FLAGS, Some(stub.path()));
+        let (uid, gid) = delegated_owner();
+        let installed = step
+            .env("SUDO_UID", uid.to_string())
+            .env("SUDO_GID", gid.to_string())
+            .env("MINIMAL_OVERRIDE_RESOLV_CONF", &resolv_conf)
+            .output()
+            .expect("running the install over the stand-in mount");
+        assert!(
+            installed.status.success(),
+            "the install succeeds: {}{}",
+            String::from_utf8_lossy(&installed.stdout),
+            String::from_utf8_lossy(&installed.stderr),
+        );
+        assert!(
+            mount.root.join("dns-server-169.254.169.253").is_dir(),
+            "the install records the DNS server its table admits"
+        );
+
+        assert_eq!(
+            installed_rules(&mount.root, installed_over),
+            InstalledRules::Current
+        );
+        assert_eq!(
+            installed_rules(
+                &mount.root,
+                "nameserver 1.1.1.1\nnameserver 169.254.169.253\n"
+            ),
+            InstalledRules::Current,
+            "a server outside the refused ranges, and the order, change nothing"
+        );
+        let moved = "nameserver 169.254.0.2\n";
+        assert_eq!(
+            installed_rules(&mount.root, moved),
+            InstalledRules::DnsServersChanged {
+                recorded: vec![Ipv4Addr::new(169, 254, 169, 253)],
+                host: vec![Ipv4Addr::new(169, 254, 0, 2)],
+            }
+        );
+        assert_eq!(
+            Decision::decided()
+                .over_installed_rules(&installed_rules(&mount.root, moved))
+                .cause(),
+            Some(Cause::DnsServersChanged)
+        );
+
+        // A second install over the moved resolver replaces the record.
+        std::fs::write(&resolv_conf, moved).expect("the moved resolv.conf");
+        let mut again = step_command(&mount, &GUEST_RESOLVER_FLAGS, Some(stub.path()));
+        let reinstalled = again
+            .env("SUDO_UID", uid.to_string())
+            .env("SUDO_GID", gid.to_string())
+            .env("MINIMAL_OVERRIDE_RESOLV_CONF", &resolv_conf)
+            .output()
+            .expect("running the install again");
+        assert!(
+            reinstalled.status.success(),
+            "the second install succeeds: {}",
+            String::from_utf8_lossy(&reinstalled.stderr),
+        );
+        assert_eq!(installed_rules(&mount.root, moved), InstalledRules::Current);
+        assert!(!mount.root.join("dns-server-169.254.169.253").exists());
+    }
+
+    #[test]
+    fn host_address_box_reaches_the_hosts_dns_server() {
+        let ruleset = rendered_ruleset_with_resolv_conf(
+            "# written by the host's DHCP client\n\
+             nameserver 169.254.169.253\n\
+             nameserver 10.0.0.2\n\
+             nameserver 100.64.0.1\n\
+             nameserver 100.100.100.100\n\
+             nameserver fd00:ec2::253\n\
+             nameserver 169.254.169.253\n\
+             search example.internal\n",
+        );
+        assert!(
+            chain_rules(&ruleset, "shared_refuse").contains(
+                &"ip daddr { 169.254.169.253, 100.100.100.100 } meta l4proto { tcp, udp } th dport 53 accept"
+            ),
+            "each IPv4 server in a refused range is named once, in file order: {ruleset}"
+        );
+        for server in ["169.254.169.253", "100.100.100.100"] {
+            let server: Ipv4Addr = server.parse().expect("a test address");
+            for l4 in ["tcp", "udp"] {
+                assert!(
+                    !shared_range_refuses(&ruleset, server, l4, 53),
+                    "{l4} DNS to the host's server {server} is admitted"
+                );
+            }
+            assert!(
+                shared_range_refuses(&ruleset, server, "tcp", 443),
+                "only the DNS port of {server} is admitted"
+            );
+        }
+        let metadata: Ipv4Addr = "169.254.169.254".parse().expect("a test address");
+        assert!(shared_range_refuses(&ruleset, metadata, "tcp", 80));
+
+        // The installer and the daemon read the same servers out of the same resolv.conf.
+        for resolv_conf in [
+            "",
+            "nameserver 127.0.0.53\n",
+            "nameserver 169.254.169.253\nnameserver 169.254.169.253\n",
+            "  nameserver\t169.254.0.2 # trailing comment\n#nameserver 169.254.0.3\n",
+            "nameserver 100.64.0.1\nnameserver 100.65.0.1\nnameserver 100.127.255.255\n\
+             nameserver 100.128.0.1\nnameserver 169.253.0.1\nnameserver 169.255.0.1\n",
+            "nameserver 169.254.1.256\nnameserver 169.254.01.2\nnameserver 169.254.1.2.3\n\
+             nameserver fe80::1\nnameserver 169.254.4.4\n",
+            "domain example.internal\nnameserver 100.100.100.100\noptions ndots:2\n",
+        ] {
+            let rendered = rendered_ruleset_with_resolv_conf(resolv_conf);
+            let admitted: Vec<Ipv4Addr> = chain_rules(&rendered, "shared_refuse")
+                .iter()
+                .find_map(|rule| {
+                    rule.strip_prefix("ip daddr { ")?
+                        .strip_suffix(" } meta l4proto { tcp, udp } th dport 53 accept")
+                })
+                .map(|set| {
+                    set.split(", ")
+                        .map(|server| server.parse().expect("the table names IPv4 servers"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(
+                admitted,
+                refused_range_dns_servers(resolv_conf),
+                "the installer's DNS servers over {resolv_conf:?}: {rendered}"
+            );
+        }
+
+        // A deny-all box is refused everything but the answerer before this chain is reached.
+        let output = chain_rules(&ruleset, "output");
+        assert!(
+            output[0].contains(sandbox::config::DENY_DIR) && output[0].ends_with("jump deny_out"),
+            "{output:?}"
+        );
+        assert!(
+            !chain_rules(&ruleset, "deny_out")
+                .iter()
+                .any(|rule| rule.contains("169.254.169.253") || rule.contains("100.100.100.100")),
+            "the deny chain admits none of the host's DNS servers: {ruleset}"
+        );
+    }
+
+    #[test]
+    fn host_address_box_keeps_loopback() {
+        let ruleset = rendered_ruleset_with_resolv_conf("nameserver 127.0.0.53\n");
+        assert!(
+            !ruleset.contains("th dport 53 accept"),
+            "a loopback DNS server is never refused, so the table names no DNS server: {ruleset}"
+        );
+        for address in ["127.0.0.1", "127.0.0.53", "127.0.64.5", "127.255.255.254"] {
+            let address: Ipv4Addr = address.parse().expect("a test address");
+            for l4 in ["tcp", "udp"] {
+                assert!(
+                    !shared_range_refuses(&ruleset, address, l4, 8080),
+                    "{l4} to loopback {address} is not refused"
+                );
+            }
+        }
+        let ipv6_out = chain_rules(&ruleset, "ipv6_out");
+        assert!(
+            ipv6_out.iter().all(|rule| !rule.contains("::1")),
+            "no IPv6 rule names the loopback address: {ipv6_out:?}"
+        );
+        assert!(
+            ipv6_out
+                .iter()
+                .all(|rule| rule.contains("oifname != \"lo\"")),
+            "every IPv6 refusal leaves loopback alone: {ipv6_out:?}"
+        );
+    }
+
     #[test]
     fn host_ip_box_ipv6_egress_refused() {
         let ruleset = rendered_ruleset();
@@ -8386,7 +9039,7 @@ mod tests {
         );
         let ipv6_out = chain_rules(&ruleset, "ipv6_out");
         assert_eq!(
-            ipv6_out,
+            ipv6_out[1..],
             [format!(
                 "meta nfproto ipv6 oifname != \"lo\" socket cgroupv2 level {} \"{boxes}\" jump ipv6_refuse",
                 boxes.split('/').count()

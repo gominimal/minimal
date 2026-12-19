@@ -1,0 +1,18 @@
+[package]
+name = "boxplan"
+description = "The pure planning kernel of a box launch: who a box is in kernel terms, the order its mounts are made in, the order its credentials are dropped in, and how the daemon reads a launch's progress. No I/O; every function is total and its intended theorem is stated beside it."
+rust-version.workspace = true
+version = "0.0.1"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No dependencies, on purpose: a verification tool has to ingest everything
+# the kernel's types touch.
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

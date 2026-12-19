@@ -25,6 +25,7 @@ pub use subsets::SubsetSpec;
 pub mod target;
 pub use target::Target;
 pub mod ncl_eval;
+pub mod walk;
 
 use std::{
     env, fmt,
@@ -320,10 +321,18 @@ pub fn link_collision(src: &Path, dst: &Path) -> LinkCollision {
 /// `configure` (`make` sees it older than `configure.ac`) and dies in `missing autoconf`. The copy
 /// is opened for reading because a tarball's `0444` refuses a write open, and `futimens` needs
 /// only the file's owner, which this process is.
+///
+/// A copy that fails removes what it wrote. The caller found no file at `dst`, and a later call
+/// keeps a file it finds there, so a partial copy left in place would stand for the whole file.
 fn copy_keeping_mtime(src: &Path, meta: &std::fs::Metadata, dst: &Path) -> std::io::Result<()> {
-    std::fs::copy(src, dst)?;
-    let mtime = meta.modified()?;
-    std::fs::File::open(dst)?.set_times(std::fs::FileTimes::new().set_modified(mtime))
+    let copied = std::fs::copy(src, dst).and_then(|_| {
+        let mtime = meta.modified()?;
+        std::fs::File::open(dst)?.set_times(std::fs::FileTimes::new().set_modified(mtime))
+    });
+    if copied.is_err() {
+        let _ = std::fs::remove_file(dst);
+    }
+    copied
 }
 
 /// Creates a hardlink farm in dst representing files in src, recursively.
@@ -888,7 +897,7 @@ pub fn remove_dir_all<P: AsRef<Path>>(dir: P) -> Result<(), std::io::Error> {
             // Go's module cache has non-writable directories, which fail remove_dir_all. Make
             // them writable, as `go clean -modcache` does.
             // https://cs.opensource.google/go/go/+/refs/tags/go1.25.7:src/cmd/go/internal/modfetch/fetch.go;l=426-438
-            for entry in walkdir::WalkDir::new(&dir) {
+            for entry in walk::new(&dir) {
                 if let Ok(entry) = entry
                     && entry.file_type().is_dir()
                 {
@@ -970,6 +979,72 @@ mod tests {
         let copied = std::fs::metadata(&dst).unwrap();
         assert_eq!(copied.permissions().mode() & 0o777, 0o444);
         assert_eq!(copied.modified().unwrap(), old);
+    }
+
+    /// A cross-device copy that fails part-way leaves no file at the destination, so the next
+    /// call copies the whole file. A file left there would be kept as it is. The source is
+    /// `/proc/self/mem`: it opens as a regular file and its first read fails, after the copy
+    /// has created the destination.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cross_device_copy_that_fails_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("lib.so");
+        let broken = Path::new("/proc/self/mem");
+        let meta = std::fs::metadata(broken).unwrap();
+        super::copy_keeping_mtime(broken, &meta, &dst).unwrap_err();
+        assert!(!dst.exists(), "the failed copy left a file behind");
+
+        let src = dir.path().join("whole");
+        std::fs::write(&src, "whole").unwrap();
+        let meta = std::fs::metadata(&src).unwrap();
+        super::copy_keeping_mtime(&src, &meta, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"whole");
+    }
+
+    /// Go's module cache marks its directories 0555: the files in them
+    /// cannot be unlinked until the directory is writable again.
+    #[test]
+    fn remove_dir_all_removes_a_read_only_directory_and_its_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let ro = root.join("mod@v1.0.0");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::write(ro.join("go.mod"), "module m\n").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let removed = super::remove_dir_all(&root);
+        if ro.exists() {
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        removed.unwrap();
+        assert!(!root.exists());
+    }
+
+    /// A directory with no read bit is made readable when the walk yields it,
+    /// before the walk opens it, so its contents are reached and removed too.
+    /// Skipped when the process reads it anyway (it runs as root).
+    #[test]
+    fn remove_dir_all_removes_an_unreadable_directory_and_its_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for mode in [0o000, 0o300] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("cache");
+            let locked = root.join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::write(locked.join("file"), "x").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+            if std::fs::read_dir(&locked).is_ok() {
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+                return;
+            }
+            let removed = super::remove_dir_all(&root);
+            if locked.exists() {
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            removed.unwrap_or_else(|e| panic!("mode {mode:o}: {e}"));
+            assert!(!root.exists(), "mode {mode:o}");
+        }
     }
 
     use super::*;

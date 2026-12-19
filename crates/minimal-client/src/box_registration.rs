@@ -133,8 +133,8 @@ async fn control_exchange_with_vm_host(
     sock_path: &Path,
     request: minimald_rpc::BoxControlRequest,
 ) -> anyhow::Result<(minimald_rpc::BoxControlReply, tokio::net::UnixStream)> {
-    use tokio::io::AsyncBufReadExt as _;
-    use tokio::io::AsyncWriteExt as _;
+    use minimald_rpc::lines::{MAX_REPLY_LINE_BYTES, read_line, write_json_line};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 
     // A reply that does not parse means the host answered, so it stays a plain error and not
     // [`HostUnreachable`].
@@ -149,20 +149,23 @@ async fn control_exchange_with_vm_host(
                 ),
             )
         })?;
-    let mut line =
-        serde_json_lenient::to_string(&request).context("serializing the box control request")?;
-    line.push('\n');
+    let mut line = Vec::new();
+    write_json_line(&mut line, &request).context("serializing the box control request")?;
     stream
-        .write_all(line.as_bytes())
+        .write_all(&line)
         .await
         .map_err(|error| HostUnreachable::over(error, "writing the box control request"))?;
-    let mut reply = String::new();
-    // The daemon writes nothing past its one reply line until the client
-    // writes again, so the reader buffers nothing the connection still owes.
-    tokio::io::BufReader::new(&mut stream)
-        .read_line(&mut reply)
+    // The daemon writes nothing past its one reply line until the client writes again, so the
+    // reader buffers nothing the connection still owes. One byte past the bound lets the shared
+    // reader tell a long line from a full one.
+    let mut raw = Vec::new();
+    tokio::io::BufReader::new((&mut stream).take(MAX_REPLY_LINE_BYTES as u64 + 1))
+        .read_until(b'\n', &mut raw)
         .await
         .map_err(|error| HostUnreachable::over(error, "reading the box control reply"))?;
+    let reply = read_line(&mut raw.as_slice(), MAX_REPLY_LINE_BYTES)
+        .context("reading the box control reply")?
+        .unwrap_or_default();
     if reply.trim().is_empty() {
         return Err(HostUnreachable::error(
             "the VM host daemon closed its control socket without answering the box control request",
@@ -918,8 +921,8 @@ async fn register_box_at(
                 tracing::warn!(
                     box = %name,
                     "the VM host registered {} of {} task addresses for this box: its \
-                     address run is nearly full, so at most {} task runs may be in \
-                     progress at once",
+                     address run is nearly full, so at most {} processes of the package \
+                     builds it asks for may be attached at once",
                     web.task_addresses.len(),
                     minimald_rpc::TASK_SLOTS_PER_BOX,
                     web.task_addresses.len(),
@@ -1341,6 +1344,64 @@ mod tests {
             !settle_lease_after_cleanup(None, CleanupOutcome::Destroyed).await,
             "with no lease, a destroyed session's row is the caller's to withdraw"
         );
+    }
+
+    /// A daemon that closes before its reply still reads as the host unreached, and a cut or
+    /// overlong reply is refused with the shared line reader's words.
+    #[tokio::test]
+    async fn registration_reads_lines_through_the_shared_reader() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let overlong = vec![b'x'; minimald_rpc::lines::MAX_REPLY_LINE_BYTES + 1];
+        let cases: [(&[u8], &str, bool); 3] = [
+            (
+                b"",
+                "the VM host daemon closed its control socket without answering the box control request",
+                true,
+            ),
+            (
+                b"{\"Error\":",
+                "the connection closed after 9 bytes of a line and before its newline",
+                false,
+            ),
+            (
+                &overlong,
+                "the line passed 1048576 bytes without a newline",
+                false,
+            ),
+        ];
+        for (sent, said, unreachable) in cases {
+            let dir = tempfile::TempDir::new().unwrap();
+            let sock_path = dir.path().join("control.sock");
+            let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+            let sent = sent.to_vec();
+            let daemon = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = tokio::io::BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the client stops reading at the bound and may close first"
+                )]
+                let _ = stream.get_mut().write_all(&sent).await;
+            });
+            let error = control_request_with_vm_host(
+                &sock_path,
+                minimald_rpc::BoxControlRequest::ReadRow(minimald_rpc::ReadRowRequest {
+                    name: "dev".to_string(),
+                }),
+            )
+            .await
+            .expect_err("a reply with no whole line fails");
+            daemon.await.unwrap();
+            assert!(format!("{error:#}").contains(said), "{error:#}");
+            assert_eq!(
+                error.downcast_ref::<HostUnreachable>().is_some(),
+                unreachable,
+                "{error:#}"
+            );
+        }
     }
 
     #[tokio::test]

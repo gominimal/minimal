@@ -382,7 +382,7 @@ pub struct Container {
     run_dir: PathBuf,
     /// Whether the pre-exec closure calls `setsid(2)` without taking a controlling terminal.
     new_session: bool,
-    /// The patches whose mount point is in the session's home or workbench, bound by the pre-exec
+    /// The attachments whose mount point is in the session's home or workbench, bound by the pre-exec
     /// closure through handles rather than by hakoniwa by path, sorted by where they land.
     session_binds: Vec<session_bind::SessionBind>,
     /// The status a command exits with when a setup step of its pre-exec closure fails.
@@ -1344,10 +1344,10 @@ fn exec_box_program(
         report: closure_report,
         code: unstarted_code,
     };
-    // Binds the session's home and workbench patches first. Each source and mount point is opened
+    // Binds the session's home and workbench attachments first. Each source and mount point is opened
     // once beneath its tree, refusing a path out of it, and the bind goes through those handles, so
     // a link the box swaps in after a check cannot redirect it. The box's user namespace still
-    // holds CAP_SYS_ADMIN over this mount namespace. A patch that cannot be bound ends the box.
+    // holds CAP_SYS_ADMIN over this mount namespace. An attachment that cannot be bound ends the box.
     if let Err((what, e)) = session_bind::bind_all(session_binds) {
         exit_child(&what, &e, &exit);
     }
@@ -2587,7 +2587,7 @@ impl<C: Channel> Sandbox<C> {
         let mounts = session_bind::plan(&trees, self.config.wd.fs_mappings(), locked_ms_flags)
             .map_err(|path| {
                 Error::Execution(ExecutionError::MountError {
-                    msg: "a patch read from the session's home or workbench must land in the \
+                    msg: "an attachment read from the session's home or workbench must land in the \
                           home or workbench. Put the entry's path under one of them",
                     path,
                 })
@@ -3063,9 +3063,14 @@ impl Sandbox {
         let output_dir = self.base_dir.join("build").join("output");
         let dest_dir = dest_dir.as_ref();
 
-        for entry in walkdir::WalkDir::new(&output_dir) {
-            let entry =
-                entry.map_err(|e| Error::IO("walking outputs", output_dir.clone(), e.into()))?;
+        for entry in common::walk::new(&output_dir) {
+            let entry = entry.map_err(|e| {
+                Error::IO(
+                    "walking outputs",
+                    output_dir.clone(),
+                    common::walk::io_error(e),
+                )
+            })?;
             let path = entry.path();
             let file_type = entry.file_type();
 
@@ -6649,7 +6654,7 @@ int main(void) {
     /// stage.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_session_tree_patch_never_reaches_hakoniwas_mount_list() {
+    fn a_session_tree_attachment_never_reaches_hakoniwas_mount_list() {
         let (_tmp, base) = make_base_with_synth();
         let trees = tempfile::TempDir::new().unwrap();
         let home = trees.path().join("home");
@@ -7502,16 +7507,16 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// A session box with a read-only patch in its home, one in its workbench, and one from
+    /// A session box with a read-only attachment in its home, one in its workbench, and one from
     /// outside both that lands under `/home` has each mounted read-only at its place by the
     /// pre-exec closure before the program runs, and the stage the outside one came through is
     /// gone.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_closure_binds_a_session_boxs_patches_at_their_place() {
+    async fn the_closure_binds_a_session_boxs_attachments_at_their_place() {
         if let Some(reason) = user_namespaces_restriction() {
             eprintln!(
-                "skipping the_closure_binds_a_session_boxs_patches_at_their_place: this host \
+                "skipping the_closure_binds_a_session_boxs_attachments_at_their_place: this host \
                  denies the unprivileged user namespace every sandbox starts by unsharing: \
                  {reason}"
             );
@@ -7543,8 +7548,8 @@ int main(int argc, char **argv) {
             mapping(&working.join("w"), "/workbench/w"),
             mapping(&outside, "/home/o"),
         ];
-        let patches = ["/home/x", "/workbench/w", "/home/o"];
-        let mut probe_args: Vec<String> = patches
+        let attachments = ["/home/x", "/workbench/w", "/home/o"];
+        let mut probe_args: Vec<String> = attachments
             .iter()
             .flat_map(|p| [format!("MOUNTINFO:{p}"), format!("WRITE:{p}/token")])
             .collect();
@@ -7556,9 +7561,9 @@ int main(int argc, char **argv) {
         .await;
         let report = held.release_and_report().await;
 
-        for patch in patches {
+        for attachment in attachments {
             let mount = report
-                .get(&format!("mountinfo {patch}"))
+                .get(&format!("mountinfo {attachment}"))
                 .cloned()
                 .unwrap_or_else(|| "no report".to_string());
             let flags: Vec<&str> = mount
@@ -7569,14 +7574,14 @@ int main(int argc, char **argv) {
                 .collect();
             assert!(
                 mount != "absent" && flags.contains(&"ro") && flags.contains(&"nosuid"),
-                "{patch} is a read-only, nosuid mount of its own in the box: {mount:?}"
+                "{attachment} is a read-only, nosuid mount of its own in the box: {mount:?}"
             );
             assert_eq!(
                 report
-                    .get(&format!("open {patch}/token"))
+                    .get(&format!("open {attachment}/token"))
                     .map(String::as_str),
                 Some("errno 30"),
-                "{patch}/token cannot be opened for writing (EROFS): {report:?}"
+                "{attachment}/token cannot be opened for writing (EROFS): {report:?}"
             );
         }
         assert_eq!(

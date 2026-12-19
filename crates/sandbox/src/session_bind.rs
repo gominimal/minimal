@@ -1,4 +1,4 @@
-//! Binds a session's patches into its home and workbench through handles that no later rename or
+//! Binds a session's attachments into its home and workbench through handles that no later rename or
 //! link swap can redirect.
 //!
 //! The box owns both trees and can turn any path in them into a link at any moment, so a bind by
@@ -7,7 +7,7 @@
 //! them with [`bind_all`] after the root is pivoted, while the box still holds its user
 //! namespace's root and the trees are mounted.
 //!
-//! Every source is opened before the first bind, so a `~/a/b` patch is the session home's `a/b`
+//! Every source is opened before the first bind, so a `~/a/b` attachment is the session home's `a/b`
 //! laid over a mapping at `/home/a`, never that mapping's own `b`. Mount points are resolved
 //! without `RESOLVE_NO_XDEV` for the same layering. A source outside the trees is bound by
 //! hakoniwa onto a [`STAGE`] path and moved from there.
@@ -32,7 +32,7 @@ const OPEN_TREE_CLONE: libc::c_uint = 1;
 const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x04;
 const MOVE_MOUNT_T_EMPTY_PATH: libc::c_uint = 0x40;
 
-/// How a patch path is resolved beneath its tree: never outside it (no `..` or link out of it, no
+/// How an attachment path is resolved beneath its tree: never outside it (no `..` or link out of it, no
 /// absolute link) and never through a `/proc` magic link. A relative link that stays in the tree
 /// is followed.
 const RESOLVE_IN_TREE: u64 = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
@@ -119,7 +119,7 @@ pub(crate) enum Why {
     Kernel(i32),
 }
 
-/// A patch path refused beneath its tree, with what to do about it. Carried
+/// An attachment path refused beneath its tree, with what to do about it. Carried
 /// in an [`io::Error`] (see [`refusal`]), whose text it is, so a failure
 /// shows this sentence and not an errno.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,7 +153,7 @@ impl Refused {
             format!("`{}`", self.show(link))
         } else {
             format!(
-                "`{}`, on the patch path `{}`,",
+                "`{}`, on the attachment path `{}`,",
                 self.show(link),
                 self.show(&self.rel)
             )
@@ -168,20 +168,20 @@ impl std::fmt::Display for Refused {
         match &self.why {
             Why::Climbs => write!(
                 f,
-                "The patch path `{path}` climbs out of the session's {tree} through `..`. \
-                 Name the patch by a path that stays in the {tree}."
+                "The attachment path `{path}` climbs out of the session's {tree} through `..`. \
+                 Name the attachment by a path that stays in the {tree}."
             ),
             Why::LinkClimbs { link, to } => write!(
                 f,
                 "{} is a symbolic link to `{}`. That link climbs out of the session's {tree}. \
-                 A patch is reached only through links that stay in the {tree}. Point that \
+                 An attachment is reached only through links that stay in the {tree}. Point that \
                  link at a place in the {tree}, or remove it.",
                 self.the_link(link),
                 to.display()
             ),
             Why::Absolute { link, to } => write!(
                 f,
-                "{} is a symbolic link to the absolute path `{}`. A patch path follows only \
+                "{} is a symbolic link to the absolute path `{}`. An attachment path follows only \
                  relative links, also when an absolute one names a place in the {tree}. \
                  Replace it with a relative link that stays in the {tree}, or remove it.",
                 self.the_link(link),
@@ -189,24 +189,24 @@ impl std::fmt::Display for Refused {
             ),
             Why::Loop => write!(
                 f,
-                "The patch path `{path}` goes through more than {MAX_LINKS} symbolic links, \
+                "The attachment path `{path}` goes through more than {MAX_LINKS} symbolic links, \
                  so they loop. Remove the loop among the links on it."
             ),
             Why::NotDir { at } => write!(
                 f,
-                "`{}`, on the patch path `{path}`, is not a directory, so the path cannot go \
-                 on after it. Name the patch by a path through directories.",
+                "`{}`, on the attachment path `{path}`, is not a directory, so the path cannot go \
+                 on after it. Name the attachment by a path through directories.",
                 self.show(at)
             ),
             Why::Kernel(libc::ELOOP) => write!(
                 f,
-                "The patch path `{path}` goes through a /proc magic link or a loop of \
-                 symbolic links, which a patch never follows. Remove that link."
+                "The attachment path `{path}` goes through a /proc magic link or a loop of \
+                 symbolic links, which an attachment never follows. Remove that link."
             ),
             Why::Kernel(_) => write!(
                 f,
-                "The patch path `{path}` leads out of the session's {tree} through `..` or a \
-                 symbolic link that is absolute or leaves it. A patch is reached only through \
+                "The attachment path `{path}` leads out of the session's {tree} through `..` or a \
+                 symbolic link that is absolute or leaves it. An attachment is reached only through \
                  relative links that stay in the {tree}. Replace or remove that link."
             ),
         }
@@ -252,17 +252,17 @@ pub(crate) fn explain_failure(target: &str, e: io::Error) -> io::Error {
     let text = match errno {
         libc::EPERM | libc::EACCES => format!(
             "`{target}` changed under the daemon between its check and the mount (a mount or \
-             a link the box put there), so the patch was not placed. Start the box again, and \
+             a link the box put there), so the attachment was not placed. Start the box again, and \
              keep that path a plain directory or file."
         ),
         libc::ENOENT => format!(
-            "what the patch at `{target}` is made from went away after the daemon checked it, \
-             so the patch was not placed. Put it back, or remove the patch from the session, \
+            "what the attachment at `{target}` is made from went away after the daemon checked it, \
+             so the attachment was not placed. Put it back, or remove the attachment from the session, \
              and start the box again."
         ),
         libc::ENOTDIR => format!(
-            "a name on the path to `{target}` is a file, not a directory, so the patch was not \
-             placed. Name the patch by a path through directories."
+            "a name on the path to `{target}` is a file, not a directory, so the attachment was not \
+             placed. Name the attachment by a path through directories."
         ),
         _ => return e,
     };
@@ -296,7 +296,7 @@ pub(crate) enum Source {
     },
 }
 
-/// One patch the box's pre-exec closure binds: its mount point is in a tree.
+/// One attachment the box's pre-exec closure binds: its mount point is in a tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionBind {
     pub(crate) source: Source,
@@ -383,7 +383,7 @@ pub(crate) fn plan<'a>(
             locked,
         });
     }
-    // Sorted by mount point, so a patch nested in another lands on top of it. The sort is stable,
+    // Sorted by mount point, so an attachment nested in another lands on top of it. The sort is stable,
     // so of two mappings onto one mount point the later is on top.
     binds.sort_by(|a, b| a.target.cmp(&b.target));
     Ok(Plan { by_path, binds })
@@ -417,25 +417,27 @@ impl SessionBind {
         let target = &self.target;
         match (step, &self.source) {
             (Step::Source, Source::Tree { name, .. }) => {
-                format!("reading the patch for `{target}` from the session's {name}")
+                format!("reading the attachment for `{target}` from the session's {name}")
             }
             (Step::Source, Source::Staged { .. }) => {
-                format!("reading the patch for `{target}` from outside the session")
+                format!("reading the attachment for `{target}` from outside the session")
             }
-            (Step::MountPoint, Source::Tree { .. }) => format!("placing the patch at `{target}`"),
+            (Step::MountPoint, Source::Tree { .. }) => {
+                format!("placing the attachment at `{target}`")
+            }
             (Step::MountPoint, Source::Staged { .. }) => {
-                format!("placing the patch from outside the session at `{target}`")
+                format!("placing the attachment from outside the session at `{target}`")
             }
         }
     }
 }
 
-/// Binds every patch in `binds`, sorted by mount point as [`plan`] leaves them. Runs in the box's
+/// Binds every attachment in `binds`, sorted by mount point as [`plan`] leaves them. Runs in the box's
 /// pre-exec closure. The first failure is returned with what was being done, and the box must
 /// not run.
 ///
 /// Each tree's mount is opened afresh for each step: it is the rootfs's own mount point, not a
-/// name the box can change, and a fresh open sees a patch of the tree itself that an earlier bind
+/// name the box can change, and a fresh open sees an attachment of the tree itself that an earlier bind
 /// laid over it.
 pub(crate) fn bind_all(binds: &[SessionBind]) -> Result<(), (String, io::Error)> {
     if binds.is_empty() {
@@ -611,7 +613,7 @@ fn unmount_stage() {
     }
 }
 
-/// Creates the patch path `rel` beneath the tree at `root`, the tree `view`, when it does not exist
+/// Creates the attachment path `rel` beneath the tree at `root`, the tree `view`, when it does not exist
 /// yet, by a [`walk`] that never makes anything out of the tree. A file is created holding
 /// `contents`, and one that appears meanwhile is left as it is. A path out of the tree is a
 /// [`Refused`]. `create_dir_all` and `fs::write` would follow a box-made link out of the tree.
@@ -633,7 +635,7 @@ struct Make<'c> {
 }
 
 /// One step of a [`walk`]. `Up` holds the index of the link whose target the `..` is in, or `None`
-/// for the patch path itself.
+/// for the attachment path itself.
 enum Part {
     Name(OsString),
     Up(Option<usize>),
@@ -991,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_patch_path_resolves_to_its_own_object() {
+    fn a_plain_attachment_path_resolves_to_its_own_object() {
         let (_root, home, _outside) = home_and_outside();
         let home_fd = open_dir(&home).unwrap();
         let handle = resolve(home_fd.as_fd(), HOME, Path::new("x")).unwrap();
@@ -1016,7 +1018,7 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(home.join("x/token")).unwrap(),
             "OUT",
-            "by name, the patch path now leads out of the home"
+            "by name, the attachment path now leads out of the home"
         );
 
         assert_eq!(
@@ -1109,18 +1111,20 @@ mod tests {
     }
 
     #[test]
-    fn bind_all_lays_a_home_patch_over_a_staged_mapping_as_hakoniwa_did() {
+    fn bind_all_lays_a_home_attachment_over_a_staged_mapping_as_hakoniwa_did() {
         if crate::skip_in_minimal_box(
-            "bind_all_lays_a_home_patch_over_a_staged_mapping_as_hakoniwa_did",
+            "bind_all_lays_a_home_attachment_over_a_staged_mapping_as_hakoniwa_did",
         ) {
             return;
         }
-        if skip_without_userns("bind_all_lays_a_home_patch_over_a_staged_mapping_as_hakoniwa_did") {
+        if skip_without_userns(
+            "bind_all_lays_a_home_attachment_over_a_staged_mapping_as_hakoniwa_did",
+        ) {
             return;
         }
-        let Some(root) =
-            bindable_tempdir("bind_all_lays_a_home_patch_over_a_staged_mapping_as_hakoniwa_did")
-        else {
+        let Some(root) = bindable_tempdir(
+            "bind_all_lays_a_home_attachment_over_a_staged_mapping_as_hakoniwa_did",
+        ) else {
             return;
         };
         let t = root.path();
@@ -1264,7 +1268,7 @@ mod tests {
     }
 
     #[test]
-    fn the_failure_names_the_step_and_the_patch() {
+    fn the_failure_names_the_step_and_the_attachment() {
         let tree = SessionBind {
             source: Source::Tree {
                 mount: "/home".into(),
@@ -1287,19 +1291,19 @@ mod tests {
         };
         assert_eq!(
             tree.failure(Step::Source),
-            "reading the patch for `/home/x811` from the session's home"
+            "reading the attachment for `/home/x811` from the session's home"
         );
         assert_eq!(
             tree.failure(Step::MountPoint),
-            "placing the patch at `/home/x811`"
+            "placing the attachment at `/home/x811`"
         );
         assert_eq!(
             staged.failure(Step::Source),
-            "reading the patch for `/home/x811` from outside the session"
+            "reading the attachment for `/home/x811` from outside the session"
         );
         assert_eq!(
             staged.failure(Step::MountPoint),
-            "placing the patch from outside the session at `/home/x811`"
+            "placing the attachment from outside the session at `/home/x811`"
         );
     }
 
@@ -1347,7 +1351,7 @@ mod tests {
             }
         );
         assert!(
-            text.starts_with("`~/x/up`, on the patch path `~/x/up/token`, is a symbolic link")
+            text.starts_with("`~/x/up`, on the attachment path `~/x/up/token`, is a symbolic link")
                 && text.contains("climbs out of the session's home")
                 && text.contains("Point that link at a place in the home, or remove it."),
             "{text}"
@@ -1393,8 +1397,9 @@ mod tests {
         let err = create_beneath(&home, HOME, Path::new("x/token/../y"), false, b"").unwrap_err();
         assert_eq!(errno_of(&err), Some(libc::ENOTDIR));
         assert!(
-            err.to_string()
-                .starts_with("`~/x/token`, on the patch path `~/x/token/../y`, is not a directory"),
+            err.to_string().starts_with(
+                "`~/x/token`, on the attachment path `~/x/token/../y`, is not a directory"
+            ),
             "{err}"
         );
         assert!(!outside.join("new").exists(), "nothing was made outside");
@@ -1464,7 +1469,7 @@ mod tests {
         assert_eq!(
             identity(&source),
             identity_of(&home.join(".dotfiles/c.json")),
-            "the patch resolves through the link to what was made"
+            "the attachment resolves through the link to what was made"
         );
 
         let point = resolve_or_create(home_fd.as_fd(), HOME, Path::new(".d.json"), true).unwrap();
@@ -1519,7 +1524,7 @@ mod tests {
         assert_eq!(
             targets,
             vec!["/home/.c.json", "/home/a", "/home/a/b", "/workbench/w"],
-            "sorted by mount point, so a nested patch lands on top"
+            "sorted by mount point, so a nested attachment lands on top"
         );
         assert!(plan.stages());
         assert_eq!(

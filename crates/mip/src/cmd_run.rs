@@ -162,7 +162,7 @@ pub async fn cmd_run(args: RunArgs, ctx: &mut Context) -> Result<(), Error> {
                 None
             };
 
-            let task = gate_task_patches(&task_name, task, ctx)?;
+            let task = gate_task_attachments(&task_name, task, ctx)?;
             run_task(&task_name, &task, parsed_args, graph, ctx).await
         }
         RunVariant::BySpec { .. } => {
@@ -172,17 +172,17 @@ pub async fn cmd_run(args: RunArgs, ctx: &mut Context) -> Result<(), Error> {
 }
 
 /// Judges the `[patches]` entries of the task `mip run <task>` names against the user's
-/// `user_policy.toml`, through [`mctx::gate_task_patches`] and the config's
-/// [`crate::patch_gate::UserPolicyGate`]. An entry an `ignore` rule dropped is named in a warning.
+/// `user_policy.toml`, through [`mctx::gate_task_attachments`] and the config's
+/// [`crate::attachment_gate::UserPolicyGate`]. An entry an `ignore` rule dropped is named in a warning.
 ///
 /// Only the named-task lane is gated: the project file is the untrusted input, and a `--task-spec`
 /// is typed by the user.
-fn gate_task_patches(
+fn gate_task_attachments(
     task_name: &str,
     task: mfile::Task,
     ctx: &Context,
 ) -> Result<mfile::Task, Error> {
-    let gated = mctx::gate_task_patches(ctx, task_name, task)?;
+    let gated = mctx::gate_task_attachments(ctx, task_name, task)?;
     if let Some(notice) = gated.ignored_notice(task_name) {
         // On stderr, not a log record: a `RUST_LOG=error` filter would hide the one line that says
         // the task runs without a mount it asked for. The nested run sends the same notice as a
@@ -296,12 +296,12 @@ pub async fn run_task(
                 None
             },
             task.state_key.as_ref(),
-            Some(&task.patch),
+            Some(&task.attachment),
             Some(&task.vars),
             task.packages.clone(),
             // `mip` runs on the user's own host, where the sandbox mirrors
             // host paths, so `~` means the invoking user's home.
-            mctx::PatchHome::Ambient,
+            mctx::AttachmentHome::Ambient,
         )
         .await?;
 
@@ -353,12 +353,12 @@ pub async fn run_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::patch_gate::UserPolicyGate;
-    use mctx::{ConfigBuilder, TaskPatchPolicy};
+    use crate::attachment_gate::UserPolicyGate;
+    use mctx::{ConfigBuilder, TaskAttachmentPolicy};
     use std::sync::Arc;
 
     #[test]
-    fn mip_run_refuses_a_task_whose_patch_the_policy_denies() {
+    fn mip_run_refuses_a_task_whose_attachment_the_policy_denies() {
         let state = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
         let policy_file = cfg.path().join("user_policy.toml");
@@ -373,7 +373,7 @@ mod tests {
             .with_repo_dir(manifest_dir.join("../mctx/testdata/patchrepo"))
             .with_stdlib_dir(manifest_dir.join("../stdlib/minimal-ncl"))
             .with_no_fetch(true)
-            .with_task_patch_policy(TaskPatchPolicy::Gated(Arc::new(UserPolicyGate::at(
+            .with_task_attachment_policy(TaskAttachmentPolicy::Gated(Arc::new(UserPolicyGate::at(
                 policy_file.clone(),
             ))))
             .build()
@@ -392,7 +392,7 @@ mod tests {
             .unwrap();
         let err = rt
             .block_on(cmd_run(args, &mut ctx))
-            .expect_err("a denied patch must refuse the run");
+            .expect_err("a denied attachment must refuse the run");
         let text = format!("{err}");
         assert!(text.contains("policy denied"), "{text}");
         assert!(text.contains("/min-test-1128-denied"), "{text}");

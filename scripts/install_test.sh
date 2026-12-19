@@ -1139,7 +1139,7 @@ case_finalize_install_uninstall() {
     _undo_paths="$({
         awk '/const [A-Z_]+: &str =/ { want = 2 } want > 0 { print; want-- }' \
             "$_src/minimal/src/resolver.rs"
-        grep 'const GLOBAL_CHANNEL_SOCK' "$_src/minvmd/src/net/answerer.rs"
+        grep 'const GLOBAL_CHANNEL_SOCK' "$_src/zoneanswerer/src/answerer.rs"
     } | sed -n 's|.*"\(/[^"]*\)".*|\1|p' | sort -u)"
     _undo_n=0
     while IFS= read -r _undo_p; do

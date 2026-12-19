@@ -74,15 +74,15 @@ fn parse_remote_cache_url(raw: &str) -> Result<(AnyUrl, Option<String>), ConfigE
     Ok((any, Some(bucket.to_string())))
 }
 
-/// How a [super::Context] treats the `patch.dir` / `patch.file` entries of a task it runs by
+/// How a [super::Context] treats the `attachments.dir` / `attachments.file` entries of a task it runs by
 /// name.
 #[derive(Debug, Clone, Default)]
-pub enum TaskPatchPolicy {
+pub enum TaskAttachmentPolicy {
     /// Mount the entries as declared.
     #[default]
     Ungated,
     /// Judge the entries with this gate.
-    Gated(Arc<dyn crate::TaskPatchGate>),
+    Gated(Arc<dyn crate::TaskAttachmentGate>),
 }
 
 /// Builder for [Config].
@@ -102,7 +102,7 @@ pub struct ConfigBuilder {
     vcs_manager: Option<ManagerHandle>,
     ot: Option<OpTracker>,
     remote_cache_url: Option<String>,
-    task_patch_policy: Option<TaskPatchPolicy>,
+    task_attachment_policy: Option<TaskAttachmentPolicy>,
     box_local_links: Option<graph::LocalLinks>,
 }
 
@@ -135,11 +135,11 @@ impl ConfigBuilder {
         self.num_parallel_builds = Some(num_parallel_builds);
         self
     }
-    /// Configures how a task run by name has its patches judged (default
-    /// [`TaskPatchPolicy::Ungated`]).
+    /// Configures how a task run by name has its attachments judged (default
+    /// [`TaskAttachmentPolicy::Ungated`]).
     #[must_use]
-    pub fn with_task_patch_policy(mut self, policy: TaskPatchPolicy) -> Self {
-        self.task_patch_policy = Some(policy);
+    pub fn with_task_attachment_policy(mut self, policy: TaskAttachmentPolicy) -> Self {
+        self.task_attachment_policy = Some(policy);
         self
     }
     /// Configures how a context confined to a box's workspace treats a link
@@ -253,7 +253,7 @@ impl ConfigBuilder {
             remote_cache_url: configured_cache_url,
             remote_cache_read,
             remote_cache_write_bucket,
-            task_patch_policy: self.task_patch_policy.unwrap_or_default(),
+            task_attachment_policy: self.task_attachment_policy.unwrap_or_default(),
             box_local_links: self.box_local_links.unwrap_or_default(),
         })
     }
@@ -275,7 +275,7 @@ impl Config {
             vcs_manager: self.vcs_manager,
             ot: self.ot,
             remote_cache_url: self.remote_cache_url,
-            task_patch_policy: Some(self.task_patch_policy),
+            task_attachment_policy: Some(self.task_attachment_policy),
             box_local_links: Some(self.box_local_links),
         }
     }
@@ -317,8 +317,8 @@ pub struct Config {
     remote_cache_read: AnyUrl,
     /// The GCS bucket a writer uses; `None` when the configured location is an HTTPS mirror.
     remote_cache_write_bucket: Option<String>,
-    /// How a task run by name has its patches judged.
-    task_patch_policy: TaskPatchPolicy,
+    /// How a task run by name has its attachments judged.
+    task_attachment_policy: TaskAttachmentPolicy,
     /// How a context confined to a box's workspace treats a link out of it.
     box_local_links: graph::LocalLinks,
 }
@@ -331,9 +331,9 @@ impl Config {
         self.vcs_manager.clone()
     }
 
-    /// How a task run by name has its patches judged.
-    pub fn task_patch_policy(&self) -> &TaskPatchPolicy {
-        &self.task_patch_policy
+    /// How a task run by name has its attachments judged.
+    pub fn task_attachment_policy(&self) -> &TaskAttachmentPolicy {
+        &self.task_attachment_policy
     }
 
     /// How a context confined to a box's workspace treats a link to a

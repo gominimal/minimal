@@ -22,14 +22,15 @@ mod error;
 pub use error::{Error, remote_cache_setup_error};
 mod config;
 pub use config::{
-    Config, ConfigBuilder, ConfigError, DEFAULT_REMOTE_CACHE_BUCKET, TaskPatchPolicy,
+    Config, ConfigBuilder, ConfigError, DEFAULT_REMOTE_CACHE_BUCKET, TaskAttachmentPolicy,
 };
+mod attachment_hook;
+pub mod commands;
 mod env;
-mod patch_hook;
+pub use attachment_hook::{GatedTask, TaskAttachmentGate, gate_task_attachments};
 use graph::Error as GraphError;
 use graph::{BinProvider, BuildSpecRef, Graph, MaskingBinProvider, Transitives};
-use mfile::{EnvPatches, EnvVarValue, LinkConfig, Task};
-pub use patch_hook::{GatedTask, TaskPatchGate, gate_task_patches};
+use mfile::{EnvAttachments, EnvVarValue, LinkConfig, Task};
 pub use sandbox::config::Invocation;
 
 mod mfile_search_strategy;
@@ -39,8 +40,13 @@ mod project_setup;
 pub use project_setup::ProjectSetup;
 
 pub use env::{
-    Env, PatchHome, RunCommand, RunCommandError, WdLayout, interpolate_task_strings,
-    session_patch_error, session_patch_mappings, task_arg_env, task_run_command,
+    AttachmentHome, CHECK_NO_PROJECT, CHECK_PASSED, CHECK_SOME_FAILED, CheckArgs, Env,
+    InBoxRequest, RunCommand, RunCommandError, WdLayout, already_installed, check_failed,
+    check_object_lines, host_attachment_refusal, install_failed, installed,
+    interpolate_task_strings, min_helper, no_such_package, patched_build_failed,
+    patched_build_written, request_bytes, session_attachment_error, session_attachment_mappings,
+    set_env_line, task_arg_env, task_command, task_run_command, write_check_end, write_error_end,
+    write_msg_lines, write_search,
 };
 use tokio::sync::Semaphore;
 use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
@@ -1007,17 +1013,17 @@ impl Context {
         graph: &'a mut Graph,
         wd: Option<PathBuf>,
         state_key: Option<&String>,
-        patches: Option<&'a EnvPatches>,
+        attachments: Option<&'a EnvAttachments>,
         env_vars: Option<&'a BTreeMap<String, EnvVarValue>>,
         packages: S,
-        home: PatchHome,
+        home: AttachmentHome,
     ) -> Result<env::Env<'a>, Error> {
         self.make_env_with_network(
             name,
             graph,
             wd,
             state_key,
-            patches,
+            attachments,
             env_vars,
             packages,
             std::sync::Arc::new(sandbox::HostNet),
@@ -1081,7 +1087,7 @@ impl Context {
     /// Like [`make_env`](Self::make_env) but runs the sandbox under the given
     /// [`sandbox::Network`] rather than the host's.
     ///
-    /// `home` is the directory `~/`-rooted patch paths expand against; see [`PatchHome`].
+    /// `home` is the directory `~/`-rooted attachment paths expand against; see [`AttachmentHome`].
     ///
     /// `wd_layout` chooses how the sandbox's working directory is laid out; see [`WdLayout`].
     #[allow(clippy::too_many_arguments)]
@@ -1091,11 +1097,11 @@ impl Context {
         graph: &'a mut Graph,
         wd: Option<PathBuf>,
         state_key: Option<&String>,
-        patches: Option<&'a EnvPatches>,
+        attachments: Option<&'a EnvAttachments>,
         env_vars: Option<&'a BTreeMap<String, EnvVarValue>>,
         packages: S,
         network: std::sync::Arc<dyn sandbox::Network>,
-        home: PatchHome,
+        home: AttachmentHome,
         wd_layout: WdLayout,
     ) -> Result<env::Env<'a>, Error> {
         let mut temp_dirs = vec![];
@@ -1160,7 +1166,7 @@ impl Context {
             transitives: transitive_deps,
             cwd: wd,
             wd_layout,
-            patches,
+            attachments,
             home,
             env_vars,
             hostname: Some(name.to_string()),
@@ -1790,7 +1796,7 @@ mod tests {
                 None,
                 None,
                 Vec::<String>::new(),
-                PatchHome::Ambient,
+                AttachmentHome::Ambient,
             )
             .await
         {
@@ -1952,8 +1958,8 @@ mod tests {
             state_base_dir: state.path().to_path_buf(),
             cwd: state.path().to_path_buf(),
             wd_layout: WdLayout::BoundDir,
-            patches: None,
-            home: PatchHome::Ambient,
+            attachments: None,
+            home: AttachmentHome::Ambient,
             env_vars: None,
             hostname: None,
             network: Arc::new(sandbox::HostNet),
@@ -2135,10 +2141,10 @@ mod tests {
                     &mut graph,
                     None,
                     task_smoketest.state_key.as_ref(),
-                    Some(&task_smoketest.patch),
+                    Some(&task_smoketest.attachment),
                     Some(&task_smoketest.vars),
                     task_smoketest.packages,
-                    PatchHome::Ambient,
+                    AttachmentHome::Ambient,
                 )
                 .await
                 .unwrap();
@@ -2880,10 +2886,10 @@ mod tests {
                     &mut graph,
                     None,
                     task.state_key.as_ref(),
-                    Some(&task.patch),
+                    Some(&task.attachment),
                     Some(&task.vars),
                     task.packages.clone(),
-                    PatchHome::Ambient,
+                    AttachmentHome::Ambient,
                 )
                 .await
                 .unwrap();
