@@ -1,7 +1,7 @@
 [upstream] # Source of software & tooling
 repo = "https://github.com/gominimal/pkgs"
 branch = "main"
-locked_commit = "cc9259360321d4696a7fe66255b51c3f72743673"
+locked_commit = "092c3bce8d69f30ee00c0e9ed87cfca08192b7e4"
 
 [stack]
 use = "rust"
