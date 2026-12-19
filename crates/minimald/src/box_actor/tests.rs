@@ -15326,12 +15326,7 @@ async fn stop_sends_term_then_kill_and_records_exited_stopped_with_signal() {
     assert_eq!(record.signal, Some(libc::SIGTERM));
     assert_eq!(record.exit_code, None);
 
-<<<<<<< HEAD
-    let mut events = manager.box_events(session_id).await.unwrap();
-    let events = events.read_new().unwrap();
-=======
-    let events = events_once_exited(&manager, box_id).await;
->>>>>>> ded9f0b (test(minimald): two task box tests read what the daemon had not yet written (#4342))
+    let events = events_once_exited(&manager, session_id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
@@ -17605,14 +17600,14 @@ async fn record_once_exited(
     .expect("the box ends as exited when its entrypoint returns")
 }
 
-/// The events of box `box_id`, read once an `exited` event is among
+/// The events of box `session_id`, read once an `exited` event is among
 /// them. A box's record says how it ended before the event is written, so
 /// one read after the record can come between the two.
 pub(crate) async fn events_once_exited(
     manager: &crate::box_manager::BoxManagerHandle,
-    box_id: BoxId,
+    session_id: SessionId,
 ) -> Vec<boxes::events::BoxEvent> {
-    let mut reader = manager.box_events(box_id).await.unwrap();
+    let mut reader = manager.box_events(session_id).await.unwrap();
     let mut events = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -17668,12 +17663,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_records_exited(
     );
     assert_eq!(record.exit_code, Some(0));
 
-<<<<<<< HEAD
-    let mut events = manager.box_events(session_id).await.unwrap();
-    let events = events.read_new().unwrap();
-=======
-    let events = events_once_exited(&manager, box_id).await;
->>>>>>> ded9f0b (test(minimald): two task box tests read what the daemon had not yet written (#4342))
+    let events = events_once_exited(&manager, session_id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
@@ -17806,12 +17796,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_before_queued_e
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
     );
-<<<<<<< HEAD
-    let mut events = manager.box_events(session_id).await.unwrap();
-    let events = events.read_new().unwrap();
-=======
-    let events = events_once_exited(&manager, box_id).await;
->>>>>>> ded9f0b (test(minimald): two task box tests read what the daemon had not yet written (#4342))
+    let events = events_once_exited(&manager, session_id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
@@ -17861,12 +17846,7 @@ async fn until_complete_exit_record_write_retries_after_failure() {
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
     );
-<<<<<<< HEAD
-    let mut events = manager.box_events(session_id).await.unwrap();
-    let events = events.read_new().unwrap();
-=======
-    let events = events_once_exited(&manager, box_id).await;
->>>>>>> ded9f0b (test(minimald): two task box tests read what the daemon had not yet written (#4342))
+    let events = events_once_exited(&manager, session_id).await;
     assert!(
         events
             .iter()
@@ -19753,7 +19733,7 @@ async fn exited_events(server: &TestServer, id: SessionId) -> Vec<boxes::events:
 /// is written, so one read after the record can come between the two.
 async fn exited_events_once(
     server: &TestServer,
-    id: BoxId,
+    id: SessionId,
     want: usize,
 ) -> Vec<boxes::events::BoxEvent> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
