@@ -4426,9 +4426,8 @@ impl MeshPeerStatus {
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MeshStatus {
-    /// Whether a WireGuard mesh is configured and running. `false` when the
-    /// daemon was built without the `networking-wg` feature or no mesh config
-    /// is present.
+    /// Whether a WireGuard mesh is configured and running. The daemon runs no
+    /// mesh, so it always answers `false`.
     pub configured: bool,
     /// This node's WireGuard public key, base64-encoded; `None` when not
     /// configured.
@@ -4457,8 +4456,8 @@ impl MeshStatus {
         }
     }
 
-    /// The status reported when no mesh is configured, or the daemon was built
-    /// without the `networking-wg` feature.
+    /// The status reported when no mesh is configured. The daemon runs no
+    /// mesh, so it always answers with this status.
     #[must_use]
     pub fn unconfigured() -> Self {
         Self {
