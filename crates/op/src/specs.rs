@@ -301,8 +301,9 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
 }
 
 /// The [LayerName] of the dependency layer `bsr` gives a build: the package's name, the outputs
-/// of a subset of it, and the layer's spec hash (a subset's own hash), which only tells apart two
-/// layers of the same name and outputs. A build's rootfs layers link in this name's order, never
+/// of a subset of it, and `hash`, a spec hash that is the same on every run for the same layer
+/// (a subset's own hash, or the hash of the package it is taken from). The hash only tells apart
+/// two layers of the same name and outputs, and the loader refuses two packages of one name. A build's rootfs layers link in this name's order, never
 /// in the order of their host paths, which depend on what was in the cache and on temporary
 /// directory names.
 pub fn layer_name(
@@ -311,7 +312,11 @@ pub fn layer_name(
     outputs: Option<&[String]>,
     hash: &common::SpecHash,
 ) -> LayerName {
-    let package = graph.get(bsr).map_or_else(String::new, |b| b.name.clone());
+    let package = graph
+        .get(bsr)
+        .expect("a layer's build spec is in the graph its build was planned from")
+        .name
+        .clone();
     LayerName::new(
         package,
         outputs.unwrap_or_default().iter().cloned(),
