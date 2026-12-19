@@ -1980,7 +1980,7 @@ fn read_project_file(project: &camino::Utf8Path) -> Result<ProjectReading, mfile
         };
         let bytes =
             std::fs::read(&path).map_err(|e| mfile::Error::IO("minimal file", path.clone(), e))?;
-        if file.content_hash() == Some(content_hash(&bytes)) {
+        if file.content_hash() == Some(mfile::hash_bytes(&bytes)) {
             return Ok(ProjectReading {
                 dir: project.to_path_buf(),
                 file: Some(file),
@@ -2004,14 +2004,6 @@ fn read_project_file(project: &camino::Utf8Path) -> Result<ProjectReading, mfile
             .into());
         }
     }
-}
-
-/// The hash the load of a `minimal.toml` keeps for the bytes it read.
-fn content_hash(bytes: &[u8]) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    hasher.finish()
 }
 
 /// The entries the project's `minimal.toml` declares. A project with no
@@ -9421,7 +9413,10 @@ mod tests {
         let reading = read_project_file(root).expect("the file loads");
         let file = reading.file.expect("the project has a file");
         assert_eq!(reading.bytes.as_deref(), Some(text.as_bytes()));
-        assert_eq!(file.content_hash(), Some(content_hash(text.as_bytes())));
+        assert_eq!(
+            file.content_hash(),
+            Some(mfile::hash_bytes(text.as_bytes()))
+        );
     }
 
     fn entry_request(
