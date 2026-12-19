@@ -308,7 +308,15 @@ pub(crate) struct TaskRunHold {
     pub(crate) hold: Box<dyn std::any::Any + Send>,
     /// The spawn hook that records each container of the run for a stop of the box.
     pub(crate) hook: sandbox::SpawnHook,
+    /// Records a box of the box launcher, held at its gate, as the hook records a container.
+    pub(crate) held_box: HeldBoxRecord,
 }
+
+/// Records a box of the box launcher, held at its gate, against its task run. What it returns
+/// is the record: dropping it forgets the box.
+pub(crate) type HeldBoxRecord = Arc<
+    dyn Fn(&boxlaunch::Launching) -> std::io::Result<Box<dyn std::any::Any + Send>> + Send + Sync,
+>;
 
 /// A pinned task container. Calling it sends the signal to the container's processes and returns
 /// how many it reached.
@@ -413,6 +421,10 @@ pub struct EnvArgs {
     /// privileged step installs is absent. Such a box is never refused for lacking one.
     classifier_leaf: Option<ClassifierLeaf>,
 
+    /// The box's id slot under the box launcher, held from before the
+    /// build. `None` leaves the box without one.
+    id_slot: Option<sandbox::config::IdSlot>,
+
     /// The PEM-encoded CAs [`Env::build`] adds to the box's trust store: the spec's `trusted_cas`, then
     /// its `infrastructure_cas`. Empty when the box trusts no added CA.
     trust_cas: Vec<String>,
@@ -441,6 +453,7 @@ impl EnvArgs {
             session_id: None,
             include_package_attr_wiring: true,
             classifier_leaf: None,
+            id_slot: None,
             trust_cas: Vec::new(),
         }
     }
@@ -522,6 +535,14 @@ impl EnvArgs {
     #[must_use]
     pub fn with_classifier_leaf(mut self, leaf: ClassifierLeaf) -> Self {
         self.classifier_leaf = Some(leaf);
+        self
+    }
+
+    /// Gives this environment's box the id slot `slot`, for the box
+    /// launcher to give it the slot's range of ids where it needs one.
+    #[must_use]
+    pub fn with_id_slot(mut self, slot: sandbox::config::IdSlot) -> Self {
+        self.id_slot = Some(slot);
         self
     }
 
@@ -793,6 +814,10 @@ impl Env {
             Some(leaf) => config.with_classifier_leaf(leaf),
             None => config,
         };
+        let config = match args.id_slot {
+            Some(slot) => config.with_id_slot(slot),
+            None => config,
+        };
 
         let (tx, rx) = mpsc::channel(8);
         let base_dir = ctx.tasks_base_dir();
@@ -897,6 +922,35 @@ impl Env {
 
     pub fn container(&mut self, plan: &sandbox::NetPlan) -> std::io::Result<Container> {
         self.sandbox.new_container(plan).map_err(sandbox_err_to_io)
+    }
+
+    /// Plans this environment's box as a launch of the box launcher, as
+    /// [`Self::container`] and [`Self::command`] would build it for hakoniwa
+    /// (`MINIMALD_BOX_LAUNCHER=boxlaunch`; see `sandbox::launch_plan`), under
+    /// `planned`, the launch the caller holds and attaches after the spawn.
+    ///
+    /// # Errors
+    ///
+    /// The sandbox's refusal of a box outside the launcher's slice, by name,
+    /// or what the plan failed on.
+    pub(crate) fn boxlaunch_spec<I, A, E, K, V>(
+        &self,
+        planned: &sandbox::PlannedLaunch,
+        program: &str,
+        args: I,
+        env: E,
+        cwd: Option<&str>,
+        streams: sandbox::BoxStreams,
+    ) -> Result<sandbox::PlannedBox, sandbox::PlanError>
+    where
+        I: IntoIterator<Item = A>,
+        A: AsRef<str>,
+        E: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        self.sandbox
+            .boxlaunch_spec_attaching(planned, program, args, env, cwd, streams)
     }
 
     /// The host-side path of the report file a leaf-bearing box's pre-exec closure writes into its
@@ -1806,6 +1860,14 @@ impl BoxChannel {
             }
         };
         let mut ctx = self.task_context(ctx, task_name);
+        // Under the switch the run's boxes, one after another, are in a
+        // slot of their own beside the session's.
+        if crate::box_runtime::chosen_box_launcher()
+            == crate::box_runtime::BoxLauncherChoice::Boxlaunch
+            && let Some(slot) = crate::box_runtime::take_id_slot()
+        {
+            ctx = ctx.with_id_slot(slot);
+        }
 
         let (mut task, mut graph) = match ctx.task(graph, task_name) {
             Err(e) => {
@@ -1896,13 +1958,11 @@ impl BoxChannel {
         let mut forwarded: Option<commands::ForwardedStdin> = None;
         // The hold is kept until the run's exit is sent, so a stop of the box waits for that before
         // it signals the in-box helper.
-        let (task_run, task_run_hook) = self
-            .session_id
-            .map(|id| {
-                let run = self.host.begin_task_run(id);
-                (run.hold, run.hook)
-            })
-            .unzip();
+        let (task_run, task_run_hook, held_task_box) =
+            match self.session_id.map(|id| self.host.begin_task_run(id)) {
+                Some(run) => (Some(run.hold), Some(run.hook), Some(run.held_box)),
+                None => (None, None, None),
+            };
 
         // `Ok(false)`: the run was refused and the refusal, with its exit
         // code for a relaying helper, is already sent.
@@ -1952,20 +2012,44 @@ impl BoxChannel {
                 return Ok(false);
             }
 
-            run_invocations_relayed(
-                &mut env,
-                stream,
-                note_tag,
-                task_name,
-                invocations,
-                start_dir.clone(),
-                forward_stdin,
-                &mut forwarded,
-                &self.host,
-                task_run_hook,
-                HELPER_HANGUP_GRACE,
-            )
-            .await
+            // Under the switch, each invocation's box is the box launcher's,
+            // for every task: the same lines, exit and stdin as the run path
+            // below, and the same record against the task run.
+            if crate::box_runtime::chosen_box_launcher()
+                == crate::box_runtime::BoxLauncherChoice::Boxlaunch
+            {
+                relay_task_boxes(
+                    invocations.len(),
+                    PlannedTaskBoxes {
+                        env: &mut env,
+                        invocations: &invocations,
+                        dir: start_dir.as_deref(),
+                        task_run: held_task_box,
+                    },
+                    stream,
+                    &self.host,
+                    note_tag,
+                    task_name,
+                    forward_stdin.then_some(&mut forwarded),
+                    HELPER_HANGUP_GRACE,
+                )
+                .await
+            } else {
+                run_invocations_relayed(
+                    &mut env,
+                    stream,
+                    note_tag,
+                    task_name,
+                    invocations,
+                    start_dir.clone(),
+                    forward_stdin,
+                    &mut forwarded,
+                    &self.host,
+                    task_run_hook,
+                    HELPER_HANGUP_GRACE,
+                )
+                .await
+            }
         }
         .await;
 
@@ -3044,9 +3128,8 @@ impl HangupStop {
     }
 
     /// The run's spawn hook: `inner`'s record, when it has one, and the
-    /// container pinned here. Refused once the helper hung up, or when the
-    /// container cannot be pinned, so the sandbox kills that container and
-    /// starts no later invocation.
+    /// container pinned here ([`Self::pin`]). A refused pin has the sandbox
+    /// kill that container and start no later invocation.
     fn hook(&self, mut inner: Option<sandbox::SpawnHook>) -> sandbox::SpawnHook {
         let stop = self.clone();
         Box::new(move |supervisor| {
@@ -3054,24 +3137,41 @@ impl HangupStop {
                 Some(hook) => Some(hook(supervisor)?),
                 None => None,
             };
-            let mut state = stop.state();
-            if state.hung_up {
-                return Err(std::io::Error::other(
-                    "the in-box min task run ended before its task",
-                ));
-            }
-            // A container that cannot be pinned could not be signalled
-            // safely once its helper hangs up, so it is refused, as a stop
-            // of the box refuses it, with the same words.
-            let container = stop.host.pin_task_container(supervisor)?;
-            let key = state.next;
-            state.next += 1;
-            state.containers.push((key, container));
-            let pin = HangupPin {
-                state: stop.state.clone(),
-                key,
-            };
+            let pin = stop.pin(supervisor)?;
             Ok(Box::new((record, pin)) as Box<dyn std::any::Any + Send>)
+        })
+    }
+
+    /// Refused once the helper hung up.
+    fn still_there(&self) -> std::io::Result<()> {
+        Self::refuse_hung_up(&self.state())
+    }
+
+    fn refuse_hung_up(state: &HangupState) -> std::io::Result<()> {
+        if state.hung_up {
+            return Err(std::io::Error::other(
+                "the in-box min task run ended before its task",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Pins the container `supervisor`, which the run spawned and has not
+    /// reaped, until the pin is dropped. Refused once the helper hung up,
+    /// or when the container cannot be pinned.
+    fn pin(&self, supervisor: u32) -> std::io::Result<HangupPin> {
+        let mut state = self.state();
+        Self::refuse_hung_up(&state)?;
+        // A container that cannot be pinned could not be signalled
+        // safely once its helper hangs up, so it is refused, as a stop
+        // of the box refuses it, with the same words.
+        let container = self.host.pin_task_container(supervisor)?;
+        let key = state.next;
+        state.next += 1;
+        state.containers.push((key, container));
+        Ok(HangupPin {
+            state: self.state.clone(),
+            key,
         })
     }
 
@@ -3123,8 +3223,283 @@ fn forwarded_stdin_slot(
     }))
 }
 
+/// One invocation's box of a task run under the box launcher, driven to its
+/// program, with the daemon's ends of its pipes.
+struct TaskBox {
+    launching: boxlaunch::Launching,
+    /// What the status pipe said once the launch was driven.
+    reading: boxplan::status::Launch,
+    telemetry: boxlaunch::telemetry::Telemetry,
+    net_guard: Option<Box<dyn sandbox::NetGuard>>,
+    /// The box's record against its task run, held until the box is reaped.
+    task_record: Option<Box<dyn std::any::Any + Send>>,
+    ends: boxlaunch::PipeEnds,
+    /// The program's name, for the account of the box's end.
+    program: String,
+    /// The plan's sources and staging directory, held until the box is
+    /// reaped: behind the launch in drop order.
+    planned_box: Option<sandbox::PlannedBox>,
+}
+
+impl TaskBox {
+    /// Ends a box whose run goes no further, and reaps it.
+    async fn end(mut self) {
+        let _ = self.launching.end(&mut self.telemetry);
+        let _ = self.launching.wait();
+        drop(self.task_record);
+        if let Some(guard) = self.net_guard {
+            guard.teardown().await;
+        }
+    }
+}
+
+/// What makes each invocation's box for [`relay_task_boxes`]. A test gives
+/// boxes of its own, so the relay is checked without a task's packages.
+trait TaskBoxes {
+    fn start(&mut self, idx: usize) -> impl Future<Output = Result<TaskBox, Error>> + Send;
+}
+
+/// A task run's boxes under the box launcher
+/// (`MINIMALD_BOX_LAUNCHER=boxlaunch`): one plan, launch and attach per
+/// invocation. With `task_run`, each invocation's box is held at its gate
+/// until it is recorded against that run of its box, and stays recorded
+/// until it is reaped, so `min box stop` ends it with the box. A
+/// box whose record is refused never runs its program, and the run starts
+/// no later invocation, as on the hakoniwa path ([`task_container_hook`]).
+struct PlannedTaskBoxes<'a, 'e> {
+    env: &'a mut mctx::Env<'e>,
+    invocations: &'a [sandbox::config::Invocation],
+    dir: Option<&'a str>,
+    task_run: Option<HeldBoxRecord>,
+}
+
+impl TaskBoxes for PlannedTaskBoxes<'_, '_> {
+    async fn start(&mut self, idx: usize) -> Result<TaskBox, Error> {
+        let io =
+            |what: &'static str| move |e: std::io::Error| Error::IO(what, Default::default(), e);
+        let invocation = &self.invocations[idx];
+        let planned = self.env.plan_launch().await?;
+        let mut planned_box = self
+            .env
+            .boxlaunch_spec(&planned, invocation, self.dir, sandbox::BoxStreams::Pipes)
+            .map_err(crate::box_runtime::plan_error)
+            .map_err(io("planning the task's box"))?;
+        let program = planned_box
+            .argv()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| invocation.executable.clone());
+        let ends = planned_box.take_pipe_ends().ok_or_else(|| {
+            Error::Other(anyhow::anyhow!("the task's box was planned with no pipes"))
+        })?;
+        // The gate is held only for the record.
+        let planned_box = if self.task_run.is_some() {
+            planned_box.with_held_gate()
+        } else {
+            planned_box
+        };
+        let crate::box_runtime::Started {
+            planned_box,
+            launching,
+            reading,
+            telemetry,
+            net_guard,
+            task_record,
+        } = crate::box_runtime::start_box(
+            planned_box,
+            planned,
+            None,
+            self.task_run.clone(),
+            crate::box_runtime::Program::Started,
+        )
+        .await
+        .map_err(|e| match refused_task_box(&e) {
+            // In the words the hakoniwa path gives a refused container.
+            Some(refused) => Error::Other(anyhow::anyhow!("{refused}")),
+            None => io("launching the task's box")(e),
+        })?;
+        Ok(TaskBox {
+            planned_box: Some(planned_box),
+            launching,
+            reading,
+            telemetry,
+            net_guard,
+            task_record,
+            ends,
+            program,
+        })
+    }
+}
+
+/// Runs `count` invocations, each in the box `boxes` starts for it, one after
+/// the other: a box's stdout as `msg:` lines and its stderr as `err_tag`
+/// lines, the forwarded stdin to the first invocation only, and the first
+/// invocation that fails ends the run with its exit as the hakoniwa path
+/// reports it. An invocation given no stdin reads an empty one. `Ok(true)`
+/// is a run that passed.
+///
+/// As on the hakoniwa path ([`run_invocations_relayed`]): a helper
+/// that hung up before the run starts gets no task, and `Ok(false)`. One
+/// that hangs up before the run ends stops the task: its box gets SIGTERM,
+/// then SIGKILL to what still runs after `hangup_grace`, and the run starts
+/// no later invocation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site in run_task, which hands over each fact of the run"
+)]
+async fn relay_task_boxes<B: TaskBoxes>(
+    count: usize,
+    mut boxes: B,
+    stream: &UnixStream,
+    host: &Arc<dyn BoxHost>,
+    err_tag: &'static str,
+    task_name: &str,
+    mut stdin: Option<&mut Option<commands::ForwardedStdin>>,
+    hangup_grace: std::time::Duration,
+) -> Result<bool, Error> {
+    let io = |what: &'static str| move |e: std::io::Error| Error::IO(what, Default::default(), e);
+    if helper_hung_up(stream, std::time::Duration::ZERO) {
+        tracing::info!(
+            task = %task_name,
+            "the in-box min task run hung up before its task started; the task does not start",
+        );
+        return Ok(false);
+    }
+    let shared = Arc::new(Mutex::new(
+        stream.try_clone().map_err(io("creating writers"))?,
+    ));
+    let hangup_stop = HangupStop::new(host.clone());
+    // Dropped when the run returns, before the exit line is sent, so its
+    // copy of the connection is closed by then. The watch cancels nothing
+    // here: a box that got SIGKILL has no process left to hold its pipes.
+    let _watch = HangupWatch::start(
+        stream.try_clone().map_err(io("creating writers"))?,
+        hangup_stop.clone(),
+        tokio_util::sync::CancellationToken::new(),
+        task_name.to_string(),
+        hangup_grace,
+    )
+    .map_err(io("watching the in-box min task run"))?;
+    for idx in 0..count {
+        let ended_before = |e: std::io::Error| Error::Other(anyhow::anyhow!("{e}"));
+        hangup_stop.still_there().map_err(ended_before)?;
+        let task_box = boxes.start(idx).await?;
+        // Pinned until it is reaped, so the watch can stop it.
+        let pin = match hangup_stop.pin(task_box.launching.pid().cast_unsigned()) {
+            Ok(pin) => pin,
+            Err(e) => {
+                task_box.end().await;
+                return Err(ended_before(e));
+            }
+        };
+        let TaskBox {
+            planned_box,
+            mut launching,
+            reading,
+            mut telemetry,
+            net_guard,
+            task_record,
+            ends:
+                boxlaunch::PipeEnds {
+                    input,
+                    output,
+                    error,
+                },
+            program,
+        } = task_box;
+        let mut stdin = stdin.as_deref_mut().filter(|_| idx == 0);
+        if let Some(slot) = stdin.as_deref_mut() {
+            match commands::ForwardedStdin::start(stream, std::fs::File::from(input)) {
+                Ok(forwarded) => {
+                    *slot = Some(forwarded);
+                    // The helper sends its stdin only after this line, so
+                    // the request line the listener read is all it read.
+                    let mut stream = shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ = writeln!(stream, "stdin:");
+                }
+                Err(e) => {
+                    let _ = launching.end(&mut telemetry);
+                    let _ = launching.wait();
+                    drop(task_record);
+                    if let Some(guard) = net_guard {
+                        guard.teardown().await;
+                    }
+                    return Err(forwarded_stdin_error(&e));
+                }
+            }
+        } else {
+            // No stdin: the box reads its end.
+            drop(input);
+        }
+        let (out, err) = (shared.clone(), shared.clone());
+        let ended = crate::traced::spawn_blocking(move || {
+            let out =
+                std::thread::spawn(move || forward_lines(std::fs::File::from(output), &out, "msg"));
+            let err = std::thread::spawn(move || {
+                forward_lines(std::fs::File::from(error), &err, err_tag)
+            });
+            let _ = out.join();
+            let _ = err.join();
+            let status = launching.wait();
+            // Reaped: a stop has nothing of this box left to signal.
+            drop(task_record);
+            drop(pin);
+            // The plan stays with the worker, so a run given up leaves it
+            // until the box is reaped.
+            drop(planned_box);
+            (launching, telemetry, status)
+        })
+        .await;
+        // The task ended, so a read of the forwarded stdin that fails now
+        // does not fail the run.
+        if let Some(Some(forwarded)) = stdin.as_deref() {
+            forwarded.task_ended();
+        }
+        if let Some(guard) = net_guard {
+            guard.teardown().await;
+        }
+        let waiting = |e: &dyn std::fmt::Display| {
+            Error::Other(anyhow::anyhow!("waiting for the task failed: {e}"))
+        };
+        let (launching, telemetry, status) = ended.map_err(|e| waiting(&e))?;
+        let status = status.map_err(|e| waiting(&e))?;
+        telemetry.supervisor_exit(status, reading == boxplan::status::Launch::Started);
+        let exit =
+            crate::box_runtime::boxlaunch_exit(status, reading, launching.first_exit(), &program);
+        if exit.code != 0 {
+            return Err(Error::Execution {
+                idx,
+                code: exit.code,
+                reason: exit.reason,
+                stderr: String::new(),
+                stdout: String::new(),
+            });
+        }
+    }
+    // A box the hang-up's first signal ended may have exited 0.
+    hangup_stop
+        .still_there()
+        .map_err(|e| Error::Other(anyhow::anyhow!("{e}")))?;
+    Ok(true)
+}
+
+/// The refusal inside a [`crate::box_runtime::start_box`] error, when the
+/// box was not recorded against its task run.
+fn refused_task_box(e: &std::io::Error) -> Option<&crate::box_runtime::TaskContainerRefused> {
+    e.get_ref()?
+        .downcast_ref::<crate::box_runtime::TaskContainerRefused>()
+}
+
+/// The failure of a run whose stdin could not reach its task.
+fn forwarded_stdin_error(e: &std::io::Error) -> Error {
+    Error::Other(anyhow::anyhow!(
+        "min task run could not pass its stdin to the task: {e}"
+    ))
+}
+
 /// Copies `pipe` to `stream` as one `<tag>:` line per line, until EOF.
-#[cfg(test)]
 fn forward_lines(pipe: impl std::io::Read, stream: &Mutex<UnixStream>, tag: &str) {
     use std::io::BufRead as _;
     let mut reader = std::io::BufReader::new(pipe);
@@ -6479,6 +6854,7 @@ exit $rc
             TaskRunHold {
                 hold: Box::new(()),
                 hook: Box::new(|_| Ok(Box::new(()) as Box<dyn std::any::Any + Send>)),
+                held_box: Arc::new(|_| Ok(Box::new(()) as Box<dyn std::any::Any + Send>)),
             }
         }
 
@@ -7583,6 +7959,279 @@ exit $rc
             [Some(libc::SIGKILL)],
         );
         assert!(!process_runs(started[0]));
+    }
+
+    /// A host that pins a task container as the daemon pins one, and serves no box.
+    fn pinning_host() -> Arc<dyn BoxHost> {
+        Arc::new(crate::box_actor::WeakBoxHandle::dangling())
+    }
+
+    /// A box of the box launcher that runs `script` in a shell on pipes, driven
+    /// to its program, as a task run under the box launcher switch makes one
+    /// for an invocation. `None`, with the reason printed, on a host that
+    /// cannot make one (root, which may not map a box onto itself, or no user
+    /// namespaces for this user).
+    #[cfg(target_os = "linux")]
+    fn launcher_task_box(test: &str, script: &str) -> Option<TaskBox> {
+        use std::ffi::OsStr;
+        let skip = |why: &dyn std::fmt::Display| {
+            println!("SKIP: {test}: this host starts no box launcher box: {why}");
+            None
+        };
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return skip(&"root may not map a box onto its own ids");
+        }
+        // One instruction: allow every system call.
+        let allow = boxlaunch::Instruction {
+            code: 0x06,
+            jt: 0,
+            jf: 0,
+            k: 0x7fff_0000,
+        };
+        let spec = boxlaunch::LaunchSpec::new(
+            OsStr::new("/bin/sh"),
+            &[OsStr::new("sh"), OsStr::new("-c"), OsStr::new(script)],
+            &[],
+            1000,
+            1000,
+            boxlaunch::Confinement::new(&[], &[allow]).unwrap(),
+        )
+        .unwrap();
+        let (streams, ends) = boxlaunch::Streams::pipes().unwrap();
+        let mut launching = match boxlaunch::spawn(&spec, streams) {
+            Ok(launching) => launching,
+            Err(e) => return skip(&e),
+        };
+        let mut telemetry = boxlaunch::telemetry::Telemetry::begin(&tracing::Span::none());
+        let reading = match launching.drive(&mut telemetry) {
+            Ok(reading) if reading == boxplan::status::Launch::Started => reading,
+            Ok(reading) => {
+                let _ = launching.end(&mut telemetry);
+                let _ = launching.wait();
+                return skip(&format!("the launch read {reading:?}"));
+            }
+            Err(e) => return skip(&e),
+        };
+        Some(TaskBox {
+            planned_box: None,
+            launching,
+            reading,
+            telemetry,
+            net_guard: None,
+            task_record: None,
+            ends,
+            program: "sh".to_string(),
+        })
+    }
+
+    /// Relays `count` invocations, each a launcher box that runs `script`, and
+    /// hangs the helper up once the first box wrote its `ready` line. The
+    /// run's result, how many boxes started, and how long the run took after
+    /// the hang-up; `None` on a host that starts no launcher box. A run that
+    /// does not end within twenty seconds fails, and every box started is
+    /// killed however the test ends.
+    #[cfg(target_os = "linux")]
+    async fn relay_launcher_boxes_then_hang_up(
+        test: &str,
+        script: &str,
+        count: usize,
+        grace: std::time::Duration,
+    ) -> Option<(Result<bool, Error>, usize, std::time::Duration)> {
+        struct KillOnDrop(Vec<std::os::fd::OwnedFd>);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                for pidfd in &self.0 {
+                    crate::box_runtime::pidfd_send_signal(pidfd, libc::SIGKILL);
+                }
+            }
+        }
+
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let hung_up_at = Arc::new(Mutex::new(None));
+        let noted = hung_up_at.clone();
+        let helper = std::thread::spawn(move || {
+            let mut lines = BufReader::new(theirs);
+            let mut line = String::new();
+            while lines.read_line(&mut line).is_ok_and(|read| read > 0) {
+                if line.trim() == "msg:ready" {
+                    break;
+                }
+                line.clear();
+            }
+            *noted.lock().unwrap() = Some(std::time::Instant::now());
+            // The helper is interrupted: its socat closes the connection.
+            drop(lines);
+        });
+        struct LauncherBoxes<'a> {
+            test: &'a str,
+            script: &'a str,
+            started: KillOnDrop,
+            unstartable: bool,
+        }
+        impl TaskBoxes for &mut LauncherBoxes<'_> {
+            async fn start(&mut self, _idx: usize) -> Result<TaskBox, Error> {
+                let Some(task_box) = launcher_task_box(self.test, self.script) else {
+                    self.unstartable = true;
+                    return Err(Error::Other(anyhow::anyhow!("no launcher box")));
+                };
+                let pidfd = task_box.launching.pidfd().try_clone_to_owned().unwrap();
+                self.started.0.push(pidfd);
+                Ok(task_box)
+            }
+        }
+        let mut boxes = LauncherBoxes {
+            test,
+            script,
+            started: KillOnDrop(Vec::new()),
+            unstartable: false,
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            relay_task_boxes(
+                count,
+                &mut boxes,
+                &ours,
+                &pinning_host(),
+                "err",
+                "slow",
+                None,
+                grace,
+            ),
+        )
+        .await;
+        let ended = std::time::Instant::now();
+        if result.is_err() {
+            // The relay's blocking half still holds a clone: the helper
+            // reads its end only once the socket itself is shut.
+            let _ = ours.shutdown(std::net::Shutdown::Both);
+        }
+        drop(ours);
+        helper.join().unwrap();
+        if boxes.unstartable {
+            return None;
+        }
+        let result = result.expect("the run ends once its helper hung up");
+        let hung_up_at = hung_up_at.lock().unwrap().expect("the helper hung up");
+        Some((
+            result,
+            boxes.started.0.len(),
+            ended.duration_since(hung_up_at),
+        ))
+    }
+
+    /// Under the box launcher switch: a helper that hangs up stops
+    /// the task. The box's program gets SIGTERM, its trap runs and it exits
+    /// 0, and the run still starts no later invocation.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hang_up_stops_a_launcher_task_box_and_starts_no_later_one() {
+        let grace = std::time::Duration::from_secs(10);
+        let Some((result, started, took)) = relay_launcher_boxes_then_hang_up(
+            "a_hang_up_stops_a_launcher_task_box_and_starts_no_later_one",
+            "trap 'exit 0' TERM; echo ready; while :; do sleep 0.05; done",
+            2,
+            grace,
+        )
+        .await
+        else {
+            return;
+        };
+        let refused = result.expect_err("a run whose helper hung up does not pass");
+        assert!(
+            refused.to_string().contains("ended before its task"),
+            "{refused}"
+        );
+        assert_eq!(started, 1, "no later invocation starts");
+        assert!(
+            took < grace,
+            "the SIGTERM ended the box, not the SIGKILL: {took:?}"
+        );
+    }
+
+    /// The same of a run of one invocation: its box exits 0 from its trap,
+    /// and the run does not pass.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hang_up_in_the_last_launcher_task_box_does_not_pass_the_run() {
+        let grace = std::time::Duration::from_secs(10);
+        let Some((result, started, _took)) = relay_launcher_boxes_then_hang_up(
+            "a_hang_up_in_the_last_launcher_task_box_does_not_pass_the_run",
+            "trap 'exit 0' TERM; echo ready; while :; do sleep 0.05; done",
+            1,
+            grace,
+        )
+        .await
+        else {
+            return;
+        };
+        let refused = result.expect_err("a run whose helper hung up does not pass");
+        assert!(
+            refused.to_string().contains("ended before its task"),
+            "{refused}"
+        );
+        assert_eq!(started, 1);
+    }
+
+    /// Under the box launcher switch: a box whose program ignores
+    /// SIGTERM gets SIGKILL once the grace period passes, and the run ends
+    /// with the box's end.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_launcher_task_box_that_ignores_sigterm_is_killed_after_the_grace() {
+        let grace = std::time::Duration::from_millis(500);
+        let Some((result, started, took)) = relay_launcher_boxes_then_hang_up(
+            "a_launcher_task_box_that_ignores_sigterm_is_killed_after_the_grace",
+            "trap '' TERM; echo ready; while :; do sleep 0.05; done",
+            2,
+            grace,
+        )
+        .await
+        else {
+            return;
+        };
+        assert!(
+            matches!(
+                result,
+                Err(Error::Execution {
+                    idx: 0,
+                    code: 125,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(started, 1, "no later invocation starts");
+        assert!(took >= grace, "the box had its grace: {took:?}");
+    }
+
+    /// Under the box launcher switch: a helper that hung up before
+    /// the run starts gets no box.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_helper_that_hung_up_before_the_run_gets_no_launcher_box() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        struct NoBoxes(usize);
+        impl TaskBoxes for &mut NoBoxes {
+            async fn start(&mut self, _idx: usize) -> Result<TaskBox, Error> {
+                self.0 += 1;
+                Err(Error::Other(anyhow::anyhow!("no box is asked for")))
+            }
+        }
+        let mut boxes = NoBoxes(0);
+        let result = relay_task_boxes(
+            2,
+            &mut boxes,
+            &ours,
+            &pinning_host(),
+            "err",
+            "slow",
+            None,
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(result, Ok(false)), "{result:?}");
+        assert_eq!(boxes.0, 0);
     }
 
     #[test]

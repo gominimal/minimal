@@ -375,6 +375,52 @@ impl LaunchSpec {
     }
 }
 
+/// Writes `text` onto the slave of a box's terminal before its program runs,
+/// so it reaches the attached terminal ahead of the first prompt (writing to
+/// the master would feed it to the program as input). Best-effort: a session
+/// that comes up must not fail over a notice; `what` names it in the log.
+fn write_onto_terminal(pty: &Pty, text: &str, what: &str) {
+    let written = pty.dup_slave_fd().and_then(|fd| {
+        use std::io::Write as _;
+        std::fs::File::from(fd).write_all(text.as_bytes())
+    });
+    if let Err(e) = written {
+        tracing::debug!(error = %e, "could not print {what} to the terminal");
+    }
+}
+
+/// Design §7.1: says, on the box end of the session's terminal, that the box
+/// attached while the hostname proxy was not serving, so it cannot reach it
+/// until it restarts. Best-effort, like the banner notices.
+///
+/// The box's program may already run and nothing reads the master yet, so
+/// the write must not wait on a full terminal: it goes through an open of
+/// the slave of its own, non-blocking, which leaves the box's streams as
+/// they are.
+fn say_hostname_proxy_stranded(fd: OwnedFd) {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+        .and_then(|mut slave| {
+            slave.write_all(
+                b"minimal: the hostname proxy was not serving yet when this session's \
+                  box attached, so the box cannot reach it (*.min.internal requests \
+                  through HTTP(S)_PROXY will not route); restart the session once the \
+                  daemon's hostname proxy serves\r\n",
+            )
+        });
+    if let Err(e) = written {
+        tracing::debug!(
+            error = %e,
+            "could not print the hostname-proxy notice to the terminal"
+        );
+    }
+}
+
 /// The daemon's ends of the three pipes an entrypoint runs on when
 /// [`LaunchSpec::runs_on_pipes`] says so. The launch's
 /// [`Launched::master`] is then the read end of the entrypoint's stdout.
@@ -496,6 +542,11 @@ pub(crate) struct Launched<P, G> {
     /// hooks (see [`SandboxLauncher::for_hooks`]): the shell, whose startup files are the user's,
     /// waits for the first attach. `None` on every other launch.
     pub(super) start_gate: Option<sandbox::StartGate>,
+    /// Whether the launch's own gate holds the launched shell, on a launch
+    /// minted only for lifecycle hooks under the box launcher, as
+    /// [`Self::start_gate`] holds it on the hakoniwa path. The host opens it
+    /// at the first attach, through the box's process.
+    pub(super) shell_held: bool,
     /// The daemon's ends of the entrypoint's stdin and stderr, on a launch
     /// whose entrypoint runs on pipes ([`LaunchSpec::runs_on_pipes`]).
     /// `None` on a launch that gives its process the terminal.
@@ -914,6 +965,10 @@ pub(crate) struct SandboxLauncher {
     /// adds none.
     pub(crate) system_cas: Vec<String>,
     pub(crate) spec: LaunchSpec,
+    /// Which launcher runs the box's first process: the daemon's choice
+    /// ([`super::chosen_box_launcher`], `MINIMALD_BOX_LAUNCHER`), copied in
+    /// here so a test can pose either.
+    pub(crate) box_launcher: BoxLauncherChoice,
 }
 
 /// Reaps a freshly spawned sandbox process if the launch is abandoned before the process is
@@ -1013,11 +1068,11 @@ impl BoxLeafGuard {
         Self { leaf: Some(leaf) }
     }
 
-    fn get(&self) -> Option<&sandbox::config::ClassifierLeaf> {
+    pub(super) fn get(&self) -> Option<&sandbox::config::ClassifierLeaf> {
         self.leaf.as_ref()
     }
 
-    fn release(mut self) -> sandbox::config::ClassifierLeaf {
+    pub(super) fn release(mut self) -> sandbox::config::ClassifierLeaf {
         self.leaf
             .take()
             .expect("the leaf is taken only here, and this consumes the guard")
@@ -1235,6 +1290,7 @@ impl BoxLauncher for SandboxLauncher {
         // reserves nothing.
         let entrypoint = self.entrypoint()?;
         let on_pipes = self.spec.runs_on_pipes(&entrypoint);
+        let box_launcher = self.box_launcher;
         let unstarted_code = self.spec.unstarted_program_code(&entrypoint);
         let ctx = self.ctx;
         let policy = self.policy;
@@ -1571,33 +1627,168 @@ impl BoxLauncher for SandboxLauncher {
         // reap, and `planned` releases its lease on the `Err` return. `planned` outlives the
         // block, so the plan is cloned out.
         let plan = planned.plan().clone();
+        // The arguments of the env build, whichever launcher makes the box.
+        let mut env_args =
+            crate::env::EnvArgs::new(name, paths.working, paths.home, state_base, session)
+                .with_session_id(box_id)
+                .with_packages(packages)
+                .with_resolved_env_vars(env_vars)
+                // Session envs source package attrs (env_state_wiring,
+                // env_dir/file_mappings) exclusively through the
+                // composer so they're subject to user policy. Task-run
+                // uses a different `Env::build` (mctx::env::Env) and
+                // keeps the legacy un-gated wiring for now.
+                .without_package_attr_wiring()
+                .with_network(plan.clone())
+                .with_username(username);
+        // The task's own `attachment` table, for the task the box runs as
+        // its first process.
+        if let Some((task, attachment)) = task_attachment {
+            env_args = env_args.with_attachments(task, attachment);
+        }
+        // The leaf is created before this build, so the sandbox
+        // binds the tree into the box, joins the box's own first process
+        // to the leaf in its pre-exec closure, and names the leaf it
+        // entered on its launch log line. The guard keeps the leaf for the
+        // launch's duration; this copy travels into the config.
+        if let Some(leaf) = leaf_guard.as_ref().and_then(BoxLeafGuard::get).cloned() {
+            env_args = env_args.with_classifier_leaf(leaf);
+        }
+        // BEP-011: the build writes the box's CAs into its own bundle
+        // copy, its own files and hashed directory, and sets the trust
+        // variables.
+        if !trust_cas.is_empty() {
+            env_args = env_args.with_trust_cas(trust_cas);
+        }
+        // The box launcher: the env built from the arguments
+        // above, then a launch of our own. The refusals above admit a box on
+        // pipes, not for hooks, on a native daemon, on any network; a
+        // `host_ip` box's namespace gate is the launcher's held gate, and a
+        // box the host placed is born in its leaf, whose guard the launch
+        // takes over.
+        //
+        // An own-address box's provider is attached inside the launch,
+        // before its program runs; its listen plan is built after it, from
+        // the same facts the hakoniwa path reads after its attach.
+        //
+        // A box on a terminal gets the terminal the hakoniwa path makes: the
+        // daemon opens the pty, writes the same notices onto its slave
+        // before the spawn, keeps the master, and the launch takes the slave
+        // as the box's three streams and controlling terminal.
+        //
+        // Past this block is the hakoniwa path, as it is without the switch.
+        if box_launcher == BoxLauncherChoice::Boxlaunch {
+            // The box's slot, held from here by the env and then by the
+            // launch for as long as the launch lives.
+            let env_args = match super::take_id_slot() {
+                Some(slot) => env_args.with_id_slot(slot),
+                None => env_args,
+            };
+            let env = Box::pin(crate::env::Env::build(ctx, graph, env_args)).await?;
+            let attached_plan = plan.clone();
+            let terminal = if on_pipes {
+                None
+            } else {
+                let pty = Pty::open(sz).map_err(|e| io::Error::other(format!("pty open: {e}")))?;
+                if let Some(notice) = &banner {
+                    let text = notice
+                        .lines()
+                        .map(|line| format!("minimal: {line}\r\n"))
+                        .collect::<String>();
+                    write_onto_terminal(&pty, &text, "the placement notice");
+                }
+                Some(pty)
+            };
+            let program = match &entrypoint {
+                LaunchEntrypoint::Shell => {
+                    let shell =
+                        crate::attach_shell::resolve(requested_shell.as_deref(), &env.rootfs());
+                    if let Some(notice) = &shell.fallback {
+                        tracing::warn!(
+                            session = %box_label,
+                            requested = requested_shell.as_deref().unwrap_or_default(),
+                            "{notice}",
+                        );
+                        if let Some(pty) = &terminal {
+                            write_onto_terminal(
+                                pty,
+                                &format!("minimal: {notice}\r\n"),
+                                "the shell notice",
+                            );
+                        }
+                    }
+                    let mut vars = vec![("SHELL".to_owned(), shell.program.clone())];
+                    if let Some(prompt) = shell.prompt
+                        && !composed_prompt
+                    {
+                        vars.push(("PS1".to_owned(), prompt.to_owned()));
+                    }
+                    super::box_launcher::BoxProgram {
+                        program: shell.program,
+                        args: shell.args.iter().map(|a| (*a).to_owned()).collect(),
+                        vars,
+                        withheld: withheld_vars(&entrypoint, on_pipes),
+                        cwd: None,
+                        named: false,
+                    }
+                }
+                LaunchEntrypoint::Argv { program, args } => {
+                    let mut vars = entrypoint_vars;
+                    if let Some(dir) = &start_dir {
+                        vars.push(("PWD".to_owned(), dir.clone()));
+                    }
+                    super::box_launcher::BoxProgram {
+                        program: program.clone(),
+                        args: args.clone(),
+                        vars,
+                        withheld: withheld_vars(&entrypoint, on_pipes),
+                        cwd: start_dir,
+                        named: true,
+                    }
+                }
+            };
+            let late_notice = matches!(network_mode, NetworkMode::OwnIp);
+            let (mut launched, late_notice_fd) = Box::pin(super::box_launcher::launch(
+                env,
+                program,
+                // A program the spec names waits at the launcher's held
+                // gate until the box actor releases it, as it waits
+                // at the hakoniwa path's gate below.
+                releases_after_attach(&entrypoint),
+                // A launch minted only for hooks holds its shell there
+                // until the first attach, as the start gate below holds it.
+                for_hooks,
+                terminal,
+                late_notice,
+                leaf_guard.take(),
+                box_id,
+                network_mode,
+                planned,
+                seal_injection,
+                enforcement,
+            ))
+            .await?;
+            let attached = AttachedAddress::read(&attached_plan, own_address.as_ref());
+            if let (Some(fd), Some(lease)) = (late_notice_fd, attached.lease)
+                && net_switch.lock().await.hostname_proxy_stranded(lease)
+            {
+                say_hostname_proxy_stranded(fd);
+            }
+            launched.listen_plan = attached
+                .listen_plan(ListenPlanInputs {
+                    network_mode,
+                    listens_can_publish,
+                    box_label,
+                    box_id,
+                    net_switch: &net_switch,
+                    publications: self.publications,
+                    state_dir: self.state_dir,
+                    own_address: own_address.as_ref(),
+                })
+                .await;
+            return Ok(launched);
+        }
         let build_and_spawn = async {
-            let mut env_args =
-                crate::env::EnvArgs::new(name, paths.working, paths.home, state_base, session)
-                    .with_session_id(box_id)
-                    .with_packages(packages)
-                    .with_resolved_env_vars(env_vars)
-                    // Box envs source package attrs (env_state_wiring, env_dir/file_mappings)
-                    // only through the composer, so they are subject to user policy. Task runs use
-                    // a different `Env::build` (mctx::env::Env), which wires them ungated.
-                    .without_package_attr_wiring()
-                    .with_network(plan.clone())
-                    .with_username(username);
-            if let Some((task, attachment)) = task_attachment {
-                env_args = env_args.with_attachments(task, attachment);
-            }
-            // The leaf created before this build, so the sandbox binds the tree into the box, joins
-            // the box's first process to the leaf in its pre-exec closure, and names the leaf on
-            // its launch log line. The guard keeps the leaf for the launch's duration, and this
-            // copy travels into the config.
-            if let Some(leaf) = leaf_guard.as_ref().and_then(BoxLeafGuard::get).cloned() {
-                env_args = env_args.with_classifier_leaf(leaf);
-            }
-            // The build writes the box's CAs into its own bundle copy and sets the trust
-            // variables.
-            if !trust_cas.is_empty() {
-                env_args = env_args.with_trust_cas(trust_cas);
-            }
             // Boxed: inlined, this reaches the cache fetchers' client stack and the launch future's
             // layout overruns rustc's query depth (128).
             let mut env = Box::pin(crate::env::Env::build(ctx, graph, env_args)).await?;
@@ -1896,91 +2087,30 @@ impl BoxLauncher for SandboxLauncher {
         // reported this spawn's lease (`complete_own_ip_attach` reports it before it returns
         // `Ok`), and every launch, a respawn included, runs this step afresh, so the lease is
         // always this spawn's own.
-        let lease = crate::net::provider::attached_lease(&plan, own_address.as_ref());
-        let published = own_address
-            .as_ref()
-            .and_then(|reporter| reporter.published_address());
-        let gate = lease.and_then(crate::net::switch::live_gate);
+        let attached = AttachedAddress::read(&plan, own_address.as_ref());
         // A box that attached while the hostname proxy was not serving past the settle was
         // compiled with no node-address opening (fail closed rather than at a port the proxy may
         // not hold), so it cannot reach the hostname proxy until it restarts. Said in the
         // session's own terminal, so the person whose `HTTP(S)_PROXY` requests will not route is
         // told why and what clears it, beside the daemon's warning. Best-effort, like the banner
         // notices above.
-        if let (Some(fd), Some(lease)) = (late_notice_fd, lease)
+        if let (Some(fd), Some(lease)) = (late_notice_fd, attached.lease)
             && net_switch.lock().await.hostname_proxy_stranded(lease)
         {
-            use std::io::Write as _;
-            let written = std::fs::File::from(fd).write_all(
-                b"minimal: the hostname proxy was not serving yet when this session's \
-                  box attached, so the box cannot reach it (*.min.internal requests \
-                  through HTTP(S)_PROXY will not route); restart the session once the \
-                  daemon's hostname proxy serves\r\n",
-            );
-            if let Err(e) = written {
-                tracing::debug!(
-                    error = %e,
-                    "could not print the hostname-proxy notice to the terminal"
-                );
-            }
+            say_hostname_proxy_stranded(fd);
         }
-        if matches!(network_mode, NetworkMode::OwnIp)
-            && (lease.is_none() || published.is_none() || gate.is_none())
-        {
-            // An own-address box whose listens will never publish: said once per launch, naming
-            // the missing fact, so a listen that never publishes is not silent. A warning where
-            // the declaration allows listens to publish, since one it allows will not.
-            if listens_can_publish {
-                tracing::warn!(
-                    session = %box_label,
-                    lease = ?lease,
-                    published = ?published,
-                    gate = gate.is_some(),
-                    "the box carries no listen plan; its listens are not published"
-                );
-            } else {
-                tracing::info!(
-                    session = %box_label,
-                    lease = ?lease,
-                    published = ?published,
-                    gate = gate.is_some(),
-                    "the box carries no listen plan; its listens are not published"
-                );
-            }
-        }
-        let listen_plan = match (lease, published, gate) {
-            (Some(lease), Some(published), Some(gate)) => {
-                tracing::debug!(
-                    session = %box_label,
-                    %lease,
-                    %published,
-                    "built the box's listen plan"
-                );
-                let switch = net_switch.lock().await;
-                let control = match switch.transport() {
-                    crate::net::SwitchTransport::LocalSpawn => {
-                        crate::net::policy::ControlChannel::Unix(switch.control_socket())
-                    }
-                    crate::net::SwitchTransport::HostShuttle { cid, port } => {
-                        crate::net::policy::ControlChannel::Vsock { cid, port }
-                    }
-                };
-                Some(crate::net::listeners::ListenPlan::new(
-                    box_label,
-                    lease,
-                    published,
-                    control,
-                    gate,
-                    self.publications,
-                    self.state_dir,
-                    own_address
-                        .as_ref()
-                        .map(crate::net::provider::OwnAddressReporter::registry),
-                    box_id,
-                ))
-            }
-            _ => None,
-        };
+        let listen_plan = attached
+            .listen_plan(ListenPlanInputs {
+                network_mode,
+                listens_can_publish,
+                box_label,
+                box_id,
+                net_switch: &net_switch,
+                publications: self.publications,
+                state_dir: self.state_dir,
+                own_address: own_address.as_ref(),
+            })
+            .await;
 
         // The init a program runs under reports a signal's end here.
         let init_end =
@@ -2008,6 +2138,7 @@ impl BoxLauncher for SandboxLauncher {
             // cancelled launch's plan never reaches any host at all.
             listen_plan,
             start_gate,
+            shell_held: false,
             program_gate: namespace_gate,
             pipes,
         })
@@ -2066,4 +2197,116 @@ pub(crate) fn restart_from_stored_spec(record: &mut boxes::Record, spec: &mfile:
     record.network = spec.network.mode;
     record.policy = spec.network.policy.clone();
     record.hooks_enabled = spec.hooks_enabled;
+}
+
+/// What a box's listen plan is built from, besides its address.
+struct ListenPlanInputs<'a> {
+    network_mode: NetworkMode,
+    /// Whether the declaration lets a listen publish at all.
+    listens_can_publish: bool,
+    box_label: String,
+    box_id: boxes::BoxId,
+    net_switch: &'a tokio::sync::Mutex<crate::net::SwitchClient>,
+    publications: crate::net::listeners::BoxPublications,
+    state_dir: std::path::PathBuf,
+    own_address: Option<&'a crate::net::provider::OwnAddressReporter>,
+}
+
+/// A box's address facts, read after its provider attached: a successful
+/// attach has already reported this spawn's lease
+/// (`complete_own_ip_attach` reports it before it returns `Ok`), and every
+/// launch, a respawn included, reads them afresh, so the lease a listen plan
+/// carries is always this spawn's own.
+struct AttachedAddress {
+    lease: Option<std::net::Ipv4Addr>,
+    published: Option<std::net::Ipv4Addr>,
+    gate: Option<std::sync::Arc<crate::net::switch::BoxGate>>,
+}
+
+impl AttachedAddress {
+    fn read(
+        plan: &sandbox::NetPlan,
+        own_address: Option<&crate::net::provider::OwnAddressReporter>,
+    ) -> Self {
+        let lease = crate::net::provider::attached_lease(plan, own_address);
+        let published = own_address.and_then(|reporter| reporter.published_address());
+        let gate = lease.and_then(crate::net::switch::live_gate);
+        Self {
+            lease,
+            published,
+            gate,
+        }
+    }
+
+    /// The box's listen plan, or none for a box with no lease, no published
+    /// address or no live gate; an own-address box without one is said once.
+    async fn listen_plan(
+        self,
+        inputs: ListenPlanInputs<'_>,
+    ) -> Option<crate::net::listeners::ListenPlan> {
+        let Self {
+            lease,
+            published,
+            gate,
+        } = self;
+        if matches!(inputs.network_mode, NetworkMode::OwnIp)
+            && (lease.is_none() || published.is_none() || gate.is_none())
+        {
+            // An own-address box whose listens will never publish: said once
+            // per launch, naming the fact that is missing, so a listen that
+            // never publishes is not silent — a warning where the
+            // declaration allows listens to publish, since one it allows will
+            // not.
+            if inputs.listens_can_publish {
+                tracing::warn!(
+                    session = %inputs.box_label,
+                    lease = ?lease,
+                    published = ?published,
+                    gate = gate.is_some(),
+                    "the box carries no listen plan; its listens are not published"
+                );
+            } else {
+                tracing::info!(
+                    session = %inputs.box_label,
+                    lease = ?lease,
+                    published = ?published,
+                    gate = gate.is_some(),
+                    "the box carries no listen plan; its listens are not published"
+                );
+            }
+        }
+        match (lease, published, gate) {
+            (Some(lease), Some(published), Some(gate)) => {
+                tracing::debug!(
+                    session = %inputs.box_label,
+                    %lease,
+                    %published,
+                    "built the box's listen plan"
+                );
+                let switch = inputs.net_switch.lock().await;
+                let control = match switch.transport() {
+                    crate::net::SwitchTransport::LocalSpawn => {
+                        crate::net::policy::ControlChannel::Unix(switch.control_socket())
+                    }
+                    crate::net::SwitchTransport::HostShuttle { cid, port } => {
+                        crate::net::policy::ControlChannel::Vsock { cid, port }
+                    }
+                };
+                Some(crate::net::listeners::ListenPlan::new(
+                    inputs.box_label,
+                    lease,
+                    published,
+                    control,
+                    gate,
+                    inputs.publications,
+                    inputs.state_dir,
+                    inputs
+                        .own_address
+                        .map(crate::net::provider::OwnAddressReporter::registry),
+                    inputs.box_id,
+                ))
+            }
+            _ => None,
+        }
+    }
 }

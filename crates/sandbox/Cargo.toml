@@ -22,9 +22,14 @@ shlex.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+boxinit.workspace = true
 hakoniwa.workspace = true
 libc.workspace = true
 nix.workspace = true
+# Our own box launcher and its planning kernel: `launch_plan` turns the
+# sandbox's config into a launch of it.
+boxlaunch.workspace = true
+boxplan.workspace = true
 
 
 [lints]

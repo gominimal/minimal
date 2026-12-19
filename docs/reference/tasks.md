@@ -392,9 +392,10 @@ socket, a read-write host directory or a file that changes later.
 
 Inside a box, the in-sandbox `min run <task>` helper can run a task from a nested task
 sandbox. Such a task cannot declare attachments, because `~/` there names another home than the
-box's. Its refusal suggests `min task run <task>` only when every entry is under `~/`. A
-`min run <task>` from the command of a task that `min task run` started follows the `~/` rule
-above.
+box's. For the same reason the daemon refuses such a task when one of its packages maps a file or
+a directory in, as `kubectl` maps `~/.kube`. That refusal names the package and the entry. Each
+refusal suggests `min task run <task>` only when every entry is under `~/`. A `min run <task>`
+from the command of a task that `min task run` started follows the `~/` rule above.
 
 The daemon mounts a `~/` mapping inside the box's home or the project tree at the matching path
 under `/home` or `/workbench`. It mounts the mapping on top of the box's read-write mounts, so a

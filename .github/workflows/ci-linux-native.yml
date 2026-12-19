@@ -224,6 +224,26 @@ jobs:
         run: |
           cargo nextest run -p minimald --profile ci \
             --run-ignored all --no-tests=fail -E 'binary(/_root_integration$/)'
+      - name: Run the box launcher's real-kernel tests, none skipped
+        env:
+          BOXLAUNCH_NO_SKIP: "1"
+        # A test of the launcher that cannot run its body prints a SKIP line
+        # and passes. Here a skip is a failure, so this job is where the
+        # bodies are known to run. Left out: the tests that need a cgroup
+        # the runner's user may write below, which it has none of, and the
+        # ones that need clone3's auto-kill flag, which its kernel lacks.
+        run: |
+          cargo nextest run -p boxlaunch --profile ci --no-tests=fail \
+            -E 'binary(launch) - test(/cgroup/) - test(/auto_kill/)'
+      - name: Run the launcher tests that only root runs
+        env:
+          BOXLAUNCH_NO_SKIP: "1"
+          # The test binary runs under sudo; cargo and its target directory
+          # stay the runner's.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: |
+          cargo nextest run -p sandbox --profile ci --no-tests=fail \
+            -E 'test(=launch_plan::tests::a_box_whose_tap_is_moved_in_starts_with_it)'
 
   bep-tpm-integration:
     # The Box Egress Proxy's TPM key-store proofs (BEP-088), auto-discovered by

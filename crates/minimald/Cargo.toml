@@ -131,6 +131,10 @@ tracing-opentelemetry.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio-vsock.workspace = true
 vsock.workspace = true
+# Our own box launcher, behind MINIMALD_BOX_LAUNCHER=boxlaunch, with its
+# telemetry sink; boxplan for the launch's reading.
+boxlaunch = { workspace = true, features = ["telemetry"] }
+boxplan.workspace = true
 
 [lints]
 workspace = true

@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::commands::{self, BoxKind, InBoxCommand, TaskRunArgs, TaskRunRequest};
-use crate::{AddDepMode, Context, Error};
+use crate::{AddDepMode, Context, Error, TaskAttachmentPolicy};
 use futures::stream::StreamExt;
 use graph::{BuildSpecRef, Graph, SetupForPackages, Transitives, TransitivesDep};
 use mfile::{EnvAttachments, EnvVarValue};
@@ -760,6 +760,9 @@ pub struct EnvArgs<'a> {
     /// egress verdict decides the task's connections. `None` runs the
     /// sandbox as its caller's own traffic.
     pub classifier_leaf: Option<sandbox::config::ClassifierLeaf>,
+    /// The id slot of the environment's boxes under the box launcher, if
+    /// its daemon gave it one.
+    pub id_slot: Option<sandbox::config::IdSlot>,
     /// The operation tracker to use downstream, if applicable.
     pub ot: Option<OpTracker>,
 }
@@ -1160,6 +1163,55 @@ fn declared_by(packages: &BTreeMap<String, String>, declared: &str, task: &str) 
     }
 }
 
+/// The mappings in `attachment`, the packages' own set, each with the package
+/// that declared it, directory entries first, for a context's gate
+/// ([`crate::TaskAttachmentGate::gate_package_mappings`]).
+fn package_mappings<'a>(
+    attachment: &'a EnvAttachments,
+    packages: &'a BTreeMap<String, String>,
+) -> Vec<crate::PackageMapping<'a>> {
+    let dirs = attachment.dir.keys().map(|key| (key, false));
+    let files = attachment.file.keys().map(|key| (key, true));
+    dirs.chain(files)
+        .map(|(key, is_file)| crate::PackageMapping {
+            declared: key.as_str(),
+            is_file,
+            package: packages.get(key).map_or("", String::as_str),
+        })
+        .collect()
+}
+
+/// Refuses a session environment whose attachment set, the packages' mappings
+/// with the task's own entries over them, declares an entry that is not
+/// under `~/`, naming the entry and who declared it.
+///
+/// The packages and the task come from the project in the box's working
+/// tree, which anything in the box can edit. A path under `~/` expands
+/// against the session's home and stays in the box; any other names a path
+/// on the machine the daemon runs on. The task's own entries are refused the
+/// same way before they get here (inbox#602); this holds the packages'
+/// mappings to the same rule. Directory entries come first, each kind in
+/// declaration-key order, so the same entry is named on every run.
+fn refuse_session_attachments_outside_home(
+    attachment: &EnvAttachments,
+    packages: &BTreeMap<String, String>,
+    task: &str,
+) -> Result<(), Error> {
+    let dirs = attachment.dir.keys().map(|key| (key.as_str(), "directory"));
+    let files = attachment.file.keys().map(|key| (key.as_str(), "file"));
+    let Some((entry, kind)) = dirs.chain(files).find(|(key, _)| !key.starts_with("~/")) else {
+        return Ok(());
+    };
+    let by = declared_by(packages, entry, task);
+    tracing::warn!(task, attachment = entry, %by, "refusing an attachment outside the session home");
+    Err(Error::Other(anyhow::anyhow!(
+        "refused task '{task}': {by} maps in the {kind} `{entry}`, which is not under `~/`, the \
+         session's home, and in a session an attachment may name only paths there",
+        task = task.escape_debug(),
+        entry = entry.escape_debug(),
+    )))
+}
+
 /// An attachment path in the session home that passes through a symbolic link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SymlinkedAttachment {
@@ -1549,8 +1601,23 @@ impl<'a> Env<'a> {
         } = SetupForPackages::build(graph, args.transitives.keys())
             .map_err(|e| Error::IO("package setup", "".into(), e))?;
 
+        // An ambient `~/` is the home of the process building the
+        // environment. Its context's gate judges the packages' own mappings
+        // before the task's entries are merged over them: on a context the
+        // daemon builds, that home is the daemon's, not the box's.
+        if matches!(args.home, AttachmentHome::Ambient)
+            && let TaskAttachmentPolicy::Gated(gate) = ctx.daemon.config.task_attachment_policy()
+        {
+            let mappings = package_mappings(&attachment, &fs_mapping_packages);
+            if !mappings.is_empty() {
+                gate.gate_package_mappings(args.name, &mappings)?;
+            }
+        }
         if let Some(p) = args.attachments {
             attachment.union(p);
+        }
+        if matches!(args.home, AttachmentHome::Session(_)) {
+            refuse_session_attachments_outside_home(&attachment, &fs_mapping_packages, args.name)?;
         }
         if let Some(vars) = args.env_vars {
             pkg_env_vars.extend(
@@ -1631,6 +1698,9 @@ impl<'a> Env<'a> {
             .with_network(args.network)
             .with_env_vars(pkg_env_vars.into_iter());
         config = place_in_classifier_leaf(config, args.classifier_leaf);
+        if let Some(slot) = args.id_slot {
+            config = config.with_id_slot(slot);
+        }
         if let Some(id) = ctx.daemon_id() {
             config = config.with_daemon_id(id);
         }
@@ -1755,6 +1825,35 @@ impl<'a> Env<'a> {
                 &invocation.envs,
             )
             .map_err(|e| Error::Other(anyhow::anyhow!("{}", e)))
+    }
+
+    /// The box launcher's plan for one invocation, in place of
+    /// [`Self::container`] and [`Self::invocation_command`]
+    /// (`MINIMALD_BOX_LAUNCHER=boxlaunch`; see `sandbox::launch_plan`):
+    /// its program, argv and own variables, in `cwd` when given, under
+    /// `planned`, this env's provider's launch ([`Self::plan_launch`]),
+    /// which the caller attaches after the spawn.
+    ///
+    /// # Errors
+    ///
+    /// The sandbox's refusal of a box outside the launcher's slice, by name,
+    /// or what the plan failed on.
+    #[cfg(target_os = "linux")]
+    pub fn boxlaunch_spec(
+        &self,
+        planned: &sandbox::PlannedLaunch,
+        invocation: &Invocation,
+        cwd: Option<&str>,
+        streams: sandbox::BoxStreams,
+    ) -> Result<sandbox::PlannedBox, sandbox::PlanError> {
+        self.sandbox.boxlaunch_spec_attaching(
+            planned,
+            &invocation.executable,
+            &invocation.args,
+            &invocation.envs,
+            cwd,
+            streams,
+        )
     }
 
     /// Runs a sequence of invocations inside the sandbox, optionally streaming
@@ -2277,6 +2376,119 @@ mod tests {
             "got: {err}"
         );
         assert!(!h.join("new810").exists(), "the refusal creates nothing");
+    }
+
+    /// In a session a package's mapping that is not under `~/` is refused,
+    /// naming the package and the entry as declared; one under `~/` passes.
+    #[test]
+    fn a_session_refuses_a_package_mapping_outside_its_home() {
+        let packages = BTreeMap::from([
+            ("/var/tmp/marker".to_string(), "probe".to_string()),
+            ("~/.probe".to_string(), "probe".to_string()),
+        ]);
+        let outside = EnvAttachments {
+            dir: [
+                ("~/.probe".to_string(), mfile::AttachmentSetting::ReadWrite),
+                (
+                    "/var/tmp/marker".to_string(),
+                    mfile::AttachmentSetting::ReadWrite,
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let err = refuse_session_attachments_outside_home(&outside, &packages, "peek")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "refused task 'peek': package `probe` maps in the directory `/var/tmp/marker`, which \
+             is not under `~/`, the session's home, and in a session an attachment may name only paths \
+             there"
+        );
+
+        let file = EnvAttachments {
+            file: [(
+                "relative/name".to_string(),
+                mfile::AttachmentSetting::ReadOnly,
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let err = refuse_session_attachments_outside_home(&file, &BTreeMap::new(), "peek")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("task `peek` maps in the file `relative/name`"),
+            "got: {err}"
+        );
+
+        let inside = EnvAttachments {
+            dir: [("~/.probe".to_string(), mfile::AttachmentSetting::ReadWrite)].into(),
+            file: [(
+                "~/.probe.json".to_string(),
+                mfile::AttachmentSetting::ReadOnly,
+            )]
+            .into(),
+        };
+        refuse_session_attachments_outside_home(&inside, &packages, "peek").unwrap();
+    }
+
+    /// A context's gate is given each package mapping as declared, with its
+    /// package, directory entries first.
+    #[test]
+    fn package_mappings_name_each_entry_and_its_package() {
+        let packages = BTreeMap::from([
+            ("~/.codex".to_string(), "codex".to_string()),
+            ("~/.toolrc".to_string(), "tool".to_string()),
+        ]);
+        let attachment = EnvAttachments {
+            dir: [("~/.codex".to_string(), mfile::AttachmentSetting::ReadWrite)].into(),
+            file: [("~/.toolrc".to_string(), mfile::AttachmentSetting::ReadOnly)].into(),
+        };
+        assert_eq!(
+            package_mappings(&attachment, &packages),
+            vec![
+                crate::PackageMapping {
+                    declared: "~/.codex",
+                    is_file: false,
+                    package: "codex",
+                },
+                crate::PackageMapping {
+                    declared: "~/.toolrc",
+                    is_file: true,
+                    package: "tool",
+                },
+            ]
+        );
+        assert!(package_mappings(&EnvAttachments::default(), &packages).is_empty());
+    }
+
+    /// A `~/` entry that climbs out with `..` passes the home rule and is
+    /// refused by the `..` rule that follows it in `Env::build`.
+    #[test]
+    fn a_session_mapping_that_climbs_out_of_home_is_refused() {
+        let home = linked_home();
+        let h = home.path();
+        let packages = BTreeMap::from([("~/../escape810".to_string(), "probe".to_string())]);
+        let attachments = EnvAttachments {
+            dir: [(
+                "~/../escape810".to_string(),
+                mfile::AttachmentSetting::ReadWrite,
+            )]
+            .into(),
+            ..Default::default()
+        };
+        refuse_session_attachments_outside_home(&attachments, &packages, "peek").unwrap();
+        let mappings = attachments.to_fs_mappings(Some(h)).unwrap();
+        let declarations = attachment_declarations(&attachments, Some(h));
+        let err = refuse_unsafe_attachments(h, &mappings, &declarations, &packages, "peek")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("`~/../escape810` from package `probe`") && err.contains("`..`"),
+            "got: {err}"
+        );
     }
 
     #[test]

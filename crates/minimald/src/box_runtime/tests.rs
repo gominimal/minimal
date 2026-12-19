@@ -2056,6 +2056,7 @@ impl BoxLauncher for SealingMockLauncher {
             host_ip_enforcement: None,
             listen_plan: None,
             start_gate: None,
+            shell_held: false,
             program_gate: None,
             pipes: None,
         })
@@ -2105,6 +2106,7 @@ impl BoxLauncher for GatedMockLauncher {
             host_ip_enforcement: None,
             listen_plan: None,
             start_gate: None,
+            shell_held: false,
             program_gate: Some(sandbox::StartGate::create(self.gate).map_err(io::Error::other)?),
             pipes: None,
         })
@@ -2212,6 +2214,7 @@ impl BoxLauncher for GatedTerminalLauncher {
             host_ip_enforcement: None,
             listen_plan: None,
             start_gate: None,
+            shell_held: false,
             program_gate,
             pipes: None,
         })
@@ -2432,6 +2435,179 @@ async fn a_released_terminal_program_s_output_reaches_the_client_before_its_end(
         "the client reads all 40 KiB, then the end; it read {xs} bytes in all"
     );
     let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+}
+
+/// A backend that holds its program itself, as the box launcher's does at
+/// the launch's held gate, and notes when it is told to let it start.
+struct HeldProgramBackend {
+    child: MockBackend,
+    released: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ProcessBackend for HeldProgramBackend {
+    fn container_pid(&self) -> u32 {
+        self.child.container_pid()
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitReport>> {
+        self.child.try_wait()
+    }
+
+    fn wait(&mut self) -> io::Result<ExitReport> {
+        self.child.wait()
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+
+    fn release_program(&mut self) {
+        self.released
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A launcher whose box's program is held by its process and by no gate of
+/// the launch's.
+struct HeldProgramLauncher {
+    released: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The program is a shell held for its first attach
+    /// ([`Launched::shell_held`]).
+    shell_held: bool,
+}
+
+impl BoxLauncher for HeldProgramLauncher {
+    type Process = HostProcess<HeldProgramBackend>;
+    type Guard = ();
+
+    fn entrypoint(&self) -> io::Result<LaunchEntrypoint> {
+        Ok(LaunchEntrypoint::Shell)
+    }
+
+    async fn launch(
+        self,
+        _guest: bool,
+        _session_id: boxes::BoxId,
+        _name: String,
+        _username: String,
+        _paths: BoxPaths,
+        sz: WinSize,
+    ) -> io::Result<Launched<Self::Process, ()>> {
+        let pty = Pty::open(sz)?;
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg("sleep 30");
+        command.stdin(std::process::Stdio::from(pty.dup_slave_fd()?));
+        command.stdout(std::process::Stdio::from(pty.dup_slave_fd()?));
+        let tty_path = pty.slave_path().to_path_buf();
+        let (master, slave) = pty.into_fds();
+        command.stderr(std::process::Stdio::from(slave));
+        let child = command.spawn()?;
+        Ok(Launched {
+            master,
+            process: HostProcess::new(HeldProgramBackend {
+                child: MockBackend { child },
+                released: self.released,
+            }),
+            guard: (),
+            net_guard: None,
+            tty_path,
+            seal_injection: false,
+            leaf: None,
+            host_ip_enforcement: None,
+            listen_plan: None,
+            start_gate: None,
+            shell_held: self.shell_held,
+            program_gate: None,
+            pipes: None,
+        })
+    }
+}
+
+/// A box whose launcher holds the program at a gate of the launch's own
+/// hands back no [`Launched::program_gate`]: the host tells the process to
+/// let the program start when the box actor asks, and not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_tells_a_process_that_holds_its_program_when_to_start_it() {
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (handle, task, _) = Host::spawn(
+        HeldProgramLauncher {
+            released: released.clone(),
+            shell_held: false,
+        },
+        HostParams {
+            name: "test-session".to_string(),
+            username: "user".to_string(),
+            paths: test_paths(),
+            sz: DEFAULT_SIZE,
+            channel: None,
+            control: None,
+            delta: None,
+            archives_dir: std::env::temp_dir(),
+            holds_host_row: false,
+            ends_with_entrypoint: false,
+            box_id: boxes::BoxId::nil(),
+            composition: Some(bare_composition()),
+            connection_env: ConnectionEnv::new(),
+            #[cfg(target_os = "linux")]
+            name_marker: None,
+        },
+    )
+    .await
+    .expect("host");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let told = || released.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(told(), 0, "the host held the program after the spawn");
+    handle.release_program().await.expect("the host answers");
+    assert_eq!(told(), 1, "the release reached the process");
+    handle.kill(false).await.expect("the host takes the kill");
+    let _ = task.await;
+    assert_eq!(told(), 1, "a host that ends tells nothing more");
+}
+
+/// A launch minted only for hooks under the box launcher holds its shell at
+/// the launch's own gate ([`Launched::shell_held`]). The box actor's release
+/// after the launch leaves it there, and the first attach opens it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_holds_a_hook_launchs_shell_for_its_first_attach() {
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (handle, task, _) = Host::spawn(
+        HeldProgramLauncher {
+            released: released.clone(),
+            shell_held: true,
+        },
+        HostParams {
+            name: "test-session".to_string(),
+            username: "user".to_string(),
+            paths: test_paths(),
+            sz: DEFAULT_SIZE,
+            channel: None,
+            control: None,
+            delta: None,
+            archives_dir: std::env::temp_dir(),
+            holds_host_row: false,
+            ends_with_entrypoint: false,
+            box_id: boxes::BoxId::nil(),
+            composition: Some(bare_composition()),
+            connection_env: ConnectionEnv::new(),
+            #[cfg(target_os = "linux")]
+            name_marker: None,
+        },
+    )
+    .await
+    .expect("host");
+    let told = || released.load(std::sync::atomic::Ordering::SeqCst);
+    handle.release_program().await.expect("the host answers");
+    assert_eq!(told(), 0, "the shell waits for an attach, not the launch");
+    // Each release after an attach is answered after that attach is done,
+    // and reaches the process itself once the shell is no longer held.
+    let (_channel, _client) = ssh_attach(&handle).await;
+    handle.release_program().await.expect("the host answers");
+    assert_eq!(told(), 2, "the first attach started the shell");
+    let (_second, _second_client) = ssh_attach(&handle).await;
+    handle.release_program().await.expect("the host answers");
+    assert_eq!(told(), 3, "a later attach starts nothing");
+    handle.kill(false).await.expect("the host takes the kill");
+    let _ = task.await;
 }
 
 /// A hook joins the box's namespaces rather than being forked from the filtered shell, so
@@ -3306,6 +3482,7 @@ fn launcher_with(
         trust_cas: Vec::new(),
         system_cas: Vec::new(),
         spec: LaunchSpec::default(),
+        box_launcher: BoxLauncherChoice::Hakoniwa,
     }
 }
 

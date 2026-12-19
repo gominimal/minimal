@@ -8,7 +8,8 @@
 //! or mounted.
 //!
 //! A nested `run <task>` from a task's sandbox is judged by [`NestedTaskAttachmentGate`]. That path
-//! expands `~/` against the daemon's own home, so it refuses every entry.
+//! expands `~/` against the daemon's own home, so it refuses every entry, and every mapping the
+//! task's packages declare.
 
 use std::sync::Arc;
 
@@ -84,6 +85,31 @@ impl mctx::TaskAttachmentGate for NestedTaskAttachmentGate {
                 )))
             }
         }
+    }
+
+    /// A nested run's `~/` is the daemon's own home, so a mapping a package
+    /// declares would name the daemon's files. Any one refuses the task.
+    fn gate_package_mappings(
+        &self,
+        task_name: &str,
+        mappings: &[mctx::PackageMapping<'_>],
+    ) -> Result<(), mctx::Error> {
+        let Some(first) = mappings.first() else {
+            return Ok(());
+        };
+        let task_name = task_name.escape_debug();
+        let remedy = if mappings.iter().all(|m| m.declared.starts_with("~/")) {
+            format!("; run it with `min task run {task_name}` instead")
+        } else {
+            String::new()
+        };
+        Err(mctx::Error::Other(anyhow::anyhow!(
+            "refused task '{task_name}': package `{package}` maps in the {kind} `{entry}`, and a \
+             task run from inside another task may map in nothing{remedy}",
+            package = first.package.escape_debug(),
+            kind = if first.is_file { "file" } else { "directory" },
+            entry = first.declared.escape_debug(),
+        )))
     }
 }
 
@@ -223,5 +249,36 @@ mod tests {
                 None => assert!(gated.is_ok(), "{name}"),
             }
         }
+    }
+
+    /// A nested run's packages may declare no mapping: the first one is
+    /// refused, naming the package and the entry as declared. None passes.
+    #[test]
+    fn a_nested_run_refuses_a_package_mapping() {
+        use mctx::TaskAttachmentGate as _;
+        let gate = NestedTaskAttachmentGate;
+        assert!(gate.gate_package_mappings("peek", &[]).is_ok());
+        let mappings = [
+            mctx::PackageMapping {
+                declared: "~/.codex",
+                is_file: false,
+                package: "codex",
+            },
+            mctx::PackageMapping {
+                declared: "~/.toolrc",
+                is_file: true,
+                package: "tool",
+            },
+        ];
+        let err = gate
+            .gate_package_mappings("peek", &mappings)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "refused task 'peek': package `codex` maps in the directory `~/.codex`, and a task \
+             run from inside another task may map in nothing; run it with `min task run peek` \
+             instead"
+        );
     }
 }

@@ -398,6 +398,44 @@ pub struct Config {
     /// test knob ([`Self::with_forced_cover_fallback`]), never set in production.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) force_cover_fallback: bool,
+
+    /// The daemon's slot for this box, for a box the box launcher gives a
+    /// range of ids of its own ([`Self::with_id_slot`]): the range is the
+    /// slot's (`boxplan::ids::range_of_slot`). Read only where the planner
+    /// refuses to map the box onto the daemon's own ids.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) id_slot: Option<IdSlot>,
+}
+
+/// A daemon's slot for one box, and what keeps the slot that box's alone:
+/// the sandbox holds it, and so does each launch made from it for as long
+/// as the launch lives.
+#[derive(Clone)]
+pub struct IdSlot {
+    number: u32,
+    held: std::sync::Arc<dyn Send + Sync>,
+}
+
+impl IdSlot {
+    /// The slot `number`, which is the box's until the last copy of `held`
+    /// is dropped.
+    #[must_use]
+    pub fn new(number: u32, held: std::sync::Arc<dyn Send + Sync>) -> Self {
+        Self { number, held }
+    }
+
+    /// The slot's number.
+    #[must_use]
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+}
+
+impl std::fmt::Debug for IdSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let holders = std::sync::Arc::strong_count(&self.held);
+        write!(f, "IdSlot({}, held by {holders})", self.number)
+    }
 }
 
 /// A command to be run in the sandbox.
@@ -599,6 +637,7 @@ impl Config {
             daemon_id: None,
             classifier_leaf: None,
             force_cover_fallback: false,
+            id_slot: None,
         }
     }
 
@@ -769,11 +808,16 @@ impl Config {
 
     /// The CPU weight the sandbox asks hakoniwa to apply, if any.
     ///
-    /// hakoniwa applies a weight by moving the first process into a systemd scope of its own
-    /// before the pre-exec closure runs. The closure's move into the classifier leaf is then
-    /// refused with `EACCES`, because the kernel allows it only to a writer of the `cgroup.procs`
-    /// of the closest cgroup the two share, which from that scope is the root cgroup. So a box
-    /// with a leaf gets no weight.
+    /// hakoniwa applies a weight by moving the sandbox's first process into
+    /// a systemd scope of its own (`hakoniwa.slice`, under the user manager
+    /// for a daemon that is not root) before the pre-exec closure runs. A
+    /// box with a classifier leaf must then move that process into its leaf
+    /// (NET-079), and the kernel allows the move only to a writer of the
+    /// `cgroup.procs` of the closest cgroup the two share, which from such a
+    /// scope is the root cgroup: the join fails with `EACCES` and the box's
+    /// package build never runs (gominimal/inbox#1219). So a box with a
+    /// leaf gets no weight here: the leaf, not a scope, is the cgroup its
+    /// processes belong to.
     #[must_use]
     pub fn hakoniwa_cpu_weight(&self) -> Option<u64> {
         if self.classifier_leaf.is_some() {
@@ -805,6 +849,17 @@ impl Config {
     #[cfg(test)]
     pub(crate) fn with_forced_cover_fallback(mut self) -> Self {
         self.force_cover_fallback = true;
+        self
+    }
+
+    /// Gives the box the daemon's slot `slot`, which no other live box of the
+    /// daemon may have. Under the box launcher, a daemon whose boxes cannot
+    /// be mapped onto its own ids gives each the range of ids of its slot,
+    /// so no two of its boxes share an id; a slot with no range leaves such
+    /// a box refused.
+    #[must_use]
+    pub fn with_id_slot(mut self, slot: IdSlot) -> Self {
+        self.id_slot = Some(slot);
         self
     }
 
@@ -1090,6 +1145,27 @@ mod tests {
     fn a_path_with_no_file_name_has_no_own_copy() {
         assert_eq!(SandboxMapped::file_copy("/".into()), None);
         assert_eq!(SandboxMapped::file_copy("/pkg/..".into()), None);
+    }
+
+    /// Both launchers give a box's `/dev/pts` the same options.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_devpts_remount_has_the_options_the_launch_kernel_plans() {
+        let number = |text: &str| u32::from_str_radix(text, 8).expect("an octal number");
+        let mut ours: Vec<(&str, u32)> = BOX_DEVPTS_REMOUNT_DATA
+            .to_str()
+            .expect("ASCII options")
+            .split(',')
+            .map(|option| option.split_once('=').expect("an option with a value"))
+            .map(|(name, value)| (name, number(value)))
+            .collect();
+        let mut planned: Vec<(&str, u32)> = boxplan::mounts::DEVICE_PTS_OPTIONS
+            .iter()
+            .map(|(name, value)| (*name, number(value)))
+            .collect();
+        ours.sort_unstable();
+        planned.sort_unstable();
+        assert_eq!(ours, planned);
     }
 
     #[test]

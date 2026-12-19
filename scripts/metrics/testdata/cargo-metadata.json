@@ -1305,6 +1305,24 @@
   {
    "dependencies": [
     {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "The init a box's program runs under: a program of its own, which the box's first process becomes by an exec.",
+   "id": "path+file:///workbench/minimal/crates/boxinit#0.0.1",
+   "manifest_path": "<root>/crates/boxinit/Cargo.toml",
+   "name": "boxinit"
+  },
+  {
+   "dependencies": [
+    {
      "kind": "dev",
      "name": "proptest",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -1471,6 +1489,46 @@
    "id": "path+file:///workbench/minimal/crates/fv-boxplan#0.0.1",
    "manifest_path": "<root>/crates/fv-boxplan/Cargo.toml",
    "name": "fv-boxplan"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "boxplan",
+     "path": "<root>/crates/boxplan",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "boxlaunch",
+     "path": "<root>/crates/boxlaunch",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tracing-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "The effectful shell of a box launch: a supervisor outside the box's pid namespace, the box's first process made by it in new pid and mount namespaces, and the daemon's side of the status, control and lifeline pipes. boxplan decides; this crate executes.",
+   "id": "path+file:///workbench/minimal/crates/boxlaunch#0.0.1",
+   "manifest_path": "<root>/crates/boxlaunch/Cargo.toml",
+   "name": "boxlaunch"
   },
   {
    "dependencies": [],
@@ -1703,6 +1761,12 @@
    "dependencies": [
     {
      "kind": null,
+     "name": "boxinit",
+     "path": "<root>/crates/boxinit",
+     "source": null
+    },
+    {
+     "kind": null,
      "name": "common",
      "path": "<root>/crates/common",
      "source": null
@@ -1756,6 +1820,18 @@
      "kind": null,
      "name": "walkdir",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "boxlaunch",
+     "path": "<root>/crates/boxlaunch",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "boxplan",
+     "path": "<root>/crates/boxplan",
+     "source": null
     },
     {
      "kind": null,
@@ -3502,6 +3578,18 @@
      "kind": null,
      "name": "vsock",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "boxlaunch",
+     "path": "<root>/crates/boxlaunch",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "boxplan",
+     "path": "<root>/crates/boxplan",
+     "source": null
     }
    ],
    "description": "The session daemon: a russh SSH server that dispatches to per-subsystem mailbox actors (session manager, one actor per session, the session host, maintenance), owns the gvproxy switch, DNS and hostname proxy for own-address boxes, and runs as pid-1 inside the minvmd microVM.",
@@ -3608,6 +3696,7 @@
   "path+file:///workbench/minimal/crates/check#0.0.1",
   "path+file:///workbench/minimal/crates/mlog#0.0.1",
   "path+file:///workbench/minimal/crates/netcore#0.0.1",
+  "path+file:///workbench/minimal/crates/boxinit#0.0.1",
   "path+file:///workbench/minimal/crates/boxplan#0.0.1",
   "path+file:///workbench/minimal/crates/boxplan-model#0.0.1",
   "path+file:///workbench/minimal/crates/boxplan-probe#0.0.1",
@@ -3617,6 +3706,7 @@
   "path+file:///workbench/minimal/crates/fv-certfile#0.9.0",
   "path+file:///workbench/minimal/crates/fv-recheck#0.9.0",
   "path+file:///workbench/minimal/crates/fv-boxplan#0.0.1",
+  "path+file:///workbench/minimal/crates/boxlaunch#0.0.1",
   "path+file:///workbench/minimal/crates/version#0.8.0",
   "path+file:///workbench/minimal/crates/vmhost#0.8.0",
   "path+file:///workbench/minimal/crates/op#0.0.1",
