@@ -2113,35 +2113,7 @@ fn wait_refusing_held_port(
 fn hook_port_holder(port: u16) -> Option<(u32, String)> {
     #[cfg(target_os = "linux")]
     {
-        let wanted = [
-            format!("0100007F:{port:04X}"),
-            format!("00000000:{port:04X}"),
-        ];
-        let table = std::fs::read_to_string("/proc/net/udp").ok()?;
-        let inode = table.lines().skip(1).find_map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            (fields.len() > 9 && wanted.iter().any(|want| fields[1] == want))
-                .then(|| fields[9].to_string())
-        })?;
-        let target = format!("socket:[{inode}]");
-        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
-                continue;
-            };
-            if fds.flatten().any(|fd| {
-                std::fs::read_link(fd.path()).is_ok_and(|link| link.as_os_str() == target.as_str())
-            }) {
-                let exe = std::fs::read_link(entry.path().join("exe")).map_or_else(
-                    |_| "an unreadable executable".to_string(),
-                    |exe| exe.display().to_string(),
-                );
-                return Some((pid, exe));
-            }
-        }
-        None
+        switch::sockets::udp_loopback_port_holder(port)
     }
     #[cfg(target_os = "macos")]
     {
@@ -3445,6 +3417,24 @@ mod tests {
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_port_holder_is_read_through_the_shared_parser() {
+        let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let exe = std::fs::read_link("/proc/self/exe")
+            .unwrap()
+            .display()
+            .to_string();
+        let holder = hook_port_holder(port);
+        assert_eq!(holder, Some((std::process::id(), exe.clone())));
+        let message = channelless_holder_error(port, holder);
+        assert!(
+            message.contains(&format!("pid {} ({exe})", std::process::id())),
+            "the message names the holding program: {message}"
+        );
+    }
 
     /// The CLI's liveness query reads [`HOST_NAME`], so a spelling that drifts from the zone must
     /// fail here.
