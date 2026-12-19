@@ -13,7 +13,7 @@
 //! This module makes each socket with the flag in the call that creates it —
 //! `socket(2)` with `SOCK_CLOEXEC`, `accept4(2)` with `SOCK_CLOEXEC` — and
 //! hands back tokio-vsock's own [`VsockStream`], so the callers keep the type
-//! they read and write through. `crates/minimald/clippy.toml` refuses the two
+//! they read and write through. The workspace `clippy.toml` refuses the two
 //! tokio-vsock calls this replaces.
 
 use std::io;
