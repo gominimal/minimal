@@ -168,6 +168,31 @@ impl Attachments {
     }
 }
 
+/// Lets the `bep` proxy's own listener check a delivery against this table: the header's box id
+/// must be the one the attachment for its source carries.
+#[cfg(test)]
+impl bep::listener::Attachments for Attachments {
+    fn holds(&self, source: Ipv4Addr, box_id: &bep::listener::BoxId) -> bool {
+        self.by_source(source.octets())
+            .is_some_and(|attachment| attachment.box_id == *box_id)
+    }
+}
+
+/// Binds the listener the `bep` binary serves from at `path`, with `token` and with the boxes this
+/// table holds as the only ones it admits.
+///
+/// # Errors
+///
+/// The I/O error of the listener's bind.
+#[cfg(test)]
+pub(crate) fn released_listener(
+    attachments: &Attachments,
+    path: &std::path::Path,
+    token: [u8; bep::listener::TOKEN_LEN],
+) -> std::io::Result<bep::listener::Listener> {
+    bep::listener::Listener::bind(path, token, Arc::new(attachments.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
