@@ -175,10 +175,10 @@ pub(crate) use conflict::*;
 /// The vars, attachments, packages and lifecycle hooks one source contributes, before the gate.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Contribution {
-    pub(crate) vars: Vec<ProvenancedVar>,
-    pub(crate) attachments: Vec<ProvenancedAttachment>,
-    pub(crate) packages: Vec<ProvenancedPackage>,
-    pub(crate) lifecycle_hooks: Vec<ProvenancedHook>,
+    pub vars: Vec<ProvenancedVar>,
+    pub attachments: Vec<ProvenancedAttachment>,
+    pub packages: Vec<ProvenancedPackage>,
+    pub lifecycle_hooks: Vec<ProvenancedHook>,
 }
 
 impl Contribution {
@@ -219,11 +219,15 @@ impl Contribution {
 
     /// Concatenate vars, attachments and hooks and dedupe packages. Cross-contributor conflicts are
     /// detected after the gate in [`compose_contribution`], not here.
+    ///
+    /// # Errors
+    ///
+    /// None today. The `Result` is kept for an interactive resolution of a conflict.
     #[allow(
         clippy::unnecessary_wraps,
         reason = "Result shape reserved for future interactive resolution"
     )]
-    pub(crate) fn merge(&mut self, other: Contribution) -> Result<(), Conflict> {
+    pub fn merge(&mut self, other: Contribution) -> Result<(), Conflict> {
         self.vars.extend(other.vars);
         self.attachments.extend(other.attachments);
         self.packages.extend(other.packages);
@@ -239,7 +243,7 @@ impl Contribution {
     /// still composes in.
     ///
     /// [`ResolvedVar::carries_user_data`]: crate::core::primitives::ResolvedVar::carries_user_data
-    pub(crate) fn drop_package_supplied_attachments_and_user_data_vars(&mut self) {
+    pub fn drop_package_supplied_attachments_and_user_data_vars(&mut self) {
         use crate::core::source::{Provenanced, Source};
         self.attachments
             .retain(|p| !matches!(p.source(), Source::Package { .. }));
@@ -408,15 +412,18 @@ pub enum ComposeError {
     },
 }
 
+/// The kind of item a policy hook decides.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum HookDomain {
+pub enum HookDomain {
     Var,
     Attachment,
     Hook,
 }
 
 impl ComposeError {
-    pub(crate) fn use_rule_undecided(domain: HookDomain, item_label: String) -> Self {
+    /// The error for a hook that answered `UseRule` for an item the policy cannot decide.
+    #[must_use]
+    pub fn use_rule_undecided(domain: HookDomain, item_label: String) -> Self {
         let kind = match domain {
             HookDomain::Var => "UseRule returned for a var the policy still cannot decide",
             HookDomain::Attachment => {
@@ -469,12 +476,12 @@ pub struct SessionVar(ProvenancedVar);
 
 impl SessionVar {
     #[must_use]
-    pub(crate) fn new(var: ResolvedVar, source: Source) -> Self {
+    pub fn new(var: ResolvedVar, source: Source) -> Self {
         Self(ProvenancedVar::new(var, source))
     }
 
     #[must_use]
-    pub(crate) fn from_provenanced(pv: ProvenancedVar) -> Self {
+    pub fn from_provenanced(pv: ProvenancedVar) -> Self {
         Self(pv)
     }
 
@@ -521,7 +528,7 @@ pub struct SessionAttachment {
 
 impl SessionAttachment {
     #[must_use]
-    pub(crate) fn new(attachment: ResolvedAttachment, source: Source) -> Self {
+    pub fn new(attachment: ResolvedAttachment, source: Source) -> Self {
         Self { attachment, source }
     }
 
@@ -556,13 +563,19 @@ impl From<WireSessionAttachment> for SessionAttachment {
 
 /// A pending var from the daemon: its wire id and the [`ProvenancedVar`] the client resolved.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct PendingVar {
+pub struct PendingVar {
     id: PendingId,
     var: ProvenancedVar,
 }
 
 impl PendingVar {
-    pub(crate) fn from_wire(
+    /// Resolve a pending var from the daemon against the user's environment, through `env`.
+    ///
+    /// # Errors
+    ///
+    /// [`ComposeError::VarResolution`] when the var cannot be resolved, and
+    /// [`ComposeError::InvalidWireItem`] for any other resolution failure.
+    pub fn from_wire(
         wire: WirePendingVar,
         env: &dyn Fn(&str) -> Result<String, std::env::VarError>,
     ) -> Result<Self, ComposeError> {
@@ -573,8 +586,7 @@ impl PendingVar {
                 VarError::ResolutionFailure { name, source } => {
                     ComposeError::VarResolution { name, source }
                 }
-                // `VarError` is `#[non_exhaustive]`, so map unexpected variants to a recoverable
-                // error instead of panicking.
+                // Any other `VarError` maps to a recoverable error instead of panicking.
                 other => ComposeError::InvalidWireItem {
                     what: "pending var resolution",
                     context: format!("{other}"),
@@ -588,27 +600,27 @@ impl PendingVar {
     }
 
     #[must_use]
-    pub(crate) fn reassemble(id: PendingId, var: ProvenancedVar) -> Self {
+    pub fn reassemble(id: PendingId, var: ProvenancedVar) -> Self {
         Self { id, var }
     }
 
     #[must_use]
-    pub(crate) fn provenanced(&self) -> &ProvenancedVar {
+    pub fn provenanced(&self) -> &ProvenancedVar {
         &self.var
     }
 
     #[must_use]
-    pub(crate) fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         self.var.var().name()
     }
 
     #[must_use]
-    pub(crate) fn into_parts(self) -> (PendingId, ProvenancedVar) {
+    pub fn into_parts(self) -> (PendingId, ProvenancedVar) {
         (self.id, self.var)
     }
 
     #[must_use]
-    pub(crate) fn into_approved_verdict(self) -> WireVarVerdict {
+    pub fn into_approved_verdict(self) -> WireVarVerdict {
         let (resolved, _source) = self.var.into_parts();
         WireVarVerdict::Approved {
             id: self.id,
@@ -617,7 +629,7 @@ impl PendingVar {
     }
 
     #[must_use]
-    pub(crate) fn into_denied_verdict(self) -> WireVarVerdict {
+    pub fn into_denied_verdict(self) -> WireVarVerdict {
         let (resolved, _source) = self.var.into_parts();
         let (name, _value) = resolved.into_parts();
         WireVarVerdict::Denied { id: self.id, name }
@@ -625,31 +637,31 @@ impl PendingVar {
 }
 
 /// A pending attachment file: its wire id and the [`AttachmentFile`] the client's walker produced.
-pub(crate) struct PendingAttachmentFile {
+pub struct PendingAttachmentFile {
     id: PendingId,
     file: AttachmentFile,
 }
 
 impl PendingAttachmentFile {
     #[must_use]
-    pub(crate) fn new(id: PendingId, file: AttachmentFile) -> Self {
+    pub fn new(id: PendingId, file: AttachmentFile) -> Self {
         Self { id, file }
     }
 
     #[must_use]
-    pub(crate) fn file(&self) -> &AttachmentFile {
+    pub fn file(&self) -> &AttachmentFile {
         &self.file
     }
 
     #[must_use]
-    pub(crate) fn into_parts(self) -> (PendingId, AttachmentFile) {
+    pub fn into_parts(self) -> (PendingId, AttachmentFile) {
         (self.id, self.file)
     }
 
     /// The daemon reuses `destination` verbatim so a directory mapping's files land at distinct
     /// sandbox paths.
     #[must_use]
-    pub(crate) fn into_approved_verdict(self) -> WireAttachmentVerdict {
+    pub fn into_approved_verdict(self) -> WireAttachmentVerdict {
         WireAttachmentVerdict::Approved {
             id: self.id,
             host_path: self.file.target_path,
@@ -658,7 +670,7 @@ impl PendingAttachmentFile {
     }
 
     #[must_use]
-    pub(crate) fn into_denied_verdict(self) -> WireAttachmentVerdict {
+    pub fn into_denied_verdict(self) -> WireAttachmentVerdict {
         WireAttachmentVerdict::Denied {
             id: self.id,
             host_path: self.file.target_path,
@@ -759,7 +771,12 @@ impl Composition {
     /// Atomic: every conversion and conflict check runs before any mutation, so `self` is
     /// untouched on `Err`. Vars and attachments error on mismatched values or sources, packages
     /// dedupe by name, and hooks concatenate.
-    pub(crate) fn extend_from_wire(
+    ///
+    /// # Errors
+    ///
+    /// A [`ComposeError`] when a wire item does not convert, or when an incoming var or attachment
+    /// conflicts with one already in the composition.
+    pub fn extend_from_wire(
         &mut self,
         wire: crate::wire::request::WireContribution,
     ) -> Result<(), ComposeError> {
@@ -800,7 +817,10 @@ impl Composition {
         Ok(())
     }
 
-    pub(crate) fn from_daemon_passthrough(
+    /// A composition of the packages and lifecycle hooks the daemon passes through without a
+    /// gate, with packages deduplicated by name.
+    #[must_use]
+    pub fn from_daemon_passthrough(
         mut packages: Vec<ProvenancedPackage>,
         lifecycle_hooks: Vec<ProvenancedHook>,
     ) -> Self {
@@ -815,7 +835,12 @@ impl Composition {
     }
 
     /// Append already-gated vars and attachments. Atomic: `self` is untouched on `Err`.
-    pub(crate) fn extend_with(
+    ///
+    /// # Errors
+    ///
+    /// A [`ComposeError`] when an incoming var or attachment conflicts with one already in the
+    /// composition.
+    pub fn extend_with(
         &mut self,
         vars: Vec<SessionVar>,
         attachments: Vec<SessionAttachment>,
@@ -898,18 +923,18 @@ impl ComposeOptions {
 /// The `HOME` fallback for the `~` prefix and the directory the user's loadouts were read from.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
-pub(crate) struct AttachmentAnchors<'a> {
+pub struct AttachmentAnchors<'a> {
     /// `HOME` for the `~` / `~/…` prefix, when the session's vars don't
     /// carry one. Explicit `$HOME` references stay strict.
-    pub(crate) home: Option<&'a str>,
+    pub home: Option<&'a str>,
     /// Where the user's loadout files were read from. `None` on the daemon-response path, so no
     /// attachment in the batch can resolve `$LOADOUT_ROOT`.
-    pub(crate) loadouts_dir: Option<&'a paths::HostAbsPath>,
+    pub loadouts_dir: Option<&'a paths::HostAbsPath>,
 }
 
 impl<'a> AttachmentAnchors<'a> {
     #[must_use]
-    pub(crate) fn home(home: Option<&'a str>) -> Self {
+    pub fn home(home: Option<&'a str>) -> Self {
         Self {
             home,
             loadouts_dir: None,
@@ -917,10 +942,7 @@ impl<'a> AttachmentAnchors<'a> {
     }
 
     #[must_use]
-    pub(crate) fn with_loadouts_dir(
-        mut self,
-        loadouts_dir: Option<&'a paths::HostAbsPath>,
-    ) -> Self {
+    pub fn with_loadouts_dir(mut self, loadouts_dir: Option<&'a paths::HostAbsPath>) -> Self {
         self.loadouts_dir = loadouts_dir;
         self
     }
@@ -932,7 +954,13 @@ impl<'a> AttachmentAnchors<'a> {
     }
 }
 
-pub(crate) fn prompt_var_hook(
+/// Ask `hooks` to decide the vars in `view` that the policy left undecided.
+///
+/// # Errors
+///
+/// [`ComposeError::Aborted`] when the hook aborts, and a [`ComposeError`] when the hook returns a
+/// different number of decisions than `view` has items.
+pub fn prompt_var_hook(
     hooks: &dyn PolicyHooks,
     policy: VarsPolicy,
     view: &[Unapproved<'_, str>],
@@ -955,8 +983,15 @@ pub(crate) fn prompt_var_hook(
     }
 }
 
+/// Ask `hooks` to decide the attachments in `view` that the policy left undecided.
+///
 /// The returned `bool` is true when the hook installed an `updated_policy`.
-pub(crate) fn prompt_attachment_hook(
+///
+/// # Errors
+///
+/// [`ComposeError::Aborted`] when the hook aborts, and a [`ComposeError`] when the hook returns a
+/// different number of decisions than `view` has items.
+pub fn prompt_attachment_hook(
     hooks: &dyn PolicyHooks,
     policy: AttachmentsPolicy,
     view: &[Unapproved<'_, camino::Utf8Path>],
@@ -983,8 +1018,15 @@ pub(crate) fn prompt_attachment_hook(
     }
 }
 
+/// Ask `hooks` to decide the lifecycle hooks in `view` that the policy left undecided.
+///
 /// One decision per project, not per script.
-pub(crate) fn prompt_hook_hook(
+///
+/// # Errors
+///
+/// [`ComposeError::Aborted`] when the hook aborts, and a [`ComposeError`] when the hook returns a
+/// different number of decisions than `view` has items.
+pub fn prompt_hook_hook(
     hooks: &dyn PolicyHooks,
     policy: crate::core::policy::HooksPolicy,
     view: &[Unapproved<'_, camino::Utf8Path>],
@@ -1192,7 +1234,11 @@ pub(crate) fn gate_vars(
 /// wrong paths. `$LOADOUT_ROOT` expands against the attachment's own loadout directory (see
 /// [`AttachmentAnchors::loadout_root`]). An attachment from a non-loadout source has none, so the reference
 /// is an error. An attachment's own `follow_symlinks` wins over `default_follow_symlinks`.
-pub(crate) fn expand_attachment_sources(
+///
+/// # Errors
+///
+/// A [`ComposeError`] for the first attachment source that does not expand.
+pub fn expand_attachment_sources(
     attachments: Vec<ProvenancedAttachment>,
     gated_vars: &[SessionVar],
     anchors: AttachmentAnchors<'_>,
@@ -1329,7 +1375,12 @@ pub(crate) fn gate_attachments(
 ///
 /// `anchors` carries the `HOME` fallback and the loadouts directory for `$LOADOUT_ROOT`. Only the
 /// client composes loadouts, so the daemon side leaves the directory unset.
-pub(crate) fn compose_contribution(
+///
+/// # Errors
+///
+/// A [`ComposeError`] when a hook aborts or answers wrongly, when a source does not expand, when an
+/// attachment walk fails, or when two contributions conflict.
+pub fn compose_contribution(
     contribution: Contribution,
     expansion_vars: &[SessionVar],
     policy: UserPolicy,
@@ -1393,29 +1444,32 @@ pub(crate) fn compose_contribution(
 }
 
 /// Daemon-collected items in wire shape, plus the stash keyed by [`PendingId`] that
-/// [`resume_from_verdict`] uses to rehydrate provenance.
-///
-/// [`resume_from_verdict`]: crate::daemon::composer::resume_from_verdict
+/// `boxes::daemon::composer::resume_from_verdict` uses to rehydrate provenance.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PendingTransform {
-    pub(crate) wire: WirePending,
-    pub(crate) pending_vars: BTreeMap<PendingId, ProvenancedVar>,
-    pub(crate) pending_attachments: BTreeMap<PendingId, ProvenancedAttachment>,
-    pub(crate) pending_hooks: BTreeMap<PendingId, ProvenancedHook>,
+pub struct PendingTransform {
+    pub wire: WirePending,
+    pub pending_vars: BTreeMap<PendingId, ProvenancedVar>,
+    pub pending_attachments: BTreeMap<PendingId, ProvenancedAttachment>,
+    pub pending_hooks: BTreeMap<PendingId, ProvenancedHook>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct WirePending {
-    pub(crate) vars: Vec<WirePendingVar>,
-    pub(crate) attachments: Vec<WirePendingAttachment>,
-    pub(crate) lifecycle_hooks: Vec<WirePendingHook>,
+pub struct WirePending {
+    pub vars: Vec<WirePendingVar>,
+    pub attachments: Vec<WirePendingAttachment>,
+    pub lifecycle_hooks: Vec<WirePendingHook>,
 }
 
 /// Convert daemon-collected vars, attachments, and lifecycle hooks into their wire pending shape plus
 /// a per-item [`PendingId`] stash. Pure: no policy consulted, no env touched.
 ///
 /// Ids are assigned by position within each domain.
-pub(crate) fn contribution_to_pending(
+///
+/// # Panics
+///
+/// Panics when a domain holds more than `u32::MAX` items.
+#[must_use]
+pub fn contribution_to_pending(
     vars: Vec<ProvenancedVar>,
     attachments: Vec<ProvenancedAttachment>,
     lifecycle_hooks: Vec<ProvenancedHook>,

@@ -7,3 +7,4 @@ pub mod lifecycle;
 pub mod names;
 pub mod state;
 pub mod stop;
+pub mod telemetry;
