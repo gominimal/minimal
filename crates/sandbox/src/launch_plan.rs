@@ -55,7 +55,7 @@
 //! | the daemon's resource limits | inherited by the fork | kept (the launcher's default) |
 //! | `classifier_leaf` | the tree bound at `/sys/fs/cgroup`, the leaf joined in the pre-exec closure, the cgroup namespace unshared onto it, the bind covered by a read-only cgroup2 view (or a recorded tmpfs fallback), `MINIMAL_CLASSIFIER_COVER` set | the box born in the leaf (`LaunchSpec::with_cgroup`, the leaf opened here), so its cgroup namespace's root is the leaf; [`MountKind::Cgroup`], the read-only cgroup2 view of it, at `/sys/fs/cgroup`; `MINIMAL_CLASSIFIER_COVER=cgroup2`. The tree is never bound in, and there is no fallback: a kernel that refuses the view fails the launch |
 //! | `force_cover_fallback` (a test knob) | the tmpfs fallback, forced | refused ([`Refusal::ForcedCoverFallback`]) |
-//! | `cpu_weight` (applied only under systemd, without a leaf) | a cgroup scope with a CPU weight | refused where it would apply ([`Refusal::CpuWeight`]); ignored where `new_container` ignores it |
+//! | `cpu_weight` (applied only under systemd, without a leaf) | a systemd scope `hakoniwa-<pid>.scope` with the weight, which the box's first process is moved into; a failure is ignored | the same scope with the same weight ([`PlannedBox::cpu_shares`]): `launch_run::start_box` holds the box at its gate and has its processes moved in before its program starts; a failure is ignored; nothing where `new_container` applies none |
 //! | `MINIMAL_INTERNAL_CS_BUILD=1` | the host's `/proc` bound in, `MountFallback` for every bind | refused ([`Refusal::ConfidentialSpaceBuild`]) |
 //! | `read_only_host_paths`, `read_only_files` (a build box's fetch) | each host path that exists bound read-only at the same path, its mount point made in the rootfs when it is below a top-level directory; each file at the path given; no `/bin`, `/lib64` or `/lib` link where a host path fills the name | the same ([`Origin::Host`]): a path's final link is followed, and one that is no directory fails the launch |
 //! | network `host_ip` | the daemon's network namespace, the confined-families seal | the same: [`Network::Host`], and the same seal |
@@ -168,13 +168,6 @@ pub enum Refusal {
          tmpfs fallback, which the launcher does not have"
     )]
     ForcedCoverFallback,
-    /// The box would get a CPU weight of its own (`Config::cpu_weight`, under
-    /// systemd, without a leaf).
-    #[error(
-        "the box launcher cannot launch this box yet: it has a CPU weight, which the \
-         launcher does not set"
-    )]
-    CpuWeight,
     /// `MINIMAL_INTERNAL_CS_BUILD=1`: the host's `/proc` bound in, and every
     /// bind's flags relaxed.
     #[error(
@@ -578,6 +571,9 @@ struct Translation {
     /// The box's range of ids of its own, `base` then `len`; none for a box
     /// mapped onto the daemon's own ids.
     range: Option<(u32, u32)>,
+    /// The CPU weight `new_container` would give the box, as it hands it to
+    /// hakoniwa.
+    cpu_shares: Option<u64>,
 }
 
 /// A box planned for the box launcher: the launch, and everything it needs to
@@ -607,6 +603,8 @@ pub struct PlannedBox {
     slot: Option<crate::config::IdSlot>,
     /// The box's tap is moved in by the caller's provider.
     tap_moved_in: bool,
+    /// The CPU weight the box gets, as the hakoniwa path hands it over.
+    cpu_shares: Option<u64>,
 }
 
 impl PlannedBox {
@@ -667,6 +665,15 @@ impl PlannedBox {
     #[must_use]
     pub fn tap_is_moved_in(&self) -> bool {
         self.tap_moved_in
+    }
+
+    /// The CPU weight the box gets in a systemd scope of its own, in the
+    /// shares the hakoniwa path hands to its cgroup library: set where
+    /// `new_container` sets one, on a host booted with systemd for a box with
+    /// no classifier leaf.
+    #[must_use]
+    pub fn cpu_shares(&self) -> Option<u64> {
+        self.cpu_shares
     }
 
     /// The box's standard streams, for [`boxlaunch::spawn`]: once.
@@ -1126,6 +1133,7 @@ impl<C: Channel> Sandbox<C> {
             staging,
             slot: self.config.id_slot.clone(),
             tap_moved_in,
+            cpu_shares: translation.cpu_shares,
         })
     }
 
@@ -1173,9 +1181,7 @@ impl<C: Channel> Sandbox<C> {
         // `new_container` gives a weight only under systemd and only to a
         // box without a leaf (`hakoniwa_cpu_weight`), and ignores it, without
         // a word, everywhere else; so does this.
-        if host.systemd && config.hakoniwa_cpu_weight().is_some() {
-            return Err(Refusal::CpuWeight.into());
-        }
+        let cpu_shares = config.hakoniwa_cpu_weight().filter(|_| host.systemd);
         if config.network.is_some() && wiring == Wiring::Unheld {
             return Err(Refusal::NetworkProvider.into());
         }
@@ -1503,6 +1509,7 @@ impl<C: Channel> Sandbox<C> {
             hostname,
             filter,
             range,
+            cpu_shares,
         })
     }
 }
@@ -2595,7 +2602,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cpu_weight_is_refused_where_new_container_would_apply_it() {
+    fn a_cpu_weight_is_planned_where_new_container_would_apply_it() {
         let (_tmp, sandbox) = make_sandbox(Config::new("plan-weight").with_cpu_weight(160), |_| {});
         let systemd = Host {
             systemd: true,
@@ -2610,10 +2617,15 @@ mod tests {
             None,
             &systemd,
         );
-        assert_eq!(refusal(result), Refusal::CpuWeight);
+        assert_eq!(result.expect("planned").cpu_shares, Some(160));
         // Without systemd `new_container` applies no weight, and neither does
         // the launch.
-        assert!(translate(&sandbox, &NetPlan::none()).is_ok());
+        assert_eq!(
+            translate(&sandbox, &NetPlan::none())
+                .expect("planned")
+                .cpu_shares,
+            None
+        );
     }
 
     #[test]
@@ -6150,5 +6162,117 @@ int main(int argc, char **argv) {
             !outlived,
             "what the launch kept went before its box was reaped"
         );
+    }
+    /// A box with a CPU weight is held at its gate and moved into a systemd
+    /// scope with that weight before its program starts. Where systemd gives
+    /// no scope the box runs without a weight, as on the hakoniwa path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_box_with_a_cpu_weight_starts_in_its_scope_or_without_a_weight() {
+        use std::io::Read as _;
+        let name = "a_box_with_a_cpu_weight_starts_in_its_scope_or_without_a_weight";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("launch-weighed")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false)
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        if sandbox.config.id_slot.is_none() {
+            sandbox.config.id_slot = crate::config::take_id_slot();
+        }
+        let planned = sandbox.plan_launch().await.expect("planning the launch");
+        let mut planned_box = sandbox
+            .boxlaunch_spec_attaching(
+                &planned,
+                "probe",
+                ["weighed", "ok"],
+                std::collections::HashMap::<String, String>::new(),
+                None,
+                BoxStreams::Pipes,
+            )
+            .expect("planning the box");
+        // What a host booted with systemd plans for a build with no leaf.
+        planned_box.cpu_shares = Some(160);
+        let boxlaunch::PipeEnds {
+            input,
+            output,
+            error: _error,
+        } = planned_box.take_pipe_ends().expect("a box with pipes");
+        // The probe reads its input to the end.
+        drop(input);
+        let cgroup_of = |pid: libc::pid_t| {
+            let listed = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+            listed
+                .lines()
+                .find_map(|line| line.strip_prefix("0::"))
+                .map(PathBuf::from)
+        };
+        let crate::launch_run::Started {
+            mut launching,
+            planned_box: _planned_box,
+            reading,
+            at_gate,
+            ..
+        } = crate::launch_run::start_box(
+            planned_box,
+            planned,
+            move |launching: &boxlaunch::Launching| {
+                let supervisor = launching.pid();
+                let first = launching.first_pid().expect("a first process at the gate");
+                let place = cgroup_of(supervisor);
+                let weight = place.as_ref().and_then(|place| {
+                    let relative = place.strip_prefix("/").ok()?;
+                    fs::read_to_string(
+                        Path::new("/sys/fs/cgroup")
+                            .join(relative)
+                            .join("cpu.weight"),
+                    )
+                    .ok()
+                });
+                Ok((supervisor, place, cgroup_of(first), weight))
+            },
+            (),
+            crate::launch_run::Program::Started,
+        )
+        .await
+        .expect("starting the box");
+        assert_eq!(reading, boxplan::status::Launch::Started);
+        let (supervisor, place, first_place, weight) =
+            at_gate.expect("a box with a weight is held at its gate");
+        let scope = format!("hakoniwa-{supervisor}.scope");
+        let in_scope = place
+            .as_ref()
+            .and_then(|place| place.file_name())
+            .is_some_and(|unit| unit == scope.as_str());
+        if in_scope {
+            assert_eq!(first_place, place, "the first process is in the scope too");
+            assert_eq!(weight.as_deref().map(str::trim), Some("24"));
+        } else {
+            skip(name, "systemd gave no scope: the box ran without a weight");
+        }
+        let said = tokio::task::spawn_blocking(move || {
+            let mut said = String::new();
+            std::fs::File::from(output)
+                .read_to_string(&mut said)
+                .map(|_| said)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(said.contains("arg weighed"), "{said}");
+        let status = tokio::task::spawn_blocking(move || launching.wait())
+            .await
+            .unwrap()
+            .expect("waiting for the box");
+        assert!(status.success(), "{status:?}");
     }
 }

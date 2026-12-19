@@ -31,6 +31,12 @@ nix.workspace = true
 # stages as spans.
 boxlaunch = { workspace = true, features = ["telemetry"] }
 boxplan.workspace = true
+# systemd over D-Bus, for the scope that gives a build's box its CPU weight
+# (`cpu_scope`). zbus runs on its own executor, which each call drives on the
+# calling thread until the call ends.
+serde.workspace = true
+zbus = { version = "6", default-features = false, features = ["default-rt"] }
+zruntime = { version = "0.2", default-features = false, features = ["helper"] }
 
 
 [lints]

@@ -6760,6 +6760,7 @@ dependencies = [
  "hex",
  "libc",
  "nix 0.32.0",
+ "serde",
  "sha2 0.11.3",
  "shlex",
  "tempfile",
@@ -6767,6 +6768,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "zbus",
+ "zruntime",
 ]
 
 [[package]]

@@ -269,6 +269,13 @@ where
 {
     let own_address = planned.plan().tap().is_some();
     let moved_in = planned_box.tap_is_moved_in();
+    // A box with a CPU weight is held at its gate, where it is moved into
+    // its scope.
+    let cpu_shares = planned_box.cpu_shares();
+    let planned_box = match cpu_shares {
+        Some(_) => planned_box.with_held_gate(),
+        None => planned_box,
+    };
     let exec_failed = |e: io::Error| io::Error::other(format!("exec failed: box launcher: {e}"));
     // Gone once this future is: a worker reads it before it opens the gate.
     let caller = std::sync::Arc::new(());
@@ -334,6 +341,9 @@ where
             .map_err(exec_failed)?;
         let mut held = None;
         if live.launching.held_at_its_gate() {
+            if let Some(shares) = cpu_shares {
+                weigh(&mut live.launching, shares);
+            }
             // The box exists and its program has not started. An error
             // here drops the launch, which ends the box.
             held = Some(at_gate(&live.launching)?);
@@ -444,6 +454,23 @@ where
         at_gate,
         kept,
     })
+}
+
+/// Moves a box held at its gate into a systemd scope with its CPU weight,
+/// which is stopped once the box is ended and gone. A scope that cannot be
+/// had is passed over, as the hakoniwa path passes over it
+/// (`Runctl::IgnoreCgroupSetupFailed`): the box runs without a weight.
+fn weigh(launching: &mut boxlaunch::Launching, shares: u64) {
+    // The supervisor and the process held at the gate are the box so far.
+    let Some(first) = launching.first_pid() else {
+        tracing::debug!("the box's CPU weight is not applied: its first process is not known");
+        return;
+    };
+    let pids = [launching.pid().cast_unsigned(), first.cast_unsigned()];
+    match crate::cpu_scope::CpuScope::start(&pids, shares) {
+        Ok(scope) => launching.keep(Box::new(scope)),
+        Err(e) => tracing::debug!(error = %e, "the box's CPU weight is not applied"),
+    }
 }
 
 /// How much of each stream's end an invocation that failed is reported with.
