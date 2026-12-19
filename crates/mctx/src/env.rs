@@ -1904,7 +1904,7 @@ pub fn installed(names: &[&str]) -> String {
 /// `error`. The helper exits 1 on it.
 #[must_use]
 pub fn install_failed(names: &[&str], error: &dyn std::fmt::Display) -> String {
-    format!("error: could not install {}: {error}", names.join(", "))
+    error_end_lines(&format!("could not install {}: {error}", names.join(", "))).join("\n")
 }
 
 /// The lines an in-box `min add` of `names` sends instead of installing them,
@@ -1964,7 +1964,7 @@ pub fn patched_build_written(hash: &dyn std::fmt::Display) -> String {
 /// that stopped on `error`. The helper exits 1 on it.
 #[must_use]
 pub fn patched_build_failed(package: &str, error: &dyn std::fmt::Display) -> String {
-    format!("error: could not build {package}: {error}")
+    error_end_lines(&format!("could not build {package}: {error}")).join("\n")
 }
 
 /// Writes the answer to an in-box `min package search <term>`: the eight
@@ -2084,10 +2084,25 @@ pub fn write_msg_lines<S: std::fmt::Display>(
 /// with an `error:` line, so the helper exits 1.
 pub fn write_check_end(stream: &mut impl Write, ok: bool, message: &str) {
     if ok {
-        writeln!(stream, "msg:{message}").ok();
+        write_msg_lines(stream, message.lines());
     } else {
-        writeln!(stream, "error: {message}").ok();
+        for line in error_end_lines(message) {
+            writeln!(stream, "{line}").ok();
+        }
     }
+}
+
+/// The lines that end an in-box command on the error `message`. The helper
+/// stops reading at its first `error:` line, so each line of `message` after
+/// the first is sent before it as a `msg:` line, and the first line is the
+/// `error:` line that comes last.
+#[must_use]
+pub fn error_end_lines(message: &str) -> Vec<String> {
+    let mut lines = message.lines();
+    let headline = lines.next().unwrap_or_default();
+    let mut sent: Vec<String> = lines.map(|line| format!("msg:{line}")).collect();
+    sent.push(format!("error: {headline}"));
+    sent
 }
 
 /// Where the stdin slot of a run leaves the forwarded stdin it started, or
@@ -3807,7 +3822,18 @@ mod tests {
         let install_refused = vec![install_failed(&["uroot"], &"no space left")];
         let written = vec![patched_build_written(&"0123abcd")];
         let build_failed = vec![patched_build_failed("uroot", &"no space left")];
-        let cases: [(&[&str], &[String], i32); 11] = [
+        let detailed = error_end_lines(&check_failed(
+            &"the project has errors\n  packages/a.ncl: bad",
+        ));
+        assert_eq!(
+            detailed,
+            [
+                "msg:  packages/a.ncl: bad".to_string(),
+                "error: check failed: the project has errors".to_string()
+            ]
+        );
+        let cases: [(&[&str], &[String], i32); 12] = [
+            (&["check"], &detailed, 1),
             (&["check", "--bogus"], &refused, 1),
             (&["check"], &passed, 0),
             (&["check"], &failed, 1),
@@ -3836,6 +3862,16 @@ mod tests {
         assert_eq!(
             (out.as_str(), err.as_str()),
             ("", "error: some checks failed\n")
+        );
+        let Some((out, err, _)) = run_task_helper(&["check"], &detailed) else {
+            return;
+        };
+        assert_eq!(
+            (out.as_str(), err.as_str()),
+            (
+                "  packages/a.ncl: bad\n",
+                "error: check failed: the project has errors\n"
+            )
         );
     }
 
