@@ -90,6 +90,28 @@ pub open spec fn reading_after(events: Seq<Event>, count: nat) -> Launch
     }
 }
 
+/// [`end`], as a specification: the same table over mathematical values.
+pub open spec fn ended(launch: Launch, first: Option<FirstEnd>) -> End {
+    match launch {
+        Launch::Started => match first {
+            Some(FirstEnd::Code(code)) => End::Exited(code),
+            Some(FirstEnd::Signal(signal)) => End::Signalled(signal),
+            None => End::Unrecorded,
+        },
+        Launch::Failed { stage, errno } => if stage == Stage::Exec {
+            End::ExecFailed(errno)
+        } else {
+            End::Unstarted
+        },
+        _ => End::Unstarted,
+    }
+}
+
+/// Whether an end is the program's own: its exit, or a signal that ended it.
+pub open spec fn end_is_the_programs(end: End) -> bool {
+    end is Exited || end is Signalled
+}
+
 /// Where every reading begins. S2 is stated from the reading before any
 /// event, and the shell starts from [`Launch::START`]: this ties the two, so
 /// the constants are not free to name another stage.
@@ -156,6 +178,27 @@ pub proof fn lemma_a_final_reading_stays(events: Seq<Event>, from: nat, to: nat)
     if from < to {
         lemma_a_final_reading_stays(events, from, (to - 1) as nat);
     }
+}
+
+/// THEOREM S4, for event sequences of any length: a box is read as its
+/// program's end only after a start, which S2 says is every stage's success
+/// record in order and then the close, and only with its supervisor's record.
+pub proof fn lemma_a_programs_end_follows_a_start(
+    events: Seq<Event>,
+    count: nat,
+    first: Option<FirstEnd>,
+)
+    requires
+        count <= events.len(),
+        end_is_the_programs(ended(reading_after(events, count), first)),
+    ensures
+        reading_after(events, count) is Started,
+        first is Some,
+        count >= 8,
+        clean_prefix(events, 7),
+        events[7] == Event::Closed,
+{
+    lemma_a_start_is_honest(events, count);
 }
 
 } // verus!
@@ -441,11 +484,76 @@ pub fn observe(launch: Launch, event: Event) -> Launch {
     }
 }
 
+/// How a box's first process ended, as its supervisor recorded it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub enum FirstEnd {
+    /// It exited with this code.
+    Code(i32),
+    /// This signal ended it.
+    Signal(i32),
+}
+
+/// The daemon's reading of a box that has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub enum End {
+    /// The program ran and exited with this code.
+    Exited(i32),
+    /// The program ran and this signal ended it.
+    Signalled(i32),
+    /// The program's exec failed with this error number.
+    ExecFailed(i32),
+    /// The program ran, and its supervisor left no record of its end.
+    Unrecorded,
+    /// The launch ended before its program ran.
+    Unstarted,
+}
+
+/// The reading of a box that has ended, from the last reading of its launch
+/// and its supervisor's record of its first process, when it left one.
+///
+/// THEOREM S4: a box is read as its program's exit or as a signal that ended
+/// its program only when its launch was read as started and its supervisor
+/// recorded that end, and the code or signal read is the one recorded. A
+/// launch that was not read as started is never read as its program's end,
+/// whatever the record says.
+///
+/// Proved by Verus of the table this function is checked to compute, with S2
+/// for event sequences of any length
+/// (`lemma_a_programs_end_follows_a_start`); Kani checks it on the compiled
+/// code for every sequence of nine events and every record.
+#[must_use]
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result == ended(launch, first),
+        end_is_the_programs(result) ==> (launch is Started && first is Some),
+))]
+pub fn end(launch: Launch, first: Option<FirstEnd>) -> End {
+    match launch {
+        Launch::Started => match first {
+            Some(FirstEnd::Code(code)) => End::Exited(code),
+            Some(FirstEnd::Signal(signal)) => End::Signalled(signal),
+            None => End::Unrecorded,
+        },
+        Launch::Failed { stage, errno } => {
+            if stage == Stage::Exec {
+                End::ExecFailed(errno)
+            } else {
+                End::Unstarted
+            }
+        }
+        Launch::Expecting(_) | Launch::Ready | Launch::Broken { .. } => End::Unstarted,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
-    use super::{Event, Launch, RECORD_LEN, RecordError, Stage, StatusRecord, observe};
+    use super::{
+        End, Event, FirstEnd, Launch, RECORD_LEN, RecordError, Stage, StatusRecord, end, observe,
+    };
 
     const STAGES: [Stage; 7] = [
         Stage::Cloned,
@@ -574,6 +682,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_a_started_launch_ends_as_its_program() {
+        let exited = Some(FirstEnd::Code(7));
+        let signalled = Some(FirstEnd::Signal(9));
+        assert_eq!(end(Launch::Started, exited), End::Exited(7));
+        assert_eq!(end(Launch::Started, signalled), End::Signalled(9));
+        assert_eq!(end(Launch::Started, None), End::Unrecorded);
+        let exec = Launch::Failed {
+            stage: Stage::Exec,
+            errno: 2,
+        };
+        assert_eq!(end(exec, exited), End::ExecFailed(2));
+        let unstarted = [
+            Launch::START,
+            Launch::Ready,
+            Launch::Failed {
+                stage: Stage::Mounted,
+                errno: 13,
+            },
+            Launch::Broken { expecting: None },
+        ];
+        for launch in unstarted {
+            for first in [exited, signalled, None] {
+                assert_eq!(end(launch, first), End::Unstarted, "{launch:?} {first:?}");
+            }
+        }
+    }
+
     /// A reading, as model/traces.tsv writes it.
     fn reading_name(launch: Launch) -> String {
         match launch {
@@ -671,7 +807,7 @@ mod tests {
 
 #[cfg(kani)]
 mod kani_proofs {
-    use super::{Event, Launch, RECORD_LEN, Stage, StatusRecord, observe};
+    use super::{End, Event, FirstEnd, Launch, RECORD_LEN, Stage, StatusRecord, end, observe};
 
     fn any_stage() -> Stage {
         let tag: u8 = kani::any();
@@ -793,5 +929,55 @@ mod kani_proofs {
                 "an event arrives after a broken reading"
             );
         }
+    }
+
+    /// S4 over every sequence of nine events and every record: a box is read
+    /// as its program's end only after a start, with the record's own code
+    /// or signal.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn a_programs_end_follows_a_start() {
+        let mut launch = Launch::START;
+        let mut taken = 0;
+        while taken < 9 {
+            launch = observe(launch, any_event());
+            taken += 1;
+        }
+        let kind: u8 = kani::any();
+        kani::assume(kind < 3);
+        let first = if kind == 0 {
+            Some(FirstEnd::Code(kani::any()))
+        } else if kind == 1 {
+            Some(FirstEnd::Signal(kani::any()))
+        } else {
+            None
+        };
+        let read = end(launch, first);
+        match read {
+            End::Exited(code) => {
+                assert!(launch == Launch::Started && first == Some(FirstEnd::Code(code)));
+            }
+            End::Signalled(signal) => {
+                assert!(launch == Launch::Started && first == Some(FirstEnd::Signal(signal)));
+            }
+            End::ExecFailed(errno) => {
+                assert!(
+                    launch
+                        == Launch::Failed {
+                            stage: Stage::Exec,
+                            errno
+                        }
+                );
+            }
+            End::Unrecorded => assert!(launch == Launch::Started && first.is_none()),
+            End::Unstarted => assert!(launch != Launch::Started),
+        }
+        kani::cover!(matches!(read, End::Exited(_)), "an exit is read");
+        kani::cover!(matches!(read, End::Signalled(_)), "a signal's end is read");
+        kani::cover!(matches!(read, End::ExecFailed(_)), "a failed exec is read");
+        kani::cover!(
+            matches!(read, End::Unstarted) && first.is_some(),
+            "a record of a launch that never started is among those checked"
+        );
     }
 }

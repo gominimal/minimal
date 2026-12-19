@@ -34,6 +34,10 @@ pub enum ExecutionError {
     #[cfg(target_os = "linux")]
     #[error("Invocation spawn failed: {0}")]
     SpawnFailed(#[source] hakoniwa::Error),
+    /// The box launcher does not launch this box as hakoniwa does.
+    #[cfg(target_os = "linux")]
+    #[error("{0}")]
+    LaunchRefused(#[source] crate::Refusal),
     #[error("Failed to mount {}: {}", path.display(), msg)]
     MountError { msg: &'static str, path: PathBuf },
     /// The plan needs its own network namespace and this host cannot create one. Falling back

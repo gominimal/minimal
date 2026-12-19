@@ -17075,7 +17075,7 @@ async fn a_task_run_relays_and_logs_the_entrypoints_bytes_as_written() {
     let logged = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let logged = std::fs::read(log_path.as_utf8_path()).unwrap_or_default();
-            if logged.windows(5).any(|w| w == b"err-2") {
+            if logged.len() >= b"out-1\x00\xff\x01err-1err-2".len() {
                 return logged;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -17083,22 +17083,24 @@ async fn a_task_run_relays_and_logs_the_entrypoints_bytes_as_written() {
     })
     .await
     .expect("the log holds the entrypoint's output");
-    assert_eq!(
-        logged.len(),
-        b"out-1\x00\xff\x01err-1err-2".len(),
+    // The two streams are two pipes, logged as their bytes arrive: each
+    // stream's bytes are in the log in order, and the streams in any.
+    assert!(
+        interleaves(&logged, b"out-1\x00\xff\x01", b"err-1err-2"),
         "{logged:?}"
     );
-    // The log takes the two streams as they arrive, so each write is whole
-    // in it, a stream's writes are in their order, and the writes of one
-    // stream may have the other's between them.
-    let at = |write: &[u8]| {
-        logged
-            .windows(write.len())
-            .position(|w| w == write)
-            .unwrap_or_else(|| panic!("{write:?} is whole in {logged:?}"))
-    };
-    assert!(at(b"out-1") < at(b"\x00\xff\x01"), "{logged:?}");
-    assert!(at(b"err-1") < at(b"err-2"), "{logged:?}");
+}
+
+/// Whether `both` is the bytes of `one` and of `other`, each in its own
+/// order.
+fn interleaves(both: &[u8], one: &[u8], other: &[u8]) -> bool {
+    match both.split_first() {
+        None => one.is_empty() && other.is_empty(),
+        Some((first, rest)) => {
+            (one.first() == Some(first) && interleaves(rest, &one[1..], other))
+                || (other.first() == Some(first) && interleaves(rest, one, &other[1..]))
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

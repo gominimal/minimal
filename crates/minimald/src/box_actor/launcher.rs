@@ -109,7 +109,7 @@ impl BoxActor {
             system_cas: box_runtime::launch_system_cas(record),
             spec,
             // The launcher the daemon chose at its start.
-            box_launcher: box_runtime::chosen_box_launcher(),
+            box_launcher: sandbox::config::chosen_box_launcher(),
         })
     }
 

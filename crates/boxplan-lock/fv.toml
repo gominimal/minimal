@@ -10,6 +10,7 @@ tied = [
   "src/net.rs",
   "src/path.rs",
   "src/status.rs",
+  "src/streams.rs",
 ]
 skip = [
   "target",
@@ -290,7 +291,7 @@ header = "[[control]]"
 results = "../boxplan-lock/results"
 version = "0.2026.11.02.8bf68ee"
 rlimit = "50"
-verified = "213"
+verified = "221"
 cover = "every"
 source = "src"
 ends = [
@@ -345,6 +346,7 @@ harnesses = [
   {step = "kani", name = "ids::kani_proofs::the_slot_given_is_no_live_boxs"},
   {step = "kani", name = "net::kani_proofs::every_planned_order_reaches_the_report"},
   {step = "kani", name = "net::kani_proofs::no_order_of_steps_reports_a_network_that_is_not_as_planned"},
+  {step = "kani", name = "status::kani_proofs::a_programs_end_follows_a_start"},
   {step = "kani", name = "status::kani_proofs::a_record_decodes_from_its_bytes"},
   {step = "kani", name = "status::kani_proofs::a_start_means_every_stage_succeeded_in_order"},
   {step = "kani", name = "status::kani_proofs::accepted_bytes_encode_back_to_themselves"},

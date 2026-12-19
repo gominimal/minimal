@@ -48,10 +48,8 @@ pub(crate) use backend::*;
 pub(crate) use binding::*;
 #[cfg(test)]
 pub(crate) use box_launcher::as_recorded;
-pub(crate) use box_launcher::chosen_box_launcher;
-pub use box_launcher::{BOX_LAUNCHER_ENV, BoxLauncherChoice, init_box_launcher_from_env};
 pub(crate) use box_launcher::{
-    Program, Started, boxlaunch_exit, plan_error, record_held_task_box, start_box,
+    Started, boxlaunch_exit, plan_error, record_held_task_box, start_box,
 };
 pub use enforcement::*;
 pub use handle::*;
@@ -63,7 +61,6 @@ pub(crate) use pipes::EntrypointIoTake;
 #[cfg(test)]
 pub(crate) use pipes::FIRST_RELAY_WAIT;
 use pipes::{HostPipes, PIPE_EXIT_POLL, PipeStream, read_ready};
-pub(crate) use slots::take_id_slot;
 
 #[derive(Debug, Clone)]
 pub(crate) struct HostExit {

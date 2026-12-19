@@ -262,6 +262,10 @@ const PROBES: &[Probe] = &[
         "A53",
         authority::a53_a_process_that_is_not_dumpable_keeps_its_descriptors_from_its_own_id,
     ),
+    (
+        "A54",
+        authority::a54_a_files_lock_is_one_opens_and_ends_with_it,
+    ),
 ];
 
 /// Runs one probe in a child, so its credential changes end with it. A

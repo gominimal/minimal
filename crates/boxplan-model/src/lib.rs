@@ -8,12 +8,17 @@
 //! function, [`step`], is the transition relation for the explorer
 //! (`crates/fv-boxplan`) and for Kani (the proofs), so the two read the same code.
 //!
+//! How a box ends once its daemon is gone, and whether the lock of its id
+//! slot outlasts it, is a model of its own ([`ends`]): the launch model
+//! ends a box in the step its daemon dies in.
+//!
 //! The table of expected results is `crates/boxplan/model/expected.tsv`;
 //! `crates/fv-boxplan` holds this model to each row: the table's own
 //! verdict, the action that breaks it, and its pinned state count.
 #![forbid(unsafe_code)]
 
 pub mod design;
+pub mod ends;
 pub mod explore;
 #[cfg(all(kani, feature = "kani-found"))]
 mod found;

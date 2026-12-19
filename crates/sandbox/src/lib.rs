@@ -25,6 +25,10 @@ pub mod forker;
 #[cfg(target_os = "linux")]
 pub mod launch_plan;
 #[cfg(target_os = "linux")]
+pub mod launch_run;
+#[cfg(target_os = "linux")]
+mod launch_terminal;
+#[cfg(target_os = "linux")]
 use crate::config::Invocation;
 use crate::config::WdSetup;
 #[cfg(target_os = "linux")]
@@ -2873,6 +2877,10 @@ impl<C: Channel> Sandbox<C> {
     }
 
     /// Runs the invocations in the sandbox, killing the container if `cancel` fires.
+    ///
+    /// A sandbox whose config names the box launcher
+    /// ([`config::Config::launcher`]) runs them through
+    /// [`Self::run_launched`] instead.
     #[cfg(target_os = "linux")]
     pub async fn run_with_cancel<W1, W2>(
         &mut self,
@@ -2885,6 +2893,11 @@ impl<C: Channel> Sandbox<C> {
         W1: tokio::io::AsyncWrite + Unpin + Send,
         W2: tokio::io::AsyncWrite + Unpin + Send,
     {
+        if self.config.launcher == config::BoxLauncherChoice::Boxlaunch {
+            return self
+                .run_launched(invocations, stdout_writer, stderr_writer, options)
+                .await;
+        }
         let RunOptions {
             cancel,
             current_dir,
@@ -3091,20 +3104,24 @@ impl<C: Channel> Sandbox<C> {
             use tokio::io::AsyncWriteExt;
             let stdout_fwd = async {
                 while let Some(chunk) = stdout_rx.recv().await {
-                    if let Some(w) = stdout_writer.as_mut() {
-                        w.write_all(&chunk).await.map_err(|e| {
-                            Error::IO("writing to stdout writer", Default::default(), e)
-                        })?;
+                    if let Some(w) = stdout_writer.as_mut()
+                        && let Err(e) = w.write_all(&chunk).await
+                    {
+                        // Closed, so the reader drains the pipe with no one to send to.
+                        stdout_rx.close();
+                        return Err(Error::IO("writing to stdout writer", Default::default(), e));
                     }
                 }
                 Ok::<(), Error>(())
             };
             let stderr_fwd = async {
                 while let Some(chunk) = stderr_rx.recv().await {
-                    if let Some(w) = stderr_writer.as_mut() {
-                        w.write_all(&chunk).await.map_err(|e| {
-                            Error::IO("writing to stderr writer", Default::default(), e)
-                        })?;
+                    if let Some(w) = stderr_writer.as_mut()
+                        && let Err(e) = w.write_all(&chunk).await
+                    {
+                        // Closed, so the reader drains the pipe with no one to send to.
+                        stderr_rx.close();
+                        return Err(Error::IO("writing to stderr writer", Default::default(), e));
                     }
                 }
                 Ok::<(), Error>(())
@@ -3116,6 +3133,9 @@ impl<C: Channel> Sandbox<C> {
                     let _ = child.kill();
 
                     // Killing the child closes its pipes, so the reader threads finish promptly.
+                    // A reader waiting on a full channel would not see the pipe's end.
+                    stdout_rx.close();
+                    stderr_rx.close();
                     if let Ok(Ok((f, _tail))) = stdout_thread.join() {
                         self.stdout = f;
                     }

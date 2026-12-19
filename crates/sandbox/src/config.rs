@@ -323,6 +323,84 @@ impl ClassifierLeaf {
     }
 }
 
+/// The environment variable that picks the launcher.
+pub const BOX_LAUNCHER_ENV: &str = "MINIMALD_BOX_LAUNCHER";
+
+/// Which launcher runs a box's first process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BoxLauncherChoice {
+    /// hakoniwa, as every box has launched until now.
+    #[default]
+    Hakoniwa,
+    /// Our own launcher (`boxlaunch`), for the boxes it launches as hakoniwa
+    /// does; any other is refused by name.
+    Boxlaunch,
+}
+
+impl BoxLauncherChoice {
+    /// The choice a value of [`BOX_LAUNCHER_ENV`] names.
+    ///
+    /// # Errors
+    ///
+    /// A value that names no launcher: a typo must not run every box
+    /// through hakoniwa while the person believes otherwise.
+    pub fn from_env_value(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim) {
+            None | Some("" | "hakoniwa") => Ok(Self::Hakoniwa),
+            Some("boxlaunch") => Ok(Self::Boxlaunch),
+            Some(other) => Err(format!(
+                "{BOX_LAUNCHER_ENV}={other:?} names no box launcher: use \"boxlaunch\", or \
+                 \"hakoniwa\" (the default)"
+            )),
+        }
+    }
+
+    /// The word for logs.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Hakoniwa => "hakoniwa",
+            Self::Boxlaunch => "boxlaunch",
+        }
+    }
+}
+
+/// The process's choice, read once at its start.
+static CHOSEN: std::sync::OnceLock<BoxLauncherChoice> = std::sync::OnceLock::new();
+
+/// Reads [`BOX_LAUNCHER_ENV`] once, for the process's life, and returns the
+/// choice. A later call returns the first choice.
+///
+/// # Errors
+///
+/// A value that names no launcher ([`BoxLauncherChoice::from_env_value`]).
+pub fn init_box_launcher_from_env() -> Result<BoxLauncherChoice, String> {
+    if let Some(chosen) = CHOSEN.get() {
+        return Ok(*chosen);
+    }
+    let value = match std::env::var(BOX_LAUNCHER_ENV) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(value)) => {
+            return Err(format!(
+                "{BOX_LAUNCHER_ENV}={value:?} names no box launcher: use \"boxlaunch\", or \
+                 \"hakoniwa\" (the default)"
+            ));
+        }
+    };
+    let choice = BoxLauncherChoice::from_env_value(value.as_deref())?;
+    Ok(*CHOSEN.get_or_init(|| choice))
+}
+
+/// The process's choice, read from [`BOX_LAUNCHER_ENV`] at the first call
+/// where [`init_box_launcher_from_env`] has not read it. Every [`Config`]
+/// starts with it. A value that names no launcher reads as hakoniwa here,
+/// and [`Config::build`] refuses to build a sandbox under it.
+#[must_use]
+pub fn chosen_box_launcher() -> BoxLauncherChoice {
+    init_box_launcher_from_env().unwrap_or_default()
+}
+
 /// Describes the setup of a sandbox.
 #[derive(Debug)]
 pub struct Config {
@@ -405,6 +483,11 @@ pub struct Config {
     /// refuses to map the box onto the daemon's own ids.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) id_slot: Option<IdSlot>,
+
+    /// Which launcher a run of this sandbox starts its boxes with
+    /// ([`Sandbox::run_with_cancel`](crate::Sandbox::run_with_cancel)): the
+    /// process's choice, unless [`Self::with_launcher`] set another.
+    pub launcher: BoxLauncherChoice,
 }
 
 /// A daemon's slot for one box, and what keeps the slot that box's alone:
@@ -414,6 +497,7 @@ pub struct Config {
 pub struct IdSlot {
     number: u32,
     held: std::sync::Arc<dyn Send + Sync>,
+    lock: Option<std::sync::Arc<fs::File>>,
 }
 
 impl IdSlot {
@@ -421,7 +505,22 @@ impl IdSlot {
     /// is dropped.
     #[must_use]
     pub fn new(number: u32, held: std::sync::Arc<dyn Send + Sync>) -> Self {
-        Self { number, held }
+        Self {
+            number,
+            held,
+            lock: None,
+        }
+    }
+
+    /// The open of the slot's file whose lock keeps the slot from the
+    /// host's other processes, where this process locked one
+    /// ([`take_id_slot`]). A launch gives it to the box's supervisor, which
+    /// keeps the slot locked for as long as the box can run.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn lock(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd as _;
+        self.lock.as_deref().map(fs::File::as_fd)
     }
 
     /// The slot's number.
@@ -435,6 +534,112 @@ impl std::fmt::Debug for IdSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let holders = std::sync::Arc::strong_count(&self.held);
         write!(f, "IdSlot({}, held by {holders})", self.number)
+    }
+}
+
+/// The slots the process's live boxes hold.
+#[cfg(target_os = "linux")]
+static HELD_SLOTS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Where the root processes of a host meet over the slots: a file for each
+/// slot, locked for as long as the slot is held.
+#[cfg(target_os = "linux")]
+pub(crate) const SLOT_LOCKS: &str = "/run/minimal-id-slots";
+
+/// A slot, held: dropping it frees the slot among this process's boxes. The
+/// file whose lock keeps it from the host's other processes is the
+/// [`IdSlot`]'s, and closes with its last copy.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct HeldSlot {
+    number: u32,
+    among: &'static std::sync::Mutex<Vec<u32>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for HeldSlot {
+    fn drop(&mut self) {
+        self.among
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|number| *number != self.number);
+    }
+}
+
+/// The lowest slot that no live box of this process holds and no other root
+/// process of the host has locked, held for a new box
+/// (`boxplan::ids::free_slot`). `None` when every slot is held, or when the
+/// locks cannot be read, which leaves a box that needs one refused by its
+/// plan. Only root gives a box a range, so a process that is not root locks
+/// nothing.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn take_id_slot() -> Option<IdSlot> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    take_slot_among(&HELD_SLOTS, root.then(|| Path::new(SLOT_LOCKS)))
+}
+
+/// As [`take_id_slot`], among the slots `among` names, with the host's
+/// locks in `locks`.
+#[cfg(target_os = "linux")]
+fn take_slot_among(
+    among: &'static std::sync::Mutex<Vec<u32>>,
+    locks: Option<&Path>,
+) -> Option<IdSlot> {
+    let mut held = among
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut taken = held.clone();
+    loop {
+        let number = boxplan::ids::free_slot(&taken)?;
+        let lock = match locks.map(|dir| lock_slot(dir, number)) {
+            None => None,
+            Some(Ok(Some(lock))) => Some(lock),
+            Some(Ok(None)) => {
+                taken.push(number);
+                continue;
+            }
+            Some(Err(e)) => {
+                tracing::warn!(slot = number, error = %e, "locking an id slot failed");
+                return None;
+            }
+        };
+        held.push(number);
+        return Some(IdSlot {
+            number,
+            held: std::sync::Arc::new(HeldSlot { number, among }),
+            lock: lock.map(std::sync::Arc::new),
+        });
+    }
+}
+
+/// The lock of slot `number` in `dir`, or `None` where another open of the
+/// slot's file holds it. The lock belongs to the open file: it is gone when
+/// the file is closed, and so with the process that held it.
+#[cfg(target_os = "linux")]
+pub(crate) fn lock_slot(dir: &Path, number: u32) -> std::io::Result<Option<fs::File>> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(number.to_string()))?;
+    // SAFETY: flock on a descriptor this function owns; it touches no memory.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(None)
+    } else {
+        Err(e)
     }
 }
 
@@ -638,7 +843,15 @@ impl Config {
             classifier_leaf: None,
             force_cover_fallback: false,
             id_slot: None,
+            launcher: chosen_box_launcher(),
         }
+    }
+
+    /// Sets the launcher a run of this sandbox starts its boxes with.
+    #[must_use]
+    pub fn with_launcher(mut self, launcher: BoxLauncherChoice) -> Self {
+        self.launcher = launcher;
+        self
     }
 
     /// Configures the sandbox to use the given directory for `/state`.
@@ -870,6 +1083,15 @@ impl Config {
         base_dir: P,
         channel: C,
     ) -> Result<Sandbox<C>, Error> {
+        // A value of the variable that names no launcher builds no sandbox.
+        init_box_launcher_from_env().map_err(|e| {
+            Error::IO(
+                "reading the box launcher's choice",
+                PathBuf::new(),
+                std::io::Error::other(e),
+            )
+        })?;
+
         fs::create_dir_all(base_dir.as_ref()).map_err(|e| {
             Error::IO(
                 "create sandbox base directory",
@@ -1111,6 +1333,127 @@ fn fit_box_name(name: &str, budget: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Each box gets the lowest slot no other holds, and a slot is free
+    /// again only when its last holder is dropped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slot_is_held_until_its_last_holder_drops_it() {
+        static AMONG: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let first = super::take_slot_among(&AMONG, None).unwrap();
+        let second = super::take_slot_among(&AMONG, None).unwrap();
+        assert_eq!((first.number(), second.number()), (0, 1));
+        let kept_by_a_launch = first.clone();
+        drop(first);
+        let third = super::take_slot_among(&AMONG, None).unwrap();
+        assert_eq!(third.number(), 2);
+        drop(kept_by_a_launch);
+        assert_eq!(super::take_slot_among(&AMONG, None).unwrap().number(), 0);
+        drop(second);
+        assert_eq!(super::take_slot_among(&AMONG, None).unwrap().number(), 0);
+        assert_eq!(*AMONG.lock().unwrap(), [2]);
+    }
+
+    /// Two processes of a host do not hold one slot: what one has locked the
+    /// other passes over, until the first lets go. Each list stands for a
+    /// process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slot_another_process_has_locked_is_passed_over() {
+        static HERE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        static THERE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let dir = tempfile::TempDir::new().unwrap();
+        let locks = dir.path().join("slots");
+        let here = super::take_slot_among(&HERE, Some(&locks)).unwrap();
+        let there = super::take_slot_among(&THERE, Some(&locks)).unwrap();
+        assert_eq!((here.number(), there.number()), (0, 1));
+        let kept_by_a_launch = here.clone();
+        drop(here);
+        assert_eq!(
+            super::take_slot_among(&THERE, Some(&locks))
+                .unwrap()
+                .number(),
+            2
+        );
+        drop(kept_by_a_launch);
+        assert_eq!(
+            super::take_slot_among(&THERE, Some(&locks))
+                .unwrap()
+                .number(),
+            0
+        );
+    }
+
+    /// The variable that makes [`a_process_that_holds_a_slot`] hold one: the
+    /// directory of the locks.
+    #[cfg(target_os = "linux")]
+    const HOLDER_LOCKS: &str = "MINIMAL_TEST_SLOT_LOCKS";
+
+    /// The other process of the test below: takes a slot under the locks it
+    /// is given, says which, and holds it until its input ends. Run by
+    /// itself it does nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_holds_a_slot() {
+        static AMONG: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let Some(locks) = std::env::var_os(HOLDER_LOCKS) else {
+            return;
+        };
+        let held = super::take_slot_among(&AMONG, Some(Path::new(&locks))).unwrap();
+        println!("held {}", held.number());
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+    }
+
+    /// A slot is another process's only while that process lives: this one
+    /// passes it over, and takes it once the other is gone, though the
+    /// other was killed and let go of nothing itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slot_is_another_processes_only_while_that_process_lives() {
+        use std::io::BufRead as _;
+        static HERE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        static AFTER: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let dir = tempfile::TempDir::new().unwrap();
+        let locks = dir.path().join("slots");
+        let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["config::tests::a_process_that_holds_a_slot", "--exact"])
+            .args(["--nocapture", "--test-threads=1"])
+            .env(HOLDER_LOCKS, &locks)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = std::io::BufReader::new(holder.stdout.take().unwrap());
+        let held = said
+            .lines()
+            .map_while(Result::ok)
+            .find(|line| line.contains("held "));
+        assert!(
+            held.as_deref().is_some_and(|line| line.ends_with("held 0")),
+            "{held:?}"
+        );
+        let here = super::take_slot_among(&HERE, Some(&locks)).unwrap();
+        assert_eq!(here.number(), 1);
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        assert_eq!(
+            super::take_slot_among(&AFTER, Some(&locks))
+                .unwrap()
+                .number(),
+            0
+        );
+    }
+
+    /// Where the locks cannot be read no slot is given.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_slot_is_given_where_the_locks_cannot_be_read() {
+        static AMONG: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let dir = tempfile::TempDir::new().unwrap();
+        let locks = dir.path().join("missing").join("slots");
+        assert!(super::take_slot_among(&AMONG, Some(&locks)).is_none());
+        assert!(AMONG.lock().unwrap().is_empty());
+    }
+
     use super::*;
 
     #[test]

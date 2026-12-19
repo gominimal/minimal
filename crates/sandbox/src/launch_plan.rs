@@ -27,7 +27,7 @@
 //!
 //! | `Config` field, or what `new_container` does | hakoniwa path | here |
 //! |---|---|---|
-//! | `rootfs` (the hardlinked tree) | `rootfs()`: its top-level directories, read-only | each top-level directory a read-only bind ([`Origin::Rootfs`]), each top-level link the same link in the root; one another mount covers exactly is left out, as it is hidden there; a top-level file is refused ([`Refusal::RootfsEntry`]), and so is a mount below a top-level link |
+//! | `rootfs` (the hardlinked tree) | `rootfs()`: its top-level directories, read-only | each top-level directory a read-only bind ([`Origin::Rootfs`]), each top-level link the same link in the root; one another mount covers exactly is left out, as it is hidden there; anything else at the top level is left out, as `rootfs()` leaves it; a mount below a top-level link is refused |
 //! | `/dev` | `devfsmount("/dev")`, then a devpts remount with `max=1024` | [`MountKind::Devices`]: the same six nodes, a devpts of its own with `mode=620,ptmxmode=666,max=1024` |
 //! | `/tmp` | `tmpfsmount("/tmp")` | a tmpfs, mode `1777` |
 //! | `/proc` | a procfs (hakoniwa's own) | [`MountKind::Proc`] |
@@ -36,7 +36,7 @@
 //! | `wd`: `Isolated` | `<base>/build` at `/build` | the same |
 //! | `wd`: `BoundDir` | the host path at its own path (or stripped by `MINIMAL_INTERNAL_ATTACHMENT_STRIP`), read-only as asked | the same |
 //! | `wd`: `Session` | home at `/home`, working at `/workbench` (or its override), read-write | the same |
-//! | `fs_mappings` (attachments) of a box that is no session (`BoundDir`) | bound at their paths, on top of what holds them | refused ([`Refusal::AttachmentWithoutSession`]): the launcher places an attachment for a session's box only |
+//! | `fs_mappings` (attachments) of a box that is no session (`BoundDir`) | bound at their paths, on top of what holds them | the work dir is the box's tree, as a session's home is: an attachment whose mount point is in it is opened and placed beneath it (`place_tree_attachments`), one that lands outside it is bound by its host path under the rule of the next row, and one read from the work dir that would land outside it is refused in words of its own |
 //! | `fs_mappings` (attachments) of a session, outside its trees | bound at their paths, on top of what holds them | the same where the mount point already exists, reached through no link, in the host directory behind the bind that holds it (the rootfs, a work dir, another attachment), or lies in the root or a tmpfs; a missing one is refused ([`Refusal::MountPointMissing`]): the launcher makes nothing inside a bind (see `check_mount_points`). Of two at one target the later is bound |
 //! | `fs_mappings` whose mount point is in a session's home or workbench | sorted out by `session_bind::plan` and bound by the box's pre-exec closure through handles opened beneath the tree (`session_bind::bind_all`) | the same split, and the same resolution beneath the tree, made by the daemon when the box is planned (`place_tree_attachments`): a relative link that stays in its tree is followed, a path that leaves it is refused in the same words ([`Refusal::AttachmentRefused`]), a missing mount point is made in the tree, and of two attachments at one place the later is bound. What cannot be placed so is refused ([`Refusal::AttachmentPath`]) |
 //! | `needs_bin_symlink` and friends | links `/bin`, `/lib64`, `/lib` into `/usr` | the same links, exactly when the same functions say so (`BoxRoot::with_links`) |
@@ -57,11 +57,11 @@
 //! | `force_cover_fallback` (a test knob) | the tmpfs fallback, forced | refused ([`Refusal::ForcedCoverFallback`]) |
 //! | `cpu_weight` (applied only under systemd, without a leaf) | a cgroup scope with a CPU weight | refused where it would apply ([`Refusal::CpuWeight`]); ignored where `new_container` ignores it |
 //! | `MINIMAL_INTERNAL_CS_BUILD=1` | the host's `/proc` bound in, `MountFallback` for every bind | refused ([`Refusal::ConfidentialSpaceBuild`]) |
-//! | `read_only_host_paths`, `read_only_files` (a build box's fetch) | each host path that exists bound read-only at the same path, each file at the path given | refused ([`Refusal::HostBind`]) |
+//! | `read_only_host_paths`, `read_only_files` (a build box's fetch) | each host path that exists bound read-only at the same path, its mount point made in the rootfs when it is below a top-level directory; each file at the path given; no `/bin`, `/lib64` or `/lib` link where a host path fills the name | the same ([`Origin::Host`]): a path's final link is followed, and one that is no directory fails the launch |
 //! | network `host_ip` | the daemon's network namespace, the confined-families seal | the same: [`Network::Host`], and the same seal |
 //! | network `own_ip`, a tap built in the box (`TapSpec`) | a namespace of its own, a tap built there by hakoniwa with the plan's address, netmask, gateway and MTU, its descriptor handed to the provider | [`Network::OwnIp`]: the launch builds the tap in the box's namespace with the same four (named [`OWN_IP_TAP_NAME`]), hands the daemon its descriptor, and waits at its gate until the daemon has attached it; the confined-families seal |
 //! | network `own_ip` with no tap (a privileged daemon moves one in) | a namespace of its own, the tap moved in after the spawn | a namespace of its own with loopback ([`Network::None`]) and the confined-families seal, its program held at its gate ([`PlannedBox::tap_is_moved_in`]) while the caller's provider moves the tap in, as it does for hakoniwa; refused ([`Refusal::Network`]) when the caller holds no launch to attach |
-//! | a terminal (`set_session_leader`, a pty slave as stdio) | hakoniwa's session and controlling terminal, on the slave of a pty the daemon opened, bound at `/dev/console` | the same, given as [`BoxStreams::GivenTerminal`] ([`Streams::given_terminal`]), bound at `/dev/console` in the box's device directory by the launcher (boxplan's M7); a terminal of the box's own ([`BoxStreams::Terminal`]) is refused ([`Refusal::Terminal`]) |
+//! | a terminal (`set_session_leader`, a pty slave as stdio) | hakoniwa's session and controlling terminal, on the slave of a pty the daemon opened, bound at `/dev/console` | the same, given as [`BoxStreams::GivenTerminal`] ([`Streams::given_terminal`]), bound at `/dev/console` in the box's device directory by the launcher (boxplan's M7) |
 //! | a start gate (`Sandbox::hold_start`) | a FIFO in `/run` the closure waits on | the launcher's held gate, asked for with [`PlannedBox::with_held_gate`] and released by the daemon |
 //! | `set_session_leader_without_terminal` | `setsid` in the closure (without it the program stays in its parent's session) | the launcher always starts a session of its own |
 //! | `network` (a provider) | not read here; its post-spawn wiring is the caller's | the same through [`Sandbox::boxlaunch_spec_attaching`], given the provider's own [`PlannedLaunch`], which the caller attaches after the spawn; refused ([`Refusal::NetworkProvider`]) through [`Sandbox::boxlaunch_spec`] or with another provider's launch |
@@ -182,14 +182,6 @@ pub enum Refusal {
          host's /proc and relaxes every bind"
     )]
     ConfidentialSpaceBuild,
-    /// The box binds paths or files of the host read-only
-    /// (`Config::read_only_host_paths`, `Config::read_only_files`), which the
-    /// launcher does not mount.
-    #[error(
-        "the box launcher cannot launch this box yet: it binds {0} of the host read-only, \
-         which the launcher does not mount"
-    )]
-    HostBind(String),
     /// The kernel's planner plans no ids for the box, by this rule of its
     /// own (`boxplan::ids::plan_ids`). It refuses to map the box onto the
     /// daemon's own ids where the daemon's uid or gid is the kernel's id 0,
@@ -219,10 +211,6 @@ pub enum Refusal {
          launcher does not set up"
     )]
     Network(String),
-    /// The box's streams are a terminal of its own; one the daemon made is
-    /// [`BoxStreams::GivenTerminal`].
-    #[error("the box launcher cannot launch this box yet: it asks for a terminal of its own")]
-    Terminal,
     /// A mount whose mount point lies inside `/dev` or `/proc`, which are
     /// not the launcher's to make points in.
     #[error(
@@ -288,25 +276,13 @@ pub enum Refusal {
         /// What about it the launcher does not do.
         why: String,
     },
-    /// An attachment of a box that is no session. A session's attachment is read
-    /// beneath the session's trees or by a host path those trees do not
-    /// hold; a box with no trees has no such line, so none of its attachments
-    /// is placed.
-    #[error(
-        "the box launcher cannot launch this box yet: it has an attachment from {host} and is no \
-         session, and the launcher places an attachment for a session's box only"
-    )]
-    AttachmentWithoutSession {
-        /// The first attachment's source on the host.
-        host: String,
-    },
     /// Two mounts at one target, of which at least one is no attachment.
     #[error("the box launcher cannot launch this box yet: two mounts at {0}")]
     SharedTarget(String),
-    /// A top-level entry of the rootfs that is not a directory.
+    /// A top-level entry of the rootfs the launcher does not translate.
     #[error(
-        "the box launcher cannot launch this box yet: the rootfs has a {kind} at /{name}, and \
-         only its directories are translated"
+        "the box launcher cannot launch this box yet: the rootfs has a {kind} at /{name}, which \
+         the launcher does not translate"
     )]
     RootfsEntry {
         /// The entry's name.
@@ -366,16 +342,21 @@ pub enum BoxStreams {
     },
     /// The null device, three times.
     Null,
-    /// A terminal of the box's own. Refused
-    /// ([`Refusal::Terminal`]).
-    Terminal,
     /// The box end (the slave) of a terminal the daemon made, as hakoniwa's
     /// session boxes get one: the program's three streams, and its
     /// controlling terminal ([`Streams::given_terminal`]). The daemon keeps
     /// the master. The launcher binds it at `/dev/console` in the box's
     /// device directory, as hakoniwa binds a terminal stdout, so the box finds
     /// its terminal by name.
-    GivenTerminal(OwnedFd),
+    GivenTerminal {
+        /// The terminal's box end.
+        end: OwnedFd,
+        /// The program's output in place of the terminal, as it is
+        /// ([`Streams::beside_its_terminal`]).
+        output: Option<OwnedFd>,
+        /// Its error stream in place of the terminal, as it is.
+        error: Option<OwnedFd>,
+    },
 }
 
 /// What a mount is for: where its source comes from in the sandbox.
@@ -397,6 +378,9 @@ pub enum Origin {
     Workbench,
     /// A file mapping (`fs_mappings`).
     Attachment,
+    /// A path or file of the host, read-only (`read_only_host_paths`,
+    /// `read_only_files`).
+    Host,
 }
 
 impl Origin {
@@ -411,6 +395,7 @@ impl Origin {
             Origin::Home => "the session home",
             Origin::Workbench => "the session working directory",
             Origin::Attachment => "an attachment",
+            Origin::Host => "a host path",
         }
     }
 
@@ -424,7 +409,8 @@ impl Origin {
             | Origin::WorkDir
             | Origin::Home
             | Origin::Workbench
-            | Origin::Attachment => true,
+            | Origin::Attachment
+            | Origin::Host => true,
         }
     }
 }
@@ -870,9 +856,6 @@ impl<C: Channel> Sandbox<C> {
         cwd: Option<&str>,
         streams: BoxStreams,
     ) -> Result<PlannedBox, PlanError> {
-        if matches!(streams, BoxStreams::Terminal) {
-            return Err(Refusal::Terminal.into());
-        }
         // A box in a leaf sees its own cgroup at the conventional mountpoint,
         // which `new_container` makes in the rootfs too.
         if self.config.classifier_leaf.is_some() {
@@ -1071,6 +1054,15 @@ impl<C: Channel> Sandbox<C> {
         if let Some((base, len)) = translation.range {
             spec = spec.with_id_range(base, len);
         }
+        // The supervisor keeps the lock of the box's slot (boxplan's D8).
+        if let Some(lock) = self
+            .config
+            .id_slot
+            .as_ref()
+            .and_then(crate::config::IdSlot::lock)
+        {
+            spec = spec.with_slot_lock(lock).map_err(planning)?;
+        }
         // Every process of the box is born in its classifier leaf,
         // the supervisor first, so none of them is ever outside it.
         if let Some(leaf) = &translation.leaf {
@@ -1113,10 +1105,12 @@ impl<C: Channel> Sandbox<C> {
                 None,
             ),
             BoxStreams::Null => (Streams::null().map_err(planning)?, None),
-            BoxStreams::GivenTerminal(end) => {
-                (Streams::given_terminal(end).map_err(planning)?, None)
-            }
-            BoxStreams::Terminal => return Err(Refusal::Terminal.into()),
+            BoxStreams::GivenTerminal { end, output, error } => (
+                Streams::given_terminal(end)
+                    .and_then(|streams| streams.beside_its_terminal(output, error))
+                    .map_err(planning)?,
+                None,
+            ),
         };
 
         Ok(PlannedBox {
@@ -1175,13 +1169,6 @@ impl<C: Channel> Sandbox<C> {
         }
         if host.cs_build {
             return Err(Refusal::ConfidentialSpaceBuild.into());
-        }
-        if let Some(path) = config
-            .read_only_host_paths
-            .first()
-            .or_else(|| config.read_only_files.first().map(|(host, _)| host))
-        {
-            return Err(Refusal::HostBind(path.display().to_string()).into());
         }
         // `new_container` gives a weight only under systemd and only to a
         // box without a leaf (`hakoniwa_cpu_weight`), and ignores it, without
@@ -1268,10 +1255,11 @@ impl<C: Channel> Sandbox<C> {
                 ));
             }
         }
-        // The attachments. One whose mount point is in the session's home or
-        // workbench is not planned by its path here: those trees are the
-        // box's, so [`place_tree_attachments`] opens it beneath its tree. The
-        // hakoniwa path's own split decides which those are.
+        // The attachments. One whose mount point is in a tree of the box's (a
+        // session's home or workbench, the work dir of a box bound to one)
+        // is not planned by its path here: [`place_tree_attachments`] opens it
+        // beneath its tree. The hakoniwa path's own split decides which
+        // those are.
         let trees = match &config.wd {
             WdSetup::Session {
                 home,
@@ -1285,25 +1273,21 @@ impl<C: Channel> Sandbox<C> {
                     .as_deref()
                     .unwrap_or(SESSION_DEFAULT_WD),
             ),
-            _ => Vec::new(),
-        };
-        // Which attachment is read beneath a tree and which by its host path is
-        // decided against the session's trees. A box with none would have
-        // every attachment read by its host path, whatever that path holds.
-        if trees.is_empty()
-            && let Some(attachment) = config.wd.fs_mappings().first()
-        {
-            return Err(Refusal::AttachmentWithoutSession {
-                host: attachment.host_path.clone(),
+            WdSetup::BoundDir { path, .. } => {
+                vec![Tree::work_dir(path, config.wd.bound_dir_sandbox_cwd())]
             }
-            .into());
-        }
+            WdSetup::Isolated { .. } => Vec::new(),
+        };
+        let lands_outside = match &config.wd {
+            WdSetup::BoundDir { .. } => session_bind::LANDS_OUTSIDE_THE_WORK_DIR,
+            _ => session_bind::LANDS_OUTSIDE_THE_TREES,
+        };
         // The locked flags of a source's mount are the hakoniwa path's to
         // restate at its remount; the launcher sets a clone's attributes
         // another way and reads none.
         let split = session_bind::plan(&trees, config.wd.fs_mappings(), |_| 0).map_err(|path| {
             Error::Execution(crate::ExecutionError::MountError {
-                msg: session_bind::LANDS_OUTSIDE_THE_TREES,
+                msg: lands_outside,
                 path,
             })
         })?;
@@ -1355,6 +1339,48 @@ impl<C: Channel> Sandbox<C> {
         // links, as links; except where another mount covers one exactly:
         // there the rootfs's is hidden anyway.
         let rootfs = self.rootfs();
+
+        // What the box reads of the host, read-only, as `new_container`
+        // binds it: each path that exists at its own path, its mount point
+        // made in the rootfs when it is below a top-level directory, and
+        // each file at the path given.
+        for path in &config.read_only_host_paths {
+            if !path.exists() {
+                continue;
+            }
+            let Some(target) = path.to_str() else {
+                return Err(Refusal::Path {
+                    path: path.display().to_string(),
+                    why: "not valid UTF-8".to_owned(),
+                }
+                .into());
+            };
+            if path.parent().is_some_and(|parent| parent != Path::new("/")) {
+                let in_rootfs = rootfs.join(path.strip_prefix("/").unwrap_or(path));
+                fs::create_dir_all(&in_rootfs).map_err(|e| {
+                    Error::IO("creating a read-only bind's target", in_rootfs.clone(), e)
+                })?;
+            }
+            mounts.push(PlannedMount::bind(target, path.clone(), true, Origin::Host));
+        }
+        for (host, target) in &config.read_only_files {
+            mounts.push(PlannedMount::new(
+                target.clone(),
+                Mounted::Bind {
+                    source: host.clone(),
+                    read_only: true,
+                    file: true,
+                    origin: Origin::Host,
+                },
+            ));
+        }
+        let host_fills = |place: &str| {
+            config
+                .read_only_host_paths
+                .iter()
+                .any(|bound| bound == Path::new(place) && bound.exists())
+        };
+
         let mut rootfs_links = Vec::new();
         let mut entries = fs::read_dir(&rootfs)
             .map_err(|e| Error::IO("listing the rootfs", rootfs.clone(), e))?
@@ -1390,12 +1416,9 @@ impl<C: Channel> Sandbox<C> {
                 rootfs_links.push((target, text.to_owned()));
                 continue;
             }
+            // `rootfs()` binds the directories and leaves the rest out.
             if !kind.is_dir() {
-                return Err(Refusal::RootfsEntry {
-                    name: name.to_owned(),
-                    kind: "file",
-                }
-                .into());
+                continue;
             }
             mounts.push(PlannedMount::bind(
                 target,
@@ -1417,7 +1440,7 @@ impl<C: Channel> Sandbox<C> {
             (self.needs_lib64_symlink()?, "/lib64", "/usr/lib"),
             (self.needs_lib_symlink()?, "/lib", "/usr/lib"),
         ] {
-            if needed {
+            if needed && !host_fills(place) {
                 links.push((place.to_owned(), text.to_owned()));
             }
         }
@@ -1869,7 +1892,7 @@ fn tree_root(
 ) -> Result<Option<OwnedFd>, Error> {
     let Mounted::Bind {
         source,
-        origin: Origin::Home | Origin::Workbench,
+        origin: Origin::Home | Origin::Workbench | Origin::WorkDir,
         ..
     } = &mount.what
     else {
@@ -2358,32 +2381,54 @@ mod tests {
         assert_eq!(object(&through), object_at(&other));
     }
 
-    /// Only a session has trees to tell an attachment read beneath one from a
-    /// attachment read by its host path. The same attachment that a session's box is
-    /// planned with is refused for a box bound to a host directory.
+    /// A box bound to a host directory has that directory for its tree. A
+    /// attachment that lands outside it is bound by its host path, as a
+    /// session's is; one that lands in it is placed beneath it.
     #[test]
-    fn an_attachment_of_a_box_that_is_no_session_is_refused() {
-        let source = tempfile::TempDir::new().unwrap();
-        let attachment = mapping(source.path(), "/opt/data", false);
+    fn a_bound_boxs_attachments_are_split_at_its_work_dir() {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let (work, source) = (dirs.path().join("work"), dirs.path().join("source"));
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        let inside = format!("{}/data", work.display());
         let config = Config::new("plan-attachment-bound").with_wd(
-            "/work/project",
+            work.clone(),
             false,
-            vec![attachment.clone()],
+            vec![
+                mapping(&source, "/opt/data", false),
+                mapping(&source, &inside, false),
+            ],
         );
-        let (_tmp, sandbox) = make_sandbox(config, |_| {});
-        assert_eq!(
-            refusal(translate(&sandbox, &NetPlan::none())),
-            Refusal::AttachmentWithoutSession {
-                host: source.path().to_str().unwrap().to_owned(),
-            }
-        );
-
-        let (_dirs, config) = session_config("plan-attachment-session", vec![attachment]);
         let (_tmp, sandbox) = make_sandbox(config, |_| {});
         let t = translate(&sandbox, &NetPlan::none()).unwrap();
         assert_eq!(
             mount(&t, "/opt/data"),
-            Some(&bind(source.path().to_path_buf(), true, Origin::Attachment))
+            Some(&bind(source.clone(), true, Origin::Attachment))
+        );
+        assert_eq!(mount(&t, &inside), None);
+        let placed = placed(&sandbox).unwrap();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].0.target, inside);
+        assert!(work.join("data").is_dir());
+    }
+
+    /// An attachment read from the work dir lands in the work dir or is refused,
+    /// as one read from a session's tree is.
+    #[test]
+    fn an_attachment_read_from_the_work_dir_must_land_in_it() {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let work = dirs.path().join("work");
+        fs::create_dir_all(work.join("kept")).unwrap();
+        let config = Config::new("plan-attachment-leaves").with_wd(
+            work.clone(),
+            false,
+            vec![mapping(&work.join("kept"), "/opt/kept", false)],
+        );
+        let (_tmp, sandbox) = make_sandbox(config, |_| {});
+        let refused = format!("{:?}", translate(&sandbox, &NetPlan::none()).err());
+        assert!(
+            refused.contains(session_bind::LANDS_OUTSIDE_THE_WORK_DIR),
+            "{refused}"
         );
     }
 
@@ -2591,18 +2636,59 @@ mod tests {
     }
 
     #[test]
-    fn a_read_only_bind_of_the_host_is_refused() {
-        let paths = Config::new("plan-host-paths").with_read_only_host_paths(["/usr".into()]);
-        let (_tmp, sandbox) = make_sandbox(paths, |_| {});
+    fn the_hosts_paths_are_bound_read_only_where_new_container_binds_them() {
+        let host = tempfile::TempDir::new().unwrap();
+        let (deep, program) = (host.path().join("trust"), host.path().join("program"));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(&program, "").unwrap();
+        let config = Config::new("plan-host-paths")
+            .with_read_only_host_paths(["/usr".into(), deep.clone(), host.path().join("absent")])
+            .with_read_only_file(&program, "/fetcher");
+        let (_tmp, sandbox) = make_sandbox(config, |_| {});
+        let t = translate(&sandbox, &NetPlan::none()).unwrap();
+        // Over the rootfs's directory of the same name, which is left out.
         assert_eq!(
-            refusal(translate(&sandbox, &NetPlan::none())),
-            Refusal::HostBind("/usr".to_owned())
+            mount(&t, "/usr"),
+            Some(&bind("/usr".into(), true, Origin::Host))
         );
-        let file = Config::new("plan-host-file").with_read_only_file("/usr/bin/true", "/fetcher");
-        let (_tmp, sandbox) = make_sandbox(file, |_| {});
         assert_eq!(
-            refusal(translate(&sandbox, &NetPlan::none())),
-            Refusal::HostBind("/usr/bin/true".to_owned())
+            mount(&t, deep.to_str().unwrap()),
+            Some(&bind(deep.clone(), true, Origin::Host))
+        );
+        assert!(
+            sandbox
+                .rootfs()
+                .join(deep.strip_prefix("/").unwrap())
+                .is_dir()
+        );
+        assert_eq!(
+            mount(&t, "/fetcher"),
+            Some(&Mounted::Bind {
+                source: program,
+                read_only: true,
+                file: true,
+                origin: Origin::Host,
+            })
+        );
+        assert!(
+            !t.mounts
+                .iter()
+                .any(|mount| mount.target.ends_with("/absent"))
+        );
+    }
+
+    #[test]
+    fn a_host_path_at_a_links_name_takes_the_links_place() {
+        let config = |name: &str| Config::new(name).with_read_only_host_paths(["/bin".into()]);
+        let (_tmp, sandbox) = make_sandbox(Config::new("plan-host-nolink"), |_| {});
+        let linked = translate(&sandbox, &NetPlan::none()).unwrap();
+        assert!(linked.links.iter().any(|(place, _)| place == "/bin"));
+        let (_tmp, sandbox) = make_sandbox(config("plan-host-link"), |_| {});
+        let bound = translate(&sandbox, &NetPlan::none()).unwrap();
+        assert!(!bound.links.iter().any(|(place, _)| place == "/bin"));
+        assert_eq!(
+            mount(&bound, "/bin"),
+            Some(&bind("/bin".into(), true, Origin::Host))
         );
     }
 
@@ -2637,23 +2723,6 @@ mod tests {
         assert_eq!(t.network, BoxNetwork::None);
     }
 
-    #[test]
-    fn a_terminal_is_refused() {
-        let (_tmp, sandbox) = make_sandbox(Config::new("plan-tty"), |_| {});
-        let result = sandbox.boxlaunch_spec(
-            &NetPlan::none(),
-            "probe",
-            [""; 0],
-            [("", ""); 0],
-            None,
-            BoxStreams::Terminal,
-        );
-        assert!(
-            matches!(result, Err(PlanError::Refused(Refusal::Terminal))),
-            "{result:?}"
-        );
-    }
-
     /// The box end of a terminal the daemon made is planned as the box's
     /// streams; the master end, the daemon's own, is refused by the launcher.
     #[test]
@@ -2666,7 +2735,11 @@ mod tests {
                 [""; 0],
                 [("", ""); 0],
                 None,
-                BoxStreams::GivenTerminal(end),
+                BoxStreams::GivenTerminal {
+                    end,
+                    output: None,
+                    error: None,
+                },
             )
         };
         let (mut master, mut slave) = (-1, -1);
@@ -3375,17 +3448,13 @@ mod tests {
     }
 
     #[test]
-    fn a_top_level_file_in_the_rootfs_is_refused() {
+    fn a_top_level_file_in_the_rootfs_is_left_out() {
         let (_tmp, sandbox) = make_sandbox(Config::new("plan-rootfs-file"), |synth| {
             fs::write(synth.join("README"), "").unwrap();
         });
-        assert_eq!(
-            refusal(translate(&sandbox, &NetPlan::none())),
-            Refusal::RootfsEntry {
-                name: "README".to_owned(),
-                kind: "file",
-            }
-        );
+        let t = translate(&sandbox, &NetPlan::none()).unwrap();
+        assert_eq!(mount(&t, "/README"), None);
+        assert!(links(&t).iter().all(|(at, _)| *at != "/README"));
     }
 
     #[test]
@@ -3580,6 +3649,7 @@ static void reopen(int fd, int how) {
 }
 int main(int argc, char **argv) {
   char b[4096];
+  if (argc > 1 && !strcmp(argv[1], "flood")) { static char z[65536]; for (;;) if (write(1, z, sizeof z) < 0) return 0; }
   printf("argv0 %s\n", argv[0]);
   for (int i = 1; i < argc; i++) printf("arg %s\n", argv[i]);
   printf("ids %d %d %d %d\n", (int)getuid(), (int)geteuid(), (int)getgid(), (int)getegid());
@@ -3620,6 +3690,7 @@ int main(int argc, char **argv) {
   fflush(stdout);
   fprintf(stderr, "to-stderr\n");
   for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "abort")) { fflush(stdout); abort(); }
+  for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "ok")) return 0;
   return 3;
 }
 "#;
@@ -4132,7 +4203,11 @@ int main(int argc, char **argv) {
                 ["w:/dev/console"],
                 [("", ""); 0],
                 None,
-                BoxStreams::GivenTerminal(slave),
+                BoxStreams::GivenTerminal {
+                    end: slave,
+                    output: None,
+                    error: None,
+                },
             )
             .expect("the plan");
         let Some(mut launching) = launched(name, &mut planned) else {
@@ -4953,5 +5028,1127 @@ int main(int argc, char **argv) {
         );
         drop(launching);
         drop(planned);
+    }
+
+    /// What one run left: its result, what its writers got, its output
+    /// files, and the pids its spawn hook was told.
+    struct Ran {
+        result: Result<(), Error>,
+        out: String,
+        err: String,
+        file_out: String,
+        file_err: String,
+        hooked: usize,
+    }
+
+    /// Which run a test asks of its sandbox.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Through {
+        /// [`Sandbox::run_with_cancel`], of a sandbox that names no launcher.
+        Hakoniwa,
+        /// [`Sandbox::run_launched`].
+        Launcher,
+        /// [`Sandbox::run_with_cancel`], of a sandbox whose config names the
+        /// box launcher.
+        Chosen,
+    }
+
+    /// Runs the probe twice in a sandbox of its own, through the box
+    /// launcher's run or hakoniwa's: once to pass, with a line on its stdin,
+    /// then once to exit 3.
+    async fn run_twice(base_dir: &Path, rootfs: &Path, through: Through) -> Ran {
+        use std::io::Write as _;
+
+        let home = tempfile::tempdir_in(base_dir).unwrap();
+        let config = match through {
+            Through::Chosen => {
+                launchable("run-e2e").with_launcher(crate::config::BoxLauncherChoice::Boxlaunch)
+            }
+            Through::Hakoniwa | Through::Launcher => {
+                launchable("run-e2e").with_launcher(crate::config::BoxLauncherChoice::Hakoniwa)
+            }
+        };
+        let mut sandbox = config
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs.to_path_buf())))
+            .with_dns(false)
+            .with_hostname("runbox")
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let hooked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let told = hooked.clone();
+        let options = crate::RunOptions {
+            stdin: Some(Box::new(|mut pipe: fs::File| writeln!(pipe, "stdin-line"))),
+            on_spawn: Some(Box::new(move |_pid| {
+                told.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(Box::new(()))
+            })),
+            ..crate::RunOptions::default()
+        };
+        let invocation = |args: &[&str]| crate::config::Invocation {
+            executable: "probe".to_owned(),
+            args: args.iter().map(|&arg| arg.to_owned()).collect(),
+            envs: std::collections::HashMap::default(),
+        };
+        let invocations = vec![invocation(&["ok", "arg1"]), invocation(&[])];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = if through == Through::Launcher {
+            sandbox
+                .run_launched(invocations, Some(&mut out), Some(&mut err), options)
+                .await
+        } else {
+            sandbox
+                .run_with_cancel(invocations, Some(&mut out), Some(&mut err), options)
+                .await
+        };
+        let file = |name: &str| fs::read_to_string(sandbox.base_dir.join(name)).unwrap();
+        Ran {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+            file_out: file("stdout"),
+            file_err: file("stderr"),
+            hooked: hooked.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// A run of two invocations through the box launcher
+    /// ([`Sandbox::run_launched`]) reads as the same run through hakoniwa:
+    /// the invocation that failed with its index, code and the end of its
+    /// stderr, what the writers and the output files got, the stdin
+    /// of the first invocation only, and one call of the spawn hook each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_reads_the_same_from_both_launchers() {
+        let name = "a_run_reads_the_same_from_both_launchers";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let hakoniwa = run_twice(&base_dir, &rootfs, Through::Hakoniwa).await;
+        let launcher = run_twice(&base_dir, &rootfs, Through::Launcher).await;
+
+        let failed = |ran: &Ran| match &ran.result {
+            Err(Error::Execution(crate::error::ExecutionError::InvocationFailed {
+                idx,
+                code,
+                reason,
+                stderr,
+                stdout: _,
+            })) => (*idx, *code, reason.clone(), stderr.clone()),
+            other => panic!(
+                "the run did not fail at an invocation: {other:?}\n{}",
+                ran.out
+            ),
+        };
+        // A known difference: hakoniwa's reason names the closure its run
+        // execs the program from, and the launcher's names the program.
+        let failed_with = |reason: &str| (1, 3, reason.to_owned(), "to-stderr\n".to_owned());
+        assert_eq!(
+            failed(&hakoniwa),
+            failed_with("process(<closure>) exited with code 3")
+        );
+        assert_eq!(
+            failed(&launcher),
+            failed_with("process(/usr/bin/probe) exited with code 3")
+        );
+        for ran in [&hakoniwa, &launcher] {
+            assert_eq!(ran.hooked, 2);
+            assert_eq!(ran.err, "to-stderr\nto-stderr\n");
+            assert_eq!(ran.file_err, ran.err);
+            assert_eq!(ran.file_out, ran.out);
+            let lines = report(&ran.out);
+            for expected in ["arg ok", "arg arg1", "stdin stdin-line", "stdin "] {
+                assert_eq!(
+                    lines.iter().filter(|line| *line == expected).count(),
+                    1,
+                    "{expected:?} in:\n{}",
+                    ran.out
+                );
+            }
+        }
+
+        let distinct = |text: &str, flags: bool| {
+            let mut lines = report(text);
+            if flags {
+                lines = without_the_known_flags(&lines)
+                    .iter()
+                    .map(|line| match line.strip_prefix("flags /build ") {
+                        Some(_) => line.replace(" nodev", ""),
+                        None => line.clone(),
+                    })
+                    .collect();
+            }
+            lines.dedup();
+            lines
+        };
+        let (of_launcher, of_hakoniwa) = (
+            distinct(&launcher.out, true),
+            distinct(&hakoniwa.out, false),
+        );
+        let only_launcher: Vec<&str> = of_launcher
+            .iter()
+            .filter(|l| !of_hakoniwa.contains(l))
+            .map(String::as_str)
+            .collect();
+        let only_hakoniwa: Vec<&str> = of_hakoniwa
+            .iter()
+            .filter(|l| !of_launcher.contains(l))
+            .map(String::as_str)
+            .collect();
+        let (known_launcher, known_hakoniwa) = known_differences();
+        assert_eq!(
+            (only_launcher.as_slice(), only_hakoniwa.as_slice()),
+            (known_launcher.as_slice(), known_hakoniwa.as_slice()),
+        );
+    }
+
+    /// A sandbox whose config names the box launcher runs through it: the
+    /// one run path gives what [`Sandbox::run_launched`] gives, the reason
+    /// that names the program included.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sandbox_that_names_the_box_launcher_runs_through_it() {
+        let name = "a_sandbox_that_names_the_box_launcher_runs_through_it";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let chosen = run_twice(&base_dir, &rootfs, Through::Chosen).await;
+        let launcher = run_twice(&base_dir, &rootfs, Through::Launcher).await;
+        match (&chosen.result, &launcher.result) {
+            (
+                Err(Error::Execution(crate::error::ExecutionError::InvocationFailed {
+                    idx: 1,
+                    code: 3,
+                    reason,
+                    ..
+                })),
+                Err(Error::Execution(crate::error::ExecutionError::InvocationFailed {
+                    reason: of_launcher,
+                    ..
+                })),
+            ) => {
+                assert_eq!(reason, "process(/usr/bin/probe) exited with code 3");
+                assert_eq!(reason, of_launcher);
+            }
+            other => panic!("the runs did not fail at an invocation: {other:?}"),
+        }
+        assert_eq!(chosen.hooked, launcher.hooked);
+        assert_eq!(chosen.err, launcher.err);
+        assert_eq!(
+            without_the_known_flags(&report(&chosen.out)),
+            without_the_known_flags(&report(&launcher.out))
+        );
+    }
+
+    /// A box that reads the host as a build box's fetch does, its program a
+    /// file of the host at a path of its own, runs the same through both
+    /// launchers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_box_of_host_paths_runs_the_same_from_both_launchers() {
+        const SCRIPT: &str = "for p in /usr/bin /lib /lib64 /bin /etc/ssl /fetcher /build; do \
+            if [ -e $p ]; then echo $p yes; else echo $p no; fi; done; \
+            if : 2>/dev/null >/usr/written; then echo wrote; else echo read-only; fi; pwd";
+        let name = "a_box_of_host_paths_runs_the_same_from_both_launchers";
+        if let Some(why) = host_refuses() {
+            skip(name, &why);
+            return;
+        }
+        let Ok(shell) = fs::canonicalize("/bin/sh") else {
+            skip(name, "the host has no /bin/sh");
+            return;
+        };
+        let base_dir = crate::tests::box_base_dir("plan-e2e");
+        let mut ran = Vec::new();
+        for launcher in [
+            crate::config::BoxLauncherChoice::Hakoniwa,
+            crate::config::BoxLauncherChoice::Boxlaunch,
+        ] {
+            let home = tempfile::tempdir_in(&base_dir).unwrap();
+            let mut sandbox = launchable("host-paths")
+                .with_launcher(launcher)
+                .with_isolated_wd(std::iter::empty())
+                .with_read_only_host_paths(
+                    ["/usr", "/lib", "/lib64", "/etc/ssl"].map(PathBuf::from),
+                )
+                .with_read_only_file(&shell, "/fetcher")
+                .with_plan(NetPlan::none())
+                .build(home.path().join("sandbox"), ())
+                .await
+                .expect("building the sandbox");
+            let invocation = crate::config::Invocation {
+                executable: "/fetcher".to_owned(),
+                args: vec!["-c".to_owned(), SCRIPT.to_owned()],
+                envs: std::collections::HashMap::default(),
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let result = sandbox
+                .run_with_cancel(
+                    vec![invocation],
+                    Some(&mut out),
+                    Some(&mut err),
+                    crate::RunOptions::default(),
+                )
+                .await;
+            ran.push((
+                result.map_err(|e| e.to_string()),
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            ));
+        }
+        assert_eq!(ran[0].0, Ok(()), "{:?}", ran[0]);
+        assert!(ran[0].1.contains("/fetcher yes\n"), "{:?}", ran[0]);
+        assert!(ran[0].1.contains("read-only\n"), "{:?}", ran[0]);
+        assert_eq!(ran[0], ran[1]);
+    }
+
+    /// A box bound to a host directory, with one attachment that lands in that
+    /// directory and one that lands outside it, runs the same through both
+    /// launchers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bound_box_with_attachments_runs_the_same_from_both_launchers() {
+        const SCRIPT: &str = "cat data/f /opt/data/f; \
+            if : 2>/dev/null >data/written; then echo wrote; else echo read-only; fi; \
+            if : 2>/dev/null >made; then echo made; else echo refused; fi; pwd";
+        let name = "a_bound_box_with_attachments_runs_the_same_from_both_launchers";
+        if let Some(why) = host_refuses() {
+            skip(name, &why);
+            return;
+        }
+        let Ok(shell) = fs::canonicalize("/bin/sh") else {
+            skip(name, "the host has no /bin/sh");
+            return;
+        };
+        let base_dir = crate::tests::box_base_dir("plan-e2e");
+        let dirs = tempfile::tempdir_in(&base_dir).unwrap();
+        let (work, source) = (dirs.path().join("work"), dirs.path().join("source"));
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("f"), "attached\n").unwrap();
+        let inside = format!("{}/data", work.display());
+        let mut ran = Vec::new();
+        for launcher in [
+            crate::config::BoxLauncherChoice::Hakoniwa,
+            crate::config::BoxLauncherChoice::Boxlaunch,
+        ] {
+            let home = tempfile::tempdir_in(&base_dir).unwrap();
+            let mut sandbox = launchable("bound-attachments")
+                .with_launcher(launcher)
+                .with_wd(
+                    work.clone(),
+                    false,
+                    vec![
+                        mapping(&source, &inside, false),
+                        mapping(&source, "/opt/data", false),
+                    ],
+                )
+                .with_read_only_host_paths(
+                    ["/usr", "/lib", "/lib64", "/etc/ssl"].map(PathBuf::from),
+                )
+                .with_read_only_file(&shell, "/fetcher")
+                .with_plan(NetPlan::none())
+                .build(home.path().join("sandbox"), ())
+                .await
+                .expect("building the sandbox");
+            let invocation = crate::config::Invocation {
+                executable: "/fetcher".to_owned(),
+                args: vec!["-c".to_owned(), SCRIPT.to_owned()],
+                envs: std::collections::HashMap::default(),
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let result = sandbox
+                .run_with_cancel(
+                    vec![invocation],
+                    Some(&mut out),
+                    Some(&mut err),
+                    crate::RunOptions::default(),
+                )
+                .await;
+            let _ = fs::remove_file(work.join("made"));
+            ran.push((
+                result.map_err(|e| e.to_string()),
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            ));
+        }
+        assert_eq!(ran[0].0, Ok(()), "{:?}", ran[0]);
+        assert!(
+            ran[0]
+                .1
+                .starts_with("attached\nattached\nread-only\nmade\n"),
+            "{:?}",
+            ran[0]
+        );
+        assert_eq!(ran[0], ran[1]);
+    }
+
+    /// A file at the top of a box's rootfs is in neither launcher's box, and
+    /// the directories beside it are in both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_top_level_file_of_the_rootfs_is_in_neither_launchers_box() {
+        const SCRIPT: &str = "if [ -e /README ]; then echo a-file; else echo no-file; fi; \
+            cat /opt/beside";
+        let name = "a_top_level_file_of_the_rootfs_is_in_neither_launchers_box";
+        if let Some(why) = host_refuses() {
+            skip(name, &why);
+            return;
+        }
+        let Ok(shell) = fs::canonicalize("/bin/sh") else {
+            skip(name, "the host has no /bin/sh");
+            return;
+        };
+        let base_dir = crate::tests::box_base_dir("plan-e2e");
+        let dirs = tempfile::tempdir_in(&base_dir).unwrap();
+        let layer = dirs.path().join("layer");
+        fs::create_dir_all(layer.join("opt")).unwrap();
+        fs::write(layer.join("README"), "at the top\n").unwrap();
+        fs::write(layer.join("opt/beside"), "beside\n").unwrap();
+        let mut ran = Vec::new();
+        for launcher in [
+            crate::config::BoxLauncherChoice::Hakoniwa,
+            crate::config::BoxLauncherChoice::Boxlaunch,
+        ] {
+            let home = tempfile::tempdir_in(&base_dir).unwrap();
+            let mut sandbox = launchable("rootfs-file")
+                .with_launcher(launcher)
+                .with_rootfs(std::iter::once(SandboxMapped::Dir(layer.clone())))
+                .with_read_only_host_paths(["/usr", "/lib", "/lib64"].map(PathBuf::from))
+                .with_read_only_file(&shell, "/fetcher")
+                .with_plan(NetPlan::none())
+                .build(home.path().join("sandbox"), ())
+                .await
+                .expect("building the sandbox");
+            let invocation = crate::config::Invocation {
+                executable: "/fetcher".to_owned(),
+                args: vec!["-c".to_owned(), SCRIPT.to_owned()],
+                envs: std::collections::HashMap::default(),
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let result = sandbox
+                .run_with_cancel(
+                    vec![invocation],
+                    Some(&mut out),
+                    Some(&mut err),
+                    crate::RunOptions::default(),
+                )
+                .await;
+            ran.push((
+                result.map_err(|e| e.to_string()),
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            ));
+        }
+        assert_eq!(ran[0].0, Ok(()), "{:?}", ran[0]);
+        assert_eq!(ran[0].1, "no-file\nbeside\n", "{:?}", ran[0]);
+        assert_eq!(ran[0], ran[1]);
+    }
+
+    /// An invocation run on this process's own streams
+    /// ([`Sandbox::run_launched_inheriting`]) ends as the launcher accounts
+    /// for it: the program's own code, and the reason that names it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_on_the_callers_streams_gives_the_programs_end() {
+        let name = "a_run_on_the_callers_streams_gives_the_programs_end";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("run-inheriting")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs.clone())))
+            .with_dns(false)
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let invocation = |args: &[&str]| crate::config::Invocation {
+            executable: "probe".to_owned(),
+            args: args.iter().map(|&arg| arg.to_owned()).collect(),
+            envs: std::collections::HashMap::default(),
+        };
+        let passed = sandbox
+            .run_launched_inheriting(&invocation(&["ok"]))
+            .await
+            .unwrap();
+        assert_eq!((passed.code, passed.exit_code), (0, Some(0)));
+        let failed = sandbox
+            .run_launched_inheriting(&invocation(&[]))
+            .await
+            .unwrap();
+        assert_eq!((failed.code, failed.exit_code), (3, Some(3)));
+        assert_eq!(failed.reason, "process(/usr/bin/probe) exited with code 3");
+    }
+
+    /// Runs `script` in a box on a terminal a caller holds, of 33 rows and 77
+    /// columns. The caller types `typed` once the terminal has shown
+    /// `cue`. Gives the run's end, what the terminal showed, and whether
+    /// the caller's terminal has the modes it had; `None` after saying why
+    /// this host cannot run it.
+    async fn run_on_a_terminal(
+        name: &str,
+        script: &str,
+        cue: &'static str,
+        typed: &'static [u8],
+    ) -> Option<(crate::launch_run::LaunchEnd, String, bool)> {
+        if let Some(why) = host_refuses() {
+            skip(name, &why);
+            return None;
+        }
+        let Ok(shell) = fs::canonicalize("/bin/sh") else {
+            skip(name, "the host has no /bin/sh");
+            return None;
+        };
+        let base_dir = crate::tests::box_base_dir("plan-e2e");
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("run-terminal")
+            .with_isolated_wd(std::iter::empty())
+            .with_read_only_host_paths(["/usr", "/lib", "/lib64"].map(PathBuf::from))
+            .with_read_only_file(&shell, "/fetcher")
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let size = libc::winsize {
+            ws_row: 33,
+            ws_col: 77,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: both out-pointers are valid, the size outlives the call,
+        // and the name and termios pointers may be null.
+        let opened = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &raw const size,
+            )
+        };
+        assert_eq!(opened, 0, "{}", io::Error::last_os_error());
+        // SAFETY: openpty succeeded, so both are open descriptors this test
+        // owns and nothing else closes.
+        let (master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let local_modes = |terminal: &OwnedFd| {
+            let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
+            // SAFETY: tcgetattr writes one termios into memory of that size
+            // on this stack, and filled it when it returns 0.
+            unsafe {
+                assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), modes.as_mut_ptr()), 0);
+                modes.assume_init().c_lflag
+            }
+        };
+        let before = local_modes(&slave);
+        let mut caller = fs::File::from(master);
+        let shown = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut shown, mut cued, mut chunk) = (Vec::new(), false, [0_u8; 4096]);
+            while let Ok(count) = caller.read(&mut chunk)
+                && count > 0
+            {
+                shown.extend_from_slice(&chunk[..count]);
+                if !cued && String::from_utf8_lossy(&shown).contains(cue) {
+                    caller.write_all(typed).unwrap();
+                    cued = true;
+                }
+            }
+            String::from_utf8_lossy(&shown).into_owned()
+        });
+        let invocation = crate::config::Invocation {
+            executable: "/fetcher".to_owned(),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            envs: std::collections::HashMap::default(),
+        };
+        let end = sandbox
+            .run_launched_on(
+                &invocation,
+                slave.try_clone().unwrap(),
+                slave.try_clone().unwrap(),
+                slave.try_clone().unwrap(),
+            )
+            .await
+            .unwrap();
+        let restored = local_modes(&slave) == before;
+        drop(slave);
+        Some((end, shown.join().unwrap(), restored))
+    }
+
+    /// A run on a caller's terminal gives the box a terminal of its own, of
+    /// the caller's size: the program finds it by name, reads from it what
+    /// the caller types, and the caller's terminal has its modes back when
+    /// the run ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_on_a_terminal_gives_the_box_a_terminal_of_its_own() {
+        const SCRIPT: &str = "tty; stty size; \
+            if [ -t 0 ] && [ -t 1 ] && [ -t 2 ]; then echo all-terminals; fi; \
+            read line; echo got=$line";
+        let name = "a_run_on_a_terminal_gives_the_box_a_terminal_of_its_own";
+        let Some((end, shown, restored)) =
+            run_on_a_terminal(name, SCRIPT, "all-terminals", b"typed\n").await
+        else {
+            return;
+        };
+        assert_eq!((end.code, end.exit_code), (0, Some(0)), "{shown}");
+        for expected in ["/dev/console", "33 77", "all-terminals", "got=typed"] {
+            assert!(shown.contains(expected), "{expected}: {shown}");
+        }
+        assert!(restored);
+    }
+
+    /// The interrupt key typed at the caller's terminal interrupts the
+    /// program in the box: the key is a byte to the relay, and the box's
+    /// own terminal makes the signal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_interrupt_key_on_the_callers_terminal_interrupts_the_program() {
+        let name = "the_interrupt_key_on_the_callers_terminal_interrupts_the_program";
+        let Some((end, shown, restored)) =
+            run_on_a_terminal(name, "echo waiting; exec sleep 30", "waiting", b"\x03").await
+        else {
+            return;
+        };
+        assert_eq!(end.code, 128 + libc::SIGINT, "{end:?} {shown}");
+        assert!(restored);
+    }
+
+    /// The variable that makes [`a_process_that_runs_on_its_own_terminal`]
+    /// run: the script of its box.
+    const OWN_RUN_SCRIPT: &str = "MINIMAL_TEST_OWN_TERMINAL_RUN";
+
+    /// The process of the three tests below: says which id slot it took, runs
+    /// the script it is given in a box on its own standard streams, and
+    /// exits with the run's code. Run by
+    /// itself it does nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_process_that_runs_on_its_own_terminal() {
+        let Ok(script) = std::env::var(OWN_RUN_SCRIPT) else {
+            return;
+        };
+        let shell = fs::canonicalize("/bin/sh").unwrap();
+        let base_dir = crate::tests::box_base_dir("plan-e2e");
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("run-own-terminal")
+            .with_isolated_wd(std::iter::empty())
+            .with_read_only_host_paths(["/usr", "/lib", "/lib64"].map(PathBuf::from))
+            .with_read_only_file(&shell, "/fetcher")
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let invocation = crate::config::Invocation {
+            executable: "/fetcher".to_owned(),
+            args: vec!["-c".to_owned(), script],
+            envs: std::collections::HashMap::default(),
+        };
+        sandbox.config.id_slot = crate::config::take_id_slot();
+        if let Some(slot) = &sandbox.config.id_slot {
+            println!("slot {}", slot.number());
+        }
+        let end = sandbox.run_launched_inheriting(&invocation).await.unwrap();
+        std::process::exit(end.code);
+    }
+
+    /// Runs `script` in a box from a process of its own, whose standard
+    /// streams are a terminal this test holds, and does `then` to the
+    /// terminal and the process once the terminal has shown `cue`, with what
+    /// it has shown so far. Gives how
+    /// the process ended, what the terminal showed, and whether the terminal
+    /// has the modes it had; `None` after saying why this host cannot run
+    /// it.
+    fn run_from_a_process_on_a_terminal(
+        name: &str,
+        script: &str,
+        cue: &str,
+        then: impl FnOnce(&mut fs::File, &std::process::Child, &str),
+    ) -> Option<(std::process::ExitStatus, String, bool)> {
+        run_from_a_process_whose_input_is_a_terminal(name, script, cue, [None, None], then)
+    }
+
+    /// As [`run_from_a_process_on_a_terminal`], with the process's output
+    /// and error stream each the terminal or, where `files` names one, that
+    /// file.
+    fn run_from_a_process_whose_input_is_a_terminal(
+        name: &str,
+        script: &str,
+        cue: &str,
+        files: [Option<&Path>; 2],
+        then: impl FnOnce(&mut fs::File, &std::process::Child, &str),
+    ) -> Option<(std::process::ExitStatus, String, bool)> {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        use std::time::Duration;
+        if let Some(why) = host_refuses() {
+            skip(name, &why);
+            return None;
+        }
+        if fs::canonicalize("/bin/sh").is_err() {
+            skip(name, "the host has no /bin/sh");
+            return None;
+        }
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: both out-pointers are valid, and the name, termios and
+        // size pointers may be null.
+        let opened = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(opened, 0, "{}", io::Error::last_os_error());
+        // SAFETY: openpty succeeded, so both are open descriptors this test
+        // owns and nothing else closes.
+        let (master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let local_modes = |terminal: &OwnedFd| {
+            let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
+            // SAFETY: tcgetattr writes one termios into memory of that size
+            // on this stack, and filled it when it returns 0.
+            unsafe {
+                assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), modes.as_mut_ptr()), 0);
+                modes.assume_init().c_lflag
+            }
+        };
+        let before = local_modes(&slave);
+        let stream = || Stdio::from(slave.try_clone().unwrap());
+        let to = |file: Option<&Path>| {
+            file.map_or_else(stream, |path| Stdio::from(fs::File::create(path).unwrap()))
+        };
+        let mut process = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("launch_plan::tests::a_process_that_runs_on_its_own_terminal")
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .env(OWN_RUN_SCRIPT, script)
+            .stdin(stream())
+            .stdout(to(files[0]))
+            .stderr(to(files[1]))
+            .spawn()
+            .unwrap();
+        let mut terminal = fs::File::from(master);
+        let mut reader = terminal.try_clone().unwrap();
+        let (said, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut chunk = [0_u8; 4096];
+            while let Ok(count) = reader.read(&mut chunk)
+                && count > 0
+                && said.send(chunk[..count].to_vec()).is_ok()
+            {}
+        });
+        let mut shown = Vec::new();
+        while !String::from_utf8_lossy(&shown).contains(cue) {
+            match heard.recv_timeout(Duration::from_secs(60)) {
+                Ok(chunk) => shown.extend_from_slice(&chunk),
+                Err(_) => {
+                    let _ = process.kill();
+                    panic!("no {cue}: {}", String::from_utf8_lossy(&shown));
+                }
+            }
+        }
+        then(&mut terminal, &process, &String::from_utf8_lossy(&shown));
+        let status = process.wait().unwrap();
+        while let Ok(chunk) = heard.recv_timeout(Duration::from_millis(200)) {
+            shown.extend_from_slice(&chunk);
+        }
+        let restored = local_modes(&slave) == before;
+        Some((
+            status,
+            String::from_utf8_lossy(&shown).into_owned(),
+            restored,
+        ))
+    }
+
+    /// The interrupt key that ends the program of a process's own run ends
+    /// the process by the same signal, and its terminal has its modes back.
+    #[test]
+    fn the_interrupt_key_ends_a_process_whose_run_it_ended() {
+        use std::io::Write as _;
+        use std::os::unix::process::ExitStatusExt as _;
+        let name = "the_interrupt_key_ends_a_process_whose_run_it_ended";
+        let Some((status, shown, restored)) = run_from_a_process_on_a_terminal(
+            name,
+            "echo waiting; exec sleep 30",
+            "waiting",
+            |terminal, _, _| terminal.write_all(b"\x03").unwrap(),
+        ) else {
+            return;
+        };
+        assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?} {shown}");
+        assert!(restored);
+    }
+
+    /// A run whose input is a terminal has a terminal of its own whatever
+    /// its other streams are: one that is a file gets what the program
+    /// writes to it and is no terminal to the program, the others are the
+    /// box's terminal, and the interrupt key ends the run all the same.
+    #[test]
+    fn a_run_on_a_terminal_input_keeps_a_stream_sent_to_a_file() {
+        use std::io::Write as _;
+        use std::os::unix::process::ExitStatusExt as _;
+        let name = "a_run_on_a_terminal_input_keeps_a_stream_sent_to_a_file";
+        let script = "t() { if [ -t $1 ]; then echo \"$1 terminal\" >&0; else echo \"$1 other\" >&0; fi; }; \
+                      t 0; t 1; t 2; echo to-out; echo to-err >&2; echo cue >&0; exec sleep 30";
+        let dir = tempfile::tempdir().unwrap();
+        for (output, error) in [(false, true), (true, false), (true, true)] {
+            let out = dir.path().join("out");
+            let err = dir.path().join("err");
+            let files = [
+                output.then_some(out.as_path()),
+                error.then_some(err.as_path()),
+            ];
+            let Some((status, shown, restored)) = run_from_a_process_whose_input_is_a_terminal(
+                name,
+                script,
+                "cue",
+                files,
+                |terminal, _, _| terminal.write_all(b"\x03").unwrap(),
+            ) else {
+                return;
+            };
+            assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?} {shown}");
+            assert!(restored);
+            assert!(shown.contains("0 terminal"), "{shown}");
+            for (number, word, file, sent) in
+                [(1, "to-out", &out, output), (2, "to-err", &err, error)]
+            {
+                let kind = if sent { "other" } else { "terminal" };
+                assert!(shown.contains(&format!("{number} {kind}")), "{shown}");
+                assert_eq!(shown.contains(word), !sent, "{shown}");
+                if sent {
+                    let written = fs::read_to_string(file).unwrap();
+                    assert!(written.contains(word), "{written}");
+                    fs::remove_file(file).unwrap();
+                }
+            }
+        }
+    }
+
+    /// A process a signal ends during its run on a terminal leaves the
+    /// terminal with the modes it had, and its box ends with it.
+    #[test]
+    fn a_process_ended_during_its_run_on_a_terminal_leaves_it_as_it_was() {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::time::Duration;
+        let name = "a_process_ended_during_its_run_on_a_terminal_leaves_it_as_it_was";
+        let Some((status, shown, restored)) = run_from_a_process_on_a_terminal(
+            name,
+            "echo waiting; exec sleep 31337",
+            "waiting",
+            |_, process, _| {
+                // The program has to be the sleep before the process ends.
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !a_process_sleeps("31337") && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let pid = libc::pid_t::try_from(process.id()).unwrap();
+                // SAFETY: kill takes no pointers; the pid is a child this
+                // test has not waited for.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+            },
+        ) else {
+            return;
+        };
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?} {shown}");
+        assert!(restored);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while a_process_sleeps("31337") && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!a_process_sleeps("31337"));
+    }
+
+    /// A root process killed during its run leaves its box's id slot locked
+    /// until the box is gone: the box's supervisor holds the lock too.
+    #[test]
+    fn a_killed_root_processes_slot_stays_locked_while_its_box_runs() {
+        use std::time::Duration;
+        let name = "a_killed_root_processes_slot_stays_locked_while_its_box_runs";
+        // Only root locks its slots.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let ran = run_from_a_process_on_a_terminal(
+            name,
+            "echo waiting; exec sleep 31339",
+            "waiting",
+            |_, process, shown| {
+                let slot: u32 = shown
+                    .lines()
+                    .find_map(|line| line.trim().rsplit_once("slot ")?.1.parse().ok())
+                    .unwrap_or_else(|| panic!("no slot named: {shown}"));
+                let locks = Path::new(crate::config::SLOT_LOCKS);
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let program = loop {
+                    if let Some(program) = the_process_that_sleeps("31339") {
+                        break program;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "no program");
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                assert!(crate::config::lock_slot(locks, slot).unwrap().is_none());
+                let pid = libc::pid_t::try_from(process.id()).unwrap();
+                // SAFETY: kill takes no pointers; the pid is a child this
+                // test has not waited for.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                // The lock is had first and the program looked for after: a
+                // program still there then was there while its slot was
+                // free.
+                while crate::config::lock_slot(locks, slot).unwrap().is_none() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "slot {slot} stayed locked"
+                    );
+                    std::hint::spin_loop();
+                }
+                // SAFETY: kill with signal 0 sends nothing and takes no
+                // pointers.
+                let there = unsafe { libc::kill(program, 0) } == 0;
+                assert!(!there, "the slot was free under its box");
+            },
+        );
+        assert!(ran.is_some() || host_refuses().is_some());
+    }
+
+    /// Whether some process of the host is `sleep` with this argument.
+    fn a_process_sleeps(argument: &str) -> bool {
+        the_process_that_sleeps(argument).is_some()
+    }
+
+    /// A process of the host that is `sleep` with this argument.
+    fn the_process_that_sleeps(argument: &str) -> Option<libc::pid_t> {
+        let sleep = format!("sleep\0{argument}\0");
+        fs::read_dir("/proc").unwrap().flatten().find_map(|entry| {
+            let line = fs::read(entry.path().join("cmdline")).ok()?;
+            (line == sleep.as_bytes())
+                .then(|| entry.file_name().to_str()?.parse().ok())
+                .flatten()
+        })
+    }
+
+    /// A box whose spawn hook refuses it never runs its program: the run
+    /// fails with the hook's error and nothing was written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_box_its_spawn_hook_refuses_never_runs_its_program() {
+        let name = "a_box_its_spawn_hook_refuses_never_runs_its_program";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("run-refused")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false)
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let options = crate::RunOptions {
+            on_spawn: Some(Box::new(|_pid| Err(io::Error::other("not this one")))),
+            ..crate::RunOptions::default()
+        };
+        let invocation = crate::config::Invocation {
+            executable: "probe".to_owned(),
+            args: Vec::new(),
+            envs: std::collections::HashMap::default(),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = sandbox
+            .run_launched(vec![invocation], Some(&mut out), Some(&mut err), options)
+            .await;
+        assert!(
+            matches!(
+                &result,
+                Err(Error::Execution(crate::error::ExecutionError::SpawnRefused(e)))
+                    if e.to_string() == "not this one"
+            ),
+            "{result:?}"
+        );
+        assert_eq!((out.as_slice(), err.as_slice()), (&b""[..], &b""[..]));
+        assert_eq!(
+            fs::read_to_string(sandbox.base_dir.join("stdout")).unwrap(),
+            ""
+        );
+    }
+
+    /// A run cancelled while its box writes more than its caller reads
+    /// ends: no reader is left waiting on a full channel.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_run_ends_though_its_output_was_not_read() {
+        let name = "a_cancelled_run_ends_though_its_output_was_not_read";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("run-cancelled")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false)
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let invocation = crate::config::Invocation {
+            executable: "probe".to_owned(),
+            args: vec!["flood".to_owned()],
+            envs: std::collections::HashMap::default(),
+        };
+        // A writer that takes one byte and no more.
+        let (mut stalled, _unread) = tokio::io::duplex(1);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let fire = cancel.clone();
+        let firing = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            fire.cancel();
+        });
+        let result = sandbox
+            .run_launched(
+                vec![invocation],
+                Some(&mut stalled),
+                None::<&mut Vec<u8>>,
+                cancel,
+            )
+            .await;
+        firing.await.unwrap();
+        assert!(
+            matches!(
+                &result,
+                Err(Error::Execution(crate::error::ExecutionError::Cancelled))
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// A launch given up while its box waits at its gate does not start the
+    /// box's program: the box is ended where it waits, and what the launch
+    /// was given to keep is dropped only once the box is reaped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_launch_given_up_at_its_gate_does_not_start_its_program() {
+        use std::io::Read as _;
+        use std::sync::atomic::{AtomicI32, Ordering};
+        use std::sync::{Arc, Mutex};
+        /// Notes, when dropped, whether the box's supervisor is still there.
+        struct Kept {
+            supervisor: Arc<AtomicI32>,
+            outlived: Arc<Mutex<Option<bool>>>,
+        }
+        impl Drop for Kept {
+            fn drop(&mut self) {
+                let supervisor = self.supervisor.load(Ordering::SeqCst);
+                *self.outlived.lock().unwrap() =
+                    Some(Path::new(&format!("/proc/{supervisor}")).exists());
+            }
+        }
+        let name = "a_launch_given_up_at_its_gate_does_not_start_its_program";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("launch-given-up")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false)
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        if sandbox.config.id_slot.is_none() {
+            sandbox.config.id_slot = crate::config::take_id_slot();
+        }
+        let planned = sandbox.plan_launch().await.expect("planning the launch");
+        let mut planned_box = sandbox
+            .boxlaunch_spec_attaching(
+                &planned,
+                "probe",
+                ["flood"],
+                std::collections::HashMap::<String, String>::new(),
+                None,
+                BoxStreams::Pipes,
+            )
+            .expect("planning the box");
+        let boxlaunch::PipeEnds {
+            input: _input,
+            output,
+            error: _error,
+        } = planned_box.take_pipe_ends().expect("a box with pipes");
+        let (at_gate, reached) = tokio::sync::oneshot::channel();
+        let (go, waits) = std::sync::mpsc::channel::<()>();
+        let supervisor = Arc::new(AtomicI32::new(0));
+        let outlived = Arc::new(Mutex::new(None));
+        let kept = Kept {
+            supervisor: supervisor.clone(),
+            outlived: outlived.clone(),
+        };
+        let launch = tokio::spawn(crate::launch_run::start_box(
+            planned_box.with_held_gate(),
+            planned,
+            move |launching: &boxlaunch::Launching| {
+                supervisor.store(launching.pid(), Ordering::SeqCst);
+                let _unheard = at_gate.send(());
+                let _hung_up = waits.recv();
+                Ok(())
+            },
+            kept,
+            crate::launch_run::Program::Started,
+        ));
+        reached.await.expect("the box reaches its gate");
+        launch.abort();
+        assert!(launch.await.is_err_and(|e| e.is_cancelled()));
+        drop(go);
+        // The box's output closes with nothing written: its program never ran.
+        let said = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            tokio::task::spawn_blocking(move || {
+                let mut said = Vec::new();
+                std::fs::File::from(output)
+                    .read_to_end(&mut said)
+                    .map(|_| said.len())
+            }),
+        )
+        .await
+        .expect("the box ends")
+        .unwrap()
+        .unwrap();
+        assert_eq!(said, 0, "the program wrote");
+        let kept_until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let outlived = loop {
+            if let Some(outlived) = *outlived.lock().unwrap() {
+                break outlived;
+            }
+            assert!(
+                std::time::Instant::now() < kept_until,
+                "what the launch kept was never dropped"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert!(
+            !outlived,
+            "what the launch kept went before its box was reaped"
+        );
     }
 }

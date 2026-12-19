@@ -467,7 +467,7 @@ edit = [{file = "../../scripts/verus.sh", text = "    boxplan) echo 10 ;;\n", re
 id = "109"
 what = "the kernel's count taken out of the Verus script"
 expect = "changed"
-edit = [{file = "../../scripts/verus.sh", text = "expect boxplan 213\n", replacement = ""}]
+edit = [{file = "../../scripts/verus.sh", text = "expect boxplan 221\n", replacement = ""}]
 [[refusal]]
 id = "110"
 what = "the Verus lane no longer run for the crate"

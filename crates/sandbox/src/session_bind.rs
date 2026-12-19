@@ -37,6 +37,11 @@ const MOVE_MOUNT_T_EMPTY_PATH: libc::c_uint = 0x40;
 /// is followed.
 const RESOLVE_IN_TREE: u64 = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
 
+/// What a box bound to a host directory is told when an attachment read from that
+/// directory would land outside it.
+pub(crate) const LANDS_OUTSIDE_THE_WORK_DIR: &str = "an attachment read from the work dir must land \
+     in the work dir. Put the entry's path under it";
+
 /// How many times a resolve the kernel aborted with `EAGAIN` (a rename raced
 /// a `..` walk under `RESOLVE_BENEATH`) is retried before it fails.
 const RESOLVE_RETRIES: usize = 16;
@@ -60,12 +65,13 @@ struct OpenHow {
 pub(crate) const LANDS_OUTSIDE_THE_TREES: &str = "an attachment read from the session's home or \
      workbench must land in the home or workbench. Put the entry's path under one of them";
 
-/// One of a session's two trees, which the box owns.
+/// A tree the box owns: one of a session's two, or the host directory a box
+/// is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Tree {
     pub(crate) host: PathBuf,
     pub(crate) mount: String,
-    /// `home` or `workbench`, for a failure.
+    /// `home`, `workbench` or `work dir`, for a failure.
     pub(crate) name: &'static str,
 }
 
@@ -83,6 +89,15 @@ impl Tree {
                 name: "workbench",
             },
         ]
+    }
+
+    /// The host directory a box is bound to, mounted at `/{at}`.
+    pub(crate) fn work_dir(host: &Path, at: &Path) -> Self {
+        Self {
+            host: host.to_path_buf(),
+            mount: format!("/{}", at.display()),
+            name: "work dir",
+        }
     }
 }
 

@@ -90,6 +90,8 @@ jobs:
                         - "crates/netcore/**"
                         - "crates/boxplan/**"
                         - "crates/boxplan-model/**"
+                        # The models' certificates (model-certificates below).
+                        - "crates/fv-*/**"
                         - ".github/workflows/ci-kani.yml"
                         - ".github/actions/setup-kani/**"
                         - "justfile"
@@ -108,11 +110,22 @@ jobs:
                         - "Cargo.lock"
                         - "scripts/kani.sh"
 
+    # The default lane's crates, three jobs side by side of about the same
+    # length (scripts/kani.sh has the minutes of each crate). Every crate of
+    # that script's CRATES is in exactly one entry here, which
+    # crates/minimal/tests/kani_workflow.rs checks.
     kani:
         needs: [changes]
         if: github.event_name != 'pull_request' || needs.changes.outputs.kani == 'true'
         runs-on: ubuntu-latest
         timeout-minutes: 60
+        strategy:
+            fail-fast: false
+            matrix:
+                crates:
+                    - boxes
+                    - boxplan-model
+                    - bep boxplan rcache mlog minvmd boxinit
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
               with:
@@ -122,7 +135,9 @@ jobs:
                   shared-key: kani
             - uses: ./.github/actions/setup-kani
             - name: Run proofs
-              run: ./scripts/kani.sh
+              run: ./scripts/kani.sh only "$CRATES"
+              env:
+                  CRATES: ${{ matrix.crates }}
 
     # The network kernel's default set, as scripts/kani-netcore-harnesses.txt
     # names it, four at a time
@@ -170,13 +185,41 @@ jobs:
               env:
                   HARNESS: ${{ matrix.harness }}
 
+    # The launch models' reachable graphs, each written as a certificate file
+    # (crates/fv-certfile has the format), checked with its model and without
+    # it, and kept with the run: every state, every step between two, and the
+    # verdict on each condition, for a reader to check or draw.
+    model-certificates:
+        needs: [changes]
+        if: github.event_name != 'pull_request' || needs.changes.outputs.kani == 'true'
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+              with:
+                  persist-credentials: false
+            - uses: ./.github/actions/setup-rust
+              with:
+                  shared-key: model
+            - name: Write and check the certificates
+              run: cargo test --release -p fv-boxplan --test certificates --test ends
+              env:
+                  FV_CERT_DIR: ${{ runner.temp }}/model-certificates
+            - name: Upload the certificates
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+              with:
+                  name: model-certificates
+                  path: ${{ runner.temp }}/model-certificates/
+                  if-no-files-found: error
+                  retention-days: 30
+
     # Lane aggregator, same shape as every other lane: branch protection
     # keys on this job (once the lane is promoted from advisory), so
     # adding/removing jobs above stays a workflow-only change. Skipped
     # counts as pass; failure or cancellation of any needed job fails it.
     ci-kani-success:
         if: always()
-        needs: [changes, kani, kani-netcore, kani-netcore-heavy]
+        needs: [changes, kani, kani-netcore, kani-netcore-heavy, model-certificates]
         runs-on: ubuntu-latest
         timeout-minutes: 10
         steps:

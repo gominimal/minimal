@@ -1,5 +1,5 @@
 # The negative controls of boxplan, one [[control]] table each.
-runs = ["run-32"]
+runs = ["run-36"]
 [[control]]
 id = "ids:1"
 module = "ids"
@@ -940,8 +940,8 @@ state = "live"
 [[control]]
 id = "fds:15"
 edit = [
-  {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams {", replacement = "                } else if kept.daemon_streams {", within = "Held::across_an_exec"},
-  {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams {", replacement = "\n        } else if kept.daemon_streams {", within = "Held::across_an_exec"},
+  {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "                } else if kept.daemon_streams || kept.slot_lock {", within = "Held::across_an_exec"},
+  {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "\n        } else if kept.daemon_streams || kept.slot_lock {", within = "Held::across_an_exec"},
 ]
 module = "fds"
 clause = "D4"
@@ -951,8 +951,8 @@ state = "live"
 [[control]]
 id = "fds:16"
 edit = [
-  {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams {", replacement = "                } else if kept.other {", within = "Held::across_an_exec"},
-  {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams {", replacement = "\n        } else if kept.other {", within = "Held::across_an_exec"},
+  {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "                } else if kept.other || kept.slot_lock {", within = "Held::across_an_exec"},
+  {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "\n        } else if kept.other || kept.slot_lock {", within = "Held::across_an_exec"},
 ]
 module = "fds"
 clause = "D6"
@@ -1562,7 +1562,7 @@ id = "creds:20"
 module = "creds"
 clause = "A38"
 what = "A38: the rules and the function alike let a step clear the groups held for good"
-fail_in = ["creds::lemma_one_step"]
+fail_in = ["creds::lemma_one_step_kept", "creds::lemma_one_step_refused"]
 state = "live"
 edit = [
   {file = "creds.rs", text = "            DropStep::ClearGroups => if state.groups is DaemonsHeld {\n                Some(Violation::SetgroupsDenied)", replacement = "            DropStep::ClearGroups => if false {\n                Some(Violation::SetgroupsDenied)", within = "step_refused"},
@@ -2083,7 +2083,7 @@ id = "creds:28"
 module = "creds"
 clause = "C5"
 what = "C5: the rules and the function alike accept a step after the filter"
-fail_in = ["creds::lemma_one_step"]
+fail_in = ["creds::lemma_one_step_refused"]
 also_in = []
 state = "live"
 edit = [
@@ -2095,7 +2095,7 @@ id = "creds:29"
 module = "creds"
 clause = "A5"
 what = "A5: the rules and the function alike install a filter with neither no_new_privs nor a capability"
-fail_in = ["creds::lemma_one_step"]
+fail_in = ["creds::lemma_one_step_refused"]
 also_in = []
 state = "live"
 edit = [
@@ -2107,7 +2107,7 @@ id = "creds:30"
 module = "creds"
 clause = "C6"
 what = "C6: the rules and the function alike let clearing the groups give them for good"
-fail_in = ["creds::lemma_one_step"]
+fail_in = ["creds::lemma_one_step_kept"]
 also_in = []
 state = "live"
 edit = [
@@ -2119,7 +2119,7 @@ id = "creds:31"
 module = "creds"
 clause = "C6"
 what = "C6: the rules and the function alike let a change of gid clear the groups held for good"
-fail_in = ["creds::lemma_one_step"]
+fail_in = ["creds::lemma_one_step_kept"]
 also_in = []
 state = "live"
 edit = [
@@ -2419,7 +2419,7 @@ module = "creds"
 clause = "C8"
 what = "C8: the rules and the function alike leave an init standing after the exec with none"
 fail_in = ["creds::lemma_an_init_stands_only_by_the_exec_under_one"]
-also_in = ["creds::lemma_one_step"]
+also_in = ["creds::lemma_one_step_kept", "creds::lemma_one_step_refused"]
 state = "live"
 edit = [
   {file = "creds.rs", text = "        DropStep::Exec => CredState { execed: true, ..state },", replacement = "        DropStep::Exec => CredState { execed: true, under_init: true, ..state },", within = "state_after"},
@@ -2724,6 +2724,39 @@ fail_in = ["ids::free_slot"]
 also_in = []
 state = "live"
 edit = [{file = "ids.rs", text = "    let mut slot = 0;", replacement = "    let mut slot = 1;", within = "free_slot"}]
+[[control]]
+id = "status:14"
+module = "status"
+clause = "S4"
+what = "S4: the table reads a launch that never started as its program's exit"
+fail_in = ["status::lemma_a_programs_end_follows_a_start"]
+also_in = []
+state = "live"
+edit = [
+  {file = "status.rs", text = "            End::Unstarted\n        },\n        _ => End::Unstarted,\n    }\n}", replacement = "            End::Unstarted\n        },\n        Launch::Ready => match first {\n            Some(FirstEnd::Code(code)) => End::Exited(code),\n            _ => End::Unstarted,\n        },\n        _ => End::Unstarted,\n    }\n}", within = "ended"},
+  {file = "status.rs", text = "        result == ended(launch, first),\n", replacement = "", within = "end"},
+]
+[[control]]
+id = "status:15"
+module = "status"
+clause = "S4"
+what = "S4: the function reads a signal's end as an exit"
+fail_in = ["status::end"]
+also_in = []
+state = "live"
+edit = [{file = "status.rs", text = "            Some(FirstEnd::Signal(signal)) => End::Signalled(signal),\n            None => End::Unrecorded,\n        },\n        Launch::Failed { stage, errno } => {", replacement = "            Some(FirstEnd::Signal(signal)) => End::Exited(signal),\n            None => End::Unrecorded,\n        },\n        Launch::Failed { stage, errno } => {", within = "end"}]
+[[control]]
+id = "status:16"
+module = "status"
+clause = "S4"
+what = "S4: the table and the function alike read a launch that never started as its program's exit"
+fail_in = ["status::end", "status::lemma_a_programs_end_follows_a_start"]
+also_in = []
+state = "live"
+edit = [
+  {file = "status.rs", text = "            End::Unstarted\n        },\n        _ => End::Unstarted,\n    }\n}", replacement = "            End::Unstarted\n        },\n        Launch::Ready => match first {\n            Some(FirstEnd::Code(code)) => End::Exited(code),\n            _ => End::Unstarted,\n        },\n        _ => End::Unstarted,\n    }\n}", within = "ended"},
+  {file = "status.rs", text = "        Launch::Expecting(_) | Launch::Ready | Launch::Broken { .. } => End::Unstarted,", replacement = "        Launch::Ready => match first {\n            Some(FirstEnd::Code(code)) => End::Exited(code),\n            _ => End::Unstarted,\n        },\n        Launch::Expecting(_) | Launch::Broken { .. } => End::Unstarted,", within = "end"},
+]
 
 
 [[control]]
@@ -2841,7 +2874,7 @@ id = "creds:45"
 module = "creds"
 clause = "C7"
 what = "C7: the rules and the function alike clear the capability sets of a process that is dumpable"
-fail_in = ["creds::lemma_cleared_sets_stay_undumpable", "creds::lemma_one_step"]
+fail_in = ["creds::lemma_cleared_sets_stay_undumpable", "creds::lemma_one_step_refused"]
 also_in = []
 state = "live"
 edit = [
@@ -2917,3 +2950,148 @@ fail_in = ["creds::lemma_the_invariant_is_kept"]
 also_in = []
 state = "live"
 edit = [{file = "creds.rs", text = "        step_refused(state, step) is None ==> (exec_only_when_dropped(state)\n            ==> exec_only_when_dropped(state_after(state, step))),", replacement = "        step_refused(state, step) is None ==> (true\n            ==> exec_only_when_dropped(state_after(state, step))),", within = "lemma_the_invariant_is_kept"}]
+[[control]]
+id = "fds:73"
+module = "fds"
+clause = "D8"
+what = "D8: closing the strays closes the lock of the box's slot"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "Held::without_strays"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "            (Held {\n                slot_lock: self.slot_lock,\n", replacement = "            (Held {\n", within = "Held::without_strays"},
+  {file = "fds.rs", text = "        Held {\n            slot_lock: self.slot_lock,\n", replacement = "        Held {\n", within = "Held::without_strays"},
+]
+[[control]]
+id = "fds:74"
+module = "fds"
+clause = "D8"
+what = "D8: the launch keeps its copy of the lock of the box's slot"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                        slot_lock: false,\n                        alive_write: false,\n", replacement = "                        alive_write: false,\n", within = "launch_closes_supervisor_ends"},
+  {file = "fds.rs", text = "            launch: Held {\n                slot_lock: false,\n", replacement = "            launch: Held {\n", within = "launch_closes_supervisor_ends"},
+]
+[[control]]
+id = "fds:75"
+module = "fds"
+clause = "D8"
+what = "D8: the daemon closes the lock of the box's slot with the supervisor's ends"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "fds::daemon_closes_child_ends"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                        box_streams: false,\n                        ..state.daemon\n", replacement = "                        box_streams: false,\n                        slot_lock: false,\n                        ..state.daemon\n", within = "daemon_closes_child_ends"},
+  {file = "fds.rs", text = "                box_streams: false,\n                ..state.daemon\n", replacement = "                box_streams: false,\n                slot_lock: false,\n                ..state.daemon\n", within = "daemon_closes_child_ends"},
+]
+[[control]]
+id = "fds:76"
+module = "fds"
+clause = "D8"
+what = "D8: the supervisor closes the lock of the box's slot with the launch's ends"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "fds::supervisor_closes_launch_ends"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                        box_streams: false,\n                        ..state.supervisor\n", replacement = "                        box_streams: false,\n                        slot_lock: false,\n                        ..state.supervisor\n", within = "supervisor_closes_launch_ends"},
+  {file = "fds.rs", text = "                box_streams: false,\n                ..state.supervisor\n", replacement = "                box_streams: false,\n                slot_lock: false,\n                ..state.supervisor\n", within = "supervisor_closes_launch_ends"},
+]
+[[control]]
+id = "fds:77"
+module = "fds"
+clause = "D8"
+what = "D8: an exec takes the lock of the box's slot into the program"
+fail_in = ["Held::across_an_exec"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "                } else if kept.other || kept.daemon_streams {", within = "Held::across_an_exec"},
+  {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "\n        } else if kept.other || kept.daemon_streams {", within = "Held::across_an_exec"},
+]
+[[control]]
+id = "fds:78"
+module = "fds"
+clause = "D8"
+what = "D8: the planned table leaves the supervisor without the lock of the box's slot"
+fail_in = ["FdState::as_planned"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "        supervisor.slot_lock = self.daemon.slot_lock;\n", replacement = "", within = "FdState::as_planned"},
+]
+[[control]]
+id = "fds:79"
+module = "fds"
+clause = "D8"
+what = "D8: a daemon that holds the lock of a box's slot starts as holding none"
+fail_in = ["FdState::initial"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "        daemon.slot_lock = holds_slot_lock;\n", replacement = "", within = "FdState::initial"},
+]
+[[control]]
+id = "streams:1"
+module = "streams"
+clause = "R1"
+what = "R1: a box has a terminal of its own whatever the caller's input is"
+fail_in = ["streams::run_streams"]
+state = "live"
+edit = [
+  {file = "streams.rs", text = "        own_terminal: input,\n", replacement = "        own_terminal: true,\n", within = "run_streams"},
+]
+[[control]]
+id = "streams:2"
+module = "streams"
+clause = "R1"
+what = "R1: a caller's terminal output is the box's output beside the box's own terminal"
+fail_in = ["streams::run_streams"]
+state = "live"
+edit = [
+  {file = "streams.rs", text = "        output_is_it: input && output,\n", replacement = "        output_is_it: false,\n", within = "run_streams"},
+]
+[[control]]
+id = "streams:3"
+module = "streams"
+clause = "R1"
+what = "R1: an output that is no terminal is replaced by the box's terminal"
+fail_in = ["streams::run_streams"]
+state = "live"
+edit = [
+  {file = "streams.rs", text = "        output_is_it: input && output,\n", replacement = "        output_is_it: input,\n", within = "run_streams"},
+]
+[[control]]
+id = "streams:4"
+module = "streams"
+clause = "R1"
+what = "R1: an error stream that is no terminal is replaced by the box's terminal"
+fail_in = ["streams::run_streams"]
+state = "live"
+edit = [
+  {file = "streams.rs", text = "        error_is_it: input && error,\n", replacement = "        error_is_it: input,\n", within = "run_streams"},
+]
+[[control]]
+id = "streams:5"
+module = "streams"
+clause = "R1"
+what = "R1: the box's terminal is shown on an output that is no terminal"
+fail_in = ["streams::run_streams"]
+state = "live"
+edit = [
+  {file = "streams.rs", text = "        Some(ShownOn::Input)\n", replacement = "        Some(ShownOn::Output)\n", within = "run_streams"},
+]
+[[control]]
+id = "streams:6"
+module = "streams"
+clause = "R1"
+what = "R1: a box with no terminal of its own has one shown"
+fail_in = ["streams::run_streams"]
+state = "live"
+edit = [
+  {file = "streams.rs", text = "    let shown_on = if !input {\n        None\n", replacement = "    let shown_on = if !input {\n        Some(ShownOn::Input)\n", within = "run_streams"},
+]
+[[control]]
+id = "streams:7"
+module = "streams"
+clause = "R1"
+what = "R1: a caller's terminal error stream is the box's beside the box's own terminal"
+fail_in = ["streams::run_streams"]
+state = "live"
+edit = [
+  {file = "streams.rs", text = "        error_is_it: input && error,\n", replacement = "        error_is_it: false,\n", within = "run_streams"},
+]

@@ -203,6 +203,41 @@ impl Streams {
         Ok(streams)
     }
 
+    /// A caller's own `output` and `error` beside a terminal the daemon gave
+    /// ([`Streams::given_terminal`]): each one given is the program's output
+    /// or error stream in place of the terminal's end, as it is
+    /// ([`Stream::given`]). The terminal stays the program's input and its
+    /// controlling terminal.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when these streams are not a given terminal, or when
+    /// a stream given beside it is a terminal itself: a box with a terminal
+    /// of its own has no other (`boxplan::streams::run_streams`, R1).
+    pub fn beside_its_terminal(
+        mut self,
+        output: Option<OwnedFd>,
+        error: Option<OwnedFd>,
+    ) -> io::Result<Self> {
+        let refused = |why: &'static str| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        if self.terminal != Some(BoxTerminal::Given) {
+            return refused("only a terminal the daemon gave has streams beside it");
+        }
+        for beside in [&output, &error].into_iter().flatten() {
+            // SAFETY: isatty on an open descriptor; it takes no pointer.
+            if unsafe { libc::isatty(beside.as_raw_fd()) } == 1 {
+                return refused("a stream beside a box's terminal is no terminal");
+            }
+        }
+        if let Some(output) = output {
+            self.output = Stream::given(output);
+        }
+        if let Some(error) = error {
+            self.error = Stream::given(error);
+        }
+        Ok(self)
+    }
+
     /// Whether the box's streams are a terminal: one of its own
     /// ([`Streams::terminal`]) or one the daemon gave
     /// ([`Streams::given_terminal`]).
@@ -212,11 +247,11 @@ impl Streams {
     }
 
     /// The box's end of the terminal the daemon gave it, when its streams
-    /// are one ([`Streams::given_terminal`]): any of the three, which are
-    /// copies of that end.
+    /// are one ([`Streams::given_terminal`]): its input, which is that end
+    /// whatever is beside it ([`Streams::beside_its_terminal`]).
     pub(crate) fn given_end(&self) -> Option<BorrowedFd<'_>> {
         match self.terminal {
-            Some(BoxTerminal::Given) => Some(self.error.descriptor.as_fd()),
+            Some(BoxTerminal::Given) => Some(self.input.descriptor.as_fd()),
             Some(BoxTerminal::Own(_)) | None => None,
         }
     }

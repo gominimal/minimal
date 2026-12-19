@@ -3482,7 +3482,7 @@ fn launcher_with(
         trust_cas: Vec::new(),
         system_cas: Vec::new(),
         spec: LaunchSpec::default(),
-        box_launcher: BoxLauncherChoice::Hakoniwa,
+        box_launcher: sandbox::config::BoxLauncherChoice::Hakoniwa,
     }
 }
 
@@ -10472,7 +10472,8 @@ fn a_specs_state_key_picks_the_boxs_state_base() {
 
 #[test]
 fn the_init_report_turns_a_128_plus_n_exit_into_the_signal() {
-    use super::backend::{ExitReason, read_init_end_signal, with_init_report};
+    use super::backend::{ExitReason, with_init_report};
+    use sandbox::launch_run::read_init_end_signal;
     let exited = |code: i32| ExitReason {
         code,
         exit_code: Some(code),
@@ -10514,7 +10515,7 @@ fn the_init_report_turns_a_128_plus_n_exit_into_the_signal() {
 /// untrusted input.
 #[test]
 fn the_init_report_reader_refuses_what_a_box_could_plant() {
-    use super::backend::read_init_end_signal;
+    use sandbox::launch_run::read_init_end_signal;
     let dir = tempfile::tempdir().unwrap();
 
     let fifo = dir.path().join("fifo");
