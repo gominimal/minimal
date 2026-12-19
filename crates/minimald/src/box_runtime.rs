@@ -1052,6 +1052,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         program: impl AsRef<std::ffi::OsStr>,
         args: I,
         extra_env: std::collections::BTreeMap<String, String>,
+        cwd: Option<String>,
     ) -> Result<std::process::Command, crate::nsenter::NsenterError>
     where
         I: IntoIterator<Item = S>,
@@ -1066,7 +1067,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         vars.extend(self.connection_env.clone());
         vars.extend(extra_env);
         let injection = crate::nsenter::Injection::new(self.session_leader_pid()?, program, args)
-            .with_cwd(environment.cwd)
+            .with_cwd(cwd.unwrap_or(environment.cwd))
             .with_env(vars);
         self.injected_command(injection)
     }
@@ -1106,6 +1107,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         program: impl AsRef<std::ffi::OsStr>,
         args: I,
         extra_env: std::collections::BTreeMap<String, String>,
+        cwd: Option<String>,
     ) -> Result<std::process::Command, crate::nsenter::NsenterError>
     where
         I: IntoIterator<Item = S>,
@@ -1121,8 +1123,9 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         cmd.envs(vars);
         // The mock guard reports no cwd, and an empty one would make every spawn fail. A real
         // sandbox path would not resolve host-side, so only set what exists here.
-        if !environment.cwd.is_empty() && std::path::Path::new(&environment.cwd).is_dir() {
-            cmd.current_dir(&environment.cwd);
+        let cwd = cwd.unwrap_or(environment.cwd);
+        if !cwd.is_empty() && std::path::Path::new(&cwd).is_dir() {
+            cmd.current_dir(&cwd);
         }
         Ok(cmd)
     }
@@ -2158,9 +2161,10 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         program,
                         args,
                         extra_env,
+                        cwd,
                         reply,
                     } => {
-                        let _ = reply.send(self.command_in_box(program, args, extra_env));
+                        let _ = reply.send(self.command_in_box(program, args, extra_env, cwd));
                     }
                     Message::GetAtRisk(s) => {
                         // Computed on a spawned task: the git commands and
@@ -2718,22 +2722,12 @@ impl crate::env::BoxHost for crate::box_actor::WeakBoxHandle {
         Box::pin(async move { running_box(self)?.record().await })
     }
 
-    fn task_network(
-        &self,
-        leaf: Option<sandbox::config::ClassifierLeaf>,
-    ) -> crate::env::HostFuture<'_, io::Result<Arc<dyn sandbox::Network>>> {
+    fn process_host(&self, username: String) -> crate::env::HostFuture<'_, io::Result<HostHandle>> {
         Box::pin(async move {
-            let handle = running_box(self)?;
-            let record = handle.record().await?;
-            let switch = handle.net_switch().await?;
-            let opt_out = handle.deny_all_opt_out().await?;
-            Ok(crate::exec::task_network_in_box_leaf(
-                &record,
-                &switch,
-                boxes::EGRESS_DEFAULT_PHASE,
-                opt_out,
-                leaf.as_ref(),
-            ))
+            running_box(self)?
+                .ensure_host(username)
+                .await
+                .map_err(io::Error::other)
         })
     }
 
@@ -2869,17 +2863,11 @@ impl crate::env::BoxHost for crate::box_actor::WeakBoxHandle {
         crate::env::TaskRunHold {
             hold: Box::new(run),
             hook: Box::new(move |supervisor| {
-                record_task_container(id, supervisor)
+                record_task_shim(id, supervisor)
                     .map(|record| Box::new(record) as Box<dyn std::any::Any + Send>)
                     .map_err(io::Error::other)
             }),
         }
-    }
-
-    fn pin_task_container(&self, supervisor: u32) -> io::Result<crate::env::PinnedContainer> {
-        let container = pin_task_container(supervisor)
-            .map_err(|e| io::Error::other(TaskContainerRefused::Unpinned(e)))?;
-        Ok(Box::new(move |signal| container.signal(signal)))
     }
 
     fn adopt_opt_out(&self, span: &tracing::Span) {
@@ -2927,7 +2915,7 @@ impl crate::env::BoxHost for crate::box_actor::WeakBoxHandle {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod proxy_env_tests {

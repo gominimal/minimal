@@ -2408,7 +2408,7 @@ fn register_box(
         dynamic_allowed_range: request.dynamic_allowed_range,
     };
     // The box's task addresses are filed with it, so the in-VM
-    // daemon draws nothing for a task run either.
+    // daemon draws nothing for a build the box asks for either.
     match boxes.register_client_box_since(
         spec,
         loopback_addr,

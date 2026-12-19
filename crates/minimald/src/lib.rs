@@ -19,6 +19,7 @@ mod exec;
 #[cfg(target_os = "linux")]
 pub mod guest;
 mod hooks;
+mod in_box_task;
 mod maintenance;
 #[cfg(target_os = "linux")]
 pub mod net;
