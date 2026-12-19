@@ -45,8 +45,8 @@ pub use env::{
     check_object_lines, host_attachment_refusal, install_failed, installed,
     interpolate_task_strings, min_helper, no_such_package, patched_build_failed,
     patched_build_written, request_bytes, session_attachment_error, session_attachment_mappings,
-    set_env_line, task_arg_env, task_command, task_run_command, write_check_end, write_msg_lines,
-    write_search,
+    set_env_line, task_arg_env, task_command, task_run_command, write_check_end, write_error_end,
+    write_msg_lines, write_search,
 };
 use tokio::sync::Semaphore;
 use toml_edit::{Array, DocumentMut, Item, TableLike, Value};

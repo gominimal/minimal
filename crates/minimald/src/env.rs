@@ -1381,7 +1381,7 @@ impl BoxChannel {
         if let Some((mode, pkgs)) = add_dep {
             let bsrs: Vec<BuildSpecRef> = pkgs.into_iter().map(|(_n, bsr)| bsr).collect();
             if let Err(e) = self.ctx.add_deps(&self.graph, bsrs, mode) {
-                let _ = writeln!(stream, "error: {e}");
+                mctx::write_error_end(stream, &e.to_string());
             }
         }
         None
@@ -1618,14 +1618,14 @@ impl BoxChannel {
             return;
         }
         if let Err(refusal) = mctx::CheckArgs::parse(args) {
-            let _ = writeln!(stream, "error: {refusal}");
+            mctx::write_error_end(stream, &refusal.to_string());
             return;
         }
 
         let mut steps = match self.host.start_check(args.to_string()).await {
             Ok(steps) => steps,
             Err(msg) => {
-                let _ = writeln!(stream, "error: {msg}");
+                mctx::write_error_end(stream, &msg);
                 return;
             }
         };
@@ -1740,10 +1740,15 @@ impl BoxChannel {
                 .to_string()
                 .strip_prefix("other: ")
                 .and_then(|text| source_failure(pkg_name, &self.name, text));
-            if let Some(refusal) = refusal {
-                let _ = writeln!(stream, "error: {refusal}");
+            match refusal {
+                Some(refusal) => mctx::write_error_end(
+                    stream,
+                    &format!("{refusal}\ncould not build {pkg_name}: {e}"),
+                ),
+                None => {
+                    let _ = writeln!(stream, "{}", mctx::patched_build_failed(pkg_name, &e));
+                }
             }
-            let _ = writeln!(stream, "{}", mctx::patched_build_failed(pkg_name, &e));
             return;
         }
         let _ = writeln!(
@@ -2184,7 +2189,7 @@ impl BoxChannel {
         let (output, mut file, mut steps) = match prepared {
             Ok(prepared) => prepared,
             Err(msg) => {
-                let _ = writeln!(stream, "error: {msg}");
+                mctx::write_error_end(stream, &msg);
                 return;
             }
         };
@@ -4957,12 +4962,14 @@ exit $rc
 
         let (_state, _rootfs, _cwd, mut chan) = setup_channel_with(StandInBox::default(), "web");
         let refused = reply_to(&mut chan, "check%--bogus").await;
+        let mut refusal = Vec::new();
+        mctx::write_error_end(
+            &mut refusal,
+            &mctx::CheckArgs::parse("--bogus").unwrap_err().to_string(),
+        );
         assert_eq!(
-            refused,
-            [format!(
-                "error: {}",
-                mctx::CheckArgs::parse("--bogus").unwrap_err()
-            )]
+            refused.join("\n") + "\n",
+            String::from_utf8(refusal).unwrap()
         );
         // The task box writes these lines for the same checked object and outcome.
         let sent_by_task_box = |args: &str, ok: bool, end: &str| {
@@ -4984,6 +4991,35 @@ exit $rc
             sent_by_task_box("broken", false, mctx::CHECK_SOME_FAILED),
             "the session box answers a failing min check in other lines than the task box"
         );
+        let unreadable = reply_to(&mut chan, "check%unreadable").await;
+        let mut sent_by_task_box = Vec::new();
+        mctx::write_check_end(
+            &mut sent_by_task_box,
+            false,
+            &format!("{UNREADABLE_PROJECT}\n  packages/a.ncl: bad"),
+        );
+        let task_unreadable: Vec<String> = String::from_utf8(sent_by_task_box)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        for (rootfs, reply) in [
+            (session.path(), &unreadable),
+            (task.path(), &task_unreadable),
+        ] {
+            let (out, err, exit, _) =
+                run_min_with_reply(rootfs, &["check"], &(reply.join("\n") + "\n"));
+            assert_eq!(
+                (out.as_str(), err.as_str(), exit),
+                (
+                    "",
+                    "  packages/a.ncl: bad\nerror: check failed: the project has errors\n",
+                    1
+                ),
+                "a min check that ends on a multi-line error loses a line: {reply:?}"
+            );
+        }
+
         let uroot = *chan.graph.by_name("uroot").expect("fakerepo has uroot");
         chan.graph.top_levels = vec![uroot];
         let (mut ours, theirs) = UnixStream::pair().unwrap();
@@ -5020,8 +5056,10 @@ exit $rc
         let install_failed = vec![mctx::install_failed(&["uroot"], &"no space left")];
         let written = vec![mctx::patched_build_written(&"0123abcd")];
         let build_failed = vec![mctx::patched_build_failed("uroot", &"no space left")];
-        let cases: [(&[&str], &Vec<String>, i32); 8] = [
+        let cases: [(&[&str], &Vec<String>, i32); 10] = [
             (&["check", "--bogus"], &refused, 1),
+            (&["check", "unreadable"], &unreadable, 1),
+            (&["check", "unreadable"], &task_unreadable, 1),
             (&["check", "lint"], &checked, 0),
             (&["check", "broken"], &failed, 1),
             (&["add", "uroot"], &already, 0),
@@ -6798,6 +6836,9 @@ exit $rc
         (check::CheckObj::Package(args.to_string()), vec![result])
     }
 
+    /// The first line of the error that [`StandInBox`] starts no check run on.
+    const UNREADABLE_PROJECT: &str = "check failed: the project has errors";
+
     /// A box that answers the helper from a script: a check run whose updates go through the
     /// session box's own check path ([`stand_in_checked`]), a build that failed, and a refusal of
     /// every port.
@@ -6831,6 +6872,10 @@ exit $rc
         }
 
         fn start_check(&self, args: String) -> HostFuture<'_, Result<SideOpSteps, String>> {
+            if args.split_whitespace().any(|word| word == "unreadable") {
+                let refusal = format!("{UNREADABLE_PROJECT}\n  packages/a.ncl: bad");
+                return Box::pin(async move { Err(refusal) });
+            }
             let (object, results) = stand_in_checked(&args);
             let failed = results
                 .iter()

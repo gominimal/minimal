@@ -130,7 +130,7 @@ impl EnvChannel<'_> {
         let args = match CheckArgs::parse(args) {
             Ok(args) => args,
             Err(refusal) => {
-                writeln!(stream, "error: {refusal}").ok();
+                write_error_end(stream, &refusal.to_string());
                 return;
             }
         };
@@ -617,7 +617,7 @@ impl EnvChannel<'_> {
                 add_mode,
             )
         {
-            writeln!(stream, "error: {}", e).ok();
+            write_error_end(stream, &e.to_string());
         }
     }
 }
@@ -2086,21 +2086,27 @@ pub fn write_check_end(stream: &mut impl Write, ok: bool, message: &str) {
     if ok {
         write_msg_lines(stream, message.lines());
     } else {
-        for line in error_end_lines(message) {
-            writeln!(stream, "{line}").ok();
-        }
+        write_error_end(stream, message);
+    }
+}
+
+/// Sends the lines that end an in-box command on the error `message`, so the
+/// helper prints every line of it to stderr and exits 1.
+pub fn write_error_end(stream: &mut impl Write, message: &str) {
+    for line in error_end_lines(message) {
+        writeln!(stream, "{line}").ok();
     }
 }
 
 /// The lines that end an in-box command on the error `message`. The helper
 /// stops reading at its first `error:` line, so each line of `message` after
-/// the first is sent before it as a `msg:` line, and the first line is the
-/// `error:` line that comes last.
+/// the first is sent before it as an `err:` line, which the helper prints to
+/// stderr, and the first line is the `error:` line that comes last.
 #[must_use]
 pub fn error_end_lines(message: &str) -> Vec<String> {
     let mut lines = message.lines();
     let headline = lines.next().unwrap_or_default();
-    let mut sent: Vec<String> = lines.map(|line| format!("msg:{line}")).collect();
+    let mut sent: Vec<String> = lines.map(|line| format!("err:{line}")).collect();
     sent.push(format!("error: {headline}"));
     sent
 }
@@ -3764,10 +3770,7 @@ mod tests {
         let refused = answer(&mut chan, "check%--bogus");
         assert_eq!(
             refused,
-            [format!(
-                "error: {}",
-                CheckArgs::parse("--bogus").unwrap_err()
-            )]
+            error_end_lines(&CheckArgs::parse("--bogus").unwrap_err().to_string())
         );
 
         let checked = answer(&mut chan, "check%");
@@ -3828,7 +3831,7 @@ mod tests {
         assert_eq!(
             detailed,
             [
-                "msg:  packages/a.ncl: bad".to_string(),
+                "err:  packages/a.ncl: bad".to_string(),
                 "error: check failed: the project has errors".to_string()
             ]
         );
@@ -3869,8 +3872,8 @@ mod tests {
         assert_eq!(
             (out.as_str(), err.as_str()),
             (
-                "  packages/a.ncl: bad\n",
-                "error: check failed: the project has errors\n"
+                "",
+                "  packages/a.ncl: bad\nerror: check failed: the project has errors\n"
             )
         );
     }
