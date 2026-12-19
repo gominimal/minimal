@@ -2769,7 +2769,10 @@ impl<C: Channel> Sandbox<C> {
             let mut cmd = self.command(&container, &exec.executable, &exec.args, &exec.envs)?;
             cmd.stderr(hakoniwa::Stdio::MakePipe);
             cmd.stdout(hakoniwa::Stdio::MakePipe);
-            tracing::debug!("Executing: {} {}", &exec.executable, exec.args.join(" "));
+            // The arguments are not logged: a log line is free text, where
+            // only the list of known secret shapes applies, and an argument
+            // can be a secret of no known shape (spec 10 R5.8).
+            tracing::debug!(args = exec.args.len(), "Executing: {}", &exec.executable);
 
             let mut child = forker::on_fork_thread(move || cmd.spawn())
                 .map_err(|e| Error::Execution(ExecutionError::SpawnFailed(e)))?;
