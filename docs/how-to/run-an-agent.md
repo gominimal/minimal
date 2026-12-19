@@ -286,13 +286,19 @@ agent and, where the table says so, the Minimal integration. The integration
 tells the agent at the start of a run that it is in a box and how to install
 a tool with `min`. When a command is not found, it tells the agent how to get
 the command. Maki has no hooks, so it gets the text at the start of a run and
-nothing after a failed command. An agent with no integration runs in a box as
-it runs on the host.
+nothing after a failed command. When you start Maki with
+`--append-system-prompt`, it gets your text and not the Minimal text. An
+agent with no integration runs in a box as it runs on the host.
 
-Add the package to `packages` as you add any tool. The
-[Service Library](../guide/glossary.md#service-library) has no service for
-the model providers of these agents, so `network.uses` cannot name them.
-Store the model provider's API key with `min secret set` and declare it in
-the entry, as
+Add the package to `packages` as you add any tool. A project whose
+`locked_commit` is older than these packages does not have them, or has an
+older agent without the integration. Run
+[`min update`](../reference/cli-min.md#init-add-update) first.
+
+For an agent that uses an Anthropic API key, store the key with
+`min secret set anthropic-api-key` and add `anthropic-api-key` to
+`network.uses`. The [Service Library](../guide/glossary.md#service-library)
+has no service for the other model providers. Store their API key with
+`min secret set` and declare it in the entry, as
 [Use a secret for a host outside the library](./secrets-and-services.md#use-a-secret-for-a-host-outside-the-library)
 shows.
