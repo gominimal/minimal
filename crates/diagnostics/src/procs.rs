@@ -9,13 +9,8 @@
 //! External tools are host-side extras used when present: `ps` for the table
 //! (a `/proc` scrape stands in), macOS `sample`, and one `lsof` over the set.
 
-<<<<<<< HEAD
-// `Cow` and the placeholder are only reachable from the Linux `/proc` scrape,
-// which is the one path with true argv boundaries to redact per element.
-=======
 // `Cow` and the argv mask are only reachable from the Linux `/proc` scrape,
 // which is the one path with true argv boundaries to mask per element.
->>>>>>> 8f4c7da (fix(diagnostics): mask an argv in a bundle by default (#3919))
 #[cfg(target_os = "linux")]
 use std::borrow::Cow;
 use std::time::Duration;
@@ -24,12 +19,8 @@ use crate::bundle::{BundleSink, BundleWriter, scoped};
 use crate::capture::command_stdout;
 use crate::manifest::Redaction;
 #[cfg(target_os = "linux")]
-<<<<<<< HEAD
-use crate::redact::redaction_placeholder;
-=======
 use crate::redact::mask_argv;
 use crate::redact::{is_sensitive_key, scrub_secrets};
->>>>>>> 8f4c7da (fix(diagnostics): mask an argv in a bundle by default (#3919))
 
 /// Timeout for `ps`; a wedged process table must not eat the collector budget.
 const PS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -53,43 +44,14 @@ fn argv0_matches(args: &str, markers: &[&str]) -> bool {
     })
 }
 
-/// Scrubs one *true* argv element: a `key=value` whose key trips the
-/// [sensitive-key policy](is_sensitive_key) has its entire value replaced by
-/// the redaction placeholder — spaces included, because the element boundary
-/// is known here.
-///
-/// Only the `/proc` scrape has real argv boundaries to work with, so this is
-/// Linux-only; everywhere else [`scrub_flattened`] takes over.
-#[cfg(target_os = "linux")]
-fn scrub_arg(arg: &str) -> Cow<'_, str> {
-    match arg.split_once('=') {
-        Some((key, value)) if is_sensitive_key(key) => {
-            let placeholder =
-                redaction_placeholder(&serde_json_lenient::Value::String(value.to_string()));
-            Cow::Owned(format!(
-                "{key}={}",
-                placeholder.as_str().unwrap_or("<redacted>")
-            ))
-        }
-        _ => Cow::Borrowed(arg),
-    }
-}
-
 /// Scrubs a command line whose argv boundaries are already lost. `ps` joins
 /// arguments with spaces, so `--password=hunter two` is indistinguishable from
 /// a secret followed by a separate argument; masking only up to the first space
 /// would emit the tail of the value verbatim.
 ///
 /// So this is **fail-closed**: once a sensitive `key=` appears, the remainder
-<<<<<<< HEAD
-/// of the line goes with it. A truncated process line is a far smaller loss
-/// than a half-masked secret in a bundle that gets mailed out. Where the real
-/// boundaries survive — the `/proc` scrape, whose argv is NUL-separated —
-/// [`scrub_arg`] is used per element instead and nothing is over-redacted.
-=======
 /// of the line goes with it. A truncated line is a far smaller loss than a
 /// half-masked secret in a bundle that gets mailed out.
->>>>>>> 8f4c7da (fix(diagnostics): mask an argv in a bundle by default (#3919))
 ///
 /// A process row does not use it (spec 10 R5.6): where the real boundaries
 /// survive — the `/proc` scrape, whose argv is NUL-separated — the argv is
@@ -213,14 +175,7 @@ fn proc_table_text(markers: &[&str]) -> Result<String, anyhow::Error> {
                 .first()
                 .is_some_and(|argv0| argv0_matches(argv0, markers));
             let cmd = if ours {
-<<<<<<< HEAD
-                argv.iter()
-                    .map(|arg| scrub_arg(arg))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-=======
                 mask_argv(&argv).join(" ")
->>>>>>> 8f4c7da (fix(diagnostics): mask an argv in a bundle by default (#3919))
             } else {
                 // `comm` is the process name only, never its arguments.
                 std::fs::read_to_string(format!("/proc/{pid}/comm"))
@@ -649,13 +604,8 @@ fn proc_scrape(markers: &[&str]) -> Result<(String, Vec<u32>), anyhow::Error> {
             continue;
         };
         if argv0_matches(argv0, markers) {
-<<<<<<< HEAD
-            let scrubbed: Vec<Cow<'_, str>> = argv.iter().map(|a| scrub_arg(a)).collect();
-            let _ = writeln!(text, "{pid} {}", scrubbed.join(" "));
-=======
             let masked: Vec<Cow<'_, str>> = mask_argv(&argv);
             let _ = writeln!(text, "{pid} {}", masked.join(" "));
->>>>>>> 8f4c7da (fix(diagnostics): mask an argv in a bundle by default (#3919))
             pids.push(pid);
         }
     }
@@ -753,21 +703,6 @@ mod tests {
     /// value with spaces is masked whole, a flag's small value is kept.
     #[cfg(target_os = "linux")]
     #[test]
-<<<<<<< HEAD
-    fn scrub_arg_masks_the_whole_value_including_spaces() {
-        // True argv boundaries: the entire value is masked, spaces and all.
-        assert_eq!(
-            scrub_arg("--password=hunter two"),
-            "--password=<redacted:len=10>",
-            "a value with spaces must not be half-masked"
-        );
-        assert_eq!(
-            scrub_arg("--port=8080"),
-            "--port=8080",
-            "non-sensitive kept"
-        );
-        assert_eq!(scrub_arg("--flag"), "--flag", "non key=value untouched");
-=======
     fn mask_argv_masks_the_whole_value_including_spaces() {
         let argv = ["min", "--password=hunter two", "--port=80", "--flag"];
         let masked = mask_argv(&argv);
@@ -779,8 +714,8 @@ mod tests {
         assert_eq!(masked[3], "--flag", "a flag name is kept");
     }
 
-    /// The process table masks an argv with the rule a bundle's events get:
-    /// a URL is a value and is masked whole, userinfo and all, and so is the
+    /// The process table masks an argv with the shared argv rule: a URL
+    /// is a value and is masked whole, userinfo and all, and so is the
     /// value after a flag given as its own element.
     #[cfg(target_os = "linux")]
     #[test]
@@ -797,7 +732,6 @@ mod tests {
         assert!(!line.contains("example.test"), "{line}");
         assert!(line.starts_with("min <redacted:len="), "{line}");
         assert!(line.ends_with("--token <redacted:len=17>"), "{line}");
->>>>>>> 8f4c7da (fix(diagnostics): mask an argv in a bundle by default (#3919))
     }
 
     /// A `ps` row has lost its argv boundaries (spec 10 R5.6): it keeps its
