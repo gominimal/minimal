@@ -3212,9 +3212,9 @@ pub(crate) mod tests {
     }
 
     /// inbox#1245: the scaffold writes the default `minimal.toml` beneath
-    /// the box's workspace. A dangling link at `minimal.toml` reads as a
-    /// missing file, so the scaffold runs, and it refuses the link rather
-    /// than following it: nothing is created at the link's target outside
+    /// the box's workspace. A dangling link at `minimal.toml` is refused
+    /// rather than followed: the scaffold writes nothing, the compose fails
+    /// with the refusal, nothing is created at the link's target outside
     /// the workspace and the link is left as it was. `build_context` runs
     /// the same scaffold on an attach or a relaunch.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3269,6 +3269,100 @@ pub(crate) mod tests {
         );
         assert!(!target.exists(), "the scaffold created the link's target");
         assert_eq!(std::fs::read_link(&link).unwrap(), target);
+    }
+
+    /// inbox#1258: a session whose `[upstream]` names a repository on this
+    /// machine is refused at compose, before anything clones it, and the
+    /// refusal says why; nothing is cloned into the daemon's checkouts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compose_refuses_an_upstream_repository_on_this_machine() {
+        let upstream = TempDir::new().unwrap();
+        let repo = upstream.path().to_str().unwrap().to_owned();
+        let commit = "0".repeat(40);
+        let (state, cache, mngr) = manager().await;
+        let id = mngr.create_session(sample_config(), None).await.unwrap();
+        seed_workspace_package(&mngr, id, "pkg-ok").await;
+        seed_workspace_mfile(
+            &mngr,
+            id,
+            &format!(
+                "[upstream]\nrepo = \"{repo}\"\nlocked_commit = \"{commit}\"\n\n\
+                 [session]\npackages = [\"pkg-ok\"]\n"
+            ),
+        )
+        .await;
+        let handle = session(&mngr, id).await;
+
+        let Err(err) = handle.configure_loadout(WireContribution::default()).await else {
+            panic!("a repository on this machine must not be cloned for a session");
+        };
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&repo) && msg.contains("only from an https, http, ssh or git URL"),
+            "the refusal names the link and why, got {msg:?}"
+        );
+        // The daemon's checkouts live under its state or cache directory.
+        let mut names = walk_names(state.path());
+        names.extend(walk_names(cache.path()));
+        assert!(
+            !names.iter().any(|n| n == "HEAD"),
+            "nothing was cloned for the session: {names:?}"
+        );
+    }
+
+    /// A `minimal.toml` the confined read refuses is not scaffolded over: a
+    /// link to nothing and a link out of the workspace are each left as they
+    /// are, no default file is written, and the compose fails with the refusal,
+    /// naming the file and nothing of what a link leads to.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compose_refuses_a_minimal_toml_the_read_refuses_and_scaffolds_nothing() {
+        let outside_dir = TempDir::new().unwrap();
+        let outside = outside_dir.path().join("outside.toml");
+        std::fs::write(&outside, "outside-secret = = 1\n").unwrap();
+        for target in [std::path::PathBuf::from("missing.toml"), outside.clone()] {
+            let (_state, _cache, mngr) = manager().await;
+            let id = mngr.create_session(sample_config(), None).await.unwrap();
+            let handle = session(&mngr, id).await;
+            let ws = handle.paths().await.unwrap().working;
+            let ws = ws.as_utf8_path().as_std_path().to_path_buf();
+            let link = ws.join(mfile::MFILE_NAME);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            let Err(err) = handle.configure_loadout(WireContribution::default()).await else {
+                panic!("a refused minimal.toml ({target:?}) must fail the compose");
+            };
+
+            let msg = err.to_string();
+            assert!(msg.contains(mfile::MFILE_NAME), "{target:?}: {msg}");
+            assert!(!msg.contains("outside-secret"), "{target:?}: {msg}");
+            assert_eq!(
+                std::fs::read_link(&link).expect("the link is left as it was"),
+                target
+            );
+            assert!(
+                !ws.join(".minimal").exists() && !ws.join("missing.toml").exists(),
+                "{target:?}: nothing was scaffolded"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "outside-secret = = 1\n"
+        );
+    }
+
+    /// Every file and directory name under `dir`, recursively.
+    fn walk_names(dir: &std::path::Path) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                out.push(entry.file_name().to_string_lossy().into_owned());
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    out.extend(walk_names(&entry.path()));
+                }
+            }
+        }
+        out
     }
 
     /// A `[session]` block that contributes a package is picked up

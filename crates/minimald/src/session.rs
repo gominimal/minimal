@@ -6248,6 +6248,8 @@ impl Session {
             // surface on the same tracker even though only a mint renders it.
             .with_operation_tracker(self.tracker.clone())
             .with_daemon_id(self.daemon_ctx.daemon_id().unwrap()) // always set under minimald
+            // The session's links are judged as the daemon judges every session's.
+            .with_box_local_links(self.daemon_ctx.config().box_local_links())
             .build()
             .map_err(|e| mctx::Error::from(e).to_string())
     }
@@ -6261,17 +6263,18 @@ impl Session {
     /// decides the launcher's packages; [`Self::build_context`] repeats it as
     /// an idempotent backstop for sessions brought up from disk.
     fn scaffold_mfile_if_missing(&self, wsp: &DaemonAbsPath) -> Result<(), String> {
-        if wsp.as_utf8_path().join(mfile::MFILE_NAME).exists() {
-            return Ok(());
-        }
-        // Read beneath the workspace: the box controls it.
+        // Looked up beneath the workspace only: the box controls it, so a
+        // look-up by plain path would follow a link there out of it
+        // (inbox#1258).
         match mfile::File::from_dir_within(wsp.as_utf8_path()) {
             Ok(_) => Ok(()), // it exists
             Err(mfile::Error::NotFound) => {
                 let (toml_path, content) = self.default_mfile_plan(wsp)?;
                 write_default_mfile(wsp.as_utf8_path().as_std_path(), &toml_path, content)
             }
-            Err(e) => Err(e.to_string()),
+            // A file is there and the read refused it: no scaffold. The
+            // compose reads it again and reports the refusal.
+            Err(_) => Ok(()),
         }
     }
 
