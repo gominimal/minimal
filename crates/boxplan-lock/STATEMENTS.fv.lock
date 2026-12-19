@@ -11190,7 +11190,7 @@ absent ../fv-explore/build.rs
 absent ../fv-cert/build.rs
 absent ../fv-certfile/build.rs
 absent ../fv-recheck/build.rs
-whole ee20a05a668069fe748620e3792c580a3fb9630f99a91f75986907c92d04995d ../../.github/workflows/ci-kani.yml
+whole b5ddac80b56c619f2d158eb3a6a66dffe5e04e4fd41d78de18c0f034f27d4039 ../../.github/workflows/ci-kani.yml
 whole c003f0419bf5ab7e042e69f3a5e418c8f11f9871fc4b8717fb039f63fb9ef6b3 ../../scripts/kani.sh
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::no_order_of_steps_execs_before_the_full_drop
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::the_planned_drop_reaches_the_exec
