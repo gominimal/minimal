@@ -10,70 +10,55 @@ use crate::completion;
 use crate::completions;
 use crate::diag;
 
-/// The top-level help, written by hand because clap cannot group subcommands. `$computer` is the
-/// indented list under "This computer:", the one part that changes with the `remote-access`
-/// feature. The options are written out because clap's `{options}` prints the long help for
-/// `--help`, and the global options carry long help for the subcommands.
-macro_rules! top_level_help {
-    ($computer:literal) => {
-        concat!(
-            "{about-with-newline}\n",
-            "{usage-heading} {usage}\n",
-            "\n",
-            "Run min with no command to attach to a box of this\n",
-            "project. With no box here, min attaches to your one\n",
-            "other box or lets you pick one. With no box at all,\n",
-            "it starts one. Without a terminal, it prints a report.\n",
-            "\n",
-            "Get started:\n",
-            "  auth       Sign in to GitHub for your boxes\n",
-            "  secret     Store the secrets that boxes use by name\n",
-            "  init       Write minimal.toml for this project\n",
-            "\n",
-            "Work with boxes:\n",
-            "  ls         List the boxes of every project\n",
-            "  box        Create, inspect, stop and remove any box\n",
-            "  session    Start, attach to and stop session boxes\n",
-            "  task       Run the project's tasks, each in a box\n",
-            "  loadout    List the loadouts that add your tools\n",
-            "  net        Forward a box's ports to this computer\n",
-            "  dash       Browse and manage boxes full screen\n",
-            "\n",
-            "Project:\n",
-            "  add        Add a package to minimal.toml\n",
-            "  update     Re-pin the registry to its latest commit\n",
-            "  type       List the Box Types this project can use\n",
-            "\n",
-            "This computer:\n",
-            $computer,
-            "\n",
-            "Options:\n",
-            "  -C, --repo-dir <DIR>    Use DIR as the project\n",
-            "      --provider <NAME>   One of: local, local-minvmd\n",
-            "      --vm <NAME>         Use this named minvmd VM\n",
-            "      --no-input          Fail instead of asking\n",
-            "  -v, --verbose           Print the detail lines of a start\n",
-            "  -h, --help              Print help\n",
-            "  -V, --version           Print version\n",
-            "\n",
-            "Examples:\n",
-            "  min auth login\n",
-            "  min\n",
-            "  min ls\n",
-            "\n",
-            "Docs: https://minimal.dev/docs",
-        )
-    };
-}
-
-#[cfg(not(feature = "remote-access"))]
-pub(crate) const TOP_LEVEL_HELP: &str = top_level_help!(
-    "  host, provider, finalize-install, doctor,\n  bug, diag, dirs, version, completions\n"
-);
-
-#[cfg(feature = "remote-access")]
-pub(crate) const TOP_LEVEL_HELP: &str = top_level_help!(
-    "  host, provider, finalize-install, doctor,\n  bug, diag, dirs, version, completions,\n  mesh\n"
+/// The top-level help, written by hand because clap cannot group subcommands. The options are
+/// written out because clap's `{options}` prints the long help for `--help`, and the global options
+/// carry long help for the subcommands.
+pub(crate) const TOP_LEVEL_HELP: &str = concat!(
+    "{about-with-newline}\n",
+    "{usage-heading} {usage}\n",
+    "\n",
+    "Run min with no command to attach to a box of this\n",
+    "project. With no box here, min attaches to your one\n",
+    "other box or lets you pick one. With no box at all,\n",
+    "it starts one. Without a terminal, it prints a report.\n",
+    "\n",
+    "Get started:\n",
+    "  auth       Sign in to GitHub for your boxes\n",
+    "  secret     Store the secrets that boxes use by name\n",
+    "  init       Write minimal.toml for this project\n",
+    "\n",
+    "Work with boxes:\n",
+    "  ls         List the boxes of every project\n",
+    "  box        Create, inspect, stop and remove any box\n",
+    "  session    Start, attach to and stop session boxes\n",
+    "  task       Run the project's tasks, each in a box\n",
+    "  loadout    List the loadouts that add your tools\n",
+    "  net        Forward a box's ports to this computer\n",
+    "  dash       Browse and manage boxes full screen\n",
+    "\n",
+    "Project:\n",
+    "  add        Add a package to minimal.toml\n",
+    "  update     Re-pin the registry to its latest commit\n",
+    "  type       List the Box Types this project can use\n",
+    "\n",
+    "This computer:\n",
+    "  host, provider, finalize-install, doctor,\n  bug, diag, dirs, version, completions\n",
+    "\n",
+    "Options:\n",
+    "  -C, --repo-dir <DIR>    Use DIR as the project\n",
+    "      --provider <NAME>   One of: local, local-minvmd\n",
+    "      --vm <NAME>         Use this named minvmd VM\n",
+    "      --no-input          Fail instead of asking\n",
+    "  -v, --verbose           Print the detail lines of a start\n",
+    "  -h, --help              Print help\n",
+    "  -V, --version           Print version\n",
+    "\n",
+    "Examples:\n",
+    "  min auth login\n",
+    "  min\n",
+    "  min ls\n",
+    "\n",
+    "Docs: https://minimal.dev/docs",
 );
 
 /// The heading, whether each verb gets its own line with its one-line help or the verbs share one
@@ -727,18 +712,6 @@ pub enum Command {
         after_long_help = "Examples:\n  min diag collect --upload\n  min diag upload minimal-diag-20261204T031500Z.tar.zst\n  min diag delete <id> <token>"
     )]
     Diag(diag::DiagArgs),
-    /// Join this computer to another computer's WireGuard mesh
-    ///
-    /// min mesh join records the other computer's address and prints the
-    /// steps to swap public keys by hand. Over the mesh, this computer
-    /// reaches the task boxes there that have their own IP address. min
-    /// mesh status shows this computer's public key, subnets and peers.
-    /// min mesh leave removes the record that min mesh join wrote.
-    #[cfg(feature = "remote-access")]
-    #[command(
-        after_long_help = "Examples:\n  min mesh join mesh.example.com:51820\n  min mesh status\n  min mesh leave"
-    )]
-    Mesh(MeshArgs),
     /// Proxy stdio to a daemon UDS socket (used as an SSH ProxyCommand).
     #[command(hide = true)]
     Proxy(ProxyArgs),
@@ -2329,44 +2302,6 @@ pub struct BoxOverrideArgs {
     /// detached, and when it ends.
     #[arg(long)]
     pub no_hooks: bool,
-}
-
-// Not a doc comment: the help of min mesh is the doc comment on `Command::Mesh`.
-#[cfg(feature = "remote-access")]
-#[derive(Debug, Args)]
-pub struct MeshArgs {
-    #[command(subcommand)]
-    pub command: MeshCommand,
-}
-
-#[cfg(feature = "remote-access")]
-#[derive(Debug, Subcommand)]
-pub enum MeshCommand {
-    /// Record another computer's mesh address and print the key steps
-    ///
-    /// min mesh join writes the address to a file on this computer. Then it
-    /// prints the steps to swap public keys with the other computer. You
-    /// swap the keys by hand. min refuses an address with no host or with
-    /// port 0.
-    Join(MeshJoinArgs),
-    /// Remove the mesh record that min mesh join wrote
-    ///
-    /// min mesh leave removes the record on this computer only. Remove
-    /// this computer's peer entry on the other computer too.
-    Leave,
-    /// Show this computer's mesh public key, subnets and peers
-    ///
-    /// min mesh status asks the daemon for its WireGuard public key, the
-    /// subnets it shares with the mesh and the last handshake with each
-    /// peer. With no mesh set up, it says so.
-    Status,
-}
-
-#[cfg(feature = "remote-access")]
-#[derive(Debug, Args)]
-pub struct MeshJoinArgs {
-    /// The other computer's mesh address, as host:port
-    pub address: String,
 }
 
 // The `Default` value is the no-flags invocation, which a bare `min <cmd>` resolves to and the
