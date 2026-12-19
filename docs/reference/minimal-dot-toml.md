@@ -1008,10 +1008,6 @@ Minimal reads one, it prints a hint that names the change to make.
 | Older spelling | Write instead |
 |---|---|
 | `[session]` | [`[defaults.session]`](#session) |
-<<<<<<< HEAD
-| `profile` under `[defaults]` | the same key under [`[defaults.task]`](#defaults), which the hint names. Then remove `profile` and list its packages in `packages`, as the paragraph below this table says |
-=======
->>>>>>> bace8da (docs(guide): list the 0.8 changes that stop a 0.7 project or host (#4344))
 | `[params]` | [`[args]`](#args) |
 | `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
 | `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |
