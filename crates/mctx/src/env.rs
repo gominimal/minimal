@@ -37,10 +37,12 @@ impl EnvChannel<'_> {
         stream: &mut UnixStream,
         rootfs: &Path,
     ) {
+        let names: Vec<&str> = pkgs.iter().map(|t| t.0).collect();
         if pkgs
             .iter()
             .all(|(_n, bsr)| self.graph.top_levels.contains(bsr))
         {
+            writeln!(stream, "{}", already_installed(&names)).ok();
             return;
         }
 
@@ -55,7 +57,7 @@ impl EnvChannel<'_> {
             .build()
             .unwrap();
         if let Err(e) = rt.block_on(self.ctx.build_graph(&new_graph, false, None)) {
-            writeln!(stream, "error: {}", e).ok();
+            writeln!(stream, "{}", install_failed(&names, &e)).ok();
             return;
         };
 
@@ -64,7 +66,7 @@ impl EnvChannel<'_> {
             pkgs.iter().map(|(_n, bsr)| *bsr).collect(),
             false,
         );
-        match SetupForPackages::build(
+        let env_vars = match SetupForPackages::build(
             &new_graph,
             transitives
                 .keys()
@@ -80,44 +82,50 @@ impl EnvChannel<'_> {
                     .ok();
                     writeln!(stream, "msg:").ok();
                     writeln!(stream, "msg:Exit the session, add the package yourself, and then restart your session to work around this.").ok();
-                    writeln!(stream, "error: Failed installation.").ok();
+                    writeln!(
+                        stream,
+                        "{}",
+                        install_failed(&names, &"it needs files attached from the host")
+                    )
+                    .ok();
                     return;
                 }
 
                 for want_dir in setup.state_dirs {
-                    std::fs::create_dir_all(self.state_dir.join(want_dir)).unwrap();
+                    if let Err(e) = std::fs::create_dir_all(self.state_dir.join(want_dir)) {
+                        writeln!(stream, "{}", install_failed(&names, &e)).ok();
+                        return;
+                    }
                 }
-                setup.env_vars.iter().for_each(|(k, v)| {
-                    writeln!(stream, "set_env:{}:{}", k, v).ok();
-                });
+                setup.env_vars
             }
             Err(e) => {
-                writeln!(stream, "error: {}", e).ok();
+                writeln!(stream, "{}", install_failed(&names, &e)).ok();
                 return;
             }
-        }
+        };
         for bsr in transitives.keys() {
-            if self.has_packages.insert(*bsr)
-                && let Err(e) = common::hardlink_dir_contents(
-                    self.ctx
-                        .daemon
-                        .cache
-                        .read_dir(&new_graph.spec_hash(bsr))
-                        .unwrap()
-                        .path(),
-                    rootfs,
-                )
-            {
-                writeln!(stream, "error: {}", e).ok();
+            if !self.has_packages.insert(*bsr) {
+                continue;
+            }
+            let dir = match self.ctx.daemon.cache.read_dir(&new_graph.spec_hash(bsr)) {
+                Ok(entry) => entry.path().to_path_buf(),
+                Err(e) => {
+                    writeln!(stream, "{}", install_failed(&names, &e)).ok();
+                    return;
+                }
+            };
+            if let Err(e) = common::hardlink_dir_contents(&dir, rootfs) {
+                let error = format!("hardlinking: {e}");
+                writeln!(stream, "{}", install_failed(&names, &error)).ok();
                 return;
             }
         }
-        writeln!(
-            stream,
-            "msg:Installed {}",
-            pkgs.iter().map(|t| t.0).collect::<Vec<_>>().join(", ")
-        )
-        .ok();
+        for (k, v) in &env_vars {
+            let line = set_env_line(k, v).unwrap_or_else(|refusal| refusal);
+            writeln!(stream, "{line}").ok();
+        }
+        writeln!(stream, "{}", installed(&names)).ok();
         *self.graph = new_graph;
     }
 
@@ -128,17 +136,6 @@ impl EnvChannel<'_> {
                 Some(bsr) => Ok((n, *bsr)),
             })
             .collect()
-    }
-
-    fn write_error(e: Error, stream: &mut UnixStream) {
-        let mut buf = codespan_reporting::term::termcolor::NoColor::new(Vec::with_capacity(512));
-        e.report_to(&mut buf);
-        for line in buf.into_inner().split(|c| *c == b'\n') {
-            stream.write_all(b"msg:").ok();
-            stream.write_all(line).ok();
-            stream.write_all(b"\n").ok();
-        }
-        writeln!(stream, "error: sandbox command failed.").ok();
     }
 
     fn run_check(&mut self, stream: &mut UnixStream, _rootfs: &Path, args: &str) {
@@ -203,11 +200,11 @@ impl EnvChannel<'_> {
 
     fn run_patched_pkg(&mut self, stream: &mut UnixStream, _rootfs: &Path, pkg_name: &str) {
         let mut build_ctx = match self.ctx.cloned_reinit() {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return commands::write_error_tagged(&e, stream, "msg"),
             Ok(ctx) => ctx,
         };
         let graph = match build_ctx.graph_from_package_names([pkg_name]) {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return commands::write_error_tagged(&e, stream, "msg"),
             Ok(g) => g,
         };
 
@@ -276,13 +273,18 @@ impl EnvChannel<'_> {
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             Ok::<(), anyhow::Error>(())
         }) {
-            writeln!(stream, "error: {:#}", e).ok();
+            writeln!(
+                stream,
+                "{}",
+                patched_build_failed(pkg_name, &format!("{e:#}"))
+            )
+            .ok();
             return;
         };
         writeln!(
             stream,
-            "msg:Written to cache with hash {}",
-            graph.spec_hash(&bsr).patched_slot().0
+            "{}",
+            patched_build_written(&graph.spec_hash(&bsr).patched_slot().0)
         )
         .ok();
     }
@@ -1895,6 +1897,64 @@ pub fn request_bytes(raw: &[u8]) -> &[u8] {
 #[must_use]
 pub fn no_such_package(name: &str) -> String {
     format!("error: no such package '{name}'")
+}
+
+/// The line an in-box `min add` sends when every package of `names` is
+/// already in the box.
+#[must_use]
+pub fn already_installed(names: &[&str]) -> String {
+    format!("msg:Already installed: {}", names.join(", "))
+}
+
+/// The line an in-box `min add` sends once it has installed `names`.
+#[must_use]
+pub fn installed(names: &[&str]) -> String {
+    format!("msg:Installed {}", names.join(", "))
+}
+
+/// The line that ends an in-box `min add` whose install of `names` stopped on
+/// `error`. The helper exits 1 on it.
+#[must_use]
+pub fn install_failed(names: &[&str], error: &dyn std::fmt::Display) -> String {
+    format!("error: could not install {}: {error}", names.join(", "))
+}
+
+/// The line an in-box `min add` sends to set `key` to `value` in the box's
+/// shell.
+///
+/// # Errors
+///
+/// Returns the `msg:` line that refuses the variable. Bash evaluates the
+/// subscript of a declared name, so a name that is not a plain variable name
+/// runs commands in the shell. The helper refuses a value that starts with
+/// `(`, because the shell reads it as an array.
+pub fn set_env_line(key: &str, value: &str) -> Result<String, String> {
+    if !graph::is_valid_env_var_name(key) {
+        return Err(format!(
+            "msg:min: refusing to export environment variable with an invalid name: {}",
+            commands::one_line(key)
+        ));
+    }
+    if value.starts_with('(') {
+        return Err(format!(
+            "msg:min: refusing to export {key}: a value starting with ( would be read as an array"
+        ));
+    }
+    Ok(format!("set_env:{key}:{value}"))
+}
+
+/// The line an in-box `min package patched-build` sends once the patched
+/// build is in the cache under `hash`.
+#[must_use]
+pub fn patched_build_written(hash: &dyn std::fmt::Display) -> String {
+    format!("msg:Written to cache with hash {hash}")
+}
+
+/// The line that ends an in-box `min package patched-build` of `package`
+/// that stopped on `error`. The helper exits 1 on it.
+#[must_use]
+pub fn patched_build_failed(package: &str, error: &dyn std::fmt::Display) -> String {
+    format!("error: could not build {package}: {error}")
 }
 
 /// Writes the answer to an in-box `min package search <term>`: the eight
@@ -3699,15 +3759,42 @@ mod tests {
         let missing = answer(&mut chan, "add-session%nonexistent-pkg-xyz");
         assert_eq!(missing, [no_such_package("nonexistent-pkg-xyz")]);
 
+        let uroot = *chan.graph.by_name("uroot").expect("fakerepo has uroot");
+        chan.graph.top_levels = vec![uroot];
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        chan.install(&vec![("uroot", uroot)], &mut ours, rootfs.path());
+        drop(ours);
+        let already = read_lines(&theirs);
+        assert_eq!(already, [already_installed(&["uroot"])]);
+
+        let unbuilt = answer(&mut chan, "patched-pkg%nonexistent-pkg-xyz");
+        assert_eq!(
+            unbuilt.last().map(String::as_str),
+            Some("error: sandbox command failed."),
+            "{unbuilt:?}"
+        );
+
         let passed = vec![format!("msg:{CHECK_PASSED}")];
         let failed = vec![format!("error: {CHECK_SOME_FAILED}")];
-        let cases: [(&[&str], &[String], i32); 6] = [
+        let install_refused = vec![install_failed(&["uroot"], &"no space left")];
+        let written = vec![patched_build_written(&"0123abcd")];
+        let build_failed = vec![patched_build_failed("uroot", &"no space left")];
+        let cases: [(&[&str], &[String], i32); 11] = [
             (&["check", "--bogus"], &refused, 1),
             (&["check"], &passed, 0),
             (&["check"], &failed, 1),
             (&["check"], &checked, i32::from(last.starts_with("error:"))),
             (&["package", "search", "uroot"], &searched, 0),
             (&["add", "nonexistent-pkg-xyz"], &missing, 1),
+            (&["add", "uroot"], &already, 0),
+            (&["add", "uroot"], &install_refused, 1),
+            (
+                &["package", "patched-build", "nonexistent-pkg-xyz"],
+                &unbuilt,
+                1,
+            ),
+            (&["package", "patched-build", "uroot"], &written, 0),
+            (&["package", "patched-build", "uroot"], &build_failed, 1),
         ];
         for (args, reply, code) in cases {
             let Some((out, err, exit)) = run_task_helper(args, reply) else {
