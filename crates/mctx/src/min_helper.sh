@@ -261,8 +261,8 @@ __min_rpc() {
     # the stdin ends. The host reads and drops what the task leaves
     # unread until this side closes. The request write still fails when
     # socat has already exited, as it does when the connection fails, so
-    # SIGPIPE is ignored around it and a failed write ends the run as a
-    # closed connection.
+    # SIGPIPE is ignored around it, and the shell's own PIPE trap is put
+    # back after it. A failed write ends the run as a closed connection.
     local forward=0 sock_out sock_in="" sock_pid="" stdin_fd="" feeder=""
     local sock_status=0 write_failed=0
     if [[ "$method" == "run" && ! -t 0 ]]; then
@@ -273,9 +273,15 @@ __min_rpc() {
         __min_arm_signals
         exec {sock_out}<&"${__MIN_SOCK[0]}" {sock_in}>&"${__MIN_SOCK[1]}" {stdin_fd}<&0
         eval "exec ${__MIN_SOCK[0]}<&- ${__MIN_SOCK[1]}>&-"
+        local pipe_trap
+        pipe_trap="$(trap -p PIPE)"
         trap '' PIPE
         printf '%s\n' "$request" 2>/dev/null >&"$sock_in" || write_failed=1
-        trap - PIPE
+        if [[ -n "$pipe_trap" ]]; then
+            eval "$pipe_trap"
+        else
+            trap - PIPE
+        fi
         if (( write_failed )); then
             kill -TERM "$sock_pid" 2>/dev/null
         fi
