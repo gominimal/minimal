@@ -1079,6 +1079,35 @@ fn cli_reference_has_no_retired_commands() {
 }
 
 #[test]
+fn mesh_is_an_unknown_command() {
+    use clap::CommandFactory as _;
+    use clap::Parser as _;
+
+    for argv in [
+        &["min", "mesh"][..],
+        &["min", "mesh", "status"],
+        &["min", "mesh", "join", "mesh.example.com:51820"],
+        &["min", "mesh", "leave"],
+    ] {
+        let Err(err) = Cli::try_parse_from(argv) else {
+            panic!("{argv:?} must not parse");
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("unrecognized subcommand 'mesh'"),
+            "the refusal must name the verb, got: {rendered}"
+        );
+    }
+
+    let help = Cli::command().render_long_help().to_string();
+    assert!(
+        !help.contains("mesh"),
+        "the top-level help must not list mesh, got: {help}"
+    );
+}
+
+#[test]
 fn removed_spellings_name_their_replacement() {
     let hint = |argv: &[&str]| -> String {
         let err = Cli::try_parse_from(argv)
@@ -18946,7 +18975,7 @@ fn plural_nouns_accepted() {
         ("secret", "secrets"),
         ("type", "types"),
     ];
-    let uncountable = ["net", "auth", "diag", "mesh", "completions"];
+    let uncountable = ["net", "auth", "diag", "completions"];
 
     let cli = Cli::command();
     let mut nouns: Vec<&str> = cli
