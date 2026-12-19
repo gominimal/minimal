@@ -1,0 +1,17 @@
+[package]
+name = "boxinit"
+description = "The init a box's program runs under: a program of its own, which the box's first process becomes by an exec."
+version = "0.0.1"
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

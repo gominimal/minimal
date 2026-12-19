@@ -1305,6 +1305,24 @@
   {
    "dependencies": [
     {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "The init a box's program runs under: a program of its own, which the box's first process becomes by an exec.",
+   "id": "path+file:///workbench/minimal/crates/boxinit#0.0.1",
+   "manifest_path": "<root>/crates/boxinit/Cargo.toml",
+   "name": "boxinit"
+  },
+  {
+   "dependencies": [
+    {
      "kind": "dev",
      "name": "proptest",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -1701,6 +1719,12 @@
   },
   {
    "dependencies": [
+    {
+     "kind": null,
+     "name": "boxinit",
+     "path": "<root>/crates/boxinit",
+     "source": null
+    },
     {
      "kind": null,
      "name": "common",
@@ -3608,6 +3632,7 @@
   "path+file:///workbench/minimal/crates/check#0.0.1",
   "path+file:///workbench/minimal/crates/mlog#0.0.1",
   "path+file:///workbench/minimal/crates/netcore#0.0.1",
+  "path+file:///workbench/minimal/crates/boxinit#0.0.1",
   "path+file:///workbench/minimal/crates/boxplan#0.0.1",
   "path+file:///workbench/minimal/crates/boxplan-model#0.0.1",
   "path+file:///workbench/minimal/crates/boxplan-probe#0.0.1",
