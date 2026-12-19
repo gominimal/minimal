@@ -12756,6 +12756,11 @@ mod tests {
         assert!(after.returned_switch_addrs().is_empty());
         assert_eq!(after.live_switch_addrs(), 1, "its switch address stays out");
 
+        // The row leaves memory before the drainer writes the file.
+        wait_until(
+            || matches!(persisted_creations(dir.path()).as_slice(), [web] if !web.standing),
+            "the dormant creation is persisted",
+        );
         let again = persisted_registry(&dir);
         assert!(
             again.row_by_name("web").is_none(),
