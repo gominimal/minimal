@@ -2686,6 +2686,33 @@ impl MirrorLedger {
         self.note_forward(listener, port, node, port)
     }
 
+    /// Whether the ledger already holds the forward from `port` at `listener` that dials `node` at
+    /// `inside`, without noting it. Refused with [`MirrorLedgerRefused`] when the gate stopped or a
+    /// forward to another address or inside port holds the listener.
+    pub(crate) fn holds_forward(
+        &self,
+        listener: Ipv4Addr,
+        port: u16,
+        node: Ipv4Addr,
+        inside: u16,
+    ) -> Result<bool, MirrorLedgerRefused> {
+        let forwards = self
+            .forwards
+            .upgrade()
+            .ok_or(MirrorLedgerRefused::GateStopped)?;
+        let key = (listener.octets(), port);
+        let applied = forwards.lock();
+        match applied.iter().find(|(held, _, _, _, _)| *held == key) {
+            None => Ok(false),
+            Some((_, at, held_inside, _, _)) if *at == node.octets() && *held_inside == inside => {
+                Ok(true)
+            }
+            Some(_) => Err(MirrorLedgerRefused::HeldElsewhere(
+                forward_revoke::listener_local(key.0, key.1),
+            )),
+        }
+    }
+
     /// Notes a forward from `port` at `listener` that dials `node` at `inside`, before the switch
     /// is asked for it. [`Self::note_bind`] is the case where `inside` is `port`. Returns whether
     /// the note is new, and is refused with [`MirrorLedgerRefused`] when the gate stopped, a

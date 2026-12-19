@@ -518,26 +518,38 @@ mod tests {
         let status = crate::control::ProxyPublishStatus::new();
         status.set_serving(substitute);
         let recorded = status.clone();
+        let mut publish =
+            crate::cmd::run::proxy_reclaim_publisher(switch_sock.clone(), node, registry.table());
+        let (attempted, attempts) = std::sync::mpsc::channel();
         let watcher = spawn_reclaim_watcher(
             preferred,
             substitute,
             Duration::from_millis(50),
             crate::cmd::run::proxy_reclaim_check(ports_dir.clone()),
-            crate::cmd::run::proxy_reclaim_publisher(switch_sock.clone(), node, registry.table()),
+            move |preferred, substitute| {
+                let outcome = publish(preferred, substitute);
+                let _ = attempted.send(outcome.clone());
+                outcome
+            },
             move |port| recorded.add_preferred(port),
         );
 
         requests
             .recv_timeout(Duration::from_secs(10))
             .expect("the watcher asks the switch to publish the preferred port");
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(!watcher.reclaimed());
-        assert_eq!(status.serving_ports(), vec![substitute]);
-        assert_eq!(
-            ledger.dials(std::net::Ipv4Addr::LOCALHOST, preferred),
-            None,
-            "a failed expose leaves no note in the ledger"
-        );
+        for _ in 0..3 {
+            let outcome = attempts
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the watcher's publish attempt finishes");
+            assert!(outcome.is_err(), "{outcome:?}");
+            assert!(!watcher.reclaimed());
+            assert_eq!(status.serving_ports(), vec![substitute]);
+            assert_eq!(
+                ledger.dials(std::net::Ipv4Addr::LOCALHOST, preferred),
+                None,
+                "a failed expose leaves no note in the ledger"
+            );
+        }
         drop(watcher);
     }
 
