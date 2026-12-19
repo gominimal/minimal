@@ -7,13 +7,13 @@
 //! meaning under copy semantics, and `class = 'State` entries flow through as ordinary attachments that
 //! [`AttachmentsPolicy`] can gate.
 //!
-//! [`Composable`]: boxes::core::compose::Composable
-//! [`Source::Package`]: boxes::core::source::Source::Package
-//! [`AttachmentsPolicy`]: boxes::core::policy::AttachmentsPolicy
+//! [`Composable`]: boxtypes::core::compose::Composable
+//! [`Source::Package`]: boxtypes::core::source::Source::Package
+//! [`AttachmentsPolicy`]: boxtypes::core::policy::AttachmentsPolicy
 
-use boxes::core::compose::{Composable, Contribution, Error};
-use boxes::core::primitives::{Attachment, AttachmentDest, ResolvedVar, VarValue};
-use boxes::core::source::{ProvenancedAttachment, ProvenancedVar, Source};
+use boxtypes::core::compose::{Composable, Contribution, Error};
+use boxtypes::core::primitives::{Attachment, AttachmentDest, ResolvedVar, VarValue};
+use boxtypes::core::source::{ProvenancedAttachment, ProvenancedVar, Source};
 
 /// One `env_state_wiring` entry: an env var the package wants
 /// pointed at a `/state/<prefix>` directory in the sandbox.
@@ -52,12 +52,11 @@ impl PackageFsMapping {
     }
 }
 
-/// The runtime-env contribution of a single package, ready to feed [`SessionComposer::add`].
+/// The runtime-env contribution of a single package, ready to feed the daemon's
+/// `SessionComposer::add`.
 ///
 /// `state_wiring` produces env vars and `fs_mappings` produces attachments. The call site that
 /// extracts them from `BuildSpec.attrs` drops `class = 'Credential` entries.
-///
-/// [`SessionComposer::add`]: boxes::daemon::composer::SessionComposer::add
 #[derive(Debug, Clone)]
 pub struct PackageComposable {
     package_name: String,
@@ -98,7 +97,7 @@ impl Composable for PackageComposable {
     /// (empty, contains `..`). That is a package-declaration bug, so it surfaces instead of
     /// dropping the entry.
     ///
-    /// [`Source::Package`]: boxes::core::source::Source::Package
+    /// [`Source::Package`]: boxtypes::core::source::Source::Package
     fn contribute(
         self,
         _env: &dyn Fn(&str) -> Result<String, std::env::VarError>,
@@ -142,7 +141,7 @@ impl Composable for PackageComposable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boxes::core::source::Provenanced;
+    use boxtypes::core::source::Provenanced;
 
     #[test]
     fn contribute_maps_state_wiring_to_slash_state_vars() {

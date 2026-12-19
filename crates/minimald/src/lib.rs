@@ -73,9 +73,6 @@ mod integration_naming_convention {
     //! The `minimald-root-integration` job selects harnesses by binary-name suffix. A harness
     //! whose name lacks the suffix would silently drop out of that job, so this test fails.
 
-    /// `mesh_uc7` needs the `networking-wg` feature and no CI lane runs it.
-    const ALLOWLIST: &[&str] = &["mesh_uc7.rs"];
-
     #[test]
     fn every_integration_test_binary_ends_in_integration() {
         let tests_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
@@ -86,15 +83,13 @@ mod integration_naming_convention {
             .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "rs"))
             .filter_map(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
             // `_root_integration.rs` also ends in `_integration.rs`, so both variants pass.
-            .filter(|name| {
-                !name.ends_with("_integration.rs") && !ALLOWLIST.contains(&name.as_str())
-            })
+            .filter(|name| !name.ends_with("_integration.rs"))
             .collect();
         assert!(
             offenders.is_empty(),
             "every integration test in crates/minimald/tests/ must end in `_integration.rs` \
-             (root harnesses in `_root_integration.rs`) so the native lane auto-discovers it, \
-             or be added to ALLOWLIST if deliberately un-run; offenders: {offenders:?}"
+             (root harnesses in `_root_integration.rs`) so the native lane auto-discovers it; \
+             offenders: {offenders:?}"
         );
     }
 }

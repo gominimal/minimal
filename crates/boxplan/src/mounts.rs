@@ -1088,7 +1088,7 @@ pub enum ConsoleError {
 /// would hold a terminal with no name: `ttyname` fails on it, and a
 /// program that opens its terminal by name cannot. The console is that
 /// name: the given terminal, bound at `console` in the box's device
-/// directory, as minimal's boxes have had it.
+/// directory.
 ///
 /// THEOREM M7: a box given a terminal has it at `/dev/console`, or it is
 /// not launched. When `given_terminal`, the answer is `Some(at)`, where

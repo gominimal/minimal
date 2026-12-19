@@ -3515,7 +3515,7 @@ fn retired_surfaces_absent() {
         ("justfile", &["networking-proxy", "{{features}}"]),
         ("crates/minimal/src/diag/collect.rs", &["client.pem"]),
         ("crates/minimald/src/net/answerer.rs", &[":7655"]),
-        ("crates/minvmd/src/net/answerer.rs", &[":7655"]),
+        ("crates/zoneanswerer/src/answerer.rs", &[":7655"]),
     ];
     for (rel, retired) in retired_surfaces.iter().copied() {
         let text = source(rel);

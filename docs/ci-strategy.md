@@ -27,7 +27,7 @@ runs its jobs only when the pull request changes a path in its filter.
 | `ci-macos.yml` | `just test`, `just doctest` and clippy on `minvmd`, `scripts/zoned-macos-e2e.sh`, and the VM tests with `scripts/session-e2e.sh` on Hypervisor.framework | `crates/`, `scripts/`, `justfile`, `.minimal/minimal.toml`, `vendor/libkrun`, and not run in the merge queue | `macos-latest`, and the self-hosted Apple Silicon runners for the VM tests, for same-repository branches only |
 | `ci-shell-installer.yml` | shellcheck and `scripts/install_test.sh` under sh and dash, and the AppArmor profile check | `scripts/install.sh`, `scripts/install_test.sh`, `scripts/install-apparmor-profile.sh`, `packaging/apparmor` | `ubuntu-latest`, `macos-latest` |
 | `ci-kani.yml` | `scripts/kani.sh` proofs, not required | the crates with Kani harnesses, for `main` only and not in the merge queue | `ubuntu-latest` |
-| `ci-verus.yml` | `scripts/verus.sh` proofs, not required | `crates/netcore`, for `main` only and not in the merge queue | `ubuntu-latest` |
+| `ci-verus.yml` | `scripts/verus.sh` proofs, not required | `crates/netcore`, `crates/netcore-lock`, `crates/boxplan` and `crates/boxplan-lock`, for `main` only and not in the merge queue | `ubuntu-latest` |
 | `pr-title.yml` | checks the title against Conventional Commits | none, and runs on pull requests and the merge queue only | `ubuntu-latest` |
 | `commitlint.yml` | commitlint on each commit, not required | pull requests to `main` only | `ubuntu-latest` |
 | `spec-lint.yml` | the gominimal/foundry spec linter on changed specs, not required | `docs/specs/`, pull requests only | `ubuntu-latest` |

@@ -1760,6 +1760,78 @@ proof_list_names_the_crate_that_holds_each_proof() {
         && ok "a proof that no file defines is named" || bad "missing proof: '$out'"
 }
 
+# Prints `<manifest>: <feature>` for each Cargo feature under the given root that
+# offers a mesh between hosts: one named for a mesh, or one that gates code
+# that mentions a mesh within four lines of the gate and before a blank line.
+mesh_build_options() {
+    python3 - "$1" <<'PY'
+import os, re, sys, tomllib
+root = sys.argv[1]
+named = re.compile(r"mesh|wireguard", re.I)
+
+
+def item_after(lines, i):
+    """The gate line and up to four lines after it, up to the first blank line."""
+    out = []
+    for line in lines[i:i + 5]:
+        if not line.strip():
+            break
+        out.append(line)
+    return out
+
+
+for top, dirs, files in os.walk(root):
+    dirs[:] = sorted(d for d in dirs if d not in ("target", ".git", "node_modules"))
+    if "Cargo.toml" not in files:
+        continue
+    manifest = os.path.join(top, "Cargo.toml")
+    with open(manifest, "rb") as f:
+        features = tomllib.load(f).get("features", {})
+    rel = os.path.relpath(manifest, root)
+    sources = []
+    for src_top, src_dirs, src_files in os.walk(top):
+        src_dirs[:] = sorted(d for d in src_dirs if d != "target")
+        for name in sorted(src_files):
+            if name.endswith(".rs"):
+                with open(os.path.join(src_top, name), encoding="utf-8", errors="replace") as f:
+                    sources.append(f.read().splitlines())
+    for feature in sorted(features):
+        gate = f'feature = "{feature}"'
+        gated = any(
+            gate in line and named.search(" ".join(item_after(lines, i)))
+            for lines in sources
+            for i, line in enumerate(lines)
+        )
+        if named.search(feature) or gated:
+            print(f"{rel}: {feature}")
+PY
+}
+
+no_mesh_build_option() {
+    local out
+    out="$(mesh_build_options "$root")"
+    [ -z "$out" ] && ok "no crate offers a mesh build option" || bad "mesh build options: $out"
+    # A feature that gates unrelated code passes, and one named for a mesh, or
+    # one whose gated code is a mesh command, is reported.
+    local fixture="$tmp/no-mesh"
+    mkdir -p "$fixture/crates/cli/src" "$fixture/crates/daemon/src"
+    printf '[package]\nname = "cli"\n\n[features]\nfast-tests = []\nremote-access = []\n' \
+        > "$fixture/crates/cli/Cargo.toml"
+    printf '#[cfg(feature = "fast-tests")]\nfn quick() {}\n' > "$fixture/crates/cli/src/lib.rs"
+    printf '[package]\nname = "daemon"\n' > "$fixture/crates/daemon/Cargo.toml"
+    out="$(mesh_build_options "$fixture")"
+    [ -z "$out" ] && ok "features that gate no mesh code pass" || bad "clean fixture reported: '$out'"
+    printf '\n#[cfg(feature = "remote-access")]\npub enum MeshCommand { Join }\n' \
+        >> "$fixture/crates/cli/src/lib.rs"
+    printf '[package]\nname = "daemon"\n\n[features]\nwireguard-mesh = []\n' \
+        > "$fixture/crates/daemon/Cargo.toml"
+    out="$(mesh_build_options "$fixture")"
+    [ "$out" = "crates/cli/Cargo.toml: remote-access
+crates/daemon/Cargo.toml: wireguard-mesh" ] \
+        && ok "a feature named for a mesh and one that gates a mesh command are reported" \
+        || bad "mesh build options: '$out'"
+}
+
 # -------------------------------------------------------------------- run
 
 # The hotspot cases share a tiny layers file.
@@ -1815,6 +1887,7 @@ all_cases=(
     box_name_messages_have_one_definition
     allowed_name_rule_has_one_definition
     proof_list_names_the_crate_that_holds_each_proof
+    no_mesh_build_option
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")
