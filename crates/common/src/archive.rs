@@ -547,14 +547,17 @@ fn sync_tree(dir: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 fn sync_dir(dir: &Path, restore: Option<u32>) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+    // The listing is collected and its directory stream closed before descending, so the walk
+    // holds no descriptor per level and a deep tree cannot run out of them.
+    let children = std::fs::read_dir(dir)?
         // `DirEntry::metadata` does not follow a symlink.
-        let child = entry.metadata()?;
+        .map(|entry| entry.and_then(|e| Ok((e.path(), e.metadata()?))))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for (path, child) in children {
         if child.is_dir() {
-            sync_tree(&entry.path(), &child)?;
+            sync_tree(&path, &child)?;
         } else if child.is_file() {
-            sync_by_path(&entry.path())?;
+            sync_by_path(&path)?;
         }
     }
     let f = std::fs::File::open(dir)?;
