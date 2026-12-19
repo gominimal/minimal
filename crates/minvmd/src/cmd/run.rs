@@ -2907,9 +2907,10 @@ pub(crate) fn proxy_reclaim_check(
 /// refuses the note, publishes nothing. The switch's `proxy already running` answer counts as
 /// success only when the ledger already held this same forward. A note this attempt made is
 /// forgotten before the attempt returns when the switch answers with a refusal. An unanswered
-/// expose may have bound the listener, so the attempt asks the switch to close it, and the note
-/// goes only when the switch answers that nothing is bound there. A note left that way, from this
-/// attempt or an earlier one, goes on the next unanswered attempt whose retraction stands.
+/// expose may have bound the listener, so an attempt that made the note asks the switch to close
+/// it, and the note goes only when the switch answers that nothing is bound there. An attempt that
+/// found the forward already noted leaves the switch and the ledger alone, because that listener
+/// may be a live forward from an earlier publish.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 pub(crate) fn proxy_reclaim_publisher(
     switch_sock: std::path::PathBuf,
@@ -2939,7 +2940,7 @@ pub(crate) fn proxy_reclaim_publisher(
             ),
             Err(error) => (
                 Err(format!("the expose went unanswered: {error}")),
-                proxy_reclaim_retract(&switch_sock, listener, preferred),
+                noted && proxy_reclaim_retract(&switch_sock, listener, preferred),
             ),
         };
         if forget {
