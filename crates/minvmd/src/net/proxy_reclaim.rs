@@ -521,6 +521,9 @@ mod tests {
         let mut publish =
             crate::cmd::run::proxy_reclaim_publisher(switch_sock.clone(), node, registry.table());
         let (attempted, attempts) = std::sync::mpsc::channel();
+        // The watcher waits here after each attempt until the test has read the ledger, so no
+        // later attempt holds a note of its own while the test asserts.
+        let (resume, resumed) = std::sync::mpsc::channel::<()>();
         let watcher = spawn_reclaim_watcher(
             preferred,
             substitute,
@@ -529,6 +532,7 @@ mod tests {
             move |preferred, substitute| {
                 let outcome = publish(preferred, substitute);
                 let _ = attempted.send(outcome.clone());
+                let _ = resumed.recv();
                 outcome
             },
             move |port| recorded.add_preferred(port),
@@ -549,8 +553,10 @@ mod tests {
                 None,
                 "a failed expose leaves no note in the ledger"
             );
+            resume.send(()).expect("the watcher waits for the test");
         }
         drop(watcher);
+        drop(resume);
     }
 
     #[test]

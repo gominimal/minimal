@@ -2907,7 +2907,9 @@ pub(crate) fn proxy_reclaim_check(
 /// refuses the note, publishes nothing. The switch's `proxy already running` answer counts as
 /// success only when the ledger already held this same forward. A note this attempt made is
 /// forgotten before the attempt returns when the switch answers with a refusal. An unanswered
-/// expose may have bound the listener, so its note stays and the gate keeps tracking the forward.
+/// expose may have bound the listener, so the attempt asks the switch to close it, and the note
+/// goes only when the switch answers that nothing is bound there. A note left that way, from this
+/// attempt or an earlier one, goes on the next unanswered attempt whose retraction stands.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 pub(crate) fn proxy_reclaim_publisher(
     switch_sock: std::path::PathBuf,
@@ -2925,7 +2927,7 @@ pub(crate) fn proxy_reclaim_publisher(
         let body = format!(
             r#"{{"local":"{listener}:{preferred}","remote":"{node}:{substitute}","protocol":"tcp"}}"#
         );
-        let (result, refused) = match post_switch_forwarder(&switch_sock, "expose", &body) {
+        let (result, forget) = match post_switch_forwarder(&switch_sock, "expose", &body) {
             Ok((status, _)) if (200..300).contains(&status) => (Ok(()), false),
             Ok((500, answer)) if answer.trim() == SWITCH_ALREADY_BOUND && !noted => (Ok(()), false),
             Ok((status, answer)) => (
@@ -2933,14 +2935,35 @@ pub(crate) fn proxy_reclaim_publisher(
                     "the switch answered the expose with HTTP {status}: {:?}",
                     answer.trim()
                 )),
-                true,
+                noted,
             ),
-            Err(error) => (Err(format!("the expose went unanswered: {error}")), false),
+            Err(error) => (
+                Err(format!("the expose went unanswered: {error}")),
+                proxy_reclaim_retract(&switch_sock, listener, preferred),
+            ),
         };
-        if noted && refused {
+        if forget {
             ledger.forget_bind(listener, preferred, node);
         }
         result
+    }
+}
+
+/// Asks the switch at `switch_sock` to close the listener at `listener:port` after an expose went
+/// unanswered. Returns whether the switch answered that no forward is bound there now, which is
+/// when the ledger's note for it can go. A retraction that also goes unanswered leaves the switch's
+/// state unknown, so the note stays and the gate keeps tracking whatever the switch may serve.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+fn proxy_reclaim_retract(
+    switch_sock: &std::path::Path,
+    listener: std::net::Ipv4Addr,
+    port: u16,
+) -> bool {
+    let body = format!(r#"{{"local":"{listener}:{port}","protocol":"tcp"}}"#);
+    match post_switch_forwarder(switch_sock, "unexpose", &body) {
+        Ok((status, _)) if (200..300).contains(&status) => true,
+        Ok((500, answer)) => answer.trim() == SWITCH_NOT_BOUND,
+        Ok(_) | Err(_) => false,
     }
 }
 
