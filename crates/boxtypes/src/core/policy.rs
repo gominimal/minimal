@@ -164,7 +164,7 @@ impl VarsPolicy {
     /// [`Self::with_deny`], and [`Self::with_ignore`]:
     ///
     /// ```
-    /// use boxes::core::policy::{VarNameGlobs, VarsPolicy};
+    /// use boxtypes::core::policy::{VarNameGlobs, VarsPolicy};
     /// let p = VarsPolicy::empty()
     ///     .with_allow(VarNameGlobs::try_new(["MY_APP_*", "RUST_*"]).unwrap())
     ///     .with_deny(VarNameGlobs::try_new(["AWS_*"]).unwrap());
@@ -599,7 +599,7 @@ impl UserPolicy {
     /// Build it up via [`Self::with_vars`] and [`Self::with_attachments`]:
     ///
     /// ```
-    /// use boxes::core::policy::{UserPolicy, VarNameGlobs, VarsPolicy};
+    /// use boxtypes::core::policy::{UserPolicy, VarNameGlobs, VarsPolicy};
     ///
     /// let p = UserPolicy::empty().with_vars(
     ///     VarsPolicy::empty()
