@@ -1526,6 +1526,69 @@ mod tests {
         );
     }
 
+    /// The daemon's exec record reaches a bundle masked by the argv rule
+    /// (spec 10 R5.9): a secret of no known shape given as a value, as
+    /// `-pSECRET` and after `--`, in the `command` of an `exec request`
+    /// record and of a record inside the `exec` span, does not travel in the
+    /// log tail, and the rest of the record does.
+    #[tokio::test]
+    async fn diag_bundle_masks_the_exec_record_in_a_log_tail() {
+        let server = TestServer::new().await;
+        let state_dir = server.state.minimal_state_dir().await;
+        let log_dir = state_dir.as_utf8_path().as_std_path().join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let command = minimald_rpc::exec::ExecRequest::Argv(
+            [
+                "deploy",
+                "unknownShapedSecret3",
+                "-punknownShapedSecret4",
+                "--",
+                "--unknownshapedsecret5",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        )
+        .encode();
+        let request = serde_json_lenient::json!({
+            "timestamp": "2026-07-15T00:00:00Z",
+            "level": "INFO",
+            "fields": {"message": "exec request", "command": command},
+        });
+        let inside = serde_json_lenient::json!({
+            "timestamp": "2026-07-15T00:00:01Z",
+            "level": "INFO",
+            "fields": {"message": "exec started"},
+            "command": command,
+        });
+        std::fs::write(
+            log_dir.join("minimald.log.2026-07-15"),
+            format!("{request}\n{inside}\n"),
+        )
+        .unwrap();
+
+        let files = fetch_bundle(&server).await;
+        let contents = String::from_utf8_lossy(&files["logs/minimald.log.2026-07-15"]);
+        for secret in [
+            "unknownShapedSecret3",
+            "unknownShapedSecret4",
+            "unknownshapedsecret5",
+        ] {
+            assert!(
+                !contents.contains(secret),
+                "{secret} travels in the log tail: {contents}"
+            );
+        }
+        let masked = r#"min://argv ["deploy","<redacted:len=20>","-p<redacted:len=20>","--","<redacted:len=22>"]"#;
+        let lines: Vec<serde_json_lenient::Value> = contents
+            .lines()
+            .map(|line| serde_json_lenient::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{contents}");
+        assert_eq!(lines[0]["fields"]["command"], masked);
+        assert_eq!(lines[0]["fields"]["message"], "exec request");
+        assert_eq!(lines[1]["command"], masked);
+    }
+
     /// NET-046's log keeps reading across a rotation: once the decision log
     /// has rotated, the bundle carries the live file — whose last line is the
     /// newest decision — and the rotated generation that holds the records

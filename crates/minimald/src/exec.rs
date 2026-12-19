@@ -2006,6 +2006,10 @@ fn exec_span(config: &ChannelConfig, session_id: SessionId, argv: &str) -> traci
 /// A placeholder the line rule left inside an element counts as the length
 /// it records when the element rule masks that element whole, so the
 /// recorded length is the original value's.
+///
+/// This is the on-disk log's rule. A bundle masks the field again by the
+/// argv rule when it carries the log
+/// ([`diagnostics::redact::mask_exec_command`], spec 10 R5.9).
 fn logged_command(command: &str) -> Cow<'_, str> {
     let line = scrub_secrets(command);
     match scrubbed_request(&line) {
@@ -2778,6 +2782,125 @@ mod logged_command_tests {
         let logged = logged_command(&args);
         assert!(!logged.contains("abc123"), "{logged}");
         assert!(logged.contains("X-Api-Key: <redacted:len=6>"), "{logged}");
+    }
+}
+
+/// The bundle's mask of the exec record ([`diagnostics::redact::mask_exec_command`])
+/// ports the request forms; these tests hold the port to the wire format.
+#[cfg(test)]
+mod mask_exec_command_tests {
+    use diagnostics::redact::mask_exec_command;
+    use minimald_rpc::exec::ExecRequest;
+
+    /// A secret of no known shape, 20 characters.
+    const SECRET: &str = "unknownShapedSecret0";
+
+    /// An argv holding [`SECRET`] as a value, as `-pSECRET` and after `--`,
+    /// beside kept shapes.
+    fn argv() -> Vec<String> {
+        [
+            "deploy".to_owned(),
+            "-j".to_owned(),
+            "4".to_owned(),
+            SECRET.to_owned(),
+            format!("-p{SECRET}"),
+            "--".to_owned(),
+            format!("--{}", SECRET.to_ascii_lowercase()),
+        ]
+        .to_vec()
+    }
+
+    /// [`argv`] as the argv rule masks it.
+    fn masked_argv() -> Vec<String> {
+        [
+            "deploy",
+            "-j",
+            "4",
+            "<redacted:len=20>",
+            "-p<redacted:len=20>",
+            "--",
+            "<redacted:len=22>",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    /// Every form the daemon logs, encoded as a client sends it, masks to a
+    /// request of the same form that parses back with its argv masked by the
+    /// argv rule and the rest of the request kept, and masking twice equals
+    /// masking once.
+    #[test]
+    fn mask_exec_command_agrees_with_the_wire_forms() {
+        for (request, expected) in [
+            (ExecRequest::Argv(argv()), ExecRequest::Argv(masked_argv())),
+            (
+                ExecRequest::TaskRun {
+                    task: "deploy".to_owned(),
+                    owns_box: true,
+                    args: argv()[1..].to_vec(),
+                    cwd: format!("sub/{SECRET}"),
+                },
+                ExecRequest::TaskRun {
+                    task: "deploy".to_owned(),
+                    owns_box: true,
+                    args: masked_argv()[1..].to_vec(),
+                    cwd: "<redacted:len=24>".to_owned(),
+                },
+            ),
+            (
+                ExecRequest::TaskRun {
+                    task: "deploy".to_owned(),
+                    owns_box: false,
+                    args: argv()[1..].to_vec(),
+                    cwd: String::new(),
+                },
+                ExecRequest::TaskRun {
+                    task: "deploy".to_owned(),
+                    owns_box: false,
+                    args: masked_argv()[1..].to_vec(),
+                    cwd: String::new(),
+                },
+            ),
+            (
+                ExecRequest::TaskRun {
+                    task: "deploy".to_owned(),
+                    owns_box: true,
+                    args: vec![],
+                    cwd: String::new(),
+                },
+                ExecRequest::TaskRun {
+                    task: "deploy".to_owned(),
+                    owns_box: true,
+                    args: vec![],
+                    cwd: String::new(),
+                },
+            ),
+            (
+                ExecRequest::Shell(format!("curl -d {SECRET} https://x/")),
+                ExecRequest::Shell("<redacted:len=39>".to_owned()),
+            ),
+            (
+                ExecRequest::PackageBuild(SECRET.to_owned()),
+                ExecRequest::PackageBuild("<redacted:len=20>".to_owned()),
+            ),
+            (
+                ExecRequest::Check(SECRET.to_owned()),
+                ExecRequest::Check("<redacted:len=20>".to_owned()),
+            ),
+        ] {
+            let command = request.encode();
+            let masked = mask_exec_command(&command);
+            assert!(
+                !masked.to_ascii_lowercase().contains("unknownshapedsecret0"),
+                "{command} masked as {masked}"
+            );
+            assert_eq!(
+                ExecRequest::parse(&masked),
+                Ok(expected),
+                "{command} masked as {masked}"
+            );
+            assert_eq!(mask_exec_command(&masked), masked, "{command}");
+        }
     }
 }
 
