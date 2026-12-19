@@ -1437,6 +1437,30 @@ impl BoxChannel {
                 new_graph.top_levels.push(*bsr);
             }
         }
+        let transitives = Transitives::for_toplevels(
+            &new_graph,
+            pkgs.iter().map(|(_n, bsr)| *bsr).collect(),
+            false,
+        );
+        let setup = match SetupForPackages::build(
+            &new_graph,
+            transitives
+                .keys()
+                .filter(|bsr| !self.has_packages.contains(bsr)),
+        ) {
+            Ok(setup) => setup,
+            Err(e) => {
+                let _ = writeln!(stream, "{}", mctx::install_failed(&names, &e));
+                return;
+            }
+        };
+        if let Some(refusal) = mctx::host_attachment_refusal(&names, &setup) {
+            for line in refusal {
+                let _ = writeln!(stream, "{line}");
+            }
+            return;
+        }
+
         // Stream build progress back to the client while the graph builds. `msg:` lines name what
         // started, and `bar:` lines paint the fetch byte meter, which the in-sandbox helper redraws
         // in place. A fully-cached add emits neither. Built before the two futures because `build`
@@ -1474,33 +1498,13 @@ impl BoxChannel {
             return;
         }
 
-        let transitives = Transitives::for_toplevels(
-            &new_graph,
-            pkgs.iter().map(|(_n, bsr)| *bsr).collect(),
-            false,
-        );
-        let env_vars = match SetupForPackages::build(
-            &new_graph,
-            transitives
-                .keys()
-                .filter(|bsr| !self.has_packages.contains(bsr)),
-        ) {
-            Ok(setup) => {
-                for want_dir in setup.state_dirs {
-                    if let Err(e) =
-                        std::fs::create_dir_all(self.state_dir.as_utf8_path().join(want_dir))
-                    {
-                        let _ = writeln!(stream, "{}", mctx::install_failed(&names, &e));
-                        return;
-                    }
-                }
-                setup.env_vars
-            }
-            Err(e) => {
+        for want_dir in setup.state_dirs {
+            if let Err(e) = std::fs::create_dir_all(self.state_dir.as_utf8_path().join(want_dir)) {
                 let _ = writeln!(stream, "{}", mctx::install_failed(&names, &e));
                 return;
             }
-        };
+        }
+        let env_vars = setup.env_vars;
 
         let cache = self.ctx.local_cache();
 
@@ -1603,7 +1607,7 @@ impl BoxChannel {
         mctx::write_search(&self.graph, term, stream);
     }
 
-    /// Implements `min check [--packages] [--stacks] [--profiles] [--fix] [names...]`:
+    /// Implements `min check [--packages] [--stacks] [--fix] [names...]`:
     /// kicks off a session side-op check run and streams each object's results
     /// back to the client until the run completes.
     async fn run_check(&mut self, stream: &mut UnixStream, args: &str) {
@@ -4880,7 +4884,9 @@ exit $rc
     /// each of them the same way in both. The session box's check path
     /// answers `min check` with the lines the task box sends, for a passing
     /// and a failing check, so `min check` prints the same text and exits
-    /// with the same code in both. The lines of `min add` and
+    /// with the same code in both. The session box refuses `min add` of a
+    /// package that needs files attached from the host with the lines the
+    /// task box sends, and links nothing. The lines of `min add` and
     /// `min package patched-build` exit alike in both.
     #[tokio::test]
     async fn in_box_commands_answer_alike_in_every_box() {
@@ -4986,15 +4992,41 @@ exit $rc
         let already = read_lines(&theirs);
         assert_eq!(already, [mctx::already_installed(&["uroot"])]);
 
+        let project = attaching_project();
+        let (_state, attach_rootfs, _cwd, mut attach_chan, _tx) =
+            setup_channel_in(StandInBox::default(), "web", &project.path().join("repo"));
+        let attaching = *attach_chan
+            .graph
+            .by_name("attaching")
+            .expect("the project has the attaching package");
+        let setup = SetupForPackages::build(&attach_chan.graph, [&attaching]).unwrap();
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        attach_chan
+            .install(&[("attaching", attaching)], &mut ours)
+            .await;
+        drop(ours);
+        let needs_host = read_lines(&theirs);
+        assert_eq!(
+            Some(needs_host.clone()),
+            mctx::host_attachment_refusal(&["attaching"], &setup),
+            "the session box refuses a package that needs host files in other lines than the task box"
+        );
+        assert!(
+            !attach_rootfs.path().join("usr").exists(),
+            "the session box linked a package it refused"
+        );
+        assert!(attach_chan.has_packages.is_empty());
+
         let install_failed = vec![mctx::install_failed(&["uroot"], &"no space left")];
         let written = vec![mctx::patched_build_written(&"0123abcd")];
         let build_failed = vec![mctx::patched_build_failed("uroot", &"no space left")];
-        let cases: [(&[&str], &Vec<String>, i32); 7] = [
+        let cases: [(&[&str], &Vec<String>, i32); 8] = [
             (&["check", "--bogus"], &refused, 1),
             (&["check", "lint"], &checked, 0),
             (&["check", "broken"], &failed, 1),
             (&["add", "uroot"], &already, 0),
             (&["add", "uroot"], &install_failed, 1),
+            (&["add", "attaching"], &needs_host, 1),
             (&["package", "patched-build", "uroot"], &written, 0),
             (&["package", "patched-build", "uroot"], &build_failed, 1),
         ];
@@ -5009,6 +5041,41 @@ exit $rc
                 "`min {args:?}` answers differently in a session box and a task box"
             );
         }
+    }
+
+    /// A project whose one package, `attaching`, is the fake `uroot` package
+    /// with a directory attached from the host. The project is under `repo`.
+    fn attaching_project() -> TempDir {
+        let project = tempfile::tempdir().unwrap();
+        let fakepkgs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mctx/testdata/fakepkgs");
+        let package = project.path().join("pkgs/packages/attaching");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::copy(
+            fakepkgs.join("packages/uroot/u-root-core-amd64.tar.zst"),
+            package.join("u-root-core-amd64.tar.zst"),
+        )
+        .unwrap();
+        let build = std::fs::read_to_string(fakepkgs.join("packages/uroot/build.ncl"))
+            .unwrap()
+            .replace("name = \"uroot\",", "name = \"attaching\",")
+            .replace(
+                "runtime_deps = [],",
+                "runtime_deps = [],\n  attrs = {\n    env_dir_mappings = [{ read_only = false, path = \"~/.attaching\", class = 'State }],\n  },",
+            );
+        assert!(build.contains("env_dir_mappings"), "{build}");
+        std::fs::write(package.join("build.ncl"), build).unwrap();
+        std::fs::copy(
+            fakepkgs.join("minimal.toml"),
+            project.path().join("pkgs/minimal.toml"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(project.path().join("repo")).unwrap();
+        std::fs::write(
+            project.path().join("repo/minimal.toml"),
+            "[upstream]\ndir = \"../pkgs\"\n",
+        )
+        .unwrap();
+        project
     }
 
     /// The lines a channel sends for a `min task run` that ends with

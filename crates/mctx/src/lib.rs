@@ -42,10 +42,11 @@ pub use project_setup::ProjectSetup;
 pub use env::{
     AttachmentHome, CHECK_NO_PROJECT, CHECK_PASSED, CHECK_SOME_FAILED, CheckArgs, Env,
     InBoxRequest, RunCommand, RunCommandError, WdLayout, already_installed, check_failed,
-    check_object_lines, install_failed, installed, interpolate_task_strings, min_helper,
-    no_such_package, patched_build_failed, patched_build_written, request_bytes,
-    session_attachment_error, session_attachment_mappings, set_env_line, task_arg_env,
-    task_command, task_run_command, write_check_end, write_msg_lines, write_search,
+    check_object_lines, host_attachment_refusal, install_failed, installed,
+    interpolate_task_strings, min_helper, no_such_package, patched_build_failed,
+    patched_build_written, request_bytes, session_attachment_error, session_attachment_mappings,
+    set_env_line, task_arg_env, task_command, task_run_command, write_check_end, write_msg_lines,
+    write_search,
 };
 use tokio::sync::Semaphore;
 use toml_edit::{Array, DocumentMut, Item, TableLike, Value};

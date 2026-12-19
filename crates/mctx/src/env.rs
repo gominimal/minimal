@@ -52,6 +52,30 @@ impl EnvChannel<'_> {
                 new_graph.top_levels.push(*bsr);
             }
         });
+        let transitives = Transitives::for_toplevels(
+            &new_graph,
+            pkgs.iter().map(|(_n, bsr)| *bsr).collect(),
+            false,
+        );
+        let setup = match SetupForPackages::build(
+            &new_graph,
+            transitives
+                .keys()
+                .filter(|bsr| !self.has_packages.contains(bsr)),
+        ) {
+            Ok(setup) => setup,
+            Err(e) => {
+                writeln!(stream, "{}", install_failed(&names, &e)).ok();
+                return;
+            }
+        };
+        if let Some(refusal) = host_attachment_refusal(&names, &setup) {
+            for line in refusal {
+                writeln!(stream, "{line}").ok();
+            }
+            return;
+        }
+
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -61,49 +85,13 @@ impl EnvChannel<'_> {
             return;
         };
 
-        let transitives = Transitives::for_toplevels(
-            &new_graph,
-            pkgs.iter().map(|(_n, bsr)| *bsr).collect(),
-            false,
-        );
-        let env_vars = match SetupForPackages::build(
-            &new_graph,
-            transitives
-                .keys()
-                .filter(|bsr| !self.has_packages.contains(bsr)),
-        ) {
-            Ok(setup) => {
-                if !setup.fs_mappings.dir.is_empty() || !setup.fs_mappings.file.is_empty() {
-                    writeln!(stream, "msg:Error: A package needed for this install requires files from your host to be attached,").ok();
-                    writeln!(
-                        stream,
-                        "msg:which cannot be performed within an existing session."
-                    )
-                    .ok();
-                    writeln!(stream, "msg:").ok();
-                    writeln!(stream, "msg:Exit the session, add the package yourself, and then restart your session to work around this.").ok();
-                    writeln!(
-                        stream,
-                        "{}",
-                        install_failed(&names, &"it needs files attached from the host")
-                    )
-                    .ok();
-                    return;
-                }
-
-                for want_dir in setup.state_dirs {
-                    if let Err(e) = std::fs::create_dir_all(self.state_dir.join(want_dir)) {
-                        writeln!(stream, "{}", install_failed(&names, &e)).ok();
-                        return;
-                    }
-                }
-                setup.env_vars
-            }
-            Err(e) => {
+        for want_dir in setup.state_dirs {
+            if let Err(e) = std::fs::create_dir_all(self.state_dir.join(want_dir)) {
                 writeln!(stream, "{}", install_failed(&names, &e)).ok();
                 return;
             }
-        };
+        }
+        let env_vars = setup.env_vars;
         for bsr in transitives.keys() {
             if !self.has_packages.insert(*bsr) {
                 continue;
@@ -1917,6 +1905,28 @@ pub fn installed(names: &[&str]) -> String {
 #[must_use]
 pub fn install_failed(names: &[&str], error: &dyn std::fmt::Display) -> String {
     format!("error: could not install {}: {error}", names.join(", "))
+}
+
+/// The lines an in-box `min add` of `names` sends instead of installing them,
+/// when `setup` needs files attached from the host. A running box cannot gain
+/// an attachment, so the install stops before it links anything. The last
+/// line is an [`install_failed`] line, so the helper exits 1. Returns `None`
+/// when `setup` needs no attachment.
+#[must_use]
+pub fn host_attachment_refusal(names: &[&str], setup: &SetupForPackages) -> Option<Vec<String>> {
+    if setup.fs_mappings.dir.is_empty() && setup.fs_mappings.file.is_empty() {
+        return None;
+    }
+    Some(vec![
+        "msg:Error: A package needed for this install requires files from your host to be attached,".to_string(),
+        "msg:which cannot be performed within a running box.".to_string(),
+        "msg:".to_string(),
+        format!(
+            "msg:Exit the box, run min add {} in the project, and then start the box again.",
+            names.join(" ")
+        ),
+        install_failed(names, &"it needs files attached from the host"),
+    ])
 }
 
 /// The line an in-box `min add` sends to set `key` to `value` in the box's
