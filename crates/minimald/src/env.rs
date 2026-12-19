@@ -1394,23 +1394,15 @@ impl BoxChannel {
     /// are refused here. A value opening with `(` is refused too: the helpers refuse it, so
     /// recording it would leave a variable the shell never exported.
     fn announce_env(&self, stream: &mut UnixStream, key: &str, value: &str) {
-        if !graph::is_valid_env_var_name(key) {
-            let _ = writeln!(
-                stream,
-                "msg:min: refusing to export environment variable with an invalid name: {}",
-                one_line(key)
-            );
-            return;
+        match mctx::set_env_line(key, value) {
+            Ok(line) => {
+                self.runtime_env.record(key, value);
+                let _ = writeln!(stream, "{line}");
+            }
+            Err(refusal) => {
+                let _ = writeln!(stream, "{refusal}");
+            }
         }
-        if value.starts_with('(') {
-            let _ = writeln!(
-                stream,
-                "msg:min: refusing to export {key}: a value starting with ( would be read as an array"
-            );
-            return;
-        }
-        self.runtime_env.record(key, value);
-        let _ = writeln!(stream, "set_env:{key}:{value}");
     }
 
     /// Resolves a space-separated list of package names to `(name, ref)` pairs,
@@ -1427,6 +1419,7 @@ impl BoxChannel {
     /// Installs packages into the running environment, building them if needed
     /// and hardlinking their files into the live rootfs.
     async fn install(&mut self, pkgs: &[(&str, BuildSpecRef)], stream: &mut UnixStream) {
+        let names: Vec<&str> = pkgs.iter().map(|t| t.0).collect();
         if pkgs
             .iter()
             .all(|(_n, bsr)| self.graph.top_levels.contains(bsr))
@@ -1434,11 +1427,7 @@ impl BoxChannel {
             // Already installed. Say so rather than returning silently: this
             // path is indistinguishable from a successful injection on the
             // wire, so a stale `top_levels` would otherwise read as success.
-            let _ = writeln!(
-                stream,
-                "msg:Already installed: {}",
-                pkgs.iter().map(|t| t.0).collect::<Vec<_>>().join(", ")
-            );
+            let _ = writeln!(stream, "{}", mctx::already_installed(&names));
             return;
         }
 
@@ -1481,7 +1470,7 @@ impl BoxChannel {
         let (build_err, ()) = tokio::join!(build, render);
         if let Some(e) = build_err {
             let e = unreachable_source(&e, &self.name).unwrap_or(e);
-            let _ = writeln!(stream, "error: {e}");
+            let _ = writeln!(stream, "{}", mctx::install_failed(&names, &e));
             return;
         }
 
@@ -1501,14 +1490,14 @@ impl BoxChannel {
                     if let Err(e) =
                         std::fs::create_dir_all(self.state_dir.as_utf8_path().join(want_dir))
                     {
-                        let _ = writeln!(stream, "error: {e}");
+                        let _ = writeln!(stream, "{}", mctx::install_failed(&names, &e));
                         return;
                     }
                 }
                 setup.env_vars
             }
             Err(e) => {
-                let _ = writeln!(stream, "error: {e}");
+                let _ = writeln!(stream, "{}", mctx::install_failed(&names, &e));
                 return;
             }
         };
@@ -1527,13 +1516,13 @@ impl BoxChannel {
             match cache.read_dir(&new_graph.spec_hash(bsr)) {
                 Ok(entry) => pkg_dirs.push(entry.path().to_path_buf()),
                 Err(e) => {
-                    let _ = writeln!(stream, "error: {e}");
+                    let _ = writeln!(stream, "{}", mctx::install_failed(&names, &e));
                     return;
                 }
             }
         }
         if let Err(e) = self.link_packages(newly_needed, pkg_dirs).await {
-            let _ = writeln!(stream, "error: {e}");
+            let _ = writeln!(stream, "{}", mctx::install_failed(&names, &e));
             return;
         }
         // A variable is published only with its package's files, so an install that fails leaves
@@ -1542,11 +1531,7 @@ impl BoxChannel {
             self.announce_env(stream, k, v);
         }
 
-        let _ = writeln!(
-            stream,
-            "msg:Installed {}",
-            pkgs.iter().map(|t| t.0).collect::<Vec<_>>().join(", ")
-        );
+        let _ = writeln!(stream, "{}", mctx::installed(&names));
         self.graph = new_graph;
     }
 
@@ -1754,13 +1739,13 @@ impl BoxChannel {
             if let Some(refusal) = refusal {
                 let _ = writeln!(stream, "error: {refusal}");
             }
-            let _ = writeln!(stream, "error: {e}");
+            let _ = writeln!(stream, "{}", mctx::patched_build_failed(pkg_name, &e));
             return;
         }
         let _ = writeln!(
             stream,
-            "msg:Written to cache with hash {}",
-            graph.spec_hash(&bsr).patched_slot().0
+            "{}",
+            mctx::patched_build_written(&graph.spec_hash(&bsr).patched_slot().0)
         );
 
         self.ctx = ctx;
@@ -4892,9 +4877,11 @@ exit $rc
     /// Each `min` command that every kind of box offers prints the same
     /// help and the same usage error, with the same exit code, from the
     /// session box's helper and the task box's helper. `min` alone lists
-    /// each of them the same way in both. The session box answers
-    /// `min check` with the lines the task box sends, so `min check` prints
-    /// the same text and exits with the same code in both.
+    /// each of them the same way in both. The session box's check path
+    /// answers `min check` with the lines the task box sends, for a passing
+    /// and a failing check, so `min check` prints the same text and exits
+    /// with the same code in both. The lines of `min add` and
+    /// `min package patched-build` exit alike in both.
     #[tokio::test]
     async fn in_box_commands_answer_alike_in_every_box() {
         let session = tempfile::tempdir().unwrap();
@@ -4971,24 +4958,50 @@ exit $rc
                 mctx::CheckArgs::parse("--bogus").unwrap_err()
             )]
         );
+        // The task box writes these lines for the same checked object and outcome.
+        let sent_by_task_box = |args: &str, ok: bool, end: &str| {
+            let (object, results) = stand_in_checked(args);
+            let mut sent = Vec::new();
+            mctx::write_msg_lines(&mut sent, mctx::check_object_lines(&object, &results));
+            mctx::write_check_end(&mut sent, ok, end);
+            String::from_utf8(sent).unwrap()
+        };
         let checked = reply_to(&mut chan, "check%lint").await;
-        let mut sent_by_task_box = Vec::new();
-        mctx::write_msg_lines(&mut sent_by_task_box, ["", "checked lint", "lint...pass"]);
-        mctx::write_check_end(&mut sent_by_task_box, true, mctx::CHECK_PASSED);
         assert_eq!(
             checked.join("\n") + "\n",
-            String::from_utf8(sent_by_task_box).unwrap(),
-            "the session box answers min check in other lines than the task box"
+            sent_by_task_box("lint", true, mctx::CHECK_PASSED),
+            "the session box answers a passing min check in other lines than the task box"
         );
-        let failed = vec![format!("error: {}", mctx::CHECK_SOME_FAILED)];
-        for (args, reply, code) in [
-            (["check", "--bogus"], &refused, 1),
-            (["check", "lint"], &checked, 0),
-            (["check", "lint"], &failed, 1),
-        ] {
+        let failed = reply_to(&mut chan, "check%broken").await;
+        assert_eq!(
+            failed.join("\n") + "\n",
+            sent_by_task_box("broken", false, mctx::CHECK_SOME_FAILED),
+            "the session box answers a failing min check in other lines than the task box"
+        );
+        let uroot = *chan.graph.by_name("uroot").expect("fakerepo has uroot");
+        chan.graph.top_levels = vec![uroot];
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        chan.install(&[("uroot", uroot)], &mut ours).await;
+        drop(ours);
+        let already = read_lines(&theirs);
+        assert_eq!(already, [mctx::already_installed(&["uroot"])]);
+
+        let install_failed = vec![mctx::install_failed(&["uroot"], &"no space left")];
+        let written = vec![mctx::patched_build_written(&"0123abcd")];
+        let build_failed = vec![mctx::patched_build_failed("uroot", &"no space left")];
+        let cases: [(&[&str], &Vec<String>, i32); 7] = [
+            (&["check", "--bogus"], &refused, 1),
+            (&["check", "lint"], &checked, 0),
+            (&["check", "broken"], &failed, 1),
+            (&["add", "uroot"], &already, 0),
+            (&["add", "uroot"], &install_failed, 1),
+            (&["package", "patched-build", "uroot"], &written, 0),
+            (&["package", "patched-build", "uroot"], &build_failed, 1),
+        ];
+        for (args, reply, code) in cases {
             let reply = reply.join("\n") + "\n";
-            let in_session = run_min_with_reply(session.path(), &args, &reply);
-            let in_task = run_min_with_reply(task.path(), &args, &reply);
+            let in_session = run_min_with_reply(session.path(), args, &reply);
+            let in_task = run_min_with_reply(task.path(), args, &reply);
             assert_eq!(in_session.2, code, "min {args:?}: {in_session:?}");
             assert_eq!(
                 (&in_session.0, &in_session.1, in_session.2, &in_session.3),
@@ -6698,8 +6711,29 @@ exit $rc
 
     const RUN_ON_THE_HOST: &str = "To run it in a box of its own, run `min task run";
 
-    /// A box that answers the helper from a script: a check that passed, with the arguments it
-    /// was sent, a build that failed, and a refusal of every port.
+    /// The one object a stand-in box's check checks: the package named by the arguments it was
+    /// sent, with one check, `lint`, that fails when the arguments name `broken`.
+    fn stand_in_checked(args: &str) -> (check::CheckObj, Vec<check::CheckResult>) {
+        let broken = args.split_whitespace().any(|word| word == "broken");
+        let result = check::CheckResult {
+            check: "lint".into(),
+            verdict: if broken {
+                check::CheckVerdict::Fail
+            } else {
+                check::CheckVerdict::Pass
+            },
+            err: if broken {
+                vec!["build.ncl: bad".to_string()]
+            } else {
+                vec![]
+            },
+        };
+        (check::CheckObj::Package(args.to_string()), vec![result])
+    }
+
+    /// A box that answers the helper from a script: a check run whose updates go through the
+    /// session box's own check path ([`stand_in_checked`]), a build that failed, and a refusal of
+    /// every port.
     #[derive(Debug, Default)]
     struct StandInBox {
         stopped: bool,
@@ -6730,19 +6764,20 @@ exit $rc
         }
 
         fn start_check(&self, args: String) -> HostFuture<'_, Result<SideOpSteps, String>> {
-            let steps = vec![
-                SideOpStep::Lines(vec![String::new(), format!("checked {args}")]),
-                SideOpStep::Lines(vec!["lint...pass".to_string()]),
-                SideOpStep::End(SideOpEnd {
-                    ok: true,
-                    message: "check finished".to_string(),
-                    mode: None,
-                }),
-            ];
-            Box::pin(async move {
-                use futures::StreamExt as _;
-                Ok(futures::stream::iter(steps).boxed())
-            })
+            let (object, results) = stand_in_checked(&args);
+            let failed = results
+                .iter()
+                .any(|r| matches!(r.verdict, check::CheckVerdict::Fail));
+            let (updates, steps) = tokio::sync::mpsc::channel(2);
+            updates
+                .try_send(crate::box_ops::CheckUpdate::Checked { object, results })
+                .unwrap();
+            updates
+                .try_send(crate::box_ops::CheckUpdate::Finished(
+                    crate::box_ops::CheckOutcome::Completed { failed },
+                ))
+                .unwrap();
+            Box::pin(async move { Ok(crate::box_runtime::check_steps(steps)) })
         }
 
         fn start_build(
@@ -6839,8 +6874,8 @@ exit $rc
             reply_to(&mut channel, "check%--packages web").await,
             [
                 "msg:",
-                "msg:checked --packages web",
-                "msg:lint...pass",
+                "msg:package: --packages web",
+                "msg:lint...Pass",
                 "msg:check finished"
             ],
         );

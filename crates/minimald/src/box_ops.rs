@@ -59,12 +59,7 @@ impl CheckUpdate {
         let Self::Checked { object, results } = self else {
             return vec![];
         };
-        let mut lines = vec![String::new(), object.to_string()];
-        for check in results {
-            lines.push(format!("{}...{}", check.check, check.verdict));
-            lines.extend(check.err.iter().map(|err| format!("\t{err}")));
-        }
-        lines
+        mctx::check_object_lines(object, results)
     }
 }
 
@@ -73,9 +68,9 @@ impl CheckOutcome {
     /// 1 is a failure and 130 a cancellation, as on the build path.
     pub fn summarize(outcome: Option<&Self>) -> (u32, String) {
         match outcome {
-            Some(Self::Completed { failed: false }) => (0, "check finished".to_string()),
-            Some(Self::Completed { failed: true }) => (1, "some checks failed".to_string()),
-            Some(Self::Failed(e)) => (1, format!("check failed: {e}")),
+            Some(Self::Completed { failed: false }) => (0, mctx::CHECK_PASSED.to_string()),
+            Some(Self::Completed { failed: true }) => (1, mctx::CHECK_SOME_FAILED.to_string()),
+            Some(Self::Failed(e)) => (1, mctx::check_failed(e)),
             Some(Self::Cancelled) => (130, "check cancelled".to_string()),
             None => (1, "check ended without reporting an outcome".to_string()),
         }
@@ -476,10 +471,7 @@ impl SideOp {
         let dir = ctx
             .minimal_file()
             .dir_path()
-            .ok_or(std::io::Error::new(
-                NotFound,
-                "no minimal.toml in workbench",
-            ))?
+            .ok_or(std::io::Error::new(NotFound, mctx::CHECK_NO_PROJECT))?
             .to_path_buf();
 
         // `graph_from_all_packages` is CPU-heavy, run on blocking pool.
