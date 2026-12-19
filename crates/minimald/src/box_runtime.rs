@@ -46,10 +46,7 @@ mod pipes;
 pub(crate) use backend::*;
 pub(crate) use binding::*;
 #[cfg(test)]
-pub(crate) use box_launcher::as_recorded;
-pub(crate) use box_launcher::{
-    Started, boxlaunch_exit, plan_error, record_held_task_box, start_box,
-};
+pub(crate) use box_launcher::{as_recorded, boxlaunch_exit};
 pub use enforcement::*;
 pub use handle::*;
 use hooks::*;
@@ -1062,6 +1059,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         program: impl AsRef<std::ffi::OsStr>,
         args: I,
         extra_env: std::collections::BTreeMap<String, String>,
+        cwd: Option<String>,
     ) -> Result<std::process::Command, crate::nsenter::NsenterError>
     where
         I: IntoIterator<Item = S>,
@@ -1076,7 +1074,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         vars.extend(self.connection_env.clone());
         vars.extend(extra_env);
         let injection = crate::nsenter::Injection::new(self.session_leader_pid()?, program, args)
-            .with_cwd(environment.cwd)
+            .with_cwd(cwd.unwrap_or(environment.cwd))
             .with_env(vars);
         self.injected_command(injection)
     }
@@ -1116,6 +1114,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         program: impl AsRef<std::ffi::OsStr>,
         args: I,
         extra_env: std::collections::BTreeMap<String, String>,
+        cwd: Option<String>,
     ) -> Result<std::process::Command, crate::nsenter::NsenterError>
     where
         I: IntoIterator<Item = S>,
@@ -1131,8 +1130,9 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         cmd.envs(vars);
         // The mock guard reports no cwd, and an empty one would make every spawn fail. A real
         // sandbox path would not resolve host-side, so only set what exists here.
-        if !environment.cwd.is_empty() && std::path::Path::new(&environment.cwd).is_dir() {
-            cmd.current_dir(&environment.cwd);
+        let cwd = cwd.unwrap_or(environment.cwd);
+        if !cwd.is_empty() && std::path::Path::new(&cwd).is_dir() {
+            cmd.current_dir(&cwd);
         }
         Ok(cmd)
     }
@@ -2178,9 +2178,10 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         program,
                         args,
                         extra_env,
+                        cwd,
                         reply,
                     } => {
-                        let _ = reply.send(self.command_in_box(program, args, extra_env));
+                        let _ = reply.send(self.command_in_box(program, args, extra_env, cwd));
                     }
                     Message::GetAtRisk(s) => {
                         // Computed on a spawned task: the git commands and
@@ -2733,6 +2734,34 @@ where
     .boxed()
 }
 
+/// The steps an in-box `min check` sends for the updates of a session box's check run: the lines
+/// of each checked object, then the end that the run's outcome gives.
+pub(crate) fn check_steps(
+    updates: mpsc::Receiver<crate::box_ops::CheckUpdate>,
+) -> crate::env::SideOpSteps {
+    use crate::box_ops::{CheckOutcome, CheckUpdate};
+    use crate::env::{SideOpEnd, SideOpStep};
+
+    side_op_steps(
+        updates,
+        |update: CheckUpdate, outcome: &mut Option<CheckOutcome>| {
+            let lines = update.render();
+            if let CheckUpdate::Finished(o) = update {
+                *outcome = Some(o);
+            }
+            (!lines.is_empty()).then_some(SideOpStep::Lines(lines))
+        },
+        |outcome| {
+            let (status, message) = CheckOutcome::summarize(Some(&outcome));
+            SideOpEnd {
+                ok: status == 0,
+                message,
+                mode: None,
+            }
+        },
+    )
+}
+
 /// The in-box helper's channel keeps the box's weak handle, so the channel does not keep a stopped
 /// box's actor alive.
 impl crate::env::BoxHost for crate::box_actor::WeakBoxHandle {
@@ -2744,22 +2773,12 @@ impl crate::env::BoxHost for crate::box_actor::WeakBoxHandle {
         Box::pin(async move { running_box(self)?.record().await })
     }
 
-    fn task_network(
-        &self,
-        leaf: Option<sandbox::config::ClassifierLeaf>,
-    ) -> crate::env::HostFuture<'_, io::Result<Arc<dyn sandbox::Network>>> {
+    fn process_host(&self, username: String) -> crate::env::HostFuture<'_, io::Result<HostHandle>> {
         Box::pin(async move {
-            let handle = running_box(self)?;
-            let record = handle.record().await?;
-            let switch = handle.net_switch().await?;
-            let opt_out = handle.deny_all_opt_out().await?;
-            Ok(crate::exec::task_network_in_box_leaf(
-                &record,
-                &switch,
-                boxes::EGRESS_DEFAULT_PHASE,
-                opt_out,
-                leaf.as_ref(),
-            ))
+            running_box(self)?
+                .ensure_host(username)
+                .await
+                .map_err(io::Error::other)
         })
     }
 
@@ -2782,31 +2801,13 @@ impl crate::env::BoxHost for crate::box_actor::WeakBoxHandle {
         &self,
         args: String,
     ) -> crate::env::HostFuture<'_, Result<crate::env::SideOpSteps, String>> {
-        use crate::box_ops::{CheckOpts, CheckOutcome, CheckUpdate};
-        use crate::env::{SideOpEnd, SideOpStep};
+        use crate::box_ops::CheckOpts;
 
         Box::pin(async move {
             let handle = running_box(self).map_err(|e| e.to_string())?;
             let opts = CheckOpts::from_args(&args)?;
             let updates = handle.start_check(opts).await.map_err(|e| e.to_string())?;
-            Ok(side_op_steps(
-                updates,
-                |update: CheckUpdate, outcome: &mut Option<CheckOutcome>| {
-                    let lines = update.render();
-                    if let CheckUpdate::Finished(o) = update {
-                        *outcome = Some(o);
-                    }
-                    (!lines.is_empty()).then_some(SideOpStep::Lines(lines))
-                },
-                |outcome| {
-                    let (status, message) = CheckOutcome::summarize(Some(&outcome));
-                    SideOpEnd {
-                        ok: status == 0,
-                        message,
-                        mode: None,
-                    }
-                },
-            ))
+            Ok(check_steps(updates))
         })
     }
 
@@ -2895,22 +2896,11 @@ impl crate::env::BoxHost for crate::box_actor::WeakBoxHandle {
         crate::env::TaskRunHold {
             hold: Box::new(run),
             hook: Box::new(move |supervisor| {
-                record_task_container(id, supervisor)
-                    .map(|record| Box::new(record) as Box<dyn std::any::Any + Send>)
-                    .map_err(io::Error::other)
-            }),
-            held_box: Arc::new(move |launching| {
-                record_held_task_box(id, launching)
+                record_task_shim(id, supervisor)
                     .map(|record| Box::new(record) as Box<dyn std::any::Any + Send>)
                     .map_err(io::Error::other)
             }),
         }
-    }
-
-    fn pin_task_container(&self, supervisor: u32) -> io::Result<crate::env::PinnedContainer> {
-        let container = pin_task_container(supervisor)
-            .map_err(|e| io::Error::other(TaskContainerRefused::Unpinned(e)))?;
-        Ok(Box::new(move |signal| container.signal(signal)))
     }
 
     fn adopt_opt_out(&self, span: &tracing::Span) {
@@ -2958,7 +2948,7 @@ impl crate::env::BoxHost for crate::box_actor::WeakBoxHandle {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod proxy_env_tests {

@@ -135,7 +135,7 @@ impl fmt::Display for NetworkError {
                 f,
                 "[network] uses the service {name:?}, which Minimal does not know. \
                  Its services are {}. Fix the name, or remove it from uses.",
-                boxes::core::services::service_names().join(", ")
+                boxtypes::core::services::service_names().join(", ")
             ),
             NetworkError::Legacy(legacy) => write!(
                 f,
@@ -271,7 +271,7 @@ pub fn canonicalize_at(spec: &mut toml::Table, release: &str) -> Result<Vec<Stri
                     expected: "a list of service names",
                 });
             };
-            if boxes::core::services::service(name).is_none() {
+            if boxtypes::core::services::service(name).is_none() {
                 return Err(NetworkError::UnknownService(name.to_owned()));
             }
         }

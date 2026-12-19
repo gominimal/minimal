@@ -47,6 +47,7 @@ members = [
     "crates/switch",
     "crates/version",
     "crates/vmhost",
+    "crates/zoneanswerer",
 ]
 # Local checkout of our ChrisTitusTech/vt100-rust fork (vt100-ctt); built and
 # published standalone.
@@ -146,9 +147,6 @@ async-compression = { version = "0.4", features = ["tokio", "zstd", "zstdmt"] }
 async-tar = { version = "0.7", default-features = false, features = ["runtime-tokio"] }
 base64 = "0.23"
 blake3 = { version = "1", features = ["serde"] }
-# WireGuard mesh peer (Unit 4, behind the `networking-wg` feature). Pure-Rust
-# WireGuard avoids a Go/cgo toolchain dependency (spec Design Considerations).
-boringtun = { version = "0.7", default-features = false }
 bytes = "1.12" # keep in sync with reqwest
 bzip2 = "0.6"
 camino = { version = "1", features = ["serde1"] }
@@ -212,9 +210,6 @@ oci-spec = "0.10"
 p256 = { version = "0.14", features = ["ecdh"] }
 path-absolutize = "4.0"
 rand = "0.10"
-# rand_core 0.6 (not 0.10) to match boringtun/x25519-dalek's RNG traits for
-# WireGuard keypair generation (`networking-wg`).
-rand_core = { version = "0.6", features = ["getrandom"] }
 rayon = "1.12"
 ratatui = "0.30"
 regex = "1" # keep in sync with nickel-lang-core
@@ -313,6 +308,7 @@ boxtypes = { path = "crates/boxtypes" }
 switch = { path = "crates/switch" }
 version = { path = "crates/version" }
 vmhost = { path = "crates/vmhost" }
+zoneanswerer = { path = "crates/zoneanswerer" }
 
 stdlib = { path = "crates/stdlib" }
 

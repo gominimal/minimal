@@ -13963,6 +13963,70 @@ async fn stop_ends_the_recorded_task_containers() {
     entrypoint.await.unwrap().unwrap();
 }
 
+/// A stop signals the shim of an in-box task run and no other process. The shim ends its own
+/// command. Every other process of the box is left for the stop's next step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_signals_only_the_shim_of_an_in_box_task_run() {
+    let box_id = BoxId::mint();
+    let dir = tempfile::tempdir().unwrap();
+    let (trapped, termed) = (dir.path().join("trapped"), dir.path().join("termed"));
+    let checked = dir.path().join("checked");
+    // The stand-in shim exits 0 at TERM. Its child stands in for another
+    // process of the box: it notes a TERM in a file, and runs on until the
+    // test has checked it. The counts bound both loops when the test fails.
+    let child = spawn_stand_in_box(&format!(
+        "(trap ': > \"{termed}\"' TERM; \
+         echo \"$(exec sh -c 'echo $PPID')\" > \"{trapped}.new\"; \
+         mv \"{trapped}.new\" \"{trapped}\"; i=0; \
+         while [ ! -e \"{checked}\" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done) & \
+         trap 'exit 0' TERM; i=0; \
+         while [ ! -e \"{trapped}\" ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i+1)); done",
+        termed = termed.display(),
+        trapped = trapped.display(),
+        checked = checked.display(),
+    ));
+    let cleanup = KillOnDrop::pin(&child);
+    let _record = crate::box_runtime::record_task_shim(
+        crate::box_runtime::untracked_task_run(box_id),
+        child.id(),
+    )
+    .unwrap();
+    let entrypoint = stand_in_entrypoint(child);
+
+    let started = std::time::Instant::now();
+    let _stop = super::stop_task_containers(
+        box_id,
+        &entrypoint,
+        false,
+        Duration::from_secs(5),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the shim ends within the stop's grace period"
+    );
+    // The drop on a timeout kills the shim, so its blocking waiter ends.
+    let exit = tokio::time::timeout(Duration::from_secs(10), entrypoint).await;
+    drop(cleanup);
+    let exit = exit.expect("the stop ends the shim").unwrap().unwrap();
+    assert_eq!(exit.code, 0, "the shim got the stop's SIGTERM");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let other: libc::pid_t = std::fs::read_to_string(&trapped)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 delivers nothing.
+    let runs = unsafe { libc::kill(other, 0) } == 0;
+    std::fs::write(&checked, "").unwrap();
+    assert!(runs, "the other process outlives the shim");
+    assert!(
+        !termed.exists(),
+        "the stop signalled a process other than the shim"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_forces_the_recorded_task_containers() {
     let box_id = BoxId::mint();
@@ -14447,153 +14511,6 @@ fn run_launcher_box_recording(
     (entrypoint, cleanup)
 }
 
-/// Under the box launcher switch: a stop ends the box a task run
-/// recorded at its gate. The program's TERM trap runs and its own exit is
-/// the box's end: the launcher's supervisor ignores the stop's SIGTERM and
-/// reports how the program ended.
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stop_ends_a_recorded_launcher_task_box() {
-    const TEST: &str = "stop_ends_a_recorded_launcher_task_box";
-    let box_id = BoxId::mint();
-    let Some((launching, output)) = held_launcher_box(
-        TEST,
-        "trap 'exit 0' TERM; echo ready; while :; do sleep 0.05; done",
-    ) else {
-        return;
-    };
-    let first = launching.first_pid().unwrap().cast_unsigned();
-    let supervisor = launching.pid().cast_unsigned();
-    let _record = crate::box_runtime::record_held_task_box(
-        crate::box_runtime::untracked_task_run(box_id),
-        &launching,
-    )
-    .unwrap();
-    assert_eq!(crate::box_runtime::task_containers_recorded(box_id), 1);
-    let (entrypoint, _cleanup) = run_launcher_box(launching, output);
-    let processes = crate::box_runtime::BoxProcesses::of_box(first, supervisor);
-    assert!(!processes.pids().is_empty(), "the box's program runs");
-
-    let started = std::time::Instant::now();
-    let _stop = super::stop_task_containers(
-        box_id,
-        &entrypoint,
-        false,
-        Duration::from_secs(5),
-        &std::sync::atomic::AtomicBool::new(false),
-    )
-    .await;
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "the box ends within the stop's grace period"
-    );
-    let exit = entrypoint.await.unwrap().unwrap();
-    assert_eq!(
-        exit.code, 0,
-        "the program's trap ran and its own exit is the box's: {:?}",
-        exit.reason
-    );
-    assert_eq!(exit.reason.unwrap().exit_code, Some(0));
-    assert!(
-        processes.pids().is_empty(),
-        "no process of the box outlives the stop"
-    );
-    assert!(
-        crate::box_runtime::take_task_containers(box_id).is_empty(),
-        "the stop drained the box's records"
-    );
-}
-
-/// Under the box launcher switch: what the record is for. A box no
-/// task run recorded is not the stop's to end: the stop of the task
-/// containers returns at once and the box runs on.
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stop_does_not_reach_an_unrecorded_launcher_task_box() {
-    const TEST: &str = "a_stop_does_not_reach_an_unrecorded_launcher_task_box";
-    let box_id = BoxId::mint();
-    let Some((launching, output)) = held_launcher_box(
-        TEST,
-        "trap 'exit 0' TERM; echo ready; while :; do sleep 0.05; done",
-    ) else {
-        return;
-    };
-    let first = launching.first_pid().unwrap().cast_unsigned();
-    let supervisor = launching.pid().cast_unsigned();
-    let (entrypoint, cleanup) = run_launcher_box(launching, output);
-    let processes = crate::box_runtime::BoxProcesses::of_box(first, supervisor);
-
-    let _stop = super::stop_task_containers(
-        box_id,
-        &entrypoint,
-        false,
-        Duration::from_millis(200),
-        &std::sync::atomic::AtomicBool::new(false),
-    )
-    .await;
-    assert!(
-        !entrypoint.is_finished() && !processes.pids().is_empty(),
-        "a box with no record gets no signal from the stop"
-    );
-    // The await reaps it.
-    drop(cleanup);
-    entrypoint.await.unwrap().unwrap();
-}
-
-/// Under the box launcher switch: a forced stop kills a recorded
-/// box whose program ignores TERM, at once.
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stop_forces_a_recorded_launcher_task_box() {
-    const TEST: &str = "stop_forces_a_recorded_launcher_task_box";
-    let box_id = BoxId::mint();
-    let Some((launching, output)) = held_launcher_box(
-        TEST,
-        "trap '' TERM; echo ready; while :; do sleep 0.05; done",
-    ) else {
-        return;
-    };
-    let first = launching.first_pid().unwrap().cast_unsigned();
-    let supervisor = launching.pid().cast_unsigned();
-    let _record = crate::box_runtime::record_held_task_box(
-        crate::box_runtime::untracked_task_run(box_id),
-        &launching,
-    )
-    .unwrap();
-    let (entrypoint, _cleanup) = run_launcher_box(launching, output);
-    let processes = crate::box_runtime::BoxProcesses::of_box(first, supervisor);
-
-    let started = std::time::Instant::now();
-    let _stop = super::stop_task_containers(
-        box_id,
-        &entrypoint,
-        true,
-        Duration::from_secs(30),
-        &std::sync::atomic::AtomicBool::new(false),
-    )
-    .await;
-    let exit = entrypoint.await.unwrap().unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "a forced stop does not wait out the grace period"
-    );
-    // The stop kills the program, then its supervisor. A supervisor that
-    // had time to say how the program ended reports its signal; one killed
-    // first leaves the container's own account.
-    let reason = exit.reason.unwrap();
-    assert_eq!(reason.exit_code, None, "the program has no exit of its own");
-    assert!(
-        exit.code == 128 + libc::SIGKILL || reason.reason == "container received signal SIGKILL",
-        "SIGKILL ended the box: {} {}",
-        exit.code,
-        reason.reason
-    );
-    assert!(
-        processes.pids().is_empty(),
-        "no process of the box outlives the stop"
-    );
-}
-
 /// Stops the box of the box launcher that runs `script` as its first
 /// process, with `grace`: the stop's outcome, the box's exit as its host
 /// loop reported it, and how long the stop took. `None` where the host
@@ -14895,90 +14812,6 @@ async fn a_named_first_process_is_not_ended_by_its_own_sigterm() {
     let exit = entrypoint.await.unwrap().unwrap();
     let reason = exit.reason.expect("the exit has its reason");
     assert_eq!((exit.code, reason.exit_code), (128 + libc::SIGTERM, None));
-}
-
-/// Under the box launcher switch: a box held at its gate while a
-/// stop of its task run's box is under way is refused its record, and so is
-/// one of a run that a stop overtook; neither runs its program.
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stopping_box_records_no_launcher_task_box() {
-    const TEST: &str = "a_stopping_box_records_no_launcher_task_box";
-    let box_id = BoxId::mint();
-    // The marker shows a program that ran.
-    let marker = std::env::temp_dir().join(format!("launcher-task-box-{}", std::process::id()));
-    let _ = std::fs::remove_file(&marker);
-    let script = format!("echo ran > {}; echo ready; sleep 30", marker.display());
-    let Some((launching, _output)) = held_launcher_box(TEST, &script) else {
-        return;
-    };
-    // A run under way before the stop starts.
-    let run = crate::box_runtime::begin_task_run(box_id);
-
-    let stop = crate::box_runtime::begin_task_stop(box_id);
-    assert!(
-        matches!(
-            crate::box_runtime::record_held_task_box(run.id(), &launching),
-            Err(crate::box_runtime::TaskContainerRefused::BoxStopping)
-        ),
-        "a box held while its task run's box is stopping is refused"
-    );
-    drop(stop);
-    assert!(
-        matches!(
-            crate::box_runtime::record_held_task_box(run.id(), &launching),
-            Err(crate::box_runtime::TaskContainerRefused::BoxStopped)
-        ),
-        "a run the stop overtook records no box after the stop either"
-    );
-    assert_eq!(crate::box_runtime::task_containers_recorded(box_id), 0);
-    // What the run does with a refused box: it drops the launch, which ends
-    // the box at its gate.
-    let (first, supervisor) = (
-        launching.first_pid().unwrap().cast_unsigned(),
-        launching.pid().cast_unsigned(),
-    );
-    drop(launching);
-    assert!(
-        crate::box_runtime::BoxProcesses::of_box(first, supervisor)
-            .pids()
-            .is_empty(),
-        "the refused box is gone"
-    );
-    assert!(
-        !marker.exists(),
-        "the refused box's program never ran: {}",
-        marker.display()
-    );
-
-    // A run that starts after the stop records as before.
-    drop(run);
-    let Some((launching, output)) = held_launcher_box(
-        TEST,
-        "trap 'exit 0' TERM; echo ready; while :; do sleep 0.05; done",
-    ) else {
-        return;
-    };
-    let run = crate::box_runtime::begin_task_run(box_id);
-    let record = crate::box_runtime::record_held_task_box(run.id(), &launching)
-        .expect("the box records again once its stop has ended");
-    assert!(
-        crate::box_runtime::task_exit_pending(box_id),
-        "a run that recorded a box has an exit to deliver"
-    );
-    let (entrypoint, _cleanup) = run_launcher_box(launching, output);
-    let _stop = super::stop_task_containers(
-        box_id,
-        &entrypoint,
-        false,
-        Duration::from_secs(5),
-        &std::sync::atomic::AtomicBool::new(true),
-    )
-    .await;
-    entrypoint.await.unwrap().unwrap();
-    drop(record);
-    drop(run);
-    assert!(!crate::box_runtime::task_exit_pending(box_id));
 }
 
 #[test]
@@ -18583,9 +18416,9 @@ async fn until_complete_timeout_task_run_exits_124() {
     );
 }
 
-/// A stand-in task container recorded beside box `id`, as a task run
-/// records one, whose TERM trap appends `task` to `order` and exits 0.
-/// Returns the record, which must be held, and the stand-in's host loop.
+/// A stand-in for the shim of a task that runs as a process of box `id`, recorded as a task run
+/// records one. Its TERM trap appends `task` to `order` and exits 0. Returns the record, which must
+/// be held, and the stand-in's host loop.
 fn recorded_stand_in_task(
     id: BoxId,
     order: &std::path::Path,
@@ -18597,7 +18430,7 @@ fn recorded_stand_in_task(
         "trap 'echo task >> {}; exit 0' TERM",
         order.display()
     ));
-    let record = crate::box_runtime::record_task_container(
+    let record = crate::box_runtime::record_task_shim(
         crate::box_runtime::untracked_task_run(id),
         child.id(),
     )
@@ -20111,25 +19944,4 @@ fn a_scaffold_over_a_link_out_of_the_workspace_is_refused() {
     );
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "# outside\n");
     assert_eq!(std::fs::read_link(&link).unwrap(), outside);
-}
-
-#[test]
-fn a_daemon_side_task_runs_in_the_box_leaf() {
-    use sandbox::config::Verdict;
-
-    let tree = tempfile::tempdir().unwrap();
-    let root = tree.path();
-    assert_eq!(super::setup::box_task_leaf(root, "sealed"), None);
-
-    let deny_dir = sandbox::classifier::box_leaf(root, "sealed", Verdict::Deny);
-    std::fs::create_dir_all(&deny_dir).unwrap();
-    let allow_dir = sandbox::classifier::box_leaf(root, "open", Verdict::Allow);
-    std::fs::create_dir_all(&allow_dir).unwrap();
-
-    let sealed = super::setup::box_task_leaf(root, "sealed").expect("the deny-all box's leaf");
-    assert_eq!(sealed.dir(), deny_dir);
-    assert!(sealed.is_deny());
-    let open = super::setup::box_task_leaf(root, "open").expect("the allowed box's leaf");
-    assert_eq!(open.dir(), allow_dir);
-    assert!(!open.is_deny());
 }

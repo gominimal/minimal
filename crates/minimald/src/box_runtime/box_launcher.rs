@@ -432,15 +432,12 @@ pub(super) async fn launch(
         reading,
         telemetry,
         net_guard,
-        task_record: _,
-        at_gate: _,
         // The box's directories and its leaf outlive it.
         kept: (env, leaf_guard),
     } = start_box(
         planned_box,
         planned,
         host_address.then_some(session_id),
-        None,
         |_| Ok(()),
         (env, leaf_guard),
         if held {
@@ -516,7 +513,7 @@ pub(crate) fn plan_error(e: sandbox::PlanError) -> io::Error {
 ///
 /// The fields drop in this order: the box is ended and reaped before what it
 /// was planned with goes.
-pub(crate) struct Started<R = (), K = ()> {
+pub(crate) struct Started<K = ()> {
     pub(crate) launching: boxlaunch::Launching,
     /// The plan's sources and staging directory, held for the box's life.
     pub(crate) planned_box: sandbox::PlannedBox,
@@ -525,32 +522,11 @@ pub(crate) struct Started<R = (), K = ()> {
     pub(crate) telemetry: boxlaunch::telemetry::Telemetry,
     /// The provider's wiring, when it attached.
     pub(crate) net_guard: Option<Box<dyn sandbox::NetGuard>>,
-    /// The box's record against its task run, for a box started for one.
-    /// Dropping it forgets the box: hold it until the box is reaped.
-    pub(crate) task_record: Option<Box<dyn std::any::Any + Send>>,
-    /// What the caller's `at_gate` returned, for a box that was held at its
-    /// gate.
-    pub(crate) at_gate: Option<R>,
     /// What the caller gave the launch to keep for the box's life.
     pub(crate) kept: K,
 }
 
 use sandbox::launch_run::Program;
-
-/// Records the box `launching`, held at its gate, against task run `run`,
-/// as a task container is recorded, so a stop of the run's box
-/// ends it too: by its supervisor, this daemon's child, not yet reaped.
-///
-/// The box's processes are the supervisor's descendants in the daemon's own
-/// PID namespace, which is where a stop looks for a container's. The
-/// supervisor ignores the stop's SIGTERM and ends once the box's first
-/// process has; a SIGKILL ends it, and the box with it.
-pub(crate) fn record_held_task_box(
-    run: TaskRunId,
-    launching: &boxlaunch::Launching,
-) -> Result<TaskContainerRecord, TaskContainerRefused> {
-    record_task_container(run, launching.pid().cast_unsigned())
-}
 
 /// Spawns `planned_box` and drives it to its program
 /// ([`sandbox::launch_run::start_box`]), with what the daemon does for a box
@@ -563,12 +539,7 @@ pub(crate) fn record_held_task_box(
 /// unlike hakoniwa's supervisor, the launcher's stays outside the box's PID
 /// namespace.
 ///
-/// `task_run`: a box held at its gate until this records it against its
-/// task run ([`record_held_task_box`]), so a stop of the run's box reaches
-/// it. A refused record is the error, as a [`TaskContainerRefused`], and
-/// drops the launch, which ends the box before its program runs.
-///
-/// `at_gate`: called for a box held at its gate, after those two. Its error
+/// `at_gate`: called for a box held at its gate, after that. Its error
 /// ends the box the same way.
 ///
 /// `kept`: what must outlive the box; dropped only once the box is ended and
@@ -577,11 +548,10 @@ pub(crate) async fn start_box<R, G, K>(
     planned_box: sandbox::PlannedBox,
     planned: sandbox::PlannedLaunch,
     held_for: Option<boxes::SessionId>,
-    task_run: Option<crate::env::HeldBoxRecord>,
     at_gate: G,
     kept: K,
     program: Program,
-) -> io::Result<Started<R, K>>
+) -> io::Result<Started<K>>
 where
     G: FnOnce(&boxlaunch::Launching) -> io::Result<R> + Send + 'static,
     R: Send + 'static,
@@ -599,9 +569,7 @@ where
                 launching.pid().cast_unsigned(),
             )?;
         }
-        // A box a stop could not reach does not run.
-        let record = task_run.map(|record| record(launching)).transpose()?;
-        Ok((record, at_gate(launching)?))
+        at_gate(launching)
     };
     let sandbox::launch_run::Started {
         planned_box,
@@ -609,19 +577,15 @@ where
         reading,
         telemetry,
         net_guard,
-        at_gate,
+        at_gate: _,
         kept,
     } = sandbox::launch_run::start_box(planned_box, planned, at_gate, kept, program).await?;
-    let (task_record, at_gate) =
-        at_gate.map_or((None, None), |(record, held)| (record, Some(held)));
     Ok(Started {
         planned_box,
         launching,
         reading,
         telemetry,
         net_guard,
-        task_record,
-        at_gate,
         kept,
     })
 }

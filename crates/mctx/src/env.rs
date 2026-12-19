@@ -37,10 +37,12 @@ impl EnvChannel<'_> {
         stream: &mut UnixStream,
         rootfs: &Path,
     ) {
+        let names: Vec<&str> = pkgs.iter().map(|t| t.0).collect();
         if pkgs
             .iter()
             .all(|(_n, bsr)| self.graph.top_levels.contains(bsr))
         {
+            writeln!(stream, "{}", already_installed(&names)).ok();
             return;
         }
 
@@ -50,74 +52,68 @@ impl EnvChannel<'_> {
                 new_graph.top_levels.push(*bsr);
             }
         });
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        if let Err(e) = rt.block_on(self.ctx.build_graph(&new_graph, false, None)) {
-            writeln!(stream, "error: {}", e).ok();
-            return;
-        };
-
         let transitives = Transitives::for_toplevels(
             &new_graph,
             pkgs.iter().map(|(_n, bsr)| *bsr).collect(),
             false,
         );
-        match SetupForPackages::build(
+        let setup = match SetupForPackages::build(
             &new_graph,
             transitives
                 .keys()
                 .filter(|bsr| !self.has_packages.contains(bsr)),
         ) {
-            Ok(setup) => {
-                if !setup.fs_mappings.dir.is_empty() || !setup.fs_mappings.file.is_empty() {
-                    writeln!(stream, "msg:Error: A package needed for this install requires files from your host to be attached,").ok();
-                    writeln!(
-                        stream,
-                        "msg:which cannot be performed within an existing session."
-                    )
-                    .ok();
-                    writeln!(stream, "msg:").ok();
-                    writeln!(stream, "msg:Exit the session, add the package yourself, and then restart your session to work around this.").ok();
-                    writeln!(stream, "error: Failed installation.").ok();
+            Ok(setup) => setup,
+            Err(e) => {
+                writeln!(stream, "{}", install_failed(&names, &e)).ok();
+                return;
+            }
+        };
+        if let Some(refusal) = host_attachment_refusal(&names, &setup) {
+            for line in refusal {
+                writeln!(stream, "{line}").ok();
+            }
+            return;
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        if let Err(e) = rt.block_on(self.ctx.build_graph(&new_graph, false, None)) {
+            writeln!(stream, "{}", install_failed(&names, &e)).ok();
+            return;
+        };
+
+        for want_dir in setup.state_dirs {
+            if let Err(e) = std::fs::create_dir_all(self.state_dir.join(want_dir)) {
+                writeln!(stream, "{}", install_failed(&names, &e)).ok();
+                return;
+            }
+        }
+        let env_vars = setup.env_vars;
+        for bsr in transitives.keys() {
+            if !self.has_packages.insert(*bsr) {
+                continue;
+            }
+            let dir = match self.ctx.daemon.cache.read_dir(&new_graph.spec_hash(bsr)) {
+                Ok(entry) => entry.path().to_path_buf(),
+                Err(e) => {
+                    writeln!(stream, "{}", install_failed(&names, &e)).ok();
                     return;
                 }
-
-                for want_dir in setup.state_dirs {
-                    std::fs::create_dir_all(self.state_dir.join(want_dir)).unwrap();
-                }
-                setup.env_vars.iter().for_each(|(k, v)| {
-                    writeln!(stream, "set_env:{}:{}", k, v).ok();
-                });
-            }
-            Err(e) => {
-                writeln!(stream, "error: {}", e).ok();
+            };
+            if let Err(e) = common::hardlink_dir_contents(&dir, rootfs) {
+                let error = format!("hardlinking: {e}");
+                writeln!(stream, "{}", install_failed(&names, &error)).ok();
                 return;
             }
         }
-        for bsr in transitives.keys() {
-            if self.has_packages.insert(*bsr)
-                && let Err(e) = common::hardlink_dir_contents(
-                    self.ctx
-                        .daemon
-                        .cache
-                        .read_dir(&new_graph.spec_hash(bsr))
-                        .unwrap()
-                        .path(),
-                    rootfs,
-                )
-            {
-                writeln!(stream, "error: {}", e).ok();
-                return;
-            }
+        for (k, v) in &env_vars {
+            let line = set_env_line(k, v).unwrap_or_else(|refusal| refusal);
+            writeln!(stream, "{line}").ok();
         }
-        writeln!(
-            stream,
-            "msg:Installed {}",
-            pkgs.iter().map(|t| t.0).collect::<Vec<_>>().join(", ")
-        )
-        .ok();
+        writeln!(stream, "{}", installed(&names)).ok();
         *self.graph = new_graph;
     }
 
@@ -130,99 +126,73 @@ impl EnvChannel<'_> {
             .collect()
     }
 
-    fn write_error(e: Error, stream: &mut UnixStream) {
-        let mut buf = codespan_reporting::term::termcolor::NoColor::new(Vec::with_capacity(512));
-        e.report_to(&mut buf);
-        for line in buf.into_inner().split(|c| *c == b'\n') {
-            stream.write_all(b"msg:").ok();
-            stream.write_all(line).ok();
-            stream.write_all(b"\n").ok();
-        }
-        writeln!(stream, "error: sandbox command failed.").ok();
-    }
-
     fn run_check(&mut self, stream: &mut UnixStream, _rootfs: &Path, args: &str) {
-        let mut flag_packages = false;
-        let mut flag_stacks = false;
-        let mut fix = false;
-        let mut filter_names: Vec<String> = Vec::new();
-
-        for token in args.split_whitespace() {
-            match token {
-                "--packages" => flag_packages = true,
-                "--stacks" => flag_stacks = true,
-                "--fix" => fix = true,
-                _ => filter_names.push(token.to_string()),
+        let args = match CheckArgs::parse(args) {
+            Ok(args) => args,
+            Err(refusal) => {
+                write_error_end(stream, &refusal.to_string());
+                return;
             }
-        }
-
-        let check_all = !flag_packages && !flag_stacks;
-
+        };
         let mut check_ctx = match self.ctx.cloned_reinit() {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return write_check_end(stream, false, &e.to_string()),
             Ok(ctx) => ctx,
         };
+        let Some(upstream_dir) = check_ctx.minimal_file().dir_path().map(Path::to_path_buf) else {
+            return write_check_end(stream, false, CHECK_NO_PROJECT);
+        };
         let graph = match check_ctx.graph_from_all_packages() {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return write_check_end(stream, false, &e.to_string()),
             Ok(g) => g,
         };
 
-        let upstream_dir = check_ctx.minimal_file().dir_path().unwrap().to_path_buf();
-
-        let mut checks_stream = match check::run_checks(
-            if check_all || flag_packages {
-                Some(upstream_dir.join("packages"))
-            } else {
-                None
-            },
-            if check_all || flag_stacks {
-                Some(upstream_dir.join("stacks"))
-            } else {
-                None
-            },
+        let checks_stream = check::run_checks(
+            args.packages.then(|| upstream_dir.join("packages")),
+            args.stacks.then(|| upstream_dir.join("stacks")),
             check::CheckCtx::new(
-                filter_names,
+                args.names,
                 vec![],
-                fix,
+                args.fix,
                 Some(std::sync::Arc::new(tokio::sync::RwLock::new(graph))),
                 check_ctx.stdlib_dir().to_path_buf(),
                 check_ctx.local_cache(),
                 self.ot.clone(),
                 self.daemon_id.clone(),
             ),
-        ) {
-            Err(e) => return EnvChannel::write_error(e.into(), stream),
+        );
+        let mut checks_stream = match checks_stream {
+            Err(e) => return write_check_end(stream, false, &check_failed(&e)),
             Ok(res_stream) => res_stream,
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
-        if let Err(e) = rt.block_on(async {
-            while let Some((heading, result)) = checks_stream.next().await {
-                let checks = result?;
-                writeln!(stream, "msg:").ok();
-                writeln!(stream, "msg:{}", heading).ok();
-                for check in checks {
-                    writeln!(stream, "msg:{}...{}", check.check, check.verdict).ok();
-                    for err in check.err {
-                        writeln!(stream, "msg:\t{}", err).ok();
-                    }
-                }
+        let outcome = rt.block_on(async {
+            let mut failed = false;
+            while let Some((object, result)) = checks_stream.next().await {
+                let results = result?;
+                failed |= results
+                    .iter()
+                    .any(|r| matches!(r.verdict, check::CheckVerdict::Fail));
+                write_msg_lines(stream, check_object_lines(&object, &results));
             }
-            Ok::<(), check::Error>(())
-        }) {
-            writeln!(stream, "error: {}", e).ok();
+            Ok::<bool, check::Error>(failed)
+        });
+        match outcome {
+            Ok(false) => write_check_end(stream, true, CHECK_PASSED),
+            Ok(true) => write_check_end(stream, false, CHECK_SOME_FAILED),
+            Err(e) => write_check_end(stream, false, &check_failed(&e)),
         }
     }
 
     fn run_patched_pkg(&mut self, stream: &mut UnixStream, _rootfs: &Path, pkg_name: &str) {
         let mut build_ctx = match self.ctx.cloned_reinit() {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return commands::write_error_tagged(&e, stream, "msg"),
             Ok(ctx) => ctx,
         };
         let graph = match build_ctx.graph_from_package_names([pkg_name]) {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return commands::write_error_tagged(&e, stream, "msg"),
             Ok(g) => g,
         };
 
@@ -291,13 +261,18 @@ impl EnvChannel<'_> {
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             Ok::<(), anyhow::Error>(())
         }) {
-            writeln!(stream, "error: {:#}", e).ok();
+            writeln!(
+                stream,
+                "{}",
+                patched_build_failed(pkg_name, &format!("{e:#}"))
+            )
+            .ok();
             return;
         };
         writeln!(
             stream,
-            "msg:Written to cache with hash {}",
-            graph.spec_hash(&bsr).patched_slot().0
+            "{}",
+            patched_build_written(&graph.spec_hash(&bsr).patched_slot().0)
         )
         .ok();
     }
@@ -544,8 +519,9 @@ impl EnvChannel<'_> {
         raw: Option<&[u8]>,
         rootfs: &Path,
     ) {
-        // handle, eg: echo 'add-ephemeral%mermaid-ascii' | socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock
-
+        // A box of a task records no telemetry of its own, so the prefix is
+        // only removed.
+        let line = InBoxRequest::split(line).request;
         let (command, data) = match commands::parse(line, BoxKind::Task) {
             Ok(request) => request,
             Err(refusal) => {
@@ -556,7 +532,7 @@ impl EnvChannel<'_> {
         let add_dep = match command {
             InBoxCommand::AddSession => match self.parse_pkgs_line(data) {
                 Err(n) => {
-                    writeln!(stream, "error: no such package '{}'", n).ok();
+                    writeln!(stream, "{}", no_such_package(n)).ok();
                     None
                 }
                 Ok(pkgs) => {
@@ -566,7 +542,7 @@ impl EnvChannel<'_> {
             },
             InBoxCommand::AddBuild => match self.parse_pkgs_line(data) {
                 Err(n) => {
-                    writeln!(stream, "error: no such package '{}'", n).ok();
+                    writeln!(stream, "{}", no_such_package(n)).ok();
                     None
                 }
                 Ok(pkgs) => {
@@ -576,7 +552,7 @@ impl EnvChannel<'_> {
             },
             InBoxCommand::AddRuntime => match self.parse_pkgs_line(data) {
                 Err(n) => {
-                    writeln!(stream, "error: no such package '{}'", n).ok();
+                    writeln!(stream, "{}", no_such_package(n)).ok();
                     None
                 }
                 Ok(pkgs) => {
@@ -586,7 +562,7 @@ impl EnvChannel<'_> {
             },
             InBoxCommand::AddTask => match self.parse_pkgs_line(data) {
                 Err(n) => {
-                    writeln!(stream, "error: no such package '{}'", n).ok();
+                    writeln!(stream, "{}", no_such_package(n)).ok();
                     None
                 }
                 Ok(pkgs) => {
@@ -600,30 +576,7 @@ impl EnvChannel<'_> {
                 }
             },
             InBoxCommand::Search => {
-                self.graph
-                    .fuzzy_name_search(data, 8)
-                    .iter()
-                    .for_each(|(bsr, m)| {
-                        let b = self.graph.get(bsr).unwrap();
-                        let name = &b.name;
-                        if name.ends_with(" (prebuilt)") {
-                            return;
-                        }
-
-                        write!(stream, "msg: * {}", name).ok();
-                        if let Some(v) = b.upstream_version() {
-                            write!(stream, " (version {})", v).ok();
-                        }
-                        if !m.outputs.is_empty() {
-                            write!(
-                                stream,
-                                " [provides {}]",
-                                m.outputs.keys().cloned().collect::<Vec<_>>().join(",")
-                            )
-                            .ok();
-                        }
-                        writeln!(stream).ok();
-                    });
+                write_search(self.graph, data, stream);
                 None
             }
             InBoxCommand::Check => {
@@ -638,7 +591,10 @@ impl EnvChannel<'_> {
             }
             InBoxCommand::Run => {
                 let mut request = TaskRunRequest::parse(data);
-                if let Some(data) = raw.and_then(|raw| raw.splitn(2, |b| *b == b'%').nth(1)) {
+                if let Some(data) = raw
+                    .map(request_bytes)
+                    .and_then(|raw| raw.splitn(2, |b| *b == b'%').nth(1))
+                {
                     request.mark_invalid_bytes(data);
                 }
                 self.run_task(stream, request);
@@ -661,7 +617,7 @@ impl EnvChannel<'_> {
                 add_mode,
             )
         {
-            writeln!(stream, "error: {}", e).ok();
+            write_error_end(stream, &e.to_string());
         }
     }
 }
@@ -900,7 +856,9 @@ pub struct RunCommand {
 }
 
 impl RunCommand {
-    fn into_invocation(self) -> Invocation {
+    /// The command as one sandbox invocation.
+    #[must_use]
+    pub fn into_invocation(self) -> Invocation {
         let mut argv = self.argv.into_iter();
         Invocation {
             executable: argv.next().unwrap_or_default(),
@@ -952,7 +910,7 @@ pub fn task_run_command(
             })?;
         Some(parsed)
     };
-    match run_command_parsed(task, parsed.as_ref()).map_err(RunCommandError::Other)? {
+    match task_command(task, parsed.as_ref()).map_err(RunCommandError::Other)? {
         None => Err(RunCommandError::Steps),
         Some(command)
             if command
@@ -972,9 +930,14 @@ fn with_args_refusal(rendered: &str) -> String {
     lines.join("\n")
 }
 
-/// The interpolated argv of `task`, with a `bash` action's argument
-/// variables. `None` for `cmdcmd`. An empty program is returned as is.
-fn run_command_parsed(
+/// The interpolated argv of `task` for arguments already parsed, with a
+/// `bash` action's argument variables. `None` for `cmdcmd`. An empty program
+/// is returned as is.
+///
+/// # Errors
+///
+/// The action's strings do not evaluate, or its argument variables collide.
+pub fn task_command(
     task: &mfile::Task,
     parsed_args: Option<&args::ArgsSet>,
 ) -> Result<Option<RunCommand>, Error> {
@@ -1758,7 +1721,7 @@ impl<'a> Env<'a> {
         task: &mfile::Task,
         parsed_args: Option<&args::ArgsSet>,
     ) -> Result<(bool, Vec<Invocation>), Error> {
-        if let Some(command) = run_command_parsed(task, parsed_args)? {
+        if let Some(command) = task_command(task, parsed_args)? {
             return Ok((task.interactive, vec![command.into_invocation()]));
         }
         let mapped_task = interpolate_task_strings(task, parsed_args)?;
@@ -1936,7 +1899,7 @@ fn install_min_helpers(rootfs: PathBuf) -> Result<(), std::io::Error> {
 
     std::fs::write(
         usr_bin.join("min"),
-        commands::helper_for_release(MIN_SCRIPT, mfile::legacy::this_release()),
+        min_helper(BoxKind::Task, mfile::legacy::this_release()),
     )?;
     std::fs::set_permissions(
         rootfs.join("usr").join("bin").join("min"),
@@ -1949,7 +1912,328 @@ fn install_min_helpers(rootfs: PathBuf) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-const MIN_SCRIPT: &str = commands::TASK_BOX_HELPER;
+/// The line of the `min` helper that [`min_helper`] fills in with the kind of box.
+const BOX_KIND_LINE: &str = "__min_box_kind=__MIN_BOX_KIND__\n";
+
+/// The `min` helper script for a box of `kind`, as `release` installs it.
+#[must_use]
+pub fn min_helper(kind: BoxKind, release: &str) -> String {
+    let kind = match kind {
+        BoxKind::Session => "session",
+        BoxKind::Task => "task",
+    };
+    commands::helper_for_release(commands::MIN_HELPER, release).replacen(
+        BOX_KIND_LINE,
+        &format!("__min_box_kind={kind}\n"),
+        1,
+    )
+}
+
+/// One request line from the `min` helper, split from the telemetry prefix
+/// the helper may write before it.
+///
+/// The helper writes `otel%<value>%<method>%<data>` when the box has
+/// `MINIMAL_OTEL=off`, else `traceparent%<context>%<method>%<data>` when the
+/// box has a `TRACEPARENT`, else the bare `<method>%<data>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InBoxRequest<'a> {
+    /// The W3C trace context of a `traceparent%` prefix.
+    pub traceparent: Option<&'a str>,
+    /// The value of an `otel%` prefix.
+    pub otel: Option<&'a str>,
+    /// The `<method>%<data>` request after the prefix.
+    pub request: &'a str,
+}
+
+impl<'a> InBoxRequest<'a> {
+    /// Splits `line` into its telemetry prefix and its request.
+    #[must_use]
+    pub fn split(line: &'a str) -> Self {
+        let bare = Self {
+            traceparent: None,
+            otel: None,
+            request: line,
+        };
+        let Some((name, rest)) = line.split_once('%') else {
+            return bare;
+        };
+        if name != "traceparent" && name != "otel" {
+            return bare;
+        }
+        let Some((value, request)) = rest.split_once('%') else {
+            return Self {
+                request: rest,
+                ..bare
+            };
+        };
+        if name == "traceparent" {
+            Self {
+                traceparent: Some(value),
+                request,
+                ..bare
+            }
+        } else {
+            Self {
+                otel: Some(value),
+                request,
+                ..bare
+            }
+        }
+    }
+}
+
+/// The `<method>%<data>` bytes of a raw request line, after the prefix that
+/// [`InBoxRequest::split`] removes.
+#[must_use]
+pub fn request_bytes(raw: &[u8]) -> &[u8] {
+    let split = |bytes: &'_ [u8]| -> Option<(usize, usize)> {
+        let at = bytes.iter().position(|b| *b == b'%')?;
+        Some((at, at + 1))
+    };
+    let Some((name_end, rest_at)) = split(raw) else {
+        return raw;
+    };
+    let name = &raw[..name_end];
+    if name != b"traceparent" && name != b"otel" {
+        return raw;
+    }
+    let rest = &raw[rest_at..];
+    match split(rest) {
+        Some((_, request_at)) => &rest[request_at..],
+        None => rest,
+    }
+}
+
+/// The line an in-box `min add` sends back for a package name the project
+/// does not have.
+#[must_use]
+pub fn no_such_package(name: &str) -> String {
+    format!("error: no such package '{name}'")
+}
+
+/// The line an in-box `min add` sends when every package of `names` is
+/// already in the box.
+#[must_use]
+pub fn already_installed(names: &[&str]) -> String {
+    format!("msg:Already installed: {}", names.join(", "))
+}
+
+/// The line an in-box `min add` sends once it has installed `names`.
+#[must_use]
+pub fn installed(names: &[&str]) -> String {
+    format!("msg:Installed {}", names.join(", "))
+}
+
+/// The line that ends an in-box `min add` whose install of `names` stopped on
+/// `error`. The helper exits 1 on it.
+#[must_use]
+pub fn install_failed(names: &[&str], error: &dyn std::fmt::Display) -> String {
+    error_end_lines(&format!("could not install {}: {error}", names.join(", "))).join("\n")
+}
+
+/// The lines an in-box `min add` of `names` sends instead of installing them,
+/// when `setup` needs files attached from the host. A running box cannot gain
+/// an attachment, so the install stops before it links anything. The last
+/// line is an [`install_failed`] line, so the helper exits 1. Returns `None`
+/// when `setup` needs no attachment.
+#[must_use]
+pub fn host_attachment_refusal(names: &[&str], setup: &SetupForPackages) -> Option<Vec<String>> {
+    if setup.fs_mappings.dir.is_empty() && setup.fs_mappings.file.is_empty() {
+        return None;
+    }
+    Some(vec![
+        "msg:Error: A package needed for this install requires files from your host to be attached,".to_string(),
+        "msg:which cannot be performed within a running box.".to_string(),
+        "msg:".to_string(),
+        format!(
+            "msg:Exit the box, run min add {} in the project, and then start the box again.",
+            names.join(" ")
+        ),
+        install_failed(names, &"it needs files attached from the host"),
+    ])
+}
+
+/// The line an in-box `min add` sends to set `key` to `value` in the box's
+/// shell.
+///
+/// # Errors
+///
+/// Returns the `msg:` line that refuses the variable. Bash evaluates the
+/// subscript of a declared name, so a name that is not a plain variable name
+/// runs commands in the shell. The helper refuses a value that starts with
+/// `(`, because the shell reads it as an array.
+pub fn set_env_line(key: &str, value: &str) -> Result<String, String> {
+    if !graph::is_valid_env_var_name(key) {
+        return Err(format!(
+            "msg:min: refusing to export environment variable with an invalid name: {}",
+            commands::one_line(key)
+        ));
+    }
+    if value.starts_with('(') {
+        return Err(format!(
+            "msg:min: refusing to export {key}: a value starting with ( would be read as an array"
+        ));
+    }
+    Ok(format!("set_env:{key}:{value}"))
+}
+
+/// The line an in-box `min package patched-build` sends once the patched
+/// build is in the cache under `hash`.
+#[must_use]
+pub fn patched_build_written(hash: &dyn std::fmt::Display) -> String {
+    format!("msg:Written to cache with hash {hash}")
+}
+
+/// The line that ends an in-box `min package patched-build` of `package`
+/// that stopped on `error`. The helper exits 1 on it.
+#[must_use]
+pub fn patched_build_failed(package: &str, error: &dyn std::fmt::Display) -> String {
+    error_end_lines(&format!("could not build {package}: {error}")).join("\n")
+}
+
+/// Writes the answer to an in-box `min package search <term>`: the eight
+/// packages whose names are closest to `term`.
+pub fn write_search(graph: &Graph, term: &str, stream: &mut impl Write) {
+    for (bsr, m) in graph.fuzzy_name_search(term, 8).iter() {
+        let Some(b) = graph.get(bsr) else {
+            continue;
+        };
+        let name = &b.name;
+        if name.ends_with(" (prebuilt)") {
+            continue;
+        }
+        let mut line = format!("msg: * {name}");
+        if let Some(v) = b.upstream_version() {
+            line.push_str(&format!(" (version {v})"));
+        }
+        if !m.outputs.is_empty() {
+            let outputs = m.outputs.keys().cloned().collect::<Vec<_>>().join(",");
+            line.push_str(&format!(" [provides {outputs}]"));
+        }
+        writeln!(stream, "{line}").ok();
+    }
+}
+
+/// What an in-box `min check` checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckArgs {
+    /// Check the project's packages.
+    pub packages: bool,
+    /// Check the project's stacks.
+    pub stacks: bool,
+    /// Fix what a checker can fix.
+    pub fix: bool,
+    /// The packages and stacks to check. Empty checks every one.
+    pub names: Vec<String>,
+}
+
+impl CheckArgs {
+    /// Reads the arguments of `min check`. With neither `--packages` nor
+    /// `--stacks`, both are checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal, without its `error: ` tag, for an argument that
+    /// starts with `-` and is not a flag of `min check`. As a name it would
+    /// match nothing, and the check would pass without checking anything.
+    pub fn parse(args: &str) -> Result<Self, String> {
+        let mut parsed = Self {
+            packages: false,
+            stacks: false,
+            fix: false,
+            names: Vec::new(),
+        };
+        for token in args.split_whitespace() {
+            match token {
+                "--packages" => parsed.packages = true,
+                "--stacks" => parsed.stacks = true,
+                "--fix" => parsed.fix = true,
+                flag if flag.starts_with('-') => {
+                    return Err(format!(
+                        "min check has no flag '{}'. Run min check --help to see its flags.",
+                        flag.escape_debug()
+                    ));
+                }
+                name => parsed.names.push(name.to_string()),
+            }
+        }
+        if !parsed.packages && !parsed.stacks {
+            parsed.packages = true;
+            parsed.stacks = true;
+        }
+        Ok(parsed)
+    }
+}
+
+/// The last line of an in-box `min check` that checked everything and found
+/// no failure.
+pub const CHECK_PASSED: &str = "check finished";
+/// The last line of an in-box `min check` that found a failing check.
+pub const CHECK_SOME_FAILED: &str = "some checks failed";
+/// The last line of an in-box `min check` in a project with no `minimal.toml`.
+pub const CHECK_NO_PROJECT: &str = "no minimal.toml in workbench";
+
+/// The last line of an in-box `min check` that stopped on `error`.
+#[must_use]
+pub fn check_failed(error: &dyn std::fmt::Display) -> String {
+    format!("check failed: {error}")
+}
+
+/// The lines an in-box `min check` prints for one checked package or stack:
+/// a blank line, the object, then each check with its verdict and errors.
+#[must_use]
+pub fn check_object_lines(
+    object: &dyn std::fmt::Display,
+    results: &[check::CheckResult],
+) -> Vec<String> {
+    let mut lines = vec![String::new(), object.to_string()];
+    for result in results {
+        lines.push(format!("{}...{}", result.check, result.verdict));
+        lines.extend(result.err.iter().map(|err| format!("\t{err}")));
+    }
+    lines
+}
+
+/// Sends `lines` to the `min` helper, which prints each one on stdout.
+pub fn write_msg_lines<S: std::fmt::Display>(
+    stream: &mut impl Write,
+    lines: impl IntoIterator<Item = S>,
+) {
+    for line in lines {
+        writeln!(stream, "msg:{line}").ok();
+    }
+}
+
+/// Sends the last line of an in-box `min check`. A run that is not `ok` ends
+/// with an `error:` line, so the helper exits 1.
+pub fn write_check_end(stream: &mut impl Write, ok: bool, message: &str) {
+    if ok {
+        write_msg_lines(stream, message.lines());
+    } else {
+        write_error_end(stream, message);
+    }
+}
+
+/// Sends the lines that end an in-box command on the error `message`, so the
+/// helper prints every line of it to stderr and exits 1.
+pub fn write_error_end(stream: &mut impl Write, message: &str) {
+    for line in error_end_lines(message) {
+        writeln!(stream, "{line}").ok();
+    }
+}
+
+/// The lines that end an in-box command on the error `message`. The helper
+/// stops reading at its first `error:` line, so each line of `message` after
+/// the first is sent before it as an `err:` line, which the helper prints to
+/// stderr, and the first line is the `error:` line that comes last.
+#[must_use]
+pub fn error_end_lines(message: &str) -> Vec<String> {
+    let mut lines = message.lines();
+    let headline = lines.next().unwrap_or_default();
+    let mut sent: Vec<String> = lines.map(|line| format!("err:{line}")).collect();
+    sent.push(format!("error: {headline}"));
+    sent
+}
 
 /// Where the stdin slot of a run leaves the forwarded stdin it started, or
 /// the error that stopped it.
@@ -3626,6 +3910,211 @@ mod tests {
         );
     }
 
+    /// Runs the task box's `min` helper with `args` and a `socat` stand-in
+    /// that answers `reply`. Returns stdout, stderr and the exit code, or
+    /// `None` when the host has no bash.
+    fn run_task_helper(args: &[&str], reply: &[String]) -> Option<(String, String, i32)> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempdir().unwrap();
+        let helper = tmp.path().join("min");
+        std::fs::write(
+            &helper,
+            min_helper(BoxKind::Task, mfile::legacy::this_release()),
+        )
+        .unwrap();
+        let reply_file = tmp.path().join("reply");
+        let mut text = reply.join("\n");
+        text.push('\n');
+        std::fs::write(&reply_file, text).unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let socat = bin.join("socat");
+        std::fs::write(
+            &socat,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\ncat '{}'\n",
+                reply_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&socat, Permissions::from_mode(0o755)).unwrap();
+        let out = std::process::Command::new("bash")
+            .arg(&helper)
+            .args(args)
+            .env_remove("TRACEPARENT")
+            .env_remove("MINIMAL_OTEL")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .output()
+            .map_err(|e| eprintln!("no bash to run the min helper with, skipping: {e}"))
+            .ok()?;
+        Some((
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code().unwrap_or(-1),
+        ))
+    }
+
+    /// The helper script carries the line that [`min_helper`] fills in, so
+    /// each kind of box gets a script that names its own kind.
+    #[test]
+    fn min_helper_fills_in_the_box_kind() {
+        let release = mfile::legacy::this_release();
+        assert!(
+            commands::helper_for_release(commands::MIN_HELPER, release).contains(BOX_KIND_LINE)
+        );
+        for (kind, name) in [(BoxKind::Session, "session"), (BoxKind::Task, "task")] {
+            let script = min_helper(kind, release);
+            assert!(!script.contains("__MIN_BOX_KIND__"), "{name}");
+            assert!(
+                script.contains(&format!("\n__min_box_kind={name}\n")),
+                "{name}"
+            );
+        }
+    }
+
+    /// The shared in-box commands answer through the shared lines, and the
+    /// task box's `min` exits 0 for an answer that ends well and 1 for one
+    /// that ends with an `error:` line.
+    #[cfg(unix)]
+    #[test]
+    fn shared_commands_keep_their_exit_codes() {
+        let (state_dir, _project, mut ctx, mut graph) = setup_writable_ctx_and_graph();
+        let mut chan = EnvChannel {
+            graph: &mut graph,
+            ctx: &mut ctx,
+            task_name: "test-task".to_string(),
+            state_dir: state_dir.path().to_path_buf(),
+            has_packages: HashSet::new(),
+            ot: None,
+            daemon_id: None,
+        };
+        let rootfs = tempdir().unwrap();
+        let answer = |chan: &mut EnvChannel<'_>, line: &str| {
+            let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            chan.handle(&mut ours, line, rootfs.path());
+            drop(ours);
+            read_lines(&theirs)
+        };
+
+        let refused = answer(&mut chan, "check%--bogus");
+        assert_eq!(
+            refused,
+            error_end_lines(&CheckArgs::parse("--bogus").unwrap_err().to_string())
+        );
+
+        let checked = answer(&mut chan, "check%");
+        let last = checked.last().expect("min check sends a last line");
+        assert!(
+            [
+                format!("msg:{CHECK_PASSED}"),
+                format!("error: {CHECK_SOME_FAILED}")
+            ]
+            .contains(last)
+                || last.starts_with("error: check failed: "),
+            "{checked:?}"
+        );
+
+        let searched = answer(&mut chan, "search%uroot");
+        let mut expected = Vec::new();
+        write_search(chan.graph, "uroot", &mut expected);
+        assert_eq!(
+            searched.join("\n") + "\n",
+            String::from_utf8(expected).unwrap()
+        );
+        assert_eq!(
+            answer(
+                &mut chan,
+                "traceparent%00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01%search%uroot"
+            ),
+            searched,
+            "a request with a trace prefix is answered as the bare request"
+        );
+        assert_eq!(answer(&mut chan, "otel%off%search%uroot"), searched);
+
+        let missing = answer(&mut chan, "add-session%nonexistent-pkg-xyz");
+        assert_eq!(missing, [no_such_package("nonexistent-pkg-xyz")]);
+
+        let uroot = *chan.graph.by_name("uroot").expect("fakerepo has uroot");
+        chan.graph.top_levels = vec![uroot];
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        chan.install(&vec![("uroot", uroot)], &mut ours, rootfs.path());
+        drop(ours);
+        let already = read_lines(&theirs);
+        assert_eq!(already, [already_installed(&["uroot"])]);
+
+        let unbuilt = answer(&mut chan, "patched-pkg%nonexistent-pkg-xyz");
+        assert_eq!(
+            unbuilt.last().map(String::as_str),
+            Some("error: sandbox command failed."),
+            "{unbuilt:?}"
+        );
+
+        let passed = vec![format!("msg:{CHECK_PASSED}")];
+        let failed = vec![format!("error: {CHECK_SOME_FAILED}")];
+        let install_refused = vec![install_failed(&["uroot"], &"no space left")];
+        let written = vec![patched_build_written(&"0123abcd")];
+        let build_failed = vec![patched_build_failed("uroot", &"no space left")];
+        let detailed = error_end_lines(&check_failed(
+            &"the project has errors\n  packages/a.ncl: bad",
+        ));
+        assert_eq!(
+            detailed,
+            [
+                "err:  packages/a.ncl: bad".to_string(),
+                "error: check failed: the project has errors".to_string()
+            ]
+        );
+        let cases: [(&[&str], &[String], i32); 12] = [
+            (&["check"], &detailed, 1),
+            (&["check", "--bogus"], &refused, 1),
+            (&["check"], &passed, 0),
+            (&["check"], &failed, 1),
+            (&["check"], &checked, i32::from(last.starts_with("error:"))),
+            (&["package", "search", "uroot"], &searched, 0),
+            (&["add", "nonexistent-pkg-xyz"], &missing, 1),
+            (&["add", "uroot"], &already, 0),
+            (&["add", "uroot"], &install_refused, 1),
+            (
+                &["package", "patched-build", "nonexistent-pkg-xyz"],
+                &unbuilt,
+                1,
+            ),
+            (&["package", "patched-build", "uroot"], &written, 0),
+            (&["package", "patched-build", "uroot"], &build_failed, 1),
+        ];
+        for (args, reply, code) in cases {
+            let Some((out, err, exit)) = run_task_helper(args, reply) else {
+                return;
+            };
+            assert_eq!(exit, code, "min {args:?} answered {reply:?}: {out} {err}");
+        }
+        let Some((out, err, _)) = run_task_helper(&["check"], &failed) else {
+            return;
+        };
+        assert_eq!(
+            (out.as_str(), err.as_str()),
+            ("", "error: some checks failed\n")
+        );
+        let Some((out, err, _)) = run_task_helper(&["check"], &detailed) else {
+            return;
+        };
+        assert_eq!(
+            (out.as_str(), err.as_str()),
+            (
+                "",
+                "  packages/a.ncl: bad\nerror: check failed: the project has errors\n"
+            )
+        );
+    }
+
     /// From release 0.9.0 the task box's `min add --session` prints the `min add --box` command
     /// to run, exits 2, and sends no request, as the session box's helper does.
     #[cfg(unix)]
@@ -3635,7 +4124,7 @@ mod tests {
 
         let tmp = tempdir().unwrap();
         let helper = tmp.path().join("min_helper.sh");
-        std::fs::write(&helper, commands::helper_for_release(MIN_SCRIPT, "0.9.0")).unwrap();
+        std::fs::write(&helper, min_helper(BoxKind::Task, "0.9.0")).unwrap();
         let sent = tmp.path().join("sent");
         let bin = tmp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
@@ -3671,8 +4160,7 @@ mod tests {
 
     /// A `set_env:` variable name began as package metadata. Bash evaluates the name of a
     /// `declare`d variable for array subscripts, so a crafted one such as
-    /// `X[$(touch /tmp/pwned)]` would run in the user's live shell. `minimald`'s
-    /// `env_min_helper.sh` has the same guard and the same test.
+    /// `X[$(touch /tmp/pwned)]` would run in the user's live shell.
     #[cfg(unix)]
     #[test]
     fn a_set_env_line_with_a_crafted_name_is_refused_not_evaluated() {
@@ -3680,7 +4168,11 @@ mod tests {
 
         let tmp = tempdir().unwrap();
         let helper = tmp.path().join("min_helper.sh");
-        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        std::fs::write(
+            &helper,
+            min_helper(BoxKind::Task, mfile::legacy::this_release()),
+        )
+        .unwrap();
 
         // The crafted name would `touch` this if bash evaluated the subscript.
         let marker = tmp.path().join("pwned");
@@ -3745,7 +4237,11 @@ mod tests {
 
         let tmp = tempdir().unwrap();
         let helper = tmp.path().join("min_helper.sh");
-        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        std::fs::write(
+            &helper,
+            min_helper(BoxKind::Task, mfile::legacy::this_release()),
+        )
+        .unwrap();
 
         // Created only if the parenthesised value were expanded.
         let marker = tmp.path().join("ran");
@@ -3836,7 +4332,11 @@ mod tests {
 
         let tmp = tempdir().unwrap();
         let helper = tmp.path().join("min_helper.sh");
-        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        std::fs::write(
+            &helper,
+            min_helper(BoxKind::Task, mfile::legacy::this_release()),
+        )
+        .unwrap();
         let bin = tmp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let pidfile = tmp.path().join("socat.pid");
@@ -3949,7 +4449,11 @@ mod tests {
     fn min_helper_run_acts_on_a_signal_held_back_while_socat_starts() {
         let tmp = tempdir().unwrap();
         let helper = tmp.path().join("min_helper.sh");
-        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        std::fs::write(
+            &helper,
+            min_helper(BoxKind::Task, mfile::legacy::this_release()),
+        )
+        .unwrap();
         let pidfile = tmp.path().join("socat.pid");
         let alive = |pid: u32| {
             std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -4024,28 +4528,61 @@ mod tests {
         }
     }
 
-    /// A nested `min task run` whose connection fails before the `exit:`
-    /// line says so and exits 125, as in a session box. A run that ends with
-    /// its `exit:` line prints nothing extra.
-    #[test]
-    fn min_helper_run_reports_a_failed_connection() {
+    /// A stand-in for socat that fails to connect, as socat does when the
+    /// host socket is missing. It exits without reading the request.
+    const SOCAT_CONNECT_FAILS: &str = "#!/bin/sh\necho 'socat[1] E connect(5, AF=1 \"/run/minenv_sock\", 18): No such file or directory' >&2\nexit 1\n";
+
+    /// Runs `min task run build` with `args` through the helper with
+    /// `stand_in` as socat and stdin from /dev/null, and returns its exit
+    /// code, stdout and stderr, or `None` when there is no bash to run it
+    /// with.
+    fn run_helper_with_socat(
+        dir: &std::path::Path,
+        stand_in: &str,
+        args: &[&str],
+    ) -> Option<(Option<i32>, String, String)> {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let tmp = tempdir().unwrap();
-        let helper = tmp.path().join("min_helper.sh");
-        std::fs::write(&helper, MIN_SCRIPT).unwrap();
-        let bin = tmp.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
+        let helper = dir.join("min_helper.sh");
+        std::fs::write(
+            &helper,
+            min_helper(BoxKind::Task, mfile::legacy::this_release()),
+        )
+        .unwrap();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
         let socat = bin.join("socat");
+        std::fs::write(&socat, stand_in).unwrap();
+        std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!(
             "{}:{}",
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
+        let out = std::process::Command::new("bash")
+            .arg(&helper)
+            .args(["task", "run", "build"])
+            .args(args)
+            .env("PATH", &path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        Some((
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
+    }
 
+    /// A nested `min task run` whose connection fails before the `exit:`
+    /// line says so and exits 125, as in a session box. A run that ends with
+    /// its `exit:` line prints nothing extra.
+    #[test]
+    fn min_helper_run_reports_a_failed_connection() {
+        let tmp = tempdir().unwrap();
         for (stand_in, want_code, want_stdout, want_stderr) in [
             (
-                "#!/bin/sh\necho 'socat[1] E connect(5, AF=1 \"/run/minenv_sock\", 18): No such file or directory' >&2\nexit 1\n",
+                SOCAT_CONNECT_FAILS,
                 125,
                 "",
                 "error: the connection closed before the task reported its exit status",
@@ -4057,27 +4594,45 @@ mod tests {
                 "",
             ),
         ] {
-            std::fs::write(&socat, stand_in).unwrap();
-            std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let Ok(out) = std::process::Command::new("bash")
-                .arg(&helper)
-                .args(["task", "run", "build"])
-                .env("PATH", &path)
-                .stdin(std::process::Stdio::null())
-                .output()
+            let Some((code, stdout, stderr)) = run_helper_with_socat(tmp.path(), stand_in, &[])
             else {
                 eprintln!("no bash to run the min helper with — skipping");
                 return;
             };
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(out.status.code(), Some(want_code), "{stand_in}: {stderr}");
+            assert_eq!(code, Some(want_code), "{stand_in}: {stderr}");
             assert_eq!(stdout, want_stdout, "{stand_in}");
             if want_stderr.is_empty() {
                 assert!(stderr.is_empty(), "{stand_in}: {stderr}");
             } else {
                 assert!(stderr.contains(want_stderr), "{stand_in}: {stderr}");
             }
+        }
+    }
+
+    /// A request write that finds socat gone reports the closed connection
+    /// and exits 125 on every run, and never dies from SIGPIPE. The request
+    /// carries an argument larger than a pipe buffer (64 KiB on Linux), so
+    /// the write blocks until the stand-in exits without reading and then
+    /// fails, whichever process the scheduler runs first.
+    #[test]
+    fn min_helper_run_reports_a_failed_connection_on_every_run() {
+        let tmp = tempdir().unwrap();
+        let large = "x".repeat(100_000);
+        for run in 0..200 {
+            let Some((code, stdout, stderr)) =
+                run_helper_with_socat(tmp.path(), SOCAT_CONNECT_FAILS, &[&large])
+            else {
+                eprintln!("no bash to run the min helper with — skipping");
+                return;
+            };
+            assert_eq!(code, Some(125), "run {run}: {stderr}");
+            assert_eq!(stdout, "", "run {run}");
+            assert!(
+                stderr.contains(
+                    "error: the connection closed before the task reported its exit status"
+                ),
+                "run {run}: {stderr}"
+            );
         }
     }
 }

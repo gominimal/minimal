@@ -7,9 +7,12 @@
 //! entry names a path on the daemon's machine, and the task is refused before anything is read
 //! or mounted.
 //!
-//! A nested `run <task>` from a task's sandbox is judged by [`NestedTaskAttachmentGate`]. That path
-//! expands `~/` against the daemon's own home, so it refuses every entry, and every mapping the
-//! task's packages declare.
+//! A `min task run <task>` typed inside a box runs the task as a process of
+//! that box, and the box mounts no host path for a task. So
+//! [`crate::in_box_task::refusal`] refuses a task that declares any
+//! attachment entry, under `~/` or not. The daemon sets
+//! [`NestedTaskAttachmentGate`] on every context it builds
+//! ([`config_builder`]), and no path of the daemon asks that gate.
 
 use std::sync::Arc;
 

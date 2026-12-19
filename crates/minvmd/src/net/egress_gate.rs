@@ -2904,7 +2904,7 @@ fn switch_rows_of(
     let mut seen: HashMap<String, u8> = HashMap::new();
     let mut switch_rows = Vec::with_capacity(rows.len());
     for record in rows {
-        let own = crate::box_registry::canonical_box_name(&record.name());
+        let own = zoneanswerer::names::canonical_box_name(&record.name());
         let mut names = Vec::with_capacity(record.declared_names().len() + 1);
         for name in
             std::iter::once(own.as_str()).chain(record.declared_names().iter().map(String::as_str))
@@ -16439,7 +16439,10 @@ mod tests {
         );
         for (port, holder) in [
             (7654, "the hostname proxy"),
-            (crate::net::answerer::DEFAULT_ANSWERER_PORT, "the answerer"),
+            (
+                zoneanswerer::answerer::DEFAULT_ANSWERER_PORT,
+                "the answerer",
+            ),
             (switch::bep_host::PROXY_PORT, "the Box Egress Proxy"),
         ] {
             let at_listener = NodePlaneBaseline::built_in(SUBNET)
@@ -16941,7 +16944,7 @@ mod tests {
     fn host_exposure_on_minimal_listener_port_refused() {
         let (log, _guard) = capture_log();
         let drawn = 41234;
-        let answerer = crate::net::answerer::DEFAULT_ANSWERER_PORT;
+        let answerer = zoneanswerer::answerer::DEFAULT_ANSWERER_PORT;
         let proxy = switch::bep_host::PROXY_PORT;
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
