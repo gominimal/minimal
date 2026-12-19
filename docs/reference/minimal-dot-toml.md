@@ -67,6 +67,15 @@ run: it re-resolves `branch` to its current HEAD and rewrites the
 `locked_commit` of the upstream (and of every sideload) in `minimal.toml` in
 place; expect a diff on these fields after running it.
 
+In a session, the daemon loads the package graph, and it follows fewer
+links than a load on your machine. A `dir` upstream or sideload must name
+a directory inside the project. It can climb with `..` and come back
+inside, but no directory on its way can be a symlink. A `dir` named by a
+layer from an upstream repository must stay inside that repository in the
+same way. A `repo` must be an https, http, ssh or git URL. A local path,
+a `file://` URL and a remote helper are refused. A refusal names the link
+and says why.
+
 #### `[[upstream.sideload]]` - Additional software sideloaded into your supply chain {#sideload}
 
 Sideload entries let you load in additional packages or stacks from a separate repository, but those packages

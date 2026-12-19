@@ -99,6 +99,7 @@ pub struct ConfigBuilder {
     vcs_manager: Option<ManagerHandle>,
     ot: Option<OpTracker>,
     remote_cache_url: Option<String>,
+    box_local_links: Option<graph::LocalLinks>,
 }
 
 impl ConfigBuilder {
@@ -137,6 +138,14 @@ impl ConfigBuilder {
     /// Configures the max number of parallel builds.
     pub fn with_num_parallel_builds(mut self, num_parallel_builds: usize) -> Self {
         self.num_parallel_builds = Some(num_parallel_builds);
+        self
+    }
+    /// Configures how a context confined to a box's workspace treats a link
+    /// to a directory outside the workspace or to a repository on this
+    /// machine (default [`graph::LocalLinks::Refuse`], inbox#1258).
+    #[must_use]
+    pub fn with_box_local_links(mut self, local_links: graph::LocalLinks) -> Self {
+        self.box_local_links = Some(local_links);
         self
     }
     /// Overrides the base directory for minimal state.
@@ -255,6 +264,7 @@ impl ConfigBuilder {
             remote_cache_url: configured_cache_url,
             remote_cache_read,
             remote_cache_write_bucket,
+            box_local_links: self.box_local_links.unwrap_or_default(),
         })
     }
 }
@@ -276,6 +286,7 @@ impl Config {
             vcs_manager: self.vcs_manager,
             ot: self.ot,
             remote_cache_url: self.remote_cache_url,
+            box_local_links: Some(self.box_local_links),
         }
     }
 }
@@ -319,6 +330,8 @@ pub struct Config {
     /// The GCS bucket a *writer* uses; `None` when the configured location is an
     /// HTTPS mirror (writes then error — you can't write to a read mirror).
     remote_cache_write_bucket: Option<String>,
+    /// How a context confined to a box's workspace treats a link out of it.
+    box_local_links: graph::LocalLinks,
 }
 
 impl Config {
@@ -327,6 +340,12 @@ impl Config {
     }
     pub(crate) fn vcs_manager_override(&self) -> Option<ManagerHandle> {
         self.vcs_manager.clone()
+    }
+
+    /// How a context confined to a box's workspace treats a link to a
+    /// directory outside the workspace or to a repository on this machine.
+    pub fn box_local_links(&self) -> graph::LocalLinks {
+        self.box_local_links
     }
 
     /// Returns the path to the repo, if overridden (i.e. via '-C' argument).

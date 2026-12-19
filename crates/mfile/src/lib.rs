@@ -1159,6 +1159,20 @@ impl File {
         Self::load_dir_by(root, Reader::Within(root))
     }
 
+    /// [`File::from_dir`] for a layer the daemon loads on a box's behalf
+    /// (inbox#1258): `dir` is `root` or a directory beneath it, and every
+    /// name the read resolves stays inside `root`, as
+    /// [`File::from_dir_within`] keeps it there. A `minimal.toml` (or
+    /// `.minimal`) that leads out of `root`, or that dangles, is refused
+    /// before anything is read, naming the file and nothing of what the link
+    /// points at. `root` itself is trusted.
+    pub fn from_dir_within_for_graph<P: AsRef<Path>, Q: AsRef<Path>>(
+        root: P,
+        dir: Q,
+    ) -> Result<Self, Error> {
+        Self::load_dir_by(dir.as_ref(), Reader::Within(root.as_ref()))
+    }
+
     fn load_dir_by(dir: &Path, reader: Reader<'_>) -> Result<Self, Error> {
         // Check for the minimal file at the directory root.
         let path = dir.join(MFILE_NAME);
@@ -4415,6 +4429,37 @@ mod tests {
 
         assert_eq!(file.file_path(), Some(&path));
         assert!(matches!(file.layout(), Some(Layout::DotMinimal)));
+    }
+
+    /// inbox#1258: a layer beneath the workspace reads as the graph reads
+    /// it, through the confined read.
+    #[test]
+    fn from_dir_within_for_graph_reads_a_layer_beneath_the_root() {
+        let (_dir, root, _) = workspace_and_outside();
+        std::fs::create_dir_all(root.join("vendor").join("pkgs")).unwrap();
+        let path = root.join("vendor").join("pkgs").join(MFILE_NAME);
+        std::fs::write(&path, READABLE).unwrap();
+
+        let file =
+            File::from_dir_within_for_graph(&root, root.join("vendor").join("pkgs")).unwrap();
+
+        assert_eq!(file.file_path(), Some(&path));
+    }
+
+    /// inbox#1258: a layer directory beneath the workspace that is a link
+    /// out of it is refused, with nothing of the file it leads to.
+    #[test]
+    fn from_dir_within_for_graph_refuses_a_layer_directory_that_links_out() {
+        let (dir, root, _) = workspace_and_outside();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join(MFILE_NAME), OUTSIDE_SECRET).unwrap();
+        let link = root.join("pkgs");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+
+        let err = File::from_dir_within_for_graph(&root, &link).unwrap_err();
+
+        assert_read_refused(&err, &link, &elsewhere);
     }
 
     #[test]
