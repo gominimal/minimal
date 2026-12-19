@@ -15326,8 +15326,7 @@ async fn stop_sends_term_then_kill_and_records_exited_stopped_with_signal() {
     assert_eq!(record.signal, Some(libc::SIGTERM));
     assert_eq!(record.exit_code, None);
 
-    let mut events = manager.box_events(session_id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = events_once_exited(&manager, session_id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
@@ -17601,6 +17600,32 @@ async fn record_once_exited(
     .expect("the box ends as exited when its entrypoint returns")
 }
 
+/// The events of box `session_id`, read once an `exited` event is among
+/// them. A box's record says how it ended before the event is written, so
+/// one read after the record can come between the two.
+pub(crate) async fn events_once_exited(
+    manager: &crate::box_manager::BoxManagerHandle,
+    session_id: SessionId,
+) -> Vec<boxes::events::BoxEvent> {
+    let mut reader = manager.box_events(session_id).await.unwrap();
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            events.extend(reader.read_new().unwrap());
+            if events
+                .iter()
+                .any(|e| e.kind == boxes::events::BoxEventType::Exited)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the box's end records an exited event");
+    events
+}
+
 // BOX-038: the entrypoint of an `until_complete` box returns with no client
 // attached, and the daemon ends the box by itself: the record is retained
 // and set to `exited` with the exit code, and an `exited` event carries the
@@ -17638,8 +17663,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_records_exited(
     );
     assert_eq!(record.exit_code, Some(0));
 
-    let mut events = manager.box_events(session_id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = events_once_exited(&manager, session_id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
@@ -17772,8 +17796,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_before_queued_e
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
     );
-    let mut events = manager.box_events(session_id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = events_once_exited(&manager, session_id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
@@ -17823,8 +17846,7 @@ async fn until_complete_exit_record_write_retries_after_failure() {
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
     );
-    let mut events = manager.box_events(session_id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = events_once_exited(&manager, session_id).await;
     assert!(
         events
             .iter()
@@ -17999,6 +18021,69 @@ async fn a_task_run_of_an_entrypoint_that_ends_at_once_returns_its_output() {
     );
     assert_eq!(String::from_utf8_lossy(&outcome.stdout), "fast-out\n");
     assert_eq!(String::from_utf8_lossy(&outcome.stderr), "fast-err\n");
+}
+
+// The launch of a task run writes the box's records after it releases
+// the program and before the run takes the streams. On a loaded machine
+// those writes can take longer than the hold that counts from the release.
+// The launch's word that its run comes holds the output until the run
+// takes it, so a fast entrypoint still hands the run its output and its
+// exit code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_run_whose_launch_writes_slowly_still_returns_the_output() {
+    let log = crate::test_harness::captured_log();
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(
+        &mut client,
+        &["/bin/sh", "-c", "echo slow-out; echo slow-err >&2; exit 3"],
+    )
+    .await;
+    crate::box_actor::run_record_seam::delay(
+        id,
+        crate::box_runtime::FIRST_RELAY_WAIT + Duration::from_secs(2),
+    );
+
+    let outcome = run_task_box(&mut client, id).await;
+    assert_eq!(
+        outcome.exit_status,
+        Some(3),
+        "{outcome:?}: {}",
+        log.contents()
+    );
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "slow-out\n");
+    assert_eq!(String::from_utf8_lossy(&outcome.stderr), "slow-err\n");
+}
+
+// The actor of a task run's launch, or the host's loop, can run late
+// right after the program's release on a loaded machine, longer than the
+// hold that a release starts. The launch says that its run comes before
+// the release, so a fast entrypoint still hands the run its output and its
+// exit code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_run_whose_launch_runs_late_after_the_release_still_returns_the_output() {
+    let log = crate::test_harness::captured_log();
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(
+        &mut client,
+        &["/bin/sh", "-c", "echo late-out; echo late-err >&2; exit 3"],
+    )
+    .await;
+    crate::box_actor::after_release_seam::delay(
+        id,
+        crate::box_runtime::FIRST_RELAY_WAIT + Duration::from_secs(2),
+    );
+
+    let outcome = run_task_box(&mut client, id).await;
+    assert_eq!(
+        outcome.exit_status,
+        Some(3),
+        "{outcome:?}: {}",
+        log.contents()
+    );
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "late-out\n");
+    assert_eq!(String::from_utf8_lossy(&outcome.stderr), "late-err\n");
 }
 
 /// Runs `min task run check` against task box `id` with no stdin, and
@@ -18232,11 +18317,17 @@ async fn a_task_run_relays_and_logs_the_entrypoints_bytes_as_written() {
         b"out-1\x00\xff\x01err-1err-2".len(),
         "{logged:?}"
     );
-    assert!(
-        logged.windows(8).any(|w| w == b"out-1\x00\xff\x01"),
-        "{logged:?}"
-    );
-    assert!(logged.windows(5).any(|w| w == b"err-1"), "{logged:?}");
+    // The log takes the two streams as they arrive, so each write is whole
+    // in it, a stream's writes are in their order, and the writes of one
+    // stream may have the other's between them.
+    let at = |write: &[u8]| {
+        logged
+            .windows(write.len())
+            .position(|w| w == write)
+            .unwrap_or_else(|| panic!("{write:?} is whole in {logged:?}"))
+    };
+    assert!(at(b"out-1") < at(b"\x00\xff\x01"), "{logged:?}");
+    assert!(at(b"err-1") < at(b"err-2"), "{logged:?}");
 }
 
 // A task box whose entrypoint cannot launch fails the run with exit 125.
@@ -18270,8 +18361,7 @@ async fn a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start() {
         RecordState::Stopped(StopEnding::AtDaemonStart)
     );
     assert_eq!((record.exit_code, record.signal), (None, None));
-    let mut events = manager.box_events(id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = events_once_exited(&manager, id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
@@ -19701,6 +19791,24 @@ async fn exited_events(server: &TestServer, id: SessionId) -> Vec<boxes::events:
         .collect()
 }
 
+/// The `exited` events of box `id`, read once there are `want` of them,
+/// or after ten seconds. A box's record says how it ended before the event
+/// is written, so one read after the record can come between the two.
+async fn exited_events_once(
+    server: &TestServer,
+    id: SessionId,
+    want: usize,
+) -> Vec<boxes::events::BoxEvent> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let exited = exited_events(server, id).await;
+        if exited.len() >= want || tokio::time::Instant::now() >= deadline {
+            return exited;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 // BOX-037: an `until_complete` box that runs past its timeout gets SIGTERM
 // on every process in it, then SIGKILL on those still running after the
 // grace period. The record ends `exited` with `reason = "timeout"` and no
@@ -19760,7 +19868,7 @@ async fn until_complete_timeout_terms_then_kills_box_and_execs_reason_timeout() 
     assert_eq!(record.exit_code, None);
     assert_eq!(record.signal, None);
 
-    let exited = exited_events(&server, id).await;
+    let exited = exited_events_once(&server, id, 1).await;
     assert_eq!(exited.len(), 1, "{exited:?}");
     assert_eq!(exited[0].data["reason"], "timeout");
     assert!(!exited[0].data.contains_key("exit_code"));
@@ -19862,6 +19970,150 @@ async fn until_complete_timeout_task_run_exits_124() {
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Timeout)
     );
+}
+
+/// A stand-in task container recorded beside box `id`, as a task run
+/// records one, whose TERM trap appends `task` to `order` and exits 0.
+/// Returns the record, which must be held, and the stand-in's host loop.
+fn recorded_stand_in_task(
+    id: SessionId,
+    order: &std::path::Path,
+) -> (
+    crate::box_runtime::TaskContainerRecord,
+    tokio::task::JoinHandle<Result<crate::box_runtime::HostExit, std::io::Error>>,
+) {
+    let child = spawn_stand_in_box(&format!(
+        "trap 'echo task >> {}; exit 0' TERM",
+        order.display()
+    ));
+    let record = crate::box_runtime::record_task_container(
+        crate::box_runtime::untracked_task_run(id),
+        child.id(),
+    )
+    .unwrap();
+    (record, stand_in_entrypoint(child))
+}
+
+// A box that runs past its timeout ends the tasks that run inside it before
+// it signals its other processes, as a stop does. The task's TERM trap runs
+// and its shell exits 0. The box's entrypoint notes its own SIGTERM only
+// after that, and the daemon log says the tasks ended first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeout_ends_tasks_inside_the_box_first() {
+    use boxes::core::record::{ExitEnding, RecordState};
+
+    let log = crate::test_harness::captured_log();
+    let dir = tempfile::tempdir().unwrap();
+    let order = dir.path().join("order");
+    let script = format!(
+        "trap 'echo box >> {}' TERM; while :; do sleep 0.05; done",
+        order.display()
+    );
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box_with_timeout(&mut client, &["/bin/sh", "-c", &script], 1).await;
+    crate::box_actor::timeout_grace_seam::set(id, Duration::from_millis(300));
+    let (_record, task) = recorded_stand_in_task(id, &order);
+
+    let manager = server.state.sessions_manager().await;
+    manager
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the box resolves")
+        .ensure_host("tester".to_string())
+        .await
+        .expect("an Active box launches its entrypoint");
+
+    let record = record_once_exited(&manager, id).await;
+    assert_eq!(
+        record.state().unwrap(),
+        RecordState::Exited(ExitEnding::Timeout)
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("no task runs on after the timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit.code, 0, "the task's TERM trap ran: {exit:?}");
+    assert_eq!(
+        std::fs::read_to_string(&order).unwrap(),
+        "task\nbox\n",
+        "the task ended before the box's entrypoint was signalled"
+    );
+
+    let log = log.contents();
+    let position = |needle: &str| {
+        log.lines()
+            .position(|line| line.contains(needle) && line.contains(&id.to_string()))
+            .unwrap_or_else(|| panic!("the daemon log has {needle:?}: {log}"))
+    };
+    let tasks_ended = position("the box's tasks ended");
+    let ended_line = log.lines().nth(tasks_ended).unwrap();
+    assert!(
+        ended_line.contains("ending=\"timeout\"") || ended_line.contains("ending=timeout"),
+        "{ended_line}"
+    );
+    assert!(ended_line.contains("task_containers=1"), "{ended_line}");
+    assert!(
+        tasks_ended < position("timeout: the box's processes ended"),
+        "the log says the tasks ended before the box's processes: {log}"
+    );
+}
+
+// A task run whose box runs past its timeout while a task runs inside it
+// still exits 124, and the box is listed as exited with the reason
+// `timeout`, after the timeout has ended the task first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeout_after_shared_ending_keeps_reason_and_code() {
+    use boxes::core::record::{ExitEnding, RecordState};
+
+    let log = crate::test_harness::captured_log();
+    let dir = tempfile::tempdir().unwrap();
+    let order = dir.path().join("order");
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id =
+        create_task_box_with_timeout(&mut client, &["/bin/sh", "-c", "echo started; sleep 30"], 1)
+            .await;
+    crate::box_actor::timeout_grace_seam::set(id, Duration::from_millis(300));
+    let (_record, task) = recorded_stand_in_task(id, &order);
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.exec(
+            &[(crate::MINIMAL_SESSION_ID_ENV, &id.to_string())],
+            false,
+            &task_box_run_request(),
+            b"",
+        ),
+    )
+    .await
+    .expect("the run ends at the box's timeout")
+    .expect("the daemon takes the run");
+    assert_eq!(
+        outcome.exit_status,
+        Some(124),
+        "{outcome:?}: {}",
+        log.contents()
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("no task runs on after the timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit.code, 0, "the timeout ended the task: {exit:?}");
+
+    let manager = server.state.sessions_manager().await;
+    let record = record_once_exited(&manager, id).await;
+    assert_eq!(
+        record.state().unwrap(),
+        RecordState::Exited(ExitEnding::Timeout)
+    );
+    assert_eq!(record.exit_code, None);
+    let exited = exited_events_once(&server, id, 1).await;
+    assert_eq!(exited.len(), 1, "{exited:?}");
+    assert_eq!(exited[0].data["reason"], "timeout");
 }
 
 // BOX-013, BOX-037: a box stopped before its timeout ends `stopped`. The
@@ -19966,7 +20218,7 @@ async fn resumed_box_gets_its_full_timeout_again() {
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Timeout)
     );
-    let exited = exited_events(&server, id).await;
+    let exited = exited_events_once(&server, id, 2).await;
     assert_eq!(exited.len(), 2, "{exited:?}");
     assert!(
         exited.iter().all(|e| e.data["reason"] == "timeout"),
@@ -20006,7 +20258,7 @@ async fn timeout_record_read_failure_still_ends_box_reason_timeout() {
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Timeout)
     );
-    let exited = exited_events(&server, id).await;
+    let exited = exited_events_once(&server, id, 1).await;
     assert_eq!(exited.len(), 1, "{exited:?}");
     assert_eq!(exited[0].data["reason"], "timeout");
 }
