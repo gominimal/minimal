@@ -3849,7 +3849,8 @@ mod tests {
                 "",
             ),
         ] {
-            let Some((code, stdout, stderr)) = run_helper_with_socat(tmp.path(), stand_in, &[]) else {
+            let Some((code, stdout, stderr)) = run_helper_with_socat(tmp.path(), stand_in, &[])
+            else {
                 eprintln!("no bash to run the min helper with — skipping");
                 return;
             };
