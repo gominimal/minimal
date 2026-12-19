@@ -3572,12 +3572,6 @@ pub(crate) mod launch_record_seam {
     }
 }
 
-<<<<<<< HEAD
-/// The test seam that counts, per session id, the releases the box actor
-/// sends a held command's host ([`BoxActor::release_held_program`],
-/// BOX-245). A test reads how many an attach or an exec sent: one for a
-/// command on the terminal that an attach launched, none for any other host.
-=======
 /// The test seam for a slow record write after a task run's launch: a test
 /// names a box whose run launch waits `delay` before it writes the box's
 /// `started` event, as a loaded machine's writes can. The run takes the
@@ -3589,13 +3583,13 @@ pub(crate) mod run_record_seam {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use boxes::BoxId;
+    use boxes::SessionId;
 
-    static DELAYED: Mutex<Option<HashMap<BoxId, Duration>>> = Mutex::new(None);
+    static DELAYED: Mutex<Option<HashMap<SessionId, Duration>>> = Mutex::new(None);
 
     /// Makes every run launch of box `id` wait `delay` before it writes
     /// the box's `started` event.
-    pub(crate) fn delay(id: BoxId, delay: Duration) {
+    pub(crate) fn delay(id: SessionId, delay: Duration) {
         DELAYED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3604,7 +3598,7 @@ pub(crate) mod run_record_seam {
     }
 
     /// How long a run launch of box `id` waits, if a test set a delay.
-    pub(super) fn delay_for(id: &BoxId) -> Option<Duration> {
+    pub(super) fn delay_for(id: &SessionId) -> Option<Duration> {
         DELAYED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3624,12 +3618,12 @@ pub(crate) mod after_release_seam {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use boxes::BoxId;
+    use boxes::SessionId;
 
-    static DELAYED: Mutex<Option<HashMap<BoxId, Duration>>> = Mutex::new(None);
+    static DELAYED: Mutex<Option<HashMap<SessionId, Duration>>> = Mutex::new(None);
 
     /// Makes every launch of box `id` wait `delay` after the release.
-    pub(crate) fn delay(id: BoxId, delay: Duration) {
+    pub(crate) fn delay(id: SessionId, delay: Duration) {
         DELAYED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3639,7 +3633,7 @@ pub(crate) mod after_release_seam {
 
     /// How long a launch of box `id` waits after the release, if a test set
     /// a delay.
-    pub(super) fn delay_for(id: &BoxId) -> Option<Duration> {
+    pub(super) fn delay_for(id: &SessionId) -> Option<Duration> {
         DELAYED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3648,10 +3642,10 @@ pub(crate) mod after_release_seam {
     }
 }
 
-/// The test seam that counts, per session id, the releases the box actor sends a held command's
-/// host ([`BoxActor::release_held_program`]). A test reads how many an attach or an exec sent:
-/// one for a command on the terminal that an attach launched, none for any other host.
->>>>>>> c5306f7 (fix(minimald): hold a task run's output from before the release, and the #4340 follow-ups (#4417))
+/// The test seam that counts, per session id, the releases the box actor
+/// sends a held command's host ([`BoxActor::release_held_program`],
+/// BOX-245). A test reads how many an attach or an exec sent: one for a
+/// command on the terminal that an attach launched, none for any other host.
 #[cfg(test)]
 pub(crate) mod held_release_seam {
     use std::collections::HashMap;

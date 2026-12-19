@@ -1177,7 +1177,6 @@ impl BoxActor {
 
     /// Launches a host for this session.
     ///
-<<<<<<< HEAD
     /// The one path all callers take: [`Self::attach`], which has a client
     /// channel and passes it in as `progress` so the sandbox coming up is
     /// rendered on the client's terminal, [`Self::ensure_host`], which has
@@ -1195,19 +1194,13 @@ impl BoxActor {
     /// carry, so the launch-scoped decisions downstream (the
     /// unenforced-placement advisory) can tell a session start from a hook
     /// run.
-    // Left positional: three call sites, each naming every argument it means,
-    // so a struct would be ceremony rather than clarity.
-=======
-    /// `for_hooks` marks the launches minted only for lifecycle hooks, whose pty nobody reads.
-    /// `phase` cannot say that: an attach and a teardown hook launch are both `Attached`. The
-    /// launch-scoped decisions downstream, such as the unenforced-placement advisory, use the flag
-    /// to tell a session start from a hook run.
     ///
     /// `run_follows` says a task run launched the host and takes the
     /// entrypoint's streams once the launch returns. The host is told so
     /// before the program's release, so the release never shortens the hold
     /// of the output for that run.
->>>>>>> c5306f7 (fix(minimald): hold a task run's output from before the release, and the #4340 follow-ups (#4417))
+    // Left positional: three call sites, each naming every argument it means,
+    // so a struct would be ceremony rather than clarity.
     #[expect(
         clippy::too_many_arguments,
         reason = "three call sites, each naming every argument it means"
@@ -2016,17 +2009,12 @@ impl BoxActor {
         // later attach must not replace it. See [`HostOrigin::Exec`].
         self.host_origin = HostOrigin::Exec;
         self.publish_host();
-<<<<<<< HEAD
-        // BOX-040: a new host started the box's entrypoint. An ended box is
-        // refused above, so no resume reaches this launch.
-=======
         #[cfg(test)]
         if let Some(delay) = super::run_record_seam::delay_for(self.record.id()) {
             tokio::time::sleep(delay).await;
         }
-        // A new host started the box's entrypoint. An ended box is refused above, so no resume
-        // reaches this launch.
->>>>>>> c5306f7 (fix(minimald): hold a task run's output from before the release, and the #4340 follow-ups (#4417))
+        // BOX-040: a new host started the box's entrypoint. An ended box is
+        // refused above, so no resume reaches this launch.
         self.record_started("exec").await;
         if entrypoint_run {
             self.clear_ends_with_run().await;

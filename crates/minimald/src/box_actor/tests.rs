@@ -18001,11 +18001,6 @@ async fn a_task_run_of_an_entrypoint_that_ends_at_once_returns_its_output() {
     assert_eq!(String::from_utf8_lossy(&outcome.stderr), "fast-err\n");
 }
 
-<<<<<<< HEAD
-/// Runs `min task run check` against task box `id` with no stdin, and
-/// returns what the run gave back.
-async fn run_task_box(client: &mut TestClient, id: SessionId) -> crate::test_harness::ExecOutcome {
-=======
 // The launch of a task run writes the box's records after it releases
 // the program and before the run takes the streams. On a loaded machine
 // those writes can take longer than the hold that counts from the release.
@@ -18069,8 +18064,9 @@ async fn a_task_run_whose_launch_runs_late_after_the_release_still_returns_the_o
     assert_eq!(String::from_utf8_lossy(&outcome.stderr), "late-err\n");
 }
 
-async fn run_task_box(client: &mut TestClient, id: BoxId) -> crate::test_harness::ExecOutcome {
->>>>>>> c5306f7 (fix(minimald): hold a task run's output from before the release, and the #4340 follow-ups (#4417))
+/// Runs `min task run check` against task box `id` with no stdin, and
+/// returns what the run gave back.
+async fn run_task_box(client: &mut TestClient, id: SessionId) -> crate::test_harness::ExecOutcome {
     tokio::time::timeout(
         Duration::from_secs(30),
         client.exec(

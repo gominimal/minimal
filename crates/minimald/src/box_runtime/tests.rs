@@ -10338,9 +10338,6 @@ async fn a_host_whose_run_never_comes_lets_go_at_the_run_bound() {
     );
 }
 
-<<<<<<< HEAD
-/// BOX-155: the box's output is in its log from the start, with no client
-=======
 /// The launch of a task run says its run comes before it releases the
 /// program. The release then does not shorten the hold to
 /// [`pipes::FIRST_RELAY_WAIT`]: the run that takes the streams after that
@@ -10446,8 +10443,7 @@ async fn a_kill_during_the_hold_after_the_exit_logs_a_requested_end() {
     );
 }
 
-/// The box's output is in its log from the start, with no client
->>>>>>> c5306f7 (fix(minimald): hold a task run's output from before the release, and the #4340 follow-ups (#4417))
+/// BOX-155: the box's output is in its log from the start, with no client
 /// attached. An attached client reads the same output as a second reader,
 /// and after the client drops, the log holds what came before, during and
 /// after the attach.

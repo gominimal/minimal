@@ -1854,13 +1854,8 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             false
         };
         if let Some(pipes) = self.pipes.as_ref() {
-<<<<<<< HEAD
-            let requested = result.as_ref().is_ok_and(|exit| exit.requested);
-            pipes.note_end_untaken(&self.session_name, requested);
-=======
             let requested = killed_in_hold || result.as_ref().is_ok_and(|exit| exit.requested);
-            pipes.note_end_untaken(&self.box_name, requested);
->>>>>>> c5306f7 (fix(minimald): hold a task run's output from before the release, and the #4340 follow-ups (#4417))
+            pipes.note_end_untaken(&self.session_name, requested);
         }
 
         // What the entrypoint wrote before it ended and the host did not
