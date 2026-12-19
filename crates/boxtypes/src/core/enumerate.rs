@@ -20,20 +20,21 @@ const MAX_PLAIN_DIR_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Per-file entry from walking an attachment's source. Policy matching runs against both paths when
 /// `link_path` is present, and deny on either wins.
-pub(crate) struct AttachmentFile {
+pub struct AttachmentFile {
     /// `Some` only when the file was reached through a symlink that resolved to a distinct target.
-    pub(crate) link_path: Option<HostAbsPath>,
+    pub link_path: Option<HostAbsPath>,
     /// Canonical path, always the one used for host I/O.
-    pub(crate) target_path: HostAbsPath,
+    pub target_path: HostAbsPath,
     /// Destination relative to the sandbox user's home directory.
-    pub(crate) dest: SandboxRelPath,
-    pub(crate) provenance: Source,
+    pub dest: SandboxRelPath,
+    pub provenance: Source,
 }
 
 impl AttachmentFile {
     /// The link path when distinct from the target, otherwise the target. Used for display and
     /// dest computation.
-    pub(crate) fn user_facing(&self) -> &HostAbsPath {
+    #[must_use]
+    pub fn user_facing(&self) -> &HostAbsPath {
         self.link_path.as_ref().unwrap_or(&self.target_path)
     }
 }
@@ -46,16 +47,16 @@ impl Provenanced for AttachmentFile {
 
 /// An attachment whose source has been expanded into a concrete [`FileSet`]. Handoff type between
 /// `expand_attachment_sources` and [`enumerate_attachment_files`].
-pub(crate) struct ExpandedProvenancedAttachment {
-    pub(crate) source: FileSet,
-    pub(crate) dest: AttachmentDest,
-    pub(crate) provenance: Source,
+pub struct ExpandedProvenancedAttachment {
+    pub source: FileSet,
+    pub dest: AttachmentDest,
+    pub provenance: Source,
     /// Resolved from the compose default and any per-attachment override.
-    pub(crate) follow_symlinks: bool,
+    pub follow_symlinks: bool,
     /// Whether the source was a plain directory that expansion rewrote to `dir/**/*`. The default
     /// excludes and the size cap apply only to these. Explicit globs and literal files are copied
     /// verbatim.
-    pub(crate) plain_directory: bool,
+    pub plain_directory: bool,
 }
 
 /// Walk each pre-expanded attachment's `FileSet` and produce one [`AttachmentFile`] per matched host file.
@@ -67,7 +68,11 @@ pub(crate) struct ExpandedProvenancedAttachment {
 /// A missing walk root is not an error. A warning names the path and the attachment is dropped, so a
 /// loadout attaching an optional path does not fail activation. Other walk failures accumulate and
 /// surface as [`ComposeError::AttachmentWalk`].
-pub(crate) fn enumerate_attachment_files(
+///
+/// # Errors
+///
+/// [`ComposeError::AttachmentWalk`] with every walk failure other than a missing walk root.
+pub fn enumerate_attachment_files(
     items: Vec<ExpandedProvenancedAttachment>,
 ) -> Result<Vec<AttachmentFile>, ComposeError> {
     let mut out = Vec::new();

@@ -31,7 +31,7 @@ fn type_keys_in_words() -> String {
 
 /// The shipped Box Types that have a definition and a `[defaults.<type>]`
 /// table. Each one is its own built-in root. The type `box`
-/// ([`boxes::UNTYPED_BOX_TYPE`]) is built in too, but has neither, so
+/// ([`boxtypes::UNTYPED_BOX_TYPE`]) is built in too, but has neither, so
 /// `[defaults.box]` stays the Box Spec's `[box]` table.
 pub const BUILTIN_BOX_TYPES: [&str; 6] = [
     "session",
@@ -47,7 +47,7 @@ pub const BUILTIN_BOX_TYPES: [&str; 6] = [
 pub fn builtin(name: &str) -> Option<&'static str> {
     BUILTIN_BOX_TYPES
         .into_iter()
-        .chain([boxes::UNTYPED_BOX_TYPE])
+        .chain([boxtypes::UNTYPED_BOX_TYPE])
         .find(|b| *b == name)
 }
 
@@ -215,7 +215,7 @@ impl BoxTypeError {
                 "`[{BOX_TYPES_TABLE}.{name}]` has no `extends`. \
                  Set `extends` to `session`, `task` or another type in `[{BOX_TYPES_TABLE}]`."
             ),
-            BoxTypeError::Redefinition(name) if name == boxes::UNTYPED_BOX_TYPE => write!(
+            BoxTypeError::Redefinition(name) if name == boxtypes::UNTYPED_BOX_TYPE => write!(
                 f,
                 "`[{BOX_TYPES_TABLE}.{name}]` uses the reserved name `{name}`. \
                  `{name}` is the type of every `[boxes.<name>]` entry that sets no `type`. \
@@ -346,13 +346,13 @@ impl BoxTypeError {
 
 /// The message, with every control character and every invisible format
 /// character (a bidi override, a zero-width character) in a name or key that
-/// `minimal.toml` wrote printed as its escape ([`boxes::terminal::printable`]),
+/// `minimal.toml` wrote printed as its escape ([`boxtypes::terminal::printable`]),
 /// so a hostile type name cannot move the cursor or reorder the refusal.
 impl fmt::Display for BoxTypeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut raw = String::new();
         self.write_raw(&mut raw)?;
-        f.write_str(&boxes::terminal::printable(&raw))
+        f.write_str(&boxtypes::terminal::printable(&raw))
     }
 }
 
@@ -456,7 +456,10 @@ impl BoxTypes {
     /// not in `[box_types]`.
     pub fn resolve_entry(&self, entry: &BoxEntry) -> Result<ResolvedType, BoxTypeError> {
         let table = entry.table.key();
-        let box_type = entry.box_type.as_deref().unwrap_or(boxes::UNTYPED_BOX_TYPE);
+        let box_type = entry
+            .box_type
+            .as_deref()
+            .unwrap_or(boxtypes::UNTYPED_BOX_TYPE);
         if !self.contains(box_type) {
             return Err(BoxTypeError::UnknownType {
                 table,

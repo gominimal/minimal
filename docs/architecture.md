@@ -9,6 +9,7 @@ The domain model lives in [gominimal/arch](https://github.com/gominimal/arch).
 - `args`: types for the argument schema of tasks and sideload parameters.
 - `async-dialog`: terminal prompts over any async reader and writer.
 - `boxinit`: the first process of a box that runs its program under an init.
+- `boxplan`: the planning kernel of a box launch, with its proofs.
 - `client-config`: the client's `config.toml` and its secret-store rules.
 - `diagnostics`: the machinery for diagnostic support bundles.
 - `netcore`: the decision kernel of the host-side network gate.
@@ -49,6 +50,7 @@ The domain model lives in [gominimal/arch](https://github.com/gominimal/arch).
 - `minimal-client`: the SSH client that `min` uses to reach `minimald`.
 - `minimald-rpc`: the wire contract between `min` and `minimald`.
 - `vmhost`: a VM's saved state, its locks and its lifecycle states, which `min` and `minvmd` both read.
+- `zoneanswerer`: the host's name service for boxes, which `minvmd` and `minzoned` both run.
 
 ## Facade
 
@@ -61,3 +63,18 @@ The domain model lives in [gominimal/arch](https://github.com/gominimal/arch).
 - `minvmd`: the daemon that boots Linux microVMs with libkrun.
 - `minzoned`: the host's name service for boxes.
 - `mip`: the package and build CLI.
+
+## Verify
+
+What checks a verified kernel. No other layer depends on these.
+
+- `boxplan-model`: the launch protocol between the daemon, the launcher and the box, built on
+  `boxplan`'s own transitions.
+- `boxplan-probe`: checks, on the running kernel, the facts about Linux that `boxplan` assumes.
+- `fv-boxplan`: holds the launch model to the launch kernel's tables and recorded runs.
+- `fv-cert`: the certificate checker, which accepts an explorer's graph only if it is exactly a
+  model's reachable set.
+- `fv-certfile`: writes a model's checked graph and the verdicts on it as a text file.
+- `fv-explore`: a breadth-first explorer of a model's reachable states.
+- `fv-model`: what a protocol model is, a type with an initial state and one transition function.
+- `fv-recheck`: a second checker of a certificate file, with no code shared with the first.

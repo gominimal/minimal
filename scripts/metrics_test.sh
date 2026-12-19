@@ -1708,6 +1708,130 @@ RS
         && ok "test-only files, functions and attributed items are not read" || bad "test-only readings: '$out'"
 }
 
+# Prints each line of the Kani list <list> whose crate, under <root>/crates, holds no file for the
+# harness's module path that names the harness, as `<line number>: <line>`. A name is enough, not
+# a `fn`, because a macro defines some harnesses. A list name that is not a crate
+# (boxplan-model-found) names the crate its longest `-` prefix names.
+misplaced_proofs() {
+    python3 - "$1" "$2" <<'PY'
+import os, re, sys
+listing, root = sys.argv[1], sys.argv[2]
+for number, line in enumerate(open(listing), 1):
+    fields = line.split()
+    if line.startswith("#") or len(fields) != 3:
+        continue
+    name, path = fields[0], fields[2]
+    parts = name.split("-")
+    crate = next((d for d in ("-".join(parts[:n]) for n in range(len(parts), 0, -1))
+                  if os.path.isdir(os.path.join(root, "crates", d, "src"))), None)
+    segments = path.split("::")
+    harness = segments[-1]
+    holds = False
+    if crate is not None:
+        src = os.path.join(root, "crates", crate, "src")
+        for n in range(len(segments) - 1, -1, -1):
+            module = segments[:n]
+            candidates = ([os.path.join(src, *module) + ".rs", os.path.join(src, *module, "mod.rs")]
+                          if module else [os.path.join(src, "lib.rs"), os.path.join(src, "main.rs")])
+            found = next((c for c in candidates if os.path.isfile(c)), None)
+            if found:
+                holds = re.search(r"\b" + re.escape(harness) + r"\b", open(found).read()) is not None
+                break
+    if not holds:
+        print(f"{number}: {line.rstrip()}")
+PY
+}
+
+proof_list_names_the_crate_that_holds_each_proof() {
+    local out
+    out="$(misplaced_proofs "$root/scripts/kani-harnesses.txt" "$root")"
+    [ -z "$out" ] && ok "every proof in scripts/kani-harnesses.txt is in the crate its line names" \
+        || bad "proofs listed under a crate that does not hold them: $out"
+    # The attachment policy's proofs listed under the crate they left.
+    sed 's/^boxtypes /boxes /' "$root/scripts/kani-harnesses.txt" > "$tmp/kani-moved.txt"
+    out="$(misplaced_proofs "$tmp/kani-moved.txt" "$root")"
+    grep -q ': boxes - core::policy::kani_proofs::combine_is_associative$' <<<"$out" \
+        && ok "a proof listed under a crate that does not hold it is named" || bad "wrong crate not named: '$out'"
+    [ "$(grep -c . <<<"$out")" -eq "$(grep -c '^boxtypes ' "$root/scripts/kani-harnesses.txt")" ] \
+        && ok "only the misplaced lines are named" || bad "misplaced lines: '$out'"
+    printf 'boxes - core::policy::kani_proofs::no_such_proof\n' > "$tmp/kani-missing.txt"
+    out="$(misplaced_proofs "$tmp/kani-missing.txt" "$root")"
+    [ "$out" = '1: boxes - core::policy::kani_proofs::no_such_proof' ] \
+        && ok "a proof that no file defines is named" || bad "missing proof: '$out'"
+}
+
+# Prints `<manifest>: <feature>` for each Cargo feature under the given root that
+# offers a mesh between hosts: one named for a mesh, or one that gates code
+# that mentions a mesh within four lines of the gate and before a blank line.
+mesh_build_options() {
+    python3 - "$1" <<'PY'
+import os, re, sys, tomllib
+root = sys.argv[1]
+named = re.compile(r"mesh|wireguard", re.I)
+
+
+def item_after(lines, i):
+    """The gate line and up to four lines after it, up to the first blank line."""
+    out = []
+    for line in lines[i:i + 5]:
+        if not line.strip():
+            break
+        out.append(line)
+    return out
+
+
+for top, dirs, files in os.walk(root):
+    dirs[:] = sorted(d for d in dirs if d not in ("target", ".git", "node_modules"))
+    if "Cargo.toml" not in files:
+        continue
+    manifest = os.path.join(top, "Cargo.toml")
+    with open(manifest, "rb") as f:
+        features = tomllib.load(f).get("features", {})
+    rel = os.path.relpath(manifest, root)
+    sources = []
+    for src_top, src_dirs, src_files in os.walk(top):
+        src_dirs[:] = sorted(d for d in src_dirs if d != "target")
+        for name in sorted(src_files):
+            if name.endswith(".rs"):
+                with open(os.path.join(src_top, name), encoding="utf-8", errors="replace") as f:
+                    sources.append(f.read().splitlines())
+    for feature in sorted(features):
+        gate = f'feature = "{feature}"'
+        gated = any(
+            gate in line and named.search(" ".join(item_after(lines, i)))
+            for lines in sources
+            for i, line in enumerate(lines)
+        )
+        if named.search(feature) or gated:
+            print(f"{rel}: {feature}")
+PY
+}
+
+no_mesh_build_option() {
+    local out
+    out="$(mesh_build_options "$root")"
+    [ -z "$out" ] && ok "no crate offers a mesh build option" || bad "mesh build options: $out"
+    # A feature that gates unrelated code passes, and one named for a mesh, or
+    # one whose gated code is a mesh command, is reported.
+    local fixture="$tmp/no-mesh"
+    mkdir -p "$fixture/crates/cli/src" "$fixture/crates/daemon/src"
+    printf '[package]\nname = "cli"\n\n[features]\nfast-tests = []\nremote-access = []\n' \
+        > "$fixture/crates/cli/Cargo.toml"
+    printf '#[cfg(feature = "fast-tests")]\nfn quick() {}\n' > "$fixture/crates/cli/src/lib.rs"
+    printf '[package]\nname = "daemon"\n' > "$fixture/crates/daemon/Cargo.toml"
+    out="$(mesh_build_options "$fixture")"
+    [ -z "$out" ] && ok "features that gate no mesh code pass" || bad "clean fixture reported: '$out'"
+    printf '\n#[cfg(feature = "remote-access")]\npub enum MeshCommand { Join }\n' \
+        >> "$fixture/crates/cli/src/lib.rs"
+    printf '[package]\nname = "daemon"\n\n[features]\nwireguard-mesh = []\n' \
+        > "$fixture/crates/daemon/Cargo.toml"
+    out="$(mesh_build_options "$fixture")"
+    [ "$out" = "crates/cli/Cargo.toml: remote-access
+crates/daemon/Cargo.toml: wireguard-mesh" ] \
+        && ok "a feature named for a mesh and one that gates a mesh command are reported" \
+        || bad "mesh build options: '$out'"
+}
+
 # -------------------------------------------------------------------- run
 
 # The hotspot cases share a tiny layers file.
@@ -1762,6 +1886,8 @@ all_cases=(
     nested_inline_modules_are_not_parts
     box_name_messages_have_one_definition
     allowed_name_rule_has_one_definition
+    proof_list_names_the_crate_that_holds_each_proof
+    no_mesh_build_option
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")

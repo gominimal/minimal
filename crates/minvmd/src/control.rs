@@ -38,7 +38,7 @@ use minimald_rpc::{
 };
 
 use crate::box_registry::{AllocationError, BoxRegistry, BuildRow, ClientBoxSpec};
-use crate::net::answerer::AnswererStatus;
+use zoneanswerer::answerer::AnswererStatus;
 
 pub use vmhost::names::CONTROL_SOCK_FILE;
 
@@ -1404,7 +1404,7 @@ pub(crate) fn guest_infrastructure_ports(boxes: &BoxRegistry) -> std::collection
         .into_iter()
         .filter_map(|port| u16::try_from(port).ok())
         .collect();
-    ports.insert(crate::net::answerer::DEFAULT_ANSWERER_PORT);
+    ports.insert(zoneanswerer::answerer::DEFAULT_ANSWERER_PORT);
     ports.insert(switch::loopback::RANGE_PROBE_PORT);
     if let Some(node) = boxes.table().by_source(boxes.subnet().daemon_ip().octets()) {
         ports.extend(node.admitted_ports().iter().copied());
@@ -2408,7 +2408,7 @@ fn register_box(
         dynamic_allowed_range: request.dynamic_allowed_range,
     };
     // The box's task addresses are filed with it, so the in-VM
-    // daemon draws nothing for a task run either.
+    // daemon draws nothing for a build the box asks for either.
     match boxes.register_client_box_since(
         spec,
         loopback_addr,
@@ -2805,7 +2805,7 @@ fn withdraw_report(boxes: &BoxRegistry, request: &WithdrawPortRequest) -> BoxCon
 }
 
 /// Serve the read-only row verb: the live row the asked-for name resolves to, matched in its
-/// canonical form ([`crate::box_registry::canonical_box_name`]) with liveness as the table's own
+/// canonical form ([`zoneanswerer::names::canonical_box_name`]) with liveness as the table's own
 /// fact ([`BoxRegistry::row_by_name`]), answered with its switch address, derived egress
 /// allow-list, and declared and runtime-admitted ports. A name no live box holds answers the
 /// no-row marker, because a withdrawn row is gone, not archived. The verb changes no state and

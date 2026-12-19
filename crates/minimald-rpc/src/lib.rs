@@ -677,7 +677,7 @@ pub struct BoxConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_addresses: Option<BoxAddresses>,
     /// The task addresses the same registration handed: the
-    /// switch addresses the box's task runs attach at, each filed on the
+    /// switch addresses the package builds the box asks for attach at, each filed on the
     /// host under the box's own row. Empty for every activation that
     /// handed no box addresses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -843,9 +843,9 @@ pub struct RegisteredBox {
     pub task_addresses: Vec<std::net::Ipv4Addr>,
 }
 
-/// How many task addresses an activation registers with its box: the number of task runs (`min run`
-/// from inside the box, or a task run over exec) one session holds an address for at once. Every
-/// own-address box pays this up front rather than drawing inside the VM.
+/// How many task addresses an activation registers with its box: the number of processes of the
+/// package builds the box asks for that hold an address at once. Every own-address box pays this up
+/// front rather than drawing inside the VM.
 pub const TASK_SLOTS_PER_BOX: u8 = 4;
 
 /// The wire types of the VM host daemon's box control socket: the one door a client has to the
@@ -4426,9 +4426,8 @@ impl MeshPeerStatus {
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MeshStatus {
-    /// Whether a WireGuard mesh is configured and running. `false` when the
-    /// daemon was built without the `networking-wg` feature or no mesh config
-    /// is present.
+    /// Whether a WireGuard mesh is configured and running. The daemon runs no
+    /// mesh, so it always answers `false`.
     pub configured: bool,
     /// This node's WireGuard public key, base64-encoded; `None` when not
     /// configured.
@@ -4457,8 +4456,8 @@ impl MeshStatus {
         }
     }
 
-    /// The status reported when no mesh is configured, or the daemon was built
-    /// without the `networking-wg` feature.
+    /// The status reported when no mesh is configured. The daemon runs no
+    /// mesh, so it always answers with this status.
     #[must_use]
     pub fn unconfigured() -> Self {
         Self {

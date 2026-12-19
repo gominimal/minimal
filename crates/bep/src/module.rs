@@ -39,6 +39,17 @@ impl Module {
     }
 }
 
+/// The host names of the module `id`, without their ports. None for an identifier that names no
+/// module.
+#[must_use]
+pub fn host_names(id: &str) -> Vec<String> {
+    let hosts = if id == GITHUB.id { GITHUB.hosts } else { &[] };
+    hosts
+        .iter()
+        .map(|authority| authority.host.to_owned())
+        .collect()
+}
+
 /// The GitHub module, host set v1.
 pub const GITHUB: Module = Module {
     id: "github",

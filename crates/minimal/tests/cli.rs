@@ -481,7 +481,7 @@ async fn start_session(
         repo_dir: Some(project.to_path_buf()),
         ..global.clone()
     };
-    cmd_session_start(
+    cmd_box_start(
         &global,
         BoxStartArgs {
             entry: None,
@@ -489,6 +489,8 @@ async fn start_session(
             detach: true,
             overrides,
         },
+        TypeFilter::SESSION,
+        "min session start",
     )
     .await
 }
@@ -679,7 +681,7 @@ async fn activate_uses_repo_dir_when_no_positional_path() {
 
     global.repo_dir = Some(project.path().to_path_buf());
 
-    cmd_session_start(
+    cmd_box_start(
         &global,
         BoxStartArgs {
             entry: None,
@@ -687,6 +689,8 @@ async fn activate_uses_repo_dir_when_no_positional_path() {
             detach: true,
             overrides: no_net(),
         },
+        TypeFilter::SESSION,
+        "min session start",
     )
     .await
     .unwrap();
@@ -3511,7 +3515,7 @@ fn retired_surfaces_absent() {
         ("justfile", &["networking-proxy", "{{features}}"]),
         ("crates/minimal/src/diag/collect.rs", &["client.pem"]),
         ("crates/minimald/src/net/answerer.rs", &[":7655"]),
-        ("crates/minvmd/src/net/answerer.rs", &[":7655"]),
+        ("crates/zoneanswerer/src/answerer.rs", &[":7655"]),
     ];
     for (rel, retired) in retired_surfaces.iter().copied() {
         let text = source(rel);

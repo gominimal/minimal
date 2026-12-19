@@ -114,9 +114,10 @@ pub fn init_box_launcher_from_env() -> Result<BoxLauncherChoice, String> {
     Ok(*CHOSEN.get_or_init(|| choice))
 }
 
-/// The daemon's choice; hakoniwa where nothing chose (a test, a tool).
-/// Read by the production launcher and by a task run's invocations; a test
-/// of the launcher poses the choice on the launcher it builds.
+/// The daemon's choice; hakoniwa where nothing chose (a tool). Read by the
+/// production launcher; a test of the launcher poses the choice on the
+/// launcher it builds.
+#[cfg(not(test))]
 #[must_use]
 pub(crate) fn chosen_box_launcher() -> BoxLauncherChoice {
     CHOSEN.get().copied().unwrap_or_default()
@@ -616,12 +617,10 @@ pub(super) async fn launch(
         reading,
         telemetry,
         net_guard,
-        task_record: _,
     } = start_box(
         planned_box,
         planned,
         host_address.then_some(session_id),
-        None,
         if held {
             Program::Held
         } else {
@@ -701,9 +700,6 @@ pub(crate) struct Started {
     pub(crate) telemetry: boxlaunch::telemetry::Telemetry,
     /// The provider's wiring, when it attached.
     pub(crate) net_guard: Option<Box<dyn sandbox::NetGuard>>,
-    /// The box's record against its task run, for a box started for one.
-    /// Dropping it forgets the box: hold it until the box is reaped.
-    pub(crate) task_record: Option<Box<dyn std::any::Any + Send>>,
 }
 
 /// Whether a launch leaves a held box's program at its gate.
@@ -716,21 +712,6 @@ pub(crate) enum Program {
     /// holds it says when its program starts
     /// ([`boxlaunch::Launching::release`]).
     Held,
-}
-
-/// Records the box `launching`, held at its gate, against task run `run`,
-/// as a task container is recorded, so a stop of the run's box
-/// ends it too: by its supervisor, this daemon's child, not yet reaped.
-///
-/// The box's processes are the supervisor's descendants in the daemon's own
-/// PID namespace, which is where a stop looks for a container's. The
-/// supervisor ignores the stop's SIGTERM and ends once the box's first
-/// process has; a SIGKILL ends it, and the box with it.
-pub(crate) fn record_held_task_box(
-    run: TaskRunId,
-    launching: &boxlaunch::Launching,
-) -> Result<TaskContainerRecord, TaskContainerRefused> {
-    record_task_container(run, launching.pid().cast_unsigned())
 }
 
 /// Spawns `planned_box` and drives it to its program, attaching its network
@@ -756,11 +737,6 @@ pub(crate) fn record_held_task_box(
 /// unlike hakoniwa's supervisor, the launcher's stays outside the box's PID
 /// namespace.
 ///
-/// `task_run`: a box held at its gate until this records it against its
-/// task run ([`record_held_task_box`]), so a stop of the run's box reaches
-/// it. A refused record is the error, as a [`TaskContainerRefused`], and
-/// drops the launch, which ends the box before its program runs.
-///
 /// `program`: with [`Program::Held`], a box held at its gate stays there
 /// once it is recorded, and its provider is attached while it waits, so its
 /// program starts on a box already wired. The reading returned is
@@ -775,7 +751,6 @@ pub(crate) async fn start_box(
     planned_box: sandbox::PlannedBox,
     planned: sandbox::PlannedLaunch,
     held_for: Option<boxes::SessionId>,
-    task_run: Option<crate::env::HeldBoxRecord>,
     program: Program,
 ) -> io::Result<Started> {
     let own_address = planned.plan().tap().is_some();
@@ -824,7 +799,7 @@ pub(crate) async fn start_box(
         net_guard = Some(plan_owner.attach(spawned).await.map_err(io::Error::other)?);
     }
 
-    let (mut launching, mut reading, mut telemetry, task_record) =
+    let (mut launching, mut reading, mut telemetry) =
         crate::traced::spawn_blocking(move || -> io::Result<_> {
             let mut launching = launching;
             let mut telemetry = telemetry;
@@ -832,7 +807,6 @@ pub(crate) async fn start_box(
                 launching.attached(&mut telemetry);
             }
             let mut reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
-            let mut task_record = None;
             if launching.held_at_its_gate() {
                 // The box exists and its program has not started. An error
                 // here drops the launch, which ends the box.
@@ -848,10 +822,6 @@ pub(crate) async fn start_box(
                         launching.pid().cast_unsigned(),
                     )?;
                 }
-                if let Some(record) = task_run {
-                    // A box a stop could not reach does not run.
-                    task_record = Some(record(&launching)?);
-                }
                 // A box whose tap is moved in waits for it below.
                 if program == Program::Started && !moved_in {
                     launching.release(&mut telemetry);
@@ -863,7 +833,7 @@ pub(crate) async fn start_box(
             {
                 telemetry.confirm(pid);
             }
-            Ok((launching, reading, telemetry, task_record))
+            Ok((launching, reading, telemetry))
         })
         .await
         .map_err(io::Error::other)??;
@@ -916,7 +886,6 @@ pub(crate) async fn start_box(
         reading,
         telemetry,
         net_guard,
-        task_record,
     })
 }
 

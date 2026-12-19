@@ -176,16 +176,13 @@ impl Shared {
                     Arc::new(RequesterBuildNetwork {
                         inner: on_own_stack(
                             &switch,
-                            crate::net::provider::task_network_for(
-                                boxes::NetworkMode::OwnIp,
+                            crate::net::provider::build_network_for(
                                 &switch,
                                 &gate_name(&record_name(&record)),
                                 egress
                                     .clone()
                                     .map(|section| boxes::BoxPolicy::new(Some(section), None)),
                                 record.task_addresses.clone(),
-                                None,
-                                None,
                             ),
                         ),
                         record: record.clone(),
@@ -257,14 +254,11 @@ impl BoxReach {
         op::BuildNetwork::new(BUILD_SLOTS, move || {
             on_own_stack(
                 &switch,
-                crate::net::provider::task_network_for(
-                    boxes::NetworkMode::OwnIp,
+                crate::net::provider::build_network_for(
                     &switch,
                     &name,
                     Some(boxes::BoxPolicy::new(Some(egress.clone()), None)),
                     addresses.clone(),
-                    None,
-                    None,
                 ),
             )
         })
