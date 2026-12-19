@@ -863,7 +863,9 @@ pub struct RunCommand {
 }
 
 impl RunCommand {
-    fn into_invocation(self) -> Invocation {
+    /// The command as one sandbox invocation.
+    #[must_use]
+    pub fn into_invocation(self) -> Invocation {
         let mut argv = self.argv.into_iter();
         Invocation {
             executable: argv.next().unwrap_or_default(),
@@ -915,7 +917,7 @@ pub fn task_run_command(
             })?;
         Some(parsed)
     };
-    match run_command_parsed(task, parsed.as_ref()).map_err(RunCommandError::Other)? {
+    match task_command(task, parsed.as_ref()).map_err(RunCommandError::Other)? {
         None => Err(RunCommandError::Steps),
         Some(command)
             if command
@@ -935,9 +937,14 @@ fn with_args_refusal(rendered: &str) -> String {
     lines.join("\n")
 }
 
-/// The interpolated argv of `task`, with a `bash` action's argument
-/// variables. `None` for `cmdcmd`. An empty program is returned as is.
-fn run_command_parsed(
+/// The interpolated argv of `task` for arguments already parsed, with a
+/// `bash` action's argument variables. `None` for `cmdcmd`. An empty program
+/// is returned as is.
+///
+/// # Errors
+///
+/// The action's strings do not evaluate, or its argument variables collide.
+pub fn task_command(
     task: &mfile::Task,
     parsed_args: Option<&args::ArgsSet>,
 ) -> Result<Option<RunCommand>, Error> {
@@ -1654,7 +1661,7 @@ impl<'a> Env<'a> {
         task: &mfile::Task,
         parsed_args: Option<&args::ArgsSet>,
     ) -> Result<(bool, Vec<Invocation>), Error> {
-        if let Some(command) = run_command_parsed(task, parsed_args)? {
+        if let Some(command) = task_command(task, parsed_args)? {
             return Ok((task.interactive, vec![command.into_invocation()]));
         }
         let mapped_task = interpolate_task_strings(task, parsed_args)?;

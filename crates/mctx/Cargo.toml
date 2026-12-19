@@ -23,6 +23,8 @@ futures.workspace = true
 tracing.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+libc.workspace = true
+nix.workspace = true
 
 sandbox.workspace = true
 
