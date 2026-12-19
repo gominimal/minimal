@@ -4137,32 +4137,61 @@ mod tests {
         }
     }
 
-    /// A nested `min task run` whose connection fails before the `exit:`
-    /// line says so and exits 125, as in a session box. A run that ends with
-    /// its `exit:` line prints nothing extra.
-    #[test]
-    fn min_helper_run_reports_a_failed_connection() {
+    /// A stand-in for socat that fails to connect, as socat does when the
+    /// host socket is missing. It exits without reading the request.
+    const SOCAT_CONNECT_FAILS: &str = "#!/bin/sh\necho 'socat[1] E connect(5, AF=1 \"/run/minenv_sock\", 18): No such file or directory' >&2\nexit 1\n";
+
+    /// Runs `min task run build` with `args` through the helper with
+    /// `stand_in` as socat and stdin from /dev/null, and returns its exit
+    /// code, stdout and stderr, or `None` when there is no bash to run it
+    /// with.
+    fn run_helper_with_socat(
+        dir: &std::path::Path,
+        stand_in: &str,
+        args: &[&str],
+    ) -> Option<(Option<i32>, String, String)> {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let tmp = tempdir().unwrap();
-        let helper = tmp.path().join("min_helper.sh");
+        let helper = dir.join("min_helper.sh");
         std::fs::write(
             &helper,
             min_helper(BoxKind::Task, mfile::legacy::this_release()),
         )
         .unwrap();
-        let bin = tmp.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
         let socat = bin.join("socat");
+        std::fs::write(&socat, stand_in).unwrap();
+        std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!(
             "{}:{}",
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
+        let out = std::process::Command::new("bash")
+            .arg(&helper)
+            .args(["task", "run", "build"])
+            .args(args)
+            .env("PATH", &path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        Some((
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
+    }
 
+    /// A nested `min task run` whose connection fails before the `exit:`
+    /// line says so and exits 125, as in a session box. A run that ends with
+    /// its `exit:` line prints nothing extra.
+    #[test]
+    fn min_helper_run_reports_a_failed_connection() {
+        let tmp = tempdir().unwrap();
         for (stand_in, want_code, want_stdout, want_stderr) in [
             (
-                "#!/bin/sh\necho 'socat[1] E connect(5, AF=1 \"/run/minenv_sock\", 18): No such file or directory' >&2\nexit 1\n",
+                SOCAT_CONNECT_FAILS,
                 125,
                 "",
                 "error: the connection closed before the task reported its exit status",
@@ -4174,27 +4203,45 @@ mod tests {
                 "",
             ),
         ] {
-            std::fs::write(&socat, stand_in).unwrap();
-            std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let Ok(out) = std::process::Command::new("bash")
-                .arg(&helper)
-                .args(["task", "run", "build"])
-                .env("PATH", &path)
-                .stdin(std::process::Stdio::null())
-                .output()
+            let Some((code, stdout, stderr)) = run_helper_with_socat(tmp.path(), stand_in, &[])
             else {
                 eprintln!("no bash to run the min helper with — skipping");
                 return;
             };
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(out.status.code(), Some(want_code), "{stand_in}: {stderr}");
+            assert_eq!(code, Some(want_code), "{stand_in}: {stderr}");
             assert_eq!(stdout, want_stdout, "{stand_in}");
             if want_stderr.is_empty() {
                 assert!(stderr.is_empty(), "{stand_in}: {stderr}");
             } else {
                 assert!(stderr.contains(want_stderr), "{stand_in}: {stderr}");
             }
+        }
+    }
+
+    /// A request write that finds socat gone reports the closed connection
+    /// and exits 125 on every run, and never dies from SIGPIPE. The request
+    /// carries an argument larger than a pipe buffer (64 KiB on Linux), so
+    /// the write blocks until the stand-in exits without reading and then
+    /// fails, whichever process the scheduler runs first.
+    #[test]
+    fn min_helper_run_reports_a_failed_connection_on_every_run() {
+        let tmp = tempdir().unwrap();
+        let large = "x".repeat(100_000);
+        for run in 0..200 {
+            let Some((code, stdout, stderr)) =
+                run_helper_with_socat(tmp.path(), SOCAT_CONNECT_FAILS, &[&large])
+            else {
+                eprintln!("no bash to run the min helper with — skipping");
+                return;
+            };
+            assert_eq!(code, Some(125), "run {run}: {stderr}");
+            assert_eq!(stdout, "", "run {run}");
+            assert!(
+                stderr.contains(
+                    "error: the connection closed before the task reported its exit status"
+                ),
+                "run {run}: {stderr}"
+            );
         }
     }
 }
