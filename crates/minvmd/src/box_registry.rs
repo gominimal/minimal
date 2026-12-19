@@ -4753,7 +4753,7 @@ impl BoxRegistry {
                 box_id = %crate::bep_attach::BoxIdText(&id),
                 held_by = holder.as_str(),
                 "refused a host_ip box registration whose id is already held: the check \
-                 reads live rows, kept creations, attachments and the proxy's revocation \
+                 reads live rows, kept creations, host_ip boxes and the proxy's revocation \
                  records"
             );
             return Err(AllocationError::CollidingBoxId { id });
@@ -4923,7 +4923,7 @@ impl BoxRegistry {
                 record,
                 audit,
                 "refused a box registration whose id is already held: the check reads live \
-                 rows, kept creations, attachments and the proxy's revocation records"
+                 rows, kept creations, host_ip boxes and the proxy's revocation records"
             );
             return Err(AllocationError::CollidingBoxId { id });
         }
