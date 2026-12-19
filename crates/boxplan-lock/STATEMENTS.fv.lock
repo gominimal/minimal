@@ -1,5 +1,5 @@
 ==== the plan the crate is read by
-plan e847b5db108686995190e33e0611e61fb2bf05befbd356b97e870ab88ea05355
+plan c609f7332367e1bd5450196427a13e03f08ca04f5c9089664f4e7514392ad238
 
 ==== the crate's files
 whole d67be97bfb75d2ab27fa48c777e57ea6bd1d52138ffc362eef42a03a441b7ed5 Cargo.toml
@@ -7809,7 +7809,7 @@ source src/status.rs
 
 ==== beside the crate
 tables ../boxplan-lock/controls.toml
-  runs = ["run-32"]
+  runs = ["run-33"]
   [[control]]
     id = "creds:1"
     module = "creds"
@@ -7869,7 +7869,7 @@ tables ../boxplan-lock/controls.toml
     what = "C1: the plan for a launch born as the namespace's root leaves out the clearing of the groups"
     fail_in = ["creds::drop_plan"]
     state = "live"
-    edit = [{file = "creds.rs", text = "            DropStep::DropBoundingSet,\n            DropStep::ClearGroups,\n            DropStep::SetGid,", replacement = "            DropStep::DropBoundingSet,\n            DropStep::SetGid,", within = "drop_plan"}]
+    edit = [{file = "creds.rs", text = "            DropStep::DropBoundingSet,\n            DropStep::ClearGroups,\n            DropStep::KeepCapabilities,", replacement = "            DropStep::DropBoundingSet,\n            DropStep::KeepCapabilities,", within = "drop_plan"}]
   [[control]]
     id = "creds:16"
     module = "creds"
@@ -7878,8 +7878,8 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["creds::lemma_the_planned_drop_reaches_the_exec"]
     state = "live"
     edit = [
-      {file = "creds.rs", text = "            .push(DropStep::DropBoundingSet)\n            .push(DropStep::ClearGroups)\n            .push(DropStep::SetGid)", replacement = "            .push(DropStep::DropBoundingSet)\n            .push(DropStep::SetGid)", within = "planned_drop"},
-      {file = "creds.rs", text = "            DropStep::DropBoundingSet,\n            DropStep::ClearGroups,\n            DropStep::SetGid,", replacement = "            DropStep::DropBoundingSet,\n            DropStep::SetGid,", within = "drop_plan"},
+      {file = "creds.rs", text = "            .push(DropStep::DropBoundingSet)\n            .push(DropStep::ClearGroups)\n            .push(DropStep::KeepCapabilities)", replacement = "            .push(DropStep::DropBoundingSet)\n            .push(DropStep::KeepCapabilities)", within = "planned_drop"},
+      {file = "creds.rs", text = "            DropStep::DropBoundingSet,\n            DropStep::ClearGroups,\n            DropStep::KeepCapabilities,", replacement = "            DropStep::DropBoundingSet,\n            DropStep::KeepCapabilities,", within = "drop_plan"},
     ]
   [[control]]
     id = "creds:17"
@@ -7951,7 +7951,7 @@ tables ../boxplan-lock/controls.toml
     what = "C2: an exec is accepted from a launch whose capability sets were never cleared"
     fail_in = ["CredState::fully_dropped"]
     state = "live"
-    edit = [{file = "creds.rs", text = "            && !self.capabilities\n            && self.sets_cleared\n", replacement = "            && !self.capabilities\n", within = "CredState::fully_dropped"}]
+    edit = [{file = "creds.rs", text = "            && !self.permitted\n            && self.sets_cleared\n", replacement = "            && !self.permitted\n", within = "CredState::fully_dropped"}]
   [[control]]
     id = "creds:23"
     module = "creds"
@@ -7967,7 +7967,7 @@ tables ../boxplan-lock/controls.toml
     what = "C2: a launch is born with its capability sets counted as cleared"
     fail_in = ["CredState::initial"]
     state = "live"
-    edit = [{file = "creds.rs", text = "                groups: Groups::Inherited,\n                capabilities: true,\n                sets_cleared: false,", replacement = "                groups: Groups::Inherited,\n                capabilities: true,\n                sets_cleared: true,", within = "CredState::initial"}]
+    edit = [{file = "creds.rs", text = "                groups: Groups::Inherited,\n                capabilities: true,\n                permitted: true,\n                keep_capabilities: false,\n                sets_cleared: false,", replacement = "                groups: Groups::Inherited,\n                capabilities: true,\n                permitted: true,\n                keep_capabilities: false,\n                sets_cleared: true,", within = "CredState::initial"}]
   [[control]]
     id = "creds:25"
     module = "creds"
@@ -8169,7 +8169,7 @@ tables ../boxplan-lock/controls.toml
     clause = "C7"
     what = "C7: the rules and the function alike clear the capability sets of a process that is dumpable"
     fail_in = ["creds::lemma_cleared_sets_stay_undumpable", "creds::lemma_one_step"]
-    also_in = []
+    also_in = ["creds::lemma_the_box_uid_stays_closed"]
     state = "live"
     edit = [
       {file = "creds.rs", text = "            DropStep::ClearCapabilitySets => if !state.undumpable {", replacement = "            DropStep::ClearCapabilitySets => if false {", within = "step_refused"},
@@ -8228,6 +8228,63 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["creds::refused"]
     state = "live"
     edit = [{file = "creds.rs", text = "    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "refused"}]
+  [[control]]
+    id = "creds:50"
+    module = "creds"
+    clause = "C7"
+    what = "C7: the plan for a launch born as the namespace's root leaves out keep-caps"
+    fail_in = ["creds::drop_plan"]
+    also_in = []
+    state = "live"
+    edit = [
+      {file = "creds.rs", text = "            DropStep::KeepCapabilities,\n            DropStep::SetGid,\n            DropStep::SetUid,", replacement = "            DropStep::SetGid,\n            DropStep::SetUid,", within = "drop_plan"},
+    ]
+  [[control]]
+    id = "creds:51"
+    module = "creds"
+    clause = "C7"
+    what = "C7: the rules and the function alike accept the switch to the box uid without keep-caps"
+    fail_in = ["creds::lemma_one_step"]
+    also_in = []
+    state = "live"
+    edit = [
+      {file = "creds.rs", text = "            } else if !state.keep_capabilities {\n                Some(Violation::UidWithoutKeptCapabilities)", replacement = "            } else if false {\n                Some(Violation::UidWithoutKeptCapabilities)", within = "step_refused"},
+      {file = "creds.rs", text = "                } else if !state.keep_capabilities {\n                    Some(Violation::UidWithoutKeptCapabilities)", replacement = "                } else if false {\n                    Some(Violation::UidWithoutKeptCapabilities)", within = "refused"},
+    ]
+  [[control]]
+    id = "creds:52"
+    module = "creds"
+    clause = "C7"
+    what = "C7: the rules and the function alike leave the permitted set in place where the sets are cleared"
+    fail_in = ["creds::lemma_the_planned_drop_reaches_the_exec"]
+    also_in = []
+    state = "live"
+    edit = [
+      {file = "creds.rs", text = "        DropStep::ClearDumpable => CredState { undumpable: true, ..state },\n        DropStep::ClearCapabilitySets => CredState {\n            permitted: false,\n", replacement = "        DropStep::ClearDumpable => CredState { undumpable: true, ..state },\n        DropStep::ClearCapabilitySets => CredState {\n", within = "state_after"},
+      {file = "creds.rs", text = "            undumpable: true,\n            ..state\n        },\n        DropStep::ClearCapabilitySets => CredState {\n            permitted: false,\n", replacement = "            undumpable: true,\n            ..state\n        },\n        DropStep::ClearCapabilitySets => CredState {\n", within = "after"},
+    ]
+  [[control]]
+    id = "creds:53"
+    module = "creds"
+    clause = "C7"
+    what = "C7: an exec is accepted from a launch that still holds its permitted set"
+    fail_in = ["CredState::fully_dropped"]
+    also_in = []
+    state = "live"
+    edit = [
+      {file = "creds.rs", text = "            && !self.capabilities\n            && !self.permitted\n", replacement = "            && !self.capabilities\n", within = "CredState::fully_dropped"},
+    ]
+  [[control]]
+    id = "creds:54"
+    module = "creds"
+    clause = "C7"
+    what = "C7: an accepted step is said to leave the box uid closed from a state where it is open"
+    fail_in = ["creds::lemma_the_box_uid_stays_closed"]
+    also_in = []
+    state = "live"
+    edit = [
+      {file = "creds.rs", text = "        state.uid_is_box ==> state.permitted || state.undumpable) ==> (state_after(", replacement = "        true) ==> (state_after(", within = "lemma_the_box_uid_stays_closed"},
+    ]
   [[control]]
     id = "creds:6"
     module = "creds"
@@ -10710,6 +10767,7 @@ tables ../boxplan-lock/controls.toml
     edit = [{file = "status.rs", text = "            1 => Some(Stage::Cloned),", replacement = "            1 => Some(Stage::Mapped),", within = "Stage::from_tag"}]
 whole ef9c9c5212ee786b0d7f63557a2de07027502c4189aa0ae1706b0a661b7ff90c ../boxplan-lock/results/run-24.tsv
 whole 85d948097f5a945042e18d35523ff8d2a8ab86acb7c643456a5b7ce4d89056ba ../boxplan-lock/results/run-32.tsv
+whole 44abedb21db4051f9e6dff95670a1b7b82121b8349ddb3aa70c6f5d4285bebe6 ../boxplan-lock/results/run-33.tsv
 whole 229c8784c0308371a7ae36cbc0bdbd8a966509341a35bc81d97cfeb1e2ab0dfc ../boxplan-lock/refusals.toml
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
 whole 12a10b924453b1a7495d46599370b23c7e9cf50d84f2e804b24e1a5ea8322a2a ../boxplan-model/src/design.rs
