@@ -42,7 +42,6 @@ mod launcher;
 #[cfg(test)]
 mod mock;
 mod pipes;
-mod slots;
 
 pub(crate) use backend::*;
 pub(crate) use binding::*;

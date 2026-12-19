@@ -26,7 +26,7 @@ just kani                                  # every crate's Kani harnesses; boxpl
 Verus on this crate alone, from this directory, with the Verus release `scripts/verus.sh` pins:
 
 ```
-verus --edition=2024 --crate-type=lib --rlimit 10 --no-cheating src/lib.rs
+verus --edition=2024 --crate-type=lib --rlimit 4 --no-cheating src/lib.rs
 ```
 
 It ends `verification results:: 221 verified, 0 errors`.

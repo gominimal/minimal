@@ -66,7 +66,7 @@ pub(crate) fn start(input: OwnedFd, output: OwnedFd) -> io::Result<(OwnedFd, Rel
         terminal: input.try_clone()?,
         modes,
     };
-    let guard = Guard::set(input.as_fd(), &modes);
+    let guard = Guard::set(input.try_clone()?, &modes);
     set_modes(input.as_fd(), &raw)?;
     let pump = std::thread::Builder::new()
         .name("box-terminal".to_owned())
@@ -116,10 +116,13 @@ extern "C" fn restore_and_die(signal: libc::c_int) {
 /// gives those signals their default action back.
 struct Guard {
     handled: Vec<libc::c_int>,
+    /// The descriptor the handler sets the modes on, open until the handler
+    /// is gone.
+    _terminal: OwnedFd,
 }
 
 impl Guard {
-    fn set(terminal: BorrowedFd<'_>, modes: &libc::termios) -> Self {
+    fn set(terminal: OwnedFd, modes: &libc::termios) -> Self {
         // Never freed: a handler on another thread may still read it after
         // the guard is dropped.
         let saved = Box::leak(Box::new(Saved {
@@ -147,7 +150,10 @@ impl Guard {
                 }
             }
         }
-        Self { handled }
+        Self {
+            handled,
+            _terminal: terminal,
+        }
     }
 }
 

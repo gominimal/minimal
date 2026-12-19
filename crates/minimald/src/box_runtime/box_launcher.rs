@@ -587,7 +587,7 @@ where
                 launching.pid().cast_unsigned(),
             )?;
         }
-        // BOX-013: a box a stop could not reach does not run.
+        // A box a stop could not reach does not run.
         let record = task_run.map(|record| record(launching)).transpose()?;
         Ok((record, at_gate(launching)?))
     };

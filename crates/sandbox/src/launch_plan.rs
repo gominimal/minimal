@@ -6004,7 +6004,26 @@ int main(int argc, char **argv) {
     /// ends: no reader is left waiting on a full channel.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_run_ends_though_its_output_was_not_read() {
-        let name = "a_cancelled_run_ends_though_its_output_was_not_read";
+        cancelled_with_its_output_unread(
+            "a_cancelled_run_ends_though_its_output_was_not_read",
+            Through::Launcher,
+        )
+        .await;
+    }
+
+    /// The same of hakoniwa's run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_hakoniwa_run_ends_though_its_output_was_not_read() {
+        cancelled_with_its_output_unread(
+            "a_cancelled_hakoniwa_run_ends_though_its_output_was_not_read",
+            Through::Hakoniwa,
+        )
+        .await;
+    }
+
+    /// Cancels a run whose box floods a writer that takes one byte, and
+    /// expects the run to end as cancelled.
+    async fn cancelled_with_its_output_unread(name: &str, through: Through) {
         let Some(Probe {
             base_dir,
             build: _build,
@@ -6015,6 +6034,7 @@ int main(int argc, char **argv) {
         };
         let home = tempfile::tempdir_in(&base_dir).unwrap();
         let mut sandbox = launchable("run-cancelled")
+            .with_launcher(crate::config::BoxLauncherChoice::Hakoniwa)
             .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
             .with_dns(false)
             .with_plan(NetPlan::none())
@@ -6034,14 +6054,28 @@ int main(int argc, char **argv) {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             fire.cancel();
         });
-        let result = sandbox
-            .run_launched(
-                vec![invocation],
-                Some(&mut stalled),
-                None::<&mut Vec<u8>>,
-                cancel,
-            )
-            .await;
+        let result = match through {
+            Through::Hakoniwa => {
+                sandbox
+                    .run_with_cancel(
+                        vec![invocation],
+                        Some(&mut stalled),
+                        None::<&mut Vec<u8>>,
+                        cancel,
+                    )
+                    .await
+            }
+            Through::Launcher | Through::Chosen => {
+                sandbox
+                    .run_launched(
+                        vec![invocation],
+                        Some(&mut stalled),
+                        None::<&mut Vec<u8>>,
+                        cancel,
+                    )
+                    .await
+            }
+        };
         firing.await.unwrap();
         assert!(
             matches!(

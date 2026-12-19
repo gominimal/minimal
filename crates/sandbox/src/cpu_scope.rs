@@ -60,7 +60,8 @@ pub(crate) fn weight_of_shares(shares: u64) -> u64 {
 }
 
 /// A scope that holds a box's processes. Dropped, it is stopped if any
-/// process is still in it.
+/// process is still in it; one the processes were never seen in is left
+/// alone.
 #[derive(Debug)]
 pub(crate) struct CpuScope {
     unit: String,
@@ -127,7 +128,8 @@ impl CpuScope {
                 return Ok(scope);
             }
             if started.elapsed() >= TIMEOUT {
-                // Dropped here, the scope is stopped by name.
+                // Left as it is: stopping it would end what systemd did
+                // move.
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("systemd did not move the box into {}", scope.unit),
@@ -148,14 +150,15 @@ impl Drop for CpuScope {
     fn drop(&mut self) {
         // systemd removes a scope when its last process ends, so there is
         // most often nothing left to stop.
-        if !self.cgroup.as_os_str().is_empty() {
-            let relative = self.cgroup.strip_prefix("/").unwrap_or(&self.cgroup);
-            if !std::path::Path::new("/sys/fs/cgroup")
-                .join(relative)
-                .exists()
-            {
-                return;
-            }
+        if self.cgroup.as_os_str().is_empty() {
+            return;
+        }
+        let relative = self.cgroup.strip_prefix("/").unwrap_or(&self.cgroup);
+        if !std::path::Path::new("/sys/fs/cgroup")
+            .join(relative)
+            .exists()
+        {
+            return;
         }
         if let Err(e) = call(self.system, "StopUnit", &(self.unit.as_str(), "replace")) {
             tracing::debug!(unit = %self.unit, error = %e, "the box's scope was not stopped");

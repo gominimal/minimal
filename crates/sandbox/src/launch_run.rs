@@ -147,7 +147,7 @@ pub fn launch_end(
 /// A signal's name, `SIGKILL`, or its number where it has none.
 fn signal_name(signal: i32) -> String {
     nix::sys::signal::Signal::try_from(signal)
-        .map_or_else(|_| format!("signal {signal}"), |s| format!("{s:?}"))
+        .map_or_else(|_| signal.to_string(), |s| format!("{s:?}"))
 }
 
 /// A box the launcher started: its launch, driven to its program or to the
@@ -616,7 +616,6 @@ fn written(input: &OwnedFd) -> io::Result<OwnedFd> {
 }
 
 /// Ends this process with `signal`, taken as the kernel takes it by default.
-/// Returns where the signal is blocked.
 fn end_by(signal: i32) {
     // SAFETY: `signal` and `raise` take no pointers; `SIG_DFL` is a
     // disposition any signal may have.
@@ -988,20 +987,26 @@ impl<C: Channel> Sandbox<C> {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
-                    if let Err(error) = launching.end(&mut telemetry) {
+                    let ended = launching.end(&mut telemetry);
+                    if let Err(error) = &ended {
                         tracing::debug!(%error, "ending a cancelled box");
                     }
                     // A reader waiting on a full channel would not see the pipe's end.
                     stdout_rx.close();
                     stderr_rx.close();
-                    if let Ok(Ok((f, _tail))) = stdout_thread.join() {
-                        self.stdout = f;
-                    }
-                    if let Ok(Ok((f, _tail))) = stderr_thread.join() {
-                        self.stderr = f;
-                    }
-                    if let Err(error) = launching.wait() {
-                        tracing::debug!(%error, "reaping a cancelled box");
+                    // A box that was not ended may hold its pipes open: its
+                    // readers are left to end with it, and the launch's drop
+                    // reaps it.
+                    if ended.is_ok() {
+                        if let Ok(Ok((f, _tail))) = stdout_thread.join() {
+                            self.stdout = f;
+                        }
+                        if let Ok(Ok((f, _tail))) = stderr_thread.join() {
+                            self.stderr = f;
+                        }
+                        if let Err(error) = launching.wait() {
+                            tracing::debug!(%error, "reaping a cancelled box");
+                        }
                     }
                     drop(spawned.take());
                     if let Some(guard) = net_guard {
