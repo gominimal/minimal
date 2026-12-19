@@ -146,7 +146,7 @@ chain: for each `[upstream]` link the graph loader's
 to a filesystem path — a git upstream is cloned into the daemon's
 own checkouts dir (`~/.local/state/minimal/vcs/…`), a
 `LinkConfig::Dir` upstream is read at its path. The graph is loaded on
-the box's behalf (inbox#1258). A `dir` link in the project must name a
+the session's behalf (inbox#1258). A `dir` link in the project must name a
 directory inside the workspace. A `dir` link in a repository's layer
 must name a directory inside that repository's checkout. In both, `..`
 is resolved by name and kept inside, and no directory on the way may be

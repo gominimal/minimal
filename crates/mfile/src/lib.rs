@@ -1159,46 +1159,21 @@ impl File {
         Self::load_dir_by(root, Reader::Within(root))
     }
 
-<<<<<<< HEAD
-    fn load_dir_by(dir: &Path, reader: Reader<'_>) -> Result<Self, Error> {
-=======
-    /// [`File::from_dir_for_graph`] for a layer the daemon loads on a box's
-    /// behalf (inbox#1258): `dir` is `root` or a directory beneath it, and
-    /// every name the read resolves stays inside `root`, as
+    /// [`File::from_dir`] for a layer the daemon loads on a box's behalf
+    /// (inbox#1258): `dir` is `root` or a directory beneath it, and every
+    /// name the read resolves stays inside `root`, as
     /// [`File::from_dir_within`] keeps it there. A `minimal.toml` (or
     /// `.minimal`) that leads out of `root`, or that dangles, is refused
     /// before anything is read, naming the file and nothing of what the link
-    /// points at. `root` itself is trusted. As the graph reads a layer, the
-    /// file's tasks are not judged; its diagnostics go to the log.
+    /// points at. `root` itself is trusted.
     pub fn from_dir_within_for_graph<P: AsRef<Path>, Q: AsRef<Path>>(
         root: P,
         dir: Q,
     ) -> Result<Self, Error> {
-        let root = root.as_ref();
-        let file = Self::load_dir_by(dir.as_ref(), TaskCheck::Skip, Reader::Within(root)).map_err(
-            |refusal| {
-                log_diagnostics(
-                    refusal.file_path(),
-                    refusal.content_hash(),
-                    refusal.diagnostics(),
-                );
-                refusal.into_error()
-            },
-        )?;
-        log_diagnostics(
-            file.mfile_path.as_deref(),
-            file.content_hash,
-            &file.diagnostics,
-        );
-        Ok(file)
+        Self::load_dir_by(dir.as_ref(), Reader::Within(root.as_ref()))
     }
 
-    fn load_dir(dir: &Path, tasks: TaskCheck) -> Result<Self, Refusal> {
-        Self::load_dir_by(dir, tasks, Reader::Host)
-    }
-
-    fn load_dir_by(dir: &Path, tasks: TaskCheck, reader: Reader<'_>) -> Result<Self, Refusal> {
->>>>>>> 5816388 (fix(graph,mctx): load a box's package graph only from links it may follow (#4000))
+    fn load_dir_by(dir: &Path, reader: Reader<'_>) -> Result<Self, Error> {
         // Check for the minimal file at the directory root.
         let path = dir.join(MFILE_NAME);
         if let Some(file_data) = reader.read(&path)? {

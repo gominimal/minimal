@@ -518,21 +518,15 @@ impl Context {
     /// `root`, the workspace of the box the daemon built it for
     /// (inbox#1245). The box controls that directory, so a link there must
     /// not carry the edit or the read to a file outside it; see
-<<<<<<< HEAD
     /// [`mfile::File::edit_within`] and [`mfile::File::from_dir_within`].
     /// Build the context itself with [`MFileSearchStrategy::Within`] so its
     /// first read is confined too.
-=======
-    /// [`mfile::File::edit_exclusively_within`] and
-    /// [`mfile::File::from_dir_within`]. Build the context itself with
-    /// [`MFileSearchStrategy::Within`] so its first read is confined too.
     ///
     /// It also makes the context work on that box's behalf beyond its
     /// `minimal.toml`: the package graph is loaded within the box
     /// ([`graph::Graph::new_from_chain_within`]), so a link a layer names is
     /// followed only as [`graph::BoxScope`] allows, and the project setup
     /// (`init`, `update`) refuses a repository on this machine the same way.
->>>>>>> 5816388 (fix(graph,mctx): load a box's package graph only from links it may follow (#4000))
     pub fn confine_mfile_edits_to(&mut self, root: PathBuf) {
         self.mfile_edit_root = Some(root);
     }
@@ -2037,11 +2031,6 @@ mod tests {
         );
     }
 
-<<<<<<< HEAD
-    /// inbox#1245: a context confined to a box's workspace edits a regular
-    /// `minimal.toml` there, and refuses to edit one that links out of it,
-    /// leaving both files as they were.
-=======
     /// A context over `workspace`, whose `minimal.toml` names the fakepkgs
     /// fixture, outside the workspace, as its upstream directory; confined to
     /// the workspace as the daemon confines a box's context when `confined`.
@@ -2184,10 +2173,9 @@ mod tests {
         assert!(!err.contains("only from an https"), "{err}");
     }
 
-    /// inbox#1245: a context confined to a box's workspace refuses to edit a
-    /// `minimal.toml` that links out of it, and leaves both files as they
-    /// were.
->>>>>>> 5816388 (fix(graph,mctx): load a box's package graph only from links it may follow (#4000))
+    /// inbox#1245: a context confined to a box's workspace edits a regular
+    /// `minimal.toml` there, and refuses to edit one that links out of it,
+    /// leaving both files as they were.
     #[test]
     fn add_deps_refuses_a_confined_mfile_that_links_out() {
         let state = tempdir().unwrap();

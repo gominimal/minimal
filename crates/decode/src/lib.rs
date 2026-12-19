@@ -168,9 +168,6 @@ impl Layer {
 
     /// Loads all objects in the given directory following the standard directory layout.
     pub fn new<P: AsRef<Path>>(layer_dir: P, opts: &LoadOptions) -> Result<Self, Error> {
-<<<<<<< HEAD
-        let (upstream, params, config_dir) = match mfile::File::from_dir(layer_dir.as_ref()) {
-=======
         Self::load(layer_dir.as_ref(), opts, None)
     }
 
@@ -202,13 +199,11 @@ impl Layer {
         if let Some(root) = within {
             refuse_outside(root, layer_dir)?;
         }
-        // As the graph reads a layer: its tasks never run here.
         let loaded = match within {
             Some(root) => mfile::File::from_dir_within_for_graph(root, layer_dir),
-            None => mfile::File::from_dir_for_graph(layer_dir),
+            None => mfile::File::from_dir(layer_dir),
         };
         let (upstream, params, config_dir) = match loaded {
->>>>>>> 5816388 (fix(graph,mctx): load a box's package graph only from links it may follow (#4000))
             Ok(mfile) => {
                 if let Some(min_vers) = &mfile.stdlib.minimum_version
                     && stdlib::outdated(min_vers)
