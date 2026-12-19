@@ -3246,4 +3246,95 @@ mod tests {
         // The default source is a session with no run command.
         assert!(!EntrySource::default().terminal);
     }
+
+    /// A `minimal.toml` holding `body`, loaded by the real load.
+    fn load_dir(body: &str) -> Result<crate::File, crate::Error> {
+        let dir = tempfile::tempdir().expect("a project dir");
+        std::fs::write(dir.path().join(crate::MFILE_NAME), body).expect("write minimal.toml");
+        crate::File::from_dir(dir.path())
+    }
+
+    // `[defaults.session]` merges into every session entry,
+    // so its `network` takes each key of an entry's `[network]`. Each one
+    // loads, and the table stays raw for the expansion to read.
+    #[test]
+    fn defaults_session_network_takes_every_entry_network_key() {
+        for (key, shape) in NETWORK_KEYS {
+            // The load reads these two values into the types the box reads,
+            // so each takes a word the box knows. Every other key takes a
+            // value that fits its shape.
+            let value = match *key {
+                "quic443" => toml::Value::from("block"),
+                "bep" => toml::Value::Table(toml::from_str("steering = \"dns\"").unwrap()),
+                _ => sample(*shape),
+            };
+            let network = toml::Table::from_iter([((*key).to_owned(), value)]);
+            let session = toml::Table::from_iter([("network".to_owned(), network.into())]);
+            let defaults = toml::Table::from_iter([("session".to_owned(), session.into())]);
+            let doc = toml::Table::from_iter([("defaults".to_owned(), defaults.into())]);
+            let body = toml::to_string(&doc).expect("the file writes");
+            let file = load_dir(&body).unwrap_or_else(|e| panic!("{body}: {e}"));
+            let session = file.session.unwrap_or_else(|| panic!("{body}: no session"));
+            let network = session.extra.get("network").and_then(toml::Value::as_table);
+            assert!(
+                network.is_some_and(|network| network.contains_key(*key)),
+                "{body}: {network:?}"
+            );
+        }
+    }
+
+    // The load refuses a `[defaults.session]` network key
+    // that is not a `[network]` key, or a value of the wrong shape, with the
+    // error the expansion gives for the same table. A `quic443` value that
+    // the box cannot read is refused at load too.
+    #[test]
+    fn defaults_session_network_unknown_key_is_refused() {
+        for body in [
+            "[defaults.session.network]\nbogus = 1\n",
+            "[defaults.session.network.egress]\ndeny = [\"x\"]\n",
+            "[defaults.session]\nnetwork = 5\n",
+        ] {
+            let err = load_dir(body).expect_err(body);
+            assert!(
+                matches!(err, crate::Error::InvalidSpecKey { .. }),
+                "{body}: {err:?}"
+            );
+            let file = format!("{body}[sessions.dev]\n");
+            let expanded = expand_in(&file, "dev").expect_err(body);
+            assert_eq!(err.to_string(), expanded.to_string(), "{body}");
+        }
+        let err = load_dir("[defaults.session.network]\nbogus = 1\n").expect_err("bogus");
+        assert_eq!(
+            err.to_string(),
+            "`[defaults.session]` in minimal.toml sets `network.bogus`, which is not a box \
+             setting. Remove the key or correct its name."
+        );
+
+        let err = load_dir("[defaults.session.network]\nquic443 = \"sometimes\"\n")
+            .expect_err("a quic443 the box cannot read");
+        assert!(matches!(err, crate::Error::Format(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(
+            text.contains("`[defaults.session]` in minimal.toml sets `network.quic443`"),
+            "{text}"
+        );
+    }
+
+    // `[defaults.task]` has a `network` too, a layer of every task.
+    // The load leaves it to the expansion, which refuses a bad key in it with
+    // the words the load uses for `[defaults.session]`: one key list, one
+    // refusal text.
+    #[test]
+    fn defaults_task_and_session_network_share_the_refusal() {
+        let task = "[defaults.task.network]\nbogus = 1\n\n[tasks.lint]\nexec = [\"true\"]\n";
+        load_dir(task).expect("the load leaves a task layer's network to the expansion");
+        let task = expand_in(task, "lint").expect_err("the expansion refuses it");
+        let session = load_dir("[defaults.session.network]\nbogus = 1\n").expect_err("bogus");
+        assert_eq!(
+            task.to_string(),
+            session
+                .to_string()
+                .replace("[defaults.session]", "[defaults.task]"),
+        );
+    }
 }
