@@ -44,7 +44,8 @@ pub struct SharedRules {
     alias_open: bool,
     /// TCP to this port on the node address is decided by the box's rules, because the hostname
     /// proxy listens there. Every other frame to the node address is refused. This opening is
-    /// interim: it stays until host-OS name resolution is deployed, and is then removed.
+    /// interim. It is removed once the host-OS name resolution hook, the answerer and the
+    /// published addresses are all deployed on the host.
     hostname_proxy_port: Option<u16>,
     /// TCP and UDP to the host alias are decided by the box's protocol and deny rules, and an
     /// `allow_subnets` that does not cover the alias does not refuse them, because the VM host
@@ -243,8 +244,8 @@ pub fn shared_refusal(rules: &SharedRules, frame: &[u8]) -> Option<SharedRefusal
         proto,
     };
     // The node address is one of the switch's own addresses, and `decide_row` has no arm for it.
-    // The opening for TCP at the hostname proxy port is interim. It stays until host-OS name
-    // resolution is deployed, and is then removed.
+    // The opening for TCP at the hostname proxy port is interim. It is removed once the host-OS
+    // name resolution hook, the answerer and the published addresses are all deployed on the host.
     let hostname_proxy = proto == PROTO_TCP && rules.hostname_proxy_port == Some(port);
     if dst == rules.plan.node() && !hostname_proxy {
         return Some(SharedRefusal::named(infrastructure, report::INFRASTRUCTURE));
