@@ -1,22 +1,14 @@
-//! The hostname proxy's preferred port, taken back while the VM runs,
-//! and a held port published once it frees.
+//! Watchers that publish the hostname proxy's preferred port to the guest proxy once it frees.
 //!
-//! A start that found the preferred proxy port held hands the guest a
-//! substitute, and the proxy serves there. This module watches the preferred
-//! port for the rest of the VM's life. When the port passes the same bind and
-//! loopback checks the start's assignment uses, the watcher takes the port's
-//! reservation and asks the host switch to publish `127.0.0.1:<preferred>` to
-//! the guest proxy's own port. The substitute keeps serving, so a browser
-//! pointed at either port reaches the proxy, and the VM does not restart.
+//! [`spawn_reclaim_watcher`] serves a start that found the preferred port held and handed the guest
+//! a substitute. When the preferred port passes the assignment's bind and loopback checks, the
+//! watcher takes its reservation and asks the host switch to publish `127.0.0.1:<preferred>` to the
+//! guest proxy's own port. The substitute keeps serving and the VM does not restart.
 //!
-//! A start that found no port to serve on at all starts the VM with its
-//! proxy down. The held-port watcher ([`spawn_held_port_watcher`]) retries
-//! that port with backoff and publishes it with the same checks, so the
-//! proxy serves once the port frees, and the VM does not restart.
+//! [`spawn_held_port_watcher`] serves a start that found no port to serve on and left the proxy
+//! down. It retries that port with backoff and publishes it with the same checks.
 //!
-//! The assignment's own log line lives here too ([`log_proxy_port_assignment`]):
-//! the line that says the proxy is on a substitute port, and the line that
-//! says the watcher took the preferred port back, are one story in one log.
+//! [`log_proxy_port_assignment`] logs the assignment.
 
 // Only the libkrun boot loop starts the watcher; every other target
 // compiles it for the tests alone.
@@ -26,9 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// How often the watcher probes the preferred port. A probe is two binds and
-/// one loopback connect, so it costs the host nothing it would notice, and a
-/// person who frees the port waits at most this long.
+/// How often the watcher probes the preferred port. A probe is two binds and one loopback connect,
+/// so a person who frees the port waits at most this long.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 pub(crate) const RECLAIM_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -37,7 +28,6 @@ pub(crate) const RECLAIM_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) struct AssignmentLine {
     /// The port the assignment preferred: the default, or the operator's pin.
     pub(crate) preferred: u16,
-    /// The port handed to the guest.
     pub(crate) port: u16,
     /// Whether the port came from the operator's pin.
     pub(crate) configured: bool,
@@ -47,10 +37,9 @@ pub(crate) struct AssignmentLine {
     pub(crate) port_holder: Option<String>,
 }
 
-/// The hostname proxy's assignment line. A start that landed on the
-/// preferred port logs at info. A start that skipped it logs at warn, with the
-/// check that refused the port and the process that holds it, because the
-/// proxy then serves on a port nobody configured a browser for.
+/// A start on the preferred port logs at info. A start that skipped it logs at warn, with the check
+/// that refused the port and the process that holds it, because the proxy then serves on a port
+/// nobody configured a browser for.
 pub(crate) fn log_proxy_port_assignment(line: &AssignmentLine) {
     let holder = line.port_holder.as_deref().unwrap_or("");
     match line.skip_reason {
@@ -111,7 +100,6 @@ pub(crate) struct ReclaimWatcher<R> {
 }
 
 impl<R> ReclaimWatcher<R> {
-    /// Whether the watcher took the preferred port back.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn reclaimed(&self) -> bool {
         self.held
@@ -307,7 +295,6 @@ pub(crate) fn spawn_held_port_watcher<R: Send + 'static>(
 mod tests {
     use super::*;
 
-    /// A log buffer for one test's subscriber.
     #[derive(Clone, Default)]
     struct Buf(Arc<Mutex<Vec<u8>>>);
 
@@ -347,8 +334,6 @@ mod tests {
         String::from_utf8(bytes).expect("the log is UTF-8")
     }
 
-    // NET-151: a start that skipped the preferred port warns, naming the
-    // port it skipped, why, who holds it, and the port it serves on.
     #[test]
     fn proxy_substitute_port_logs_warning() {
         let log = logged(tracing::Level::WARN, || {
@@ -370,7 +355,6 @@ mod tests {
         assert!(log.contains("port_holder=pid 4242 (python3)"), "{log}");
         assert!(log.contains("port=65264"), "{log}");
 
-        // A start on the preferred port says nothing at warn.
         let quiet = logged(tracing::Level::WARN, || {
             log_proxy_port_assignment(&AssignmentLine {
                 preferred: 7654,
@@ -395,6 +379,16 @@ mod tests {
         sock: &std::path::Path,
         status: u16,
         body: &'static str,
+    ) -> std::sync::mpsc::Receiver<String> {
+        fake_switch_with(sock, move |_| Some((status, body)))
+    }
+
+    /// A stand-in switch that answers each forwarder request with what `answer` returns for the
+    /// request's text, or closes the connection unanswered when it returns `None`. It hands each
+    /// request's text to the test.
+    fn fake_switch_with(
+        sock: &std::path::Path,
+        answer: impl Fn(&str) -> Option<(u16, &'static str)> + Send + 'static,
     ) -> std::sync::mpsc::Receiver<String> {
         use std::io::{Read as _, Write as _};
         let listener = std::os::unix::net::UnixListener::bind(sock).expect("bind the fake switch");
@@ -424,21 +418,21 @@ mod tests {
                         }
                     }
                 }
-                let answer = format!(
-                    "HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(answer.as_bytes());
-                let _ = tx.send(String::from_utf8_lossy(&request).into_owned());
+                let request = String::from_utf8_lossy(&request).into_owned();
+                if let Some((status, body)) = answer(&request) {
+                    let answer = format!(
+                        "HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                }
+                drop(stream);
+                let _ = tx.send(request);
             }
         });
         rx
     }
 
-    // NET-150: while another process holds the preferred port the watcher
-    // publishes nothing. Once the port is free it takes the reservation,
-    // asks the switch to publish the preferred port to the guest proxy's
-    // port, and the control socket's served ports list both, preferred first.
     #[test]
     fn proxy_reclaims_preferred_port_when_free() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -447,7 +441,6 @@ mod tests {
         let switch_sock = dir.path().join("switch.sock");
         let requests = fake_switch(&switch_sock);
 
-        // The other process on the preferred port.
         let holder =
             std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind holder");
         let preferred = holder.local_addr().expect("holder addr").port();
@@ -474,7 +467,6 @@ mod tests {
             move |port| recorded.add_preferred(port),
         );
 
-        // Held: several probes pass and the switch hears nothing.
         assert!(
             requests.recv_timeout(Duration::from_millis(400)).is_err(),
             "the watcher published a port another process holds"
@@ -482,7 +474,6 @@ mod tests {
         assert!(!watcher.reclaimed());
         assert_eq!(status.serving_ports(), vec![substitute]);
 
-        // Free the port: the next probe takes it back.
         drop(holder);
         let expose = requests
             .recv_timeout(Duration::from_secs(10))
@@ -503,23 +494,18 @@ mod tests {
         }
         assert!(watcher.reclaimed());
         assert_eq!(status.serving_ports(), vec![preferred, substitute]);
-        // The forward is noted in the egress gate's ledger, so the gate
-        // tracks its connections and admits the replies on them.
         assert_eq!(
             ledger.dials(std::net::Ipv4Addr::LOCALHOST, preferred),
             Some(node)
         );
-        // The watcher holds the preferred port's reservation: a second
-        // supervisor's check skips it.
         assert!(crate::cmd::run::proxy_reclaim_check(ports_dir.clone())(preferred).is_none());
-        // One expose, never a second.
         assert!(requests.recv_timeout(Duration::from_millis(200)).is_err());
         drop(watcher);
     }
 
-    // NET-150: a `proxy already running` answer to an expose the ledger did
-    // not already hold means another forward holds the listener. The watcher
-    // does not count that port as the proxy's, and the ledger keeps no note.
+    // A `proxy already running` answer to an expose the ledger did not already hold means another
+    // forward holds the listener. The watcher does not count that port as the proxy's, and the
+    // ledger keeps no note.
     #[test]
     fn proxy_reclaims_preferred_port_when_free_not_on_a_listener_held_elsewhere() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -536,7 +522,6 @@ mod tests {
             switch_sock.clone(),
         );
 
-        // A free port: the check takes it on the first probe.
         let preferred = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .expect("bind a free port")
             .local_addr()
@@ -547,33 +532,130 @@ mod tests {
         let status = crate::control::ProxyPublishStatus::new();
         status.set_serving(substitute);
         let recorded = status.clone();
+        let mut publish =
+            crate::cmd::run::proxy_reclaim_publisher(switch_sock.clone(), node, registry.table());
+        let (attempted, attempts) = std::sync::mpsc::channel();
+        // The watcher waits here after each attempt until the test has read the ledger, so no
+        // later attempt holds a note of its own while the test asserts.
+        let (resume, resumed) = std::sync::mpsc::channel::<()>();
         let watcher = spawn_reclaim_watcher(
             preferred,
             substitute,
             Duration::from_millis(50),
             crate::cmd::run::proxy_reclaim_check(ports_dir.clone()),
-            crate::cmd::run::proxy_reclaim_publisher(switch_sock.clone(), node, registry.table()),
+            move |preferred, substitute| {
+                let outcome = publish(preferred, substitute);
+                let _ = attempted.send(outcome.clone());
+                let _ = resumed.recv();
+                outcome
+            },
             move |port| recorded.add_preferred(port),
         );
 
         requests
             .recv_timeout(Duration::from_secs(10))
             .expect("the watcher asks the switch to publish the preferred port");
-        // Let a few more attempts fail the same way.
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(!watcher.reclaimed());
-        assert_eq!(status.serving_ports(), vec![substitute]);
-        assert_eq!(
-            ledger.dials(std::net::Ipv4Addr::LOCALHOST, preferred),
-            None,
-            "a failed expose leaves no note in the ledger"
-        );
+        for _ in 0..3 {
+            let outcome = attempts
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the watcher's publish attempt finishes");
+            assert!(outcome.is_err(), "{outcome:?}");
+            assert!(!watcher.reclaimed());
+            assert_eq!(status.serving_ports(), vec![substitute]);
+            assert_eq!(
+                ledger.dials(std::net::Ipv4Addr::LOCALHOST, preferred),
+                None,
+                "a failed expose leaves no note in the ledger"
+            );
+            resume.send(()).expect("the watcher waits for the test");
+        }
         drop(watcher);
+        drop(resume);
     }
 
-    /// A proxy whose publish is unconfirmed, or held after the start, has no
-    /// serving ports to report, and the watcher does not take the preferred
-    /// port for it.
+    /// Runs one publish attempt against a switch that drops the expose unanswered and answers the
+    /// retraction with `unexpose`. Returns the requests the switch saw and the ledger's note for
+    /// the preferred port afterwards.
+    fn publish_with_dropped_expose(
+        unexpose: (u16, &'static str),
+    ) -> (Vec<String>, Option<std::net::Ipv4Addr>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let switch_sock = dir.path().join("switch.sock");
+        let requests = fake_switch_with(&switch_sock, move |request| {
+            request
+                .starts_with("POST /services/forwarder/unexpose ")
+                .then_some(unexpose)
+        });
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let _entered = runtime.enter();
+        let registry = crate::box_registry::BoxRegistry::new(switch::DEFAULT_SUBNET);
+        let ledger = crate::net::egress_gate::TestMirrorLedger::attach(
+            &registry.table(),
+            switch_sock.clone(),
+        );
+        let preferred = 7654;
+        let node = std::net::Ipv4Addr::new(192, 168, 127, 2);
+        let mut publish =
+            crate::cmd::run::proxy_reclaim_publisher(switch_sock, node, registry.table());
+
+        let outcome = publish(preferred, 65264);
+        assert!(outcome.is_err(), "{outcome:?}");
+        let seen: Vec<String> = (0..2)
+            .filter_map(|_| requests.recv_timeout(Duration::from_secs(5)).ok())
+            .chain(requests.try_iter())
+            .collect();
+        (seen, ledger.dials(std::net::Ipv4Addr::LOCALHOST, preferred))
+    }
+
+    fn verbs(requests: &[String]) -> Vec<&str> {
+        requests
+            .iter()
+            .filter_map(|request| request.strip_prefix("POST /services/forwarder/"))
+            .filter_map(|rest| rest.split_once(' ').map(|(verb, _)| verb))
+            .collect()
+    }
+
+    #[test]
+    fn dropped_expose_forgets_the_note_once_the_switch_closes_the_listener() {
+        let (requests, note) = publish_with_dropped_expose((200, ""));
+        assert_eq!(verbs(&requests), vec!["expose", "unexpose"]);
+        assert_eq!(note, None);
+    }
+
+    #[test]
+    fn dropped_expose_keeps_the_note_when_the_switch_finds_no_listener() {
+        let (requests, note) = publish_with_dropped_expose((500, "proxy not found\n"));
+        assert_eq!(verbs(&requests), vec!["expose", "unexpose"]);
+        assert_eq!(note, Some(std::net::Ipv4Addr::new(192, 168, 127, 2)));
+    }
+
+    #[test]
+    fn dropped_expose_keeps_the_note_when_the_retraction_fails() {
+        let (requests, note) = publish_with_dropped_expose((500, "cannot close the listener\n"));
+        assert_eq!(verbs(&requests), vec!["expose", "unexpose"]);
+        assert_eq!(note, Some(std::net::Ipv4Addr::new(192, 168, 127, 2)));
+    }
+
+    #[test]
+    fn unreachable_switch_leaves_no_note() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let switch_sock = dir.path().join("switch.sock");
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let _entered = runtime.enter();
+        let registry = crate::box_registry::BoxRegistry::new(switch::DEFAULT_SUBNET);
+        let ledger = crate::net::egress_gate::TestMirrorLedger::attach(
+            &registry.table(),
+            switch_sock.clone(),
+        );
+        let node = std::net::Ipv4Addr::new(192, 168, 127, 2);
+        let mut publish =
+            crate::cmd::run::proxy_reclaim_publisher(switch_sock, node, registry.table());
+
+        let outcome = publish(7654, 65264);
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert_eq!(ledger.dials(std::net::Ipv4Addr::LOCALHOST, 7654), None);
+    }
+
     #[test]
     fn proxy_reclaims_preferred_port_when_free_only_while_serving() {
         let status = crate::control::ProxyPublishStatus::new();
@@ -599,12 +681,9 @@ mod tests {
         );
         assert!(status.serving_ports().is_empty());
         assert!(take(7654).is_none());
-        // Only the probe after the confirm reached `take`.
         assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
 
-    // NET-021: the held-port watcher waits 1 s first, doubles the wait, and
-    // never waits past 30 s.
     #[test]
     fn held_port_backoff_doubles_from_one_second_to_thirty() {
         let backoff = HeldPortBackoff::default();
@@ -613,11 +692,6 @@ mod tests {
         assert_eq!(backoff.delay(u32::MAX), Duration::from_secs(30));
     }
 
-    // NET-021, NET-022: a VM that started with its proxy down on a held
-    // port publishes nothing while the port stays held. Once the holder
-    // exits, the watcher takes the reservation, asks the switch to publish
-    // `127.0.0.1:<port>` to the guest proxy's own port, and clears the
-    // down cause, so the status read reports the port as serving.
     #[test]
     fn proxy_publishes_once_the_held_port_frees() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -663,7 +737,6 @@ mod tests {
                 move |port| mark_serving(&recorded, port),
             );
 
-            // Held: several retries pass and the switch hears nothing.
             assert!(
                 requests.recv_timeout(Duration::from_millis(400)).is_err(),
                 "the watcher published a port another process holds"
@@ -675,7 +748,6 @@ mod tests {
             );
             assert!(status.serving_ports().is_empty());
 
-            // Free the port: the next retry publishes it.
             drop(holder);
             let expose = requests
                 .recv_timeout(Duration::from_secs(10))

@@ -1,0 +1,1280 @@
+//! The `[patches]` gate for the tasks `mip` runs by name.
+//!
+//! A task's `attachments.dir` and `attachments.file` entries come from the project's `minimal.toml`, which is
+//! untrusted input. [`UserPolicyGate`] judges them against the user's `[patches]` policy in
+//! `user_policy.toml`, with the precedence `min` uses, before the sandbox is built. It lives here
+//! and not in `mctx` because its types are in `boxes`, which the build-plane facade may not
+//! depend on.
+//!
+//! Each entry is decided as one path, since the sandbox binds it whole. The declared path and,
+//! when a symlink resolves it elsewhere, the resolved path must both pass, and the stricter
+//! decision wins. For a directory, a bounded probe of what it holds denies the entry when a `deny`
+//! matches a contained path. The probe runs only when some `deny` pattern can reach inside the
+//! directory and the entry would be mounted, and a tree it cannot read whole is refused.
+//!
+//! The gate judges the entries as they are on disk when it runs, and `Context::make_env` binds
+//! them afterwards from the declared path. Nothing is checked again in between: a symlink swapped
+//! in for an entry, or a path created inside a directory entry, after the check goes unseen. Only
+//! someone who can write the entry or its parent directory can do that, which includes a sandbox
+//! given a read-write mount of it. Binding the resolved path would close the symlink half, but no
+//! check before the mount closes the other, because a bind mount shows the directory live.
+//!
+//! A denied entry refuses the run. An ignored entry is dropped from the sandbox, and the caller
+//! says so. An entry no rule decides refuses the run with the `[patches] allow` snippet that would
+//! approve it, since `mip` has no prompt.
+//!
+//! Package-declared mappings (`env_dir_mappings` / `env_file_mappings`) are not judged here. They
+//! join the task's attachments inside `Env::build`.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, anyhow};
+use boxes::core::compose::ComposeError;
+use boxes::core::decision::{CheckOutcome, Decision};
+use boxes::core::expansion::VarLookup;
+use boxes::core::policy::{AttachmentsPolicy, ExpandedAttachmentsPolicy, UserPolicy};
+use boxes::core::source::{Provenanced, Source};
+use camino::{Utf8Path, Utf8PathBuf};
+use mctx::{AttachmentHome, Context, Error, GatedTask, TaskAttachmentGate};
+
+/// The most entries a directory's deny probe walks before it refuses the entry.
+pub(crate) const DIR_PROBE_LIMIT: usize = 10_000;
+
+/// Judges the `attachments.dir` / `attachments.file` entries a task declares against the user policy, and
+/// returns the task with only the entries the sandbox may mount. `~/` expands against
+/// [`AttachmentHome::Ambient`], the home both callers hand to `Context::make_env`.
+#[derive(Debug)]
+pub struct UserPolicyGate {
+    /// The policy file; `None` for the user's own
+    /// `<config>/minimal/user_policy.toml`, resolved only when a task has
+    /// attachments.
+    policy_file: Option<PathBuf>,
+}
+
+impl UserPolicyGate {
+    #[must_use]
+    pub fn user() -> Self {
+        Self { policy_file: None }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn at(policy_file: PathBuf) -> Self {
+        Self {
+            policy_file: Some(policy_file),
+        }
+    }
+}
+
+impl TaskAttachmentGate for UserPolicyGate {
+    fn gate(
+        &self,
+        ctx: &Context,
+        task_name: &str,
+        mut task: mfile::Task,
+    ) -> Result<GatedTask, Error> {
+        if task.attachment.dir.is_empty() && task.attachment.file.is_empty() {
+            return Ok(GatedTask {
+                task,
+                ignored: Vec::new(),
+            });
+        }
+        let policy_path = match &self.policy_file {
+            Some(path) => path.clone(),
+            None => user_policy_path().map_err(Error::Other)?,
+        };
+        let policy = boxes::core::policy::read_user_policy_or_default(&policy_path)
+            .map_err(|e| Error::Other(anyhow!("{e}")))?;
+        let (kept, ignored) = judge_task_attachments(
+            task_name,
+            &task.attachment,
+            &policy,
+            &policy_path,
+            ctx.repo_dir()?,
+            AttachmentHome::Ambient.resolve().as_deref(),
+            &ProcessEnv::current(),
+        )
+        .map_err(Error::Other)?;
+        // judged as the entries are now; the module docs say what can change
+        // before `make_env` binds them
+        task.attachment = kept;
+        Ok(GatedTask { task, ignored })
+    }
+}
+
+/// What the policy says about one path. Ordered by strictness, so the combined decision over
+/// several paths is their [`Ord::max`], the precedence `min`'s attachment gate combines a link and its
+/// target with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Verdict {
+    Allowed,
+    NeedsApproval,
+    Ignored,
+    Denied,
+}
+
+/// Every entry gated here is the project's, so the allow step applies to all of them.
+struct Entry<'a> {
+    source: &'a Source,
+}
+
+impl Provenanced for Entry<'_> {
+    fn source(&self) -> &Source {
+        self.source
+    }
+}
+
+/// The invoking user's environment, for `$NAME` references in the policy's
+/// patterns. `mip` has no session and no loadouts, so the variables a
+/// pattern can name are the process's own.
+struct ProcessEnv(Vec<(String, String)>);
+
+impl ProcessEnv {
+    /// A variable whose name or value is not UTF-8 is left out, so a pattern naming it fails to
+    /// expand and the run is refused.
+    fn current() -> Self {
+        Self(
+            std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .collect(),
+        )
+    }
+
+    #[cfg(test)]
+    fn from_pairs(pairs: &[(&str, &str)]) -> Self {
+        Self(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        )
+    }
+}
+
+impl VarLookup for ProcessEnv {
+    fn lookup(&self, name: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// `<config>/minimal/user_policy.toml`, the file `min` reads its policy from. `mip` has no
+/// `--config-dir` override.
+fn user_policy_path() -> anyhow::Result<PathBuf> {
+    // the one resolution `paths` makes, without its panics: `None` when no
+    // config directory can be named at all
+    paths::try_minimal_config_dir_with_override(None)
+        .map(|dir| dir.join("user_policy.toml"))
+        .ok_or_else(|| {
+            anyhow!(
+                "cannot find user_policy.toml to check this task's attachments against: \
+                 XDG_CONFIG_HOME is not set to an absolute path and there is no home directory \
+                 whose path is valid UTF-8"
+            )
+        })
+}
+
+/// Judges `attachments`, the entries task `task_name` declares, against `policy`, read from
+/// `policy_path`. Returns the entries the sandbox may mount and the declared form of each entry an
+/// `ignore` rule dropped. `home` is what `~/` expands to. The first denial is returned, before any
+/// undecided entry is reported.
+fn judge_task_attachments(
+    task_name: &str,
+    attachments: &mfile::EnvAttachments,
+    policy: &UserPolicy,
+    policy_path: &Path,
+    project_root: &Path,
+    home: Option<&Path>,
+    vars: &ProcessEnv,
+) -> anyhow::Result<(mfile::EnvAttachments, Vec<String>)> {
+    if attachments.dir.is_empty() && attachments.file.is_empty() {
+        return Ok((attachments.clone(), Vec::new()));
+    }
+    let home_str = home.and_then(Path::to_str);
+    let expanded = policy
+        .attachments()
+        .expand_with(vars, home_str)
+        .map_err(|e| anyhow!("`[patches]` in {}: {e}", policy_path.display()))?;
+    let root = Utf8PathBuf::from_path_buf(project_root.to_path_buf())
+        .map_err(|p| anyhow!("project directory `{}` is not UTF-8", p.display()))?;
+    let source = Source::Project {
+        path: paths::HostPath::try_new(root).context("invalid project directory")?,
+    };
+
+    let mut kept = mfile::EnvAttachments::default();
+    let mut ignored: Vec<String> = Vec::new();
+    let mut undecided: Vec<String> = Vec::new();
+    for (is_file, entries) in [(false, &attachments.dir), (true, &attachments.file)] {
+        for (declared, setting) in entries {
+            let kind = if is_file {
+                "attachments.file"
+            } else {
+                "attachments.dir"
+            };
+            let at = mfile::EnvAttachments::expand_home(declared, home)
+                .map_err(|e| anyhow!("task `{task_name}`: {e}"))?;
+            let at = Utf8PathBuf::from(at);
+            let decided = decide_entry(&expanded, &source, &at, is_file).map_err(|e| {
+                // The policy file is named only for a probe refusal, where a `deny` rule is
+                // something the person can change. A path that cannot be judged is the entry's
+                // own.
+                let rules = if e.downcast_ref::<ProbeRefusal>().is_some() {
+                    format!(" The `[patches]` rules are in {}.", policy_path.display())
+                } else {
+                    String::new()
+                };
+                anyhow!(
+                    "task `{task_name}`: the run was refused because of \
+                     {kind}.\"{declared}\". {e}{rules}"
+                )
+            })?;
+            match decided.verdict {
+                Verdict::Allowed => {
+                    let table = if is_file {
+                        &mut kept.file
+                    } else {
+                        &mut kept.dir
+                    };
+                    table.insert(declared.clone(), setting.clone());
+                }
+                Verdict::Ignored => ignored.push(declared.clone()),
+                Verdict::Denied => {
+                    let denied = ComposeError::Denied {
+                        what: decided.denied_path.unwrap_or_else(|| declared.clone()),
+                        from: source.clone(),
+                    };
+                    return Err(anyhow!(
+                        "task `{task_name}` declares {kind}.\"{declared}\": {denied}. \
+                         The rule is in `[patches]` of {}. Remove the entry from the task in \
+                         the project's minimal.toml, or remove the rule that denies it.",
+                        policy_path.display()
+                    ));
+                }
+                Verdict::NeedsApproval => {
+                    for form in decided.undecided_forms {
+                        if !undecided.contains(&form) {
+                            undecided.push(form);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if undecided.is_empty() {
+        return Ok((kept, ignored));
+    }
+    let count = undecided.len();
+    let snippet = allow_snippet(undecided)?;
+    Err(anyhow!(
+        "{count} attachment path{s} declared by task `{task_name}` would require approval, \
+         but there is no prompt to ask for it.\n\n\
+         Add the following to {}:\n\n{snippet}\n\
+         Then re-run this command.",
+        policy_path.display(),
+        s = if count == 1 { "" } else { "s" },
+    ))
+}
+
+/// The `[patches] allow` snippet approving `paths`, through the policy's own
+/// serializer so a path that needs TOML escaping still yields a snippet that
+/// parses.
+fn allow_snippet(paths: Vec<String>) -> anyhow::Result<String> {
+    let policy = UserPolicy::empty().with_attachments(AttachmentsPolicy::empty().with_allow(paths));
+    toml::to_string(&policy).context("formatting the `[patches] allow` snippet")
+}
+
+struct Decided {
+    verdict: Verdict,
+    /// For a denial, the path the `deny` rule matched, when it is not the
+    /// declared entry itself (a resolved target, or a path inside it).
+    denied_path: Option<String>,
+    /// For an undecided entry, the forms an `allow` rule must name: the
+    /// declared path, and the resolved one when that differs and is itself
+    /// undecided.
+    undecided_forms: Vec<String>,
+}
+
+/// Decide one entry at `at`, its declared path with `~/` expanded.
+fn decide_entry(
+    expanded: &ExpandedAttachmentsPolicy,
+    source: &Source,
+    at: &Utf8Path,
+    is_file: bool,
+) -> anyhow::Result<Decided> {
+    let dotted = at.as_str().split('/').any(|s| s == "." || s == "..");
+    if dotted {
+        return Err(anyhow!(
+            "The path holds a `.` or `..` segment. Write the entry without one."
+        ));
+    }
+    let own = decide(expanded, source, at);
+    let resolved = resolve(at)?.filter(|r| r.as_path() != at);
+    let target = resolved.as_ref().map(|r| decide(expanded, source, r));
+    let mut verdict = own.max(target.unwrap_or(Verdict::Allowed));
+    let mut denied_path = match (&resolved, target) {
+        (Some(r), Some(Verdict::Denied)) if own != Verdict::Denied => Some(r.to_string()),
+        _ => None,
+    };
+    // An ignored entry is dropped from the sandbox and exposes nothing, so only an entry that
+    // would be mounted is probed.
+    if matches!(verdict, Verdict::Allowed | Verdict::NeedsApproval)
+        && !is_file
+        && !expanded.deny().is_empty()
+    {
+        let probe_root = resolved.as_deref().unwrap_or(at);
+        if let Some(hit) = probe_dir_for_deny(expanded, source, at, probe_root)? {
+            verdict = Verdict::Denied;
+            denied_path = Some(hit);
+        }
+    }
+    let mut undecided_forms = Vec::new();
+    if verdict == Verdict::NeedsApproval {
+        if own == Verdict::NeedsApproval {
+            undecided_forms.push(at.to_string());
+        }
+        if let (Some(r), Some(Verdict::NeedsApproval)) = (&resolved, target) {
+            undecided_forms.push(r.to_string());
+        }
+    }
+    Ok(Decided {
+        verdict,
+        denied_path,
+        undecided_forms,
+    })
+}
+
+fn decide(expanded: &ExpandedAttachmentsPolicy, source: &Source, path: &Utf8Path) -> Verdict {
+    match expanded.check(None, path, Entry { source }) {
+        CheckOutcome::Decided(Decision::Allowed(_)) => Verdict::Allowed,
+        CheckOutcome::Decided(Decision::Ignored) => Verdict::Ignored,
+        CheckOutcome::Decided(Decision::Denied(_)) => Verdict::Denied,
+        CheckOutcome::NeedsApproval(_) => Verdict::NeedsApproval,
+    }
+}
+
+/// Where `path` leads on this machine: its deepest existing ancestor canonicalized, with the
+/// missing tail joined back on. `None` when no ancestor exists.
+///
+/// It is an error when the answer cannot be trusted: a symlink on the way that does not resolve
+/// (a read-write mapping would create its target, wherever that is), an error other than "not
+/// found", or a result that is not UTF-8.
+fn resolve(path: &Utf8Path) -> anyhow::Result<Option<Utf8PathBuf>> {
+    let mut tail: Vec<&str> = Vec::new();
+    let mut cur = path;
+    loop {
+        match std::fs::canonicalize(cur) {
+            Ok(real) => {
+                let mut real = Utf8PathBuf::from_path_buf(real).map_err(|p| {
+                    anyhow!(
+                        "`{}` resolves to a path that is not UTF-8. Point the entry at \
+                             a path that is.",
+                        p.display()
+                    )
+                })?;
+                for seg in tail.iter().rev().copied() {
+                    real.push(seg);
+                }
+                return Ok(Some(real));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(anyhow!(
+                        "`{cur}` is a symbolic link that does not resolve. Fix the link, or \
+                         point the entry at a path that exists."
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(anyhow!(
+                    "`{cur}` cannot be resolved: {e}. Point the entry at a path you can read."
+                ));
+            }
+        }
+        let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) else {
+            return Ok(None);
+        };
+        tail.push(name);
+        cur = parent;
+    }
+}
+
+/// A directory entry the deny probe could not check whole. The refusal names the policy file,
+/// since narrowing the `deny` pattern that reaches inside the directory is one way to fix it.
+#[derive(Debug)]
+struct ProbeRefusal(String);
+
+impl std::fmt::Display for ProbeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProbeRefusal {}
+
+/// Looks inside the directory entry for a path a `deny` rule matches, and returns the first. The
+/// directory is walked at `on_disk` (its resolved form), and every path in it is checked there and
+/// under `declared`, the path the mount exposes. Nothing is walked when no `deny` pattern can
+/// reach inside the directory. A missing directory holds nothing yet, because a read-write
+/// mapping creates it.
+///
+/// A symlink inside the directory is judged by its own name, and where it leads decides whether
+/// the probe looks further:
+///
+/// - A link that resolves to a directory inside `on_disk` is followed, and every path under its
+///   target is judged under the link's name too. The bind mount mirrors the directory, so the
+///   sandbox exposes the target under the link's name: with `attachments.dir."~"` and
+///   `~/.ssh -> dotfiles/ssh`, it reads `~/.ssh/id_ed25519`, and `deny = ["**/.ssh/**"]` must see
+///   that name. This holds whether the walk covers the whole directory or starts at a deny's own
+///   root.
+/// - A link that leads out of `on_disk` is not followed. The sandbox resolves it in its own mount
+///   namespace, where a host target is reachable only if some entry mounts it, and that entry is
+///   gated on its own.
+/// - A link whose target holds the link, or a link already followed on the way to it, is not
+///   followed again, so a cycle ends. A deny that matches a path only under such a looped name
+///   is not seen.
+///
+/// # Errors
+///
+/// When the walk cannot check the tree whole: more than [`DIR_PROBE_LIMIT`] entries, counting
+/// those under followed links, or a part it cannot read.
+fn probe_dir_for_deny(
+    expanded: &ExpandedAttachmentsPolicy,
+    source: &Source,
+    declared: &Utf8Path,
+    on_disk: &Utf8Path,
+) -> Result<Option<String>, ProbeRefusal> {
+    let Some(starts) = probe_starts(expanded, declared, on_disk) else {
+        return Ok(None);
+    };
+    if !on_disk.as_std_path().is_dir() {
+        return Ok(None);
+    }
+    let mut probe = Probe {
+        expanded,
+        source,
+        declared,
+        on_disk,
+        seen: 0,
+    };
+    // each walk carries the contained links followed to reach it
+    let mut work: std::collections::VecDeque<(ProbeStart, Vec<Utf8PathBuf>)> =
+        starts.into_iter().map(|s| (s, Vec::new())).collect();
+    while let Some((start, chain)) = work.pop_front() {
+        if let Some(hit) = probe.walk(&start, &chain, &mut work)? {
+            return Ok(Some(hit));
+        }
+    }
+    Ok(None)
+}
+
+/// Where one walk of the deny probe starts: `real`, a directory on disk
+/// inside `on_disk`, seen in the sandbox as `seen_as`. The two differ under
+/// a contained symlink the probe followed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProbeStart {
+    real: Utf8PathBuf,
+    seen_as: Utf8PathBuf,
+}
+
+impl ProbeStart {
+    fn at(path: &Utf8Path) -> Self {
+        Self {
+            real: path.to_path_buf(),
+            seen_as: path.to_path_buf(),
+        }
+    }
+}
+
+/// The state of one directory's deny probe. `seen` is shared by every walk, so the probe stays
+/// within [`DIR_PROBE_LIMIT`] however many links it follows.
+struct Probe<'a> {
+    expanded: &'a ExpandedAttachmentsPolicy,
+    source: &'a Source,
+    declared: &'a Utf8Path,
+    on_disk: &'a Utf8Path,
+    seen: usize,
+}
+
+impl Probe<'_> {
+    /// Walk the tree at `start`, judging each path; queue a walk for each
+    /// contained link the probe follows, with `chain` (the links followed to
+    /// reach `start`) plus that link.
+    fn walk(
+        &mut self,
+        start: &ProbeStart,
+        chain: &[Utf8PathBuf],
+        work: &mut std::collections::VecDeque<(ProbeStart, Vec<Utf8PathBuf>)>,
+    ) -> Result<Option<String>, ProbeRefusal> {
+        // a root under the directory that holds nothing has nothing to match;
+        // a root that cannot be looked at is a part of the tree left unchecked
+        match std::fs::symlink_metadata(start.real.as_std_path()) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(ProbeRefusal(format!(
+                    "A part of it cannot be read to check it against `[patches] deny`: \
+                     `{}`: {e}. Narrow the entry in the project's minimal.toml to the part \
+                     you can read.",
+                    start.real
+                )));
+            }
+        }
+        // the directory itself was decided already; a deny's own root is a path to judge
+        let min_depth = usize::from(start.real == self.on_disk);
+        for item in common::walk::new(start.real.as_std_path())
+            .follow_links(false)
+            .min_depth(min_depth)
+        {
+            let item = match item {
+                Ok(item) => item,
+                Err(e) => {
+                    let what = match (e.path(), e.io_error()) {
+                        (Some(path), Some(io)) => format!("`{}`: {io}", path.display()),
+                        _ => common::walk::error_text(&e),
+                    };
+                    return Err(ProbeRefusal(format!(
+                        "A part of it cannot be read to check it against `[patches] deny`: {what}. \
+                         Narrow the entry in the project's minimal.toml to the part you can read."
+                    )));
+                }
+            };
+            self.seen += 1;
+            if self.seen > DIR_PROBE_LIMIT {
+                return Err(ProbeRefusal(format!(
+                    "It holds more than {DIR_PROBE_LIMIT} entries, too many to check against \
+                     `[patches] deny`. Narrow the entry in the project's minimal.toml, or narrow \
+                     the `deny` pattern so it does not reach inside this directory."
+                )));
+            }
+            let real = Utf8PathBuf::from(item.path().to_string_lossy().into_owned());
+            let seen_as = match real.strip_prefix(&start.real) {
+                Ok(rel) if !rel.as_str().is_empty() => start.seen_as.join(rel),
+                _ => start.seen_as.clone(),
+            };
+            if let Some(hit) = self.denied_name(&real, &seen_as) {
+                return Ok(Some(hit));
+            }
+            if item.file_type().is_symlink()
+                && let Some(target) = contained_target(self.on_disk, &real, chain)
+            {
+                let mut followed = chain.to_vec();
+                followed.push(real);
+                work.push_back((
+                    ProbeStart {
+                        real: target,
+                        seen_as,
+                    },
+                    followed,
+                ));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The first name a `deny` matches among those `real` is seen by: its
+    /// own, `seen_as` (its name through the links followed to it), and each
+    /// of those under `declared`, the path the mount exposes.
+    fn denied_name(&self, real: &Utf8Path, seen_as: &Utf8Path) -> Option<String> {
+        let mut names: Vec<Utf8PathBuf> = Vec::with_capacity(4);
+        for name in [real, seen_as] {
+            let exposed = match name.strip_prefix(self.on_disk) {
+                Ok(rel) if !rel.as_str().is_empty() => self.declared.join(rel),
+                Ok(_) => self.declared.to_path_buf(),
+                Err(_) => name.to_path_buf(),
+            };
+            for n in [name.to_path_buf(), exposed] {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        names
+            .into_iter()
+            .find(|n| decide(self.expanded, self.source, n) == Verdict::Denied)
+            .map(|n| n.to_string())
+    }
+}
+
+/// Where the contained symlink at `link` leads, when the deny probe follows
+/// it (see [`probe_dir_for_deny`]): a directory inside `on_disk`. `None` for
+/// a link out of `on_disk`, a link to a file (judged by the link's own name
+/// already), a link that does not resolve or cannot be resolved (the sandbox,
+/// running as the same user, cannot follow it either), and a link that would
+/// close a cycle: its target holds the link, or `chain`, the links followed
+/// on the way here, holds it already.
+fn contained_target(
+    on_disk: &Utf8Path,
+    link: &Utf8Path,
+    chain: &[Utf8PathBuf],
+) -> Option<Utf8PathBuf> {
+    let target = std::fs::canonicalize(link.as_std_path()).ok()?;
+    let target = Utf8PathBuf::from(target.to_string_lossy().into_owned());
+    let followed = target.starts_with(on_disk)
+        && !link.starts_with(&target)
+        && !chain.iter().any(|c| c.as_path() == link)
+        && target.as_std_path().is_dir();
+    followed.then_some(target)
+}
+
+/// Where the probe of a directory walks: `None` when no `deny` can reach
+/// inside it, else the roots to walk, each mapped into `on_disk`. A deny
+/// whose literal prefix lies under the directory can match only under that
+/// prefix, so only that part is walked: `~/.ssh/**` against `attachments.dir."~"`
+/// counts the entries of `~/.ssh`, not of the home. A deny with no prefix,
+/// or one whose prefix is the directory or above it, walks the directory
+/// whole, and one such deny makes the whole walk the only one.
+fn probe_starts(
+    expanded: &ExpandedAttachmentsPolicy,
+    declared: &Utf8Path,
+    on_disk: &Utf8Path,
+) -> Option<Vec<ProbeStart>> {
+    let mut starts: Vec<ProbeStart> = Vec::new();
+    let mut whole = false;
+    let mut any = false;
+    for fs in expanded.deny() {
+        for base in [declared, on_disk] {
+            if !deny_reaches_inside(fs, base.as_str()) {
+                continue;
+            }
+            any = true;
+            let inside = format!("{}/", base.as_str().trim_end_matches('/'));
+            match fs.walk_root() {
+                Some(root) if root.as_str().starts_with(&inside) => {
+                    let rel = root.as_str()[inside.len()..].trim_end_matches('/');
+                    let start = narrowed_root(on_disk, rel);
+                    if !starts.contains(&start) {
+                        starts.push(start);
+                    }
+                }
+                _ => whole = true,
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some(if whole {
+        vec![ProbeStart::at(on_disk)]
+    } else {
+        starts
+    })
+}
+
+/// Where a probe narrowed to `rel` under `on_disk` may start: `on_disk`
+/// joined with the longest leading part of `rel` the probe can follow.
+///
+/// A path lookup follows every symlink on the way, whatever the walk's
+/// `follow_links`, so a walk rooted at `<dir>/link/sub` would read the
+/// target of a link the directory holds. A link the probe follows (one that
+/// resolves to a directory inside `on_disk`, see [`contained_target`]) is
+/// narrowed through: the walk starts at its target, seen under the link's
+/// name. At any other link the root stops at the link's parent, where the
+/// walk meets the link as an entry and does not descend into it. A part
+/// that does not exist, or cannot be looked at, is joined as is: the probe
+/// skips a root that is not there and refuses one it cannot read.
+fn narrowed_root(on_disk: &Utf8Path, rel: &str) -> ProbeStart {
+    let mut start = ProbeStart::at(on_disk);
+    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+        let next = start.real.join(seg);
+        let is_link =
+            std::fs::symlink_metadata(next.as_std_path()).is_ok_and(|m| m.file_type().is_symlink());
+        start.real = if is_link {
+            match contained_target(on_disk, &next, &[]) {
+                Some(target) => target,
+                None => break,
+            }
+        } else {
+            next
+        };
+        start.seen_as.push(seg);
+    }
+    start
+}
+
+/// Whether the expanded `deny` pattern can match a path strictly inside the
+/// directory `dir`. Errs towards `true`, which costs a walk; a false `false`
+/// would skip a deny.
+///
+/// The pattern's own walk root decides ([`FileSet::walk_root`], the one
+/// reading of a glob's literal prefix): a pattern with no metacharacter is
+/// its own root and names one path, so it must lie under `dir`; one with no
+/// literal prefix at all can reach anywhere; otherwise a `*` can cross `/`,
+/// so the root only has to agree with `dir/` as far as the shorter of the
+/// two reaches.
+fn deny_reaches_inside(fs: &boxes::core::primitives::FileSet, dir: &str) -> bool {
+    let inside = format!("{}/", dir.trim_end_matches('/'));
+    match fs.walk_root() {
+        None => true,
+        Some(root) if root.as_str() == fs.pattern() => fs.pattern().starts_with(&inside),
+        Some(root) => {
+            let root = format!("{}/", root.as_str().trim_end_matches('/'));
+            root.starts_with(&inside) || inside.starts_with(&root)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mfile::{AttachmentSetting, EnvAttachments};
+
+    /// A scratch tree under a canonical root, so no symlinked prefix (macOS's
+    /// `/var` → `/private/var`) gives the entries a second, resolved form.
+    struct Tree {
+        _tmp: tempfile::TempDir,
+        root: Utf8PathBuf,
+    }
+
+    impl Tree {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let real = std::fs::canonicalize(tmp.path()).unwrap();
+            let root = Utf8PathBuf::from_path_buf(real).unwrap();
+            Self { _tmp: tmp, root }
+        }
+
+        fn dir(&self, rel: &str) -> Utf8PathBuf {
+            let p = self.root.join(rel);
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        }
+
+        fn file(&self, rel: &str) -> Utf8PathBuf {
+            let p = self.root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "secret").unwrap();
+            p
+        }
+    }
+
+    fn policy(text: &str) -> UserPolicy {
+        toml::from_str(text).unwrap()
+    }
+
+    fn dir_attachment(path: &Utf8Path) -> EnvAttachments {
+        let mut p = EnvAttachments::default();
+        p.dir.insert(path.to_string(), AttachmentSetting::ReadOnly);
+        p
+    }
+
+    fn file_attachment(path: &Utf8Path) -> EnvAttachments {
+        let mut p = EnvAttachments::default();
+        p.file
+            .insert(path.to_string(), AttachmentSetting::ReadWrite);
+        p
+    }
+
+    fn judge(
+        t: &Tree,
+        attachments: &EnvAttachments,
+        policy: &UserPolicy,
+    ) -> anyhow::Result<(EnvAttachments, Vec<String>)> {
+        judge_task_attachments(
+            "peek",
+            attachments,
+            policy,
+            Path::new("/cfg/minimal/user_policy.toml"),
+            t.root.join("proj").as_std_path(),
+            Some(t.root.join("home").as_std_path()),
+            &ProcessEnv::from_pairs(&[]),
+        )
+    }
+
+    fn gate(
+        t: &Tree,
+        attachments: &EnvAttachments,
+        policy: &UserPolicy,
+    ) -> anyhow::Result<EnvAttachments> {
+        judge(t, attachments, policy).map(|(kept, _)| kept)
+    }
+
+    #[test]
+    fn mip_run_refuses_an_attachment_the_policy_denies() {
+        let t = Tree::new();
+        let sec = t.dir("s812sec");
+        t.file("s812sec/key.txt");
+        let pol = policy(&format!("[patches]\ndeny = [\"{sec}\", \"{sec}/**\"]\n"));
+        let err = gate(&t, &dir_attachment(&sec), &pol)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("policy denied"), "{err}");
+        assert!(err.contains(&format!("attachments.dir.\"{sec}\"")), "{err}");
+        assert!(err.contains("/cfg/minimal/user_policy.toml"), "{err}");
+    }
+
+    #[test]
+    fn mip_run_allows_an_attachment_the_policy_permits() {
+        let t = Tree::new();
+        let ok = t.dir("cache");
+        let pol = policy(&format!("[patches]\nallow = [\"{ok}\"]\n"));
+        let kept = gate(&t, &dir_attachment(&ok), &pol).unwrap();
+        assert_eq!(kept, dir_attachment(&ok));
+
+        let f = t.file("conf/tool.toml");
+        let pol = policy(&format!(
+            "[patches]\nallow = [\"{}/**\"]\n",
+            t.root.join("conf")
+        ));
+        assert_eq!(
+            gate(&t, &file_attachment(&f), &pol).unwrap(),
+            file_attachment(&f)
+        );
+    }
+
+    #[test]
+    fn a_task_without_attachments_passes_untouched() {
+        let t = Tree::new();
+        let pol = policy("[patches]\ndeny = [\"$UNSET_IN_THIS_TEST/**\"]\n");
+        assert_eq!(
+            gate(&t, &EnvAttachments::default(), &pol).unwrap(),
+            EnvAttachments::default()
+        );
+    }
+
+    #[test]
+    fn an_undecided_attachment_is_refused_with_the_allow_snippet() {
+        let t = Tree::new();
+        let d = t.dir("data");
+        let err = gate(&t, &dir_attachment(&d), &UserPolicy::empty())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no prompt"), "{err}");
+        let snippet = err
+            .split("Add the following to /cfg/minimal/user_policy.toml:\n\n")
+            .nth(1)
+            .and_then(|s| s.split("\nThen re-run").next())
+            .unwrap();
+        assert!(snippet.contains("[patches]"), "{snippet}");
+        let approved: UserPolicy = toml::from_str(snippet).unwrap();
+        assert_eq!(
+            gate(&t, &dir_attachment(&d), &approved).unwrap(),
+            dir_attachment(&d)
+        );
+    }
+
+    #[test]
+    fn an_ignored_attachment_is_dropped_and_reported() {
+        let t = Tree::new();
+        let keep = t.dir("keep");
+        let drop = t.dir("drop");
+        let mut attachments = dir_attachment(&keep);
+        attachments
+            .dir
+            .insert(drop.to_string(), AttachmentSetting::ReadOnly);
+        let rules = format!("[patches]\nallow = [\"{keep}\"]\nignore = [\"{drop}\"]\n");
+        let pol = policy(&rules);
+        let (kept, ignored) = judge(&t, &attachments, &pol).unwrap();
+        assert_eq!(kept, dir_attachment(&keep));
+        assert_eq!(ignored, vec![drop.to_string()]);
+        let gated = GatedTask {
+            task: mfile::Task::default(),
+            ignored,
+        };
+        let notice = gated.ignored_notice("peek").unwrap();
+        assert!(notice.contains(drop.as_str()), "{notice}");
+    }
+
+    #[test]
+    fn an_ignored_directory_is_not_probed() {
+        let t = Tree::new();
+        let keep = t.dir("keep");
+        let drop = t.dir("drop");
+        t.file("drop/nested/id.pem");
+        let mut attachments = dir_attachment(&keep);
+        attachments
+            .dir
+            .insert(drop.to_string(), AttachmentSetting::ReadOnly);
+        let rules = format!(
+            "[patches]\nallow = [\"{keep}\"]\nignore = [\"{drop}\"]\ndeny = [\"**/*.pem\"]\n"
+        );
+        let (kept, ignored) = judge(&t, &attachments, &policy(&rules)).unwrap();
+        assert_eq!(kept, dir_attachment(&keep));
+        assert_eq!(ignored, vec![drop.to_string()]);
+        let allowed =
+            format!("[patches]\nallow = [\"{keep}\", \"{drop}\"]\ndeny = [\"**/*.pem\"]\n");
+        let err = judge(&t, &attachments, &policy(&allowed))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("policy denied"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_names_the_entry_and_the_policy_file_only_for_a_probe() {
+        let t = Tree::new();
+        let d = t.dir("cfg");
+        let dangling = t.root.join("cfg/gone");
+        std::os::unix::fs::symlink("/nowhere/at/all", &dangling).unwrap();
+        let pol = policy(&format!("[patches]\nallow = [\"{d}\"]\n"));
+        let err = gate(&t, &dir_attachment(&dangling), &pol)
+            .unwrap_err()
+            .to_string();
+        let head =
+            format!("task `peek`: the run was refused because of attachments.dir.\"{dangling}\". ");
+        assert!(err.starts_with(&head), "{err}");
+        assert!(err.contains("does not resolve"), "{err}");
+        assert!(!err.contains("rules are in"), "{err}");
+        assert!(!err.contains("not mounted"), "{err}");
+    }
+
+    #[test]
+    fn the_probe_walks_from_each_denys_root_not_the_whole_directory() {
+        let t = Tree::new();
+        let home = t.dir("home");
+        let bulk = t.dir("home/bulk");
+        for i in 0..=DIR_PROBE_LIMIT {
+            std::fs::write(bulk.join(format!("f{i}")), "").unwrap();
+        }
+        let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/.ssh/**\"]\n");
+        assert_eq!(
+            gate(&t, &dir_attachment(&home), &policy(&rules)).unwrap(),
+            dir_attachment(&home)
+        );
+        t.file("home/.ssh/id_ed25519");
+        let err = gate(&t, &dir_attachment(&home), &policy(&rules))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("policy denied"), "{err}");
+        assert!(err.contains("id_ed25519"), "{err}");
+        let whole = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"**/*.pem\"]\n");
+        let err = gate(&t, &dir_attachment(&home), &policy(&whole))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too many to check"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_contained_symlink_is_judged_as_the_link() {
+        let t = Tree::new();
+        let sec = t.dir("secret");
+        t.file("secret/key.txt");
+        let d = t.dir("proj-cfg");
+        std::os::unix::fs::symlink(&sec, d.join("to-secret")).unwrap();
+        let rules = format!("[patches]\nallow = [\"{d}\"]\ndeny = [\"{sec}\", \"{sec}/**\"]\n");
+        assert_eq!(
+            gate(&t, &dir_attachment(&d), &policy(&rules)).unwrap(),
+            dir_attachment(&d)
+        );
+        let rules = format!(
+            "[patches]\nallow = [\"{d}\"]\ndeny = [\"{sec}\", \"{sec}/**\", \"{d}/*.pem\"]\n"
+        );
+        assert_eq!(
+            gate(&t, &dir_attachment(&d), &policy(&rules)).unwrap(),
+            dir_attachment(&d)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_does_not_narrow_through_a_contained_symlink() {
+        let t = Tree::new();
+        let vault = t.dir("vault");
+        t.file("vault/sub/id.pem");
+        let home = t.dir("home");
+        std::os::unix::fs::symlink(&vault, home.join("link")).unwrap();
+        assert_eq!(narrowed_root(&home, "link/sub"), ProbeStart::at(&home));
+        let rules =
+            format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/link/sub/*.pem\"]\n");
+        assert_eq!(
+            gate(&t, &dir_attachment(&home), &policy(&rules)).unwrap(),
+            dir_attachment(&home)
+        );
+
+        let key = t.file("home/real/sub/id.pem");
+        assert_eq!(
+            narrowed_root(&home, "real/sub"),
+            ProbeStart::at(&home.join("real/sub"))
+        );
+        let rules =
+            format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/real/sub/*.pem\"]\n");
+        let err = gate(&t, &dir_attachment(&home), &policy(&rules))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("policy denied"), "{err}");
+        assert!(err.contains(key.as_str()), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_the_directory_is_judged_under_its_name() {
+        let t = Tree::new();
+        let home = t.dir("home");
+        t.file("home/dotfiles/ssh/id_ed25519");
+        std::os::unix::fs::symlink("dotfiles/ssh", home.join(".ssh")).unwrap();
+        assert_eq!(
+            narrowed_root(&home, ".ssh"),
+            ProbeStart {
+                real: home.join("dotfiles/ssh"),
+                seen_as: home.join(".ssh"),
+            }
+        );
+        for deny in ["**/.ssh/**".to_owned(), format!("{home}/.ssh/**")] {
+            let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{deny}\"]\n");
+            let err = gate(&t, &dir_attachment(&home), &policy(&rules))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("policy denied"), "{deny}: {err}");
+            let exposed = home.join(".ssh/id_ed25519");
+            assert!(err.contains(exposed.as_str()), "{deny}: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_directory_is_not_followed() {
+        let t = Tree::new();
+        let home = t.dir("home");
+        let outside = t.dir("elsewhere/ssh");
+        t.file("elsewhere/ssh/id_ed25519");
+        std::os::unix::fs::symlink(&outside, home.join(".ssh")).unwrap();
+        assert_eq!(narrowed_root(&home, ".ssh"), ProbeStart::at(&home));
+        for deny in ["**/.ssh/**".to_owned(), format!("{home}/.ssh/**")] {
+            let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{deny}\"]\n");
+            assert_eq!(
+                gate(&t, &dir_attachment(&home), &policy(&rules)).unwrap(),
+                dir_attachment(&home),
+                "{deny}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_cycle_inside_the_directory_ends() {
+        let t = Tree::new();
+        let home = t.dir("home");
+        let a = t.dir("home/a");
+        let b = t.dir("home/b");
+        std::os::unix::fs::symlink(&home, a.join("up")).unwrap();
+        std::os::unix::fs::symlink(&b, a.join("to-b")).unwrap();
+        std::os::unix::fs::symlink(&a, b.join("to-a")).unwrap();
+        std::os::unix::fs::symlink("self", home.join("self")).unwrap();
+        let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"**/*.pem\"]\n");
+        assert_eq!(
+            gate(&t, &dir_attachment(&home), &policy(&rules)).unwrap(),
+            dir_attachment(&home)
+        );
+        let key = t.file("home/b/id.pem");
+        let err = gate(&t, &dir_attachment(&home), &policy(&rules))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("policy denied"), "{err}");
+        assert!(err.contains(key.as_str()), "{err}");
+    }
+
+    #[test]
+    fn a_probe_root_that_cannot_be_looked_at_refuses_the_entry() {
+        let t = Tree::new();
+        let home = t.dir("home");
+        let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/.ssh/**\"]\n");
+        assert_eq!(
+            gate(&t, &dir_attachment(&home), &policy(&rules)).unwrap(),
+            dir_attachment(&home)
+        );
+
+        let long = "n".repeat(300);
+        let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/{long}/**\"]\n");
+        let err = gate(&t, &dir_attachment(&home), &policy(&rules))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot be read to check it"), "{err}");
+        assert!(err.contains("rules are in"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_root_under_an_unsearchable_directory_refuses_the_entry() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = Tree::new();
+        let home = t.dir("home");
+        let locked = t.dir("home/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&locked).is_ok();
+        let rules =
+            format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/locked/.ssh/**\"]\n");
+        let judged = gate(&t, &dir_attachment(&home), &policy(&rules));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            return;
+        }
+        let err = judged.unwrap_err().to_string();
+        assert!(err.contains("cannot be read to check it"), "{err}");
+        assert!(err.contains("locked/.ssh"), "{err}");
+    }
+
+    /// A directory inside a `deny` root that the probe cannot read refuses
+    /// the entry, and the refusal names that directory and why. Skipped when
+    /// the process reads it anyway (it runs as root).
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_inside_the_probe_names_it_and_why() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = Tree::new();
+        let home = t.dir("home");
+        let locked = t.dir("home/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&locked).is_ok();
+        let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/**/*.pem\"]\n");
+        let judged = gate(&t, &dir_attachment(&home), &policy(&rules));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            return;
+        }
+        let err = judged.unwrap_err().to_string();
+        assert!(err.contains("cannot be read to check it"), "{err}");
+        assert!(err.contains(&format!("`{locked}`: ")), "{err}");
+        assert!(err.contains("ermission denied"), "{err}");
+    }
+
+    #[test]
+    fn the_user_policy_gate_refuses_through_the_context_hook() {
+        let state = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let policy_file = cfg.path().join("user_policy.toml");
+        std::fs::write(
+            &policy_file,
+            "[patches]\ndeny = [\"/min-test-1128-denied\", \"/min-test-1128-denied/**\"]\n",
+        )
+        .unwrap();
+        let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+        let user_gate = UserPolicyGate::at(policy_file.clone());
+        let config = mctx::ConfigBuilder::new()
+            .with_state_dir(state.path().to_path_buf())
+            .with_repo_dir(manifest_dir.join("../mctx/testdata/patchrepo"))
+            .with_stdlib_dir(manifest_dir.join("../stdlib/minimal-ncl"))
+            .with_no_fetch(true)
+            .with_task_attachment_policy(mctx::TaskAttachmentPolicy::Gated(std::sync::Arc::new(
+                user_gate,
+            )))
+            .build()
+            .unwrap();
+        let mut ctx = Context::new(config).unwrap();
+        let graph = ctx.graph_from_all_packages().unwrap();
+        let (task, graph) = ctx.task(graph, "peek-denied").unwrap().unwrap();
+        let err = mctx::gate_task_attachments(&ctx, "peek-denied", task)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("policy denied"), "{err}");
+        assert!(err.contains("/min-test-1128-denied"), "{err}");
+        assert!(err.contains(policy_file.to_str().unwrap()), "{err}");
+
+        let (task, _) = ctx.task(graph, "no-attachments").unwrap().unwrap();
+        let gated = mctx::gate_task_attachments(&ctx, "no-attachments", task).unwrap();
+        assert!(gated.task.attachment.dir.is_empty() && gated.task.attachment.file.is_empty());
+    }
+
+    #[test]
+    fn a_directory_holding_a_denied_file_is_refused() {
+        let t = Tree::new();
+        let d = t.dir("proj-cfg");
+        let key = t.file("proj-cfg/nested/id.pem");
+        let pol = policy(&format!(
+            "[patches]\nallow = [\"{d}\"]\ndeny = [\"**/*.pem\"]\n"
+        ));
+        let err = gate(&t, &dir_attachment(&d), &pol).unwrap_err().to_string();
+        assert!(err.contains("policy denied"), "{err}");
+        assert!(err.contains(key.as_str()), "{err}");
+    }
+
+    #[test]
+    fn a_deny_elsewhere_does_not_walk_the_directory() {
+        let reaches = |pattern: &str, dir: &str| {
+            deny_reaches_inside(
+                &boxes::core::primitives::FileSet::try_new(pattern).unwrap(),
+                dir,
+            )
+        };
+        assert!(!reaches("/home/u/.ssh/**", "/home/u/cache"));
+        assert!(!reaches("/home/u/.ssh", "/home/u/cache"));
+        assert!(!reaches("/home/u/.ssh", "/home/u/.ssh"));
+        assert!(reaches("/home/u/.ssh", "/home/u"));
+        assert!(reaches("/home/u/.ssh/**", "/home/u"));
+        assert!(reaches("/home/u/**", "/home/u/cache"));
+        assert!(reaches("**/*.pem", "/home/u/cache"));
+        assert!(!reaches("/home/u/**", "/home/user/cache"));
+    }
+
+    #[test]
+    fn a_home_relative_entry_meets_a_home_relative_deny() {
+        let t = Tree::new();
+        t.file("home/.ssh/id_ed25519");
+        let mut attachments = EnvAttachments::default();
+        attachments
+            .dir
+            .insert("~/.ssh".to_owned(), AttachmentSetting::ReadOnly);
+        let pol = policy("[patches]\ndeny = [\"~/.ssh/**\"]\n");
+        let err = gate(&t, &attachments, &pol).unwrap_err().to_string();
+        assert!(err.contains("policy denied"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_denied_directory_is_refused() {
+        let t = Tree::new();
+        let sec = t.dir("secret");
+        t.file("secret/key.txt");
+        let link = t.dir("ok").join("link");
+        std::os::unix::fs::symlink(&sec, &link).unwrap();
+        let ok = t.root.join("ok");
+        let rules = format!("[patches]\nallow = [\"{ok}/**\"]\ndeny = [\"{sec}\", \"{sec}/**\"]\n");
+        let pol = policy(&rules);
+        let err = gate(&t, &dir_attachment(&link), &pol)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("policy denied"), "{err}");
+    }
+
+    #[test]
+    fn a_parent_dir_segment_is_refused() {
+        let t = Tree::new();
+        let p = t.root.join("missing/../elsewhere");
+        let pol = policy(&format!("[patches]\nallow = [\"{}/**\"]\n", t.root));
+        let err = gate(&t, &dir_attachment(&p), &pol).unwrap_err().to_string();
+        assert!(err.contains("`..` segment"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_refused() {
+        let t = Tree::new();
+        let link = t.dir("ok").join("dangling");
+        std::os::unix::fs::symlink(t.root.join("nowhere/at/all"), &link).unwrap();
+        let pol = policy(&format!(
+            "[patches]\nallow = [\"{}/**\"]\n",
+            t.root.join("ok")
+        ));
+        let err = gate(&t, &file_attachment(&link), &pol)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not resolve"), "{err}");
+    }
+
+    #[test]
+    fn policy_variables_expand_against_the_process_environment() {
+        let t = Tree::new();
+        let sec = t.dir("vault");
+        let env = ProcessEnv::from_pairs(&[("VAULT", sec.as_str())]);
+        let err = judge_task_attachments(
+            "peek",
+            &dir_attachment(&sec),
+            &policy("[patches]\ndeny = [\"$VAULT\"]\n"),
+            Path::new("/cfg/minimal/user_policy.toml"),
+            t.root.as_std_path(),
+            None,
+            &env,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("policy denied"), "{err}");
+    }
+}

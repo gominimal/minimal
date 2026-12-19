@@ -1,9 +1,10 @@
 name: CI (Verus proofs)
 
-# Verus over the verified kernel crates (netcore today). The specification
-# and proof code sits under `cfg(verus_keep_ghost)`, which only Verus sets, so
-# this is the one lane that compiles it. The same run checks the crate's
-# claims against its two locks (crates/netcore-lock). ADVISORY lane: not in branch
+# Verus over the verified kernel crates (netcore and boxplan). The
+# specification and proof code sits under `cfg(verus_keep_ghost)`, which only
+# Verus sets, so this is the one lane that compiles it. The same run checks
+# netcore's claims against its two locks (crates/netcore-lock); boxplan's
+# locks are not checked here (crates/boxplan-lock/README.md). ADVISORY lane: not in branch
 # protection's required contexts until it has soaked; flip by adding
 # `ci-verus-success` to the ruleset, no workflow change needed.
 #
@@ -52,6 +53,8 @@ jobs:
                         # line in scripts/verus.sh has a path here.
                         - "crates/netcore/**"
                         - "crates/netcore-lock/**"
+                        - "crates/boxplan/**"
+                        - "crates/boxplan-lock/**"
                         - ".github/workflows/ci-verus.yml"
                         - "scripts/verus.sh"
 

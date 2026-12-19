@@ -1,58 +1,9 @@
-//! The proxy's request shell: what a box's connection asks for, and the TLS
-//! the proxy terminates for it (BEP-029, BEP-073, BEP-075).
+//! The proxy's request shell: admits or refuses a box connection, terminates its TLS and relays it.
 //!
-//! A box whose steering is `proxy_env` reaches the proxy as an HTTP proxy.
-//! Its connection arrives through the listener ([`crate::listener`]), and
-//! its first bytes are an HTTP/1.1 request head, which [`Proxy::serve`]
-//! parses with the strict parser ([`crate::http::parse_request`]):
-//!
-//! - `CONNECT host:port` asks for a tunnel. When the authority is in the
-//!   admitted set, the proxy opens a TLS connection to the upstream, answers
-//!   `200`, and terminates the box's TLS inside the tunnel with a leaf for
-//!   the host from the interception CA ([`crate::ca`]).
-//! - An absolute-form request (`GET http://host/...`) is plain HTTP. No v1
-//!   authority is plain HTTP, so the proxy refuses it: `upstream_not_tls`
-//!   for a credentialed host, and `off_module` for any other host.
-//! - Extended CONNECT and `connect-udp`, in either form, are refused with
-//!   `501`. When the authority is outside the admitted set, the audit log
-//!   also records it `off_module`. An origin-form request is refused too,
-//!   because it is not a proxy request.
-//! - A head that is not HTTP/1.1 is refused. A flow that opens with the
-//!   HTTP/2 prior-knowledge preface is closed (BEP-074).
-//!
-//! A box whose steering is `dns` reaches the proxy as the upstream itself:
-//! the box resolver gives a credentialed name the proxy's address, and the
-//! box opens TLS to it on port 443. A connection whose first byte opens a
-//! TLS handshake record takes its authority from the ClientHello's SNI at
-//! the port the box connected to, and then enters the same admission,
-//! termination, substitution and egress re-check as a CONNECT to that
-//! authority (BEP-080). A ClientHello with no SNI, or with an SNI outside
-//! the admitted set, is closed and the audit log records it `off_module`.
-//! The span's `entry` field says which form a connection took: `connect`
-//! or `direct_tls`.
-//!
-//! The admitted set is the union of the configured modules' host sets and
-//! the registered store authorities ([`Admission`]). A CONNECT or an
-//! absolute-form request outside it is refused, and the audit log records
-//! it `off_module` (BEP-029).
-//!
-//! Both TLS legs offer `http/1.1` alone in ALPN (BEP-073). A box's client
-//! that offers `h2, http/1.1` gets HTTP/1.1. A client that requires `h2`
-//! gets a handshake refusal. The upstream leg validates the upstream's chain
-//! against the host trust store that [`Proxy::new`] takes.
-//!
-//! The upstream leg must validate before the proxy answers `200`
-//! (BEP-055). A leg that fails TLS validation is refused with `502`, and the
-//! audit log records it `upstream_tls_invalid`. The interception root is
-//! taken out of the upstream roots, so a chain under it never validates.
-//!
-//! Inside the tunnel, the request half goes through
-//! [`crate::forward::forward_requests`]. Each parsed request goes to the
-//! decision: a sealed value to the [`Redeemer`], an unsealed request through
-//! unchanged (BEP-030). The upstream gets the canonical serialization of
-//! each head. The response half goes through
-//! [`crate::forward::relay_responses`], which relays each chunk as it
-//! arrives (BEP-N01).
+//! A box reaches it by CONNECT, by an absolute-form request, or, under `dns` steering, by a TLS
+//! handshake whose SNI names the upstream. Both TLS legs offer `http/1.1` alone. The upstream leg
+//! must validate before the proxy answers `200`, and the interception root is removed from the
+//! upstream roots.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -88,18 +39,14 @@ pub const OFF_MODULE: &str = "off_module";
 /// The audit marker of a plain HTTP request to a credentialed host.
 pub const UPSTREAM_NOT_TLS: &str = "upstream_not_tls";
 
-/// The audit marker of a box TLS handshake that offered ALPN protocols and
-/// none the proxy speaks: the proxy offers `http/1.1` alone (§5.7's recorded
-/// v1 limit), so this is what a client that requires `h2` (gRPC) meets, and
-/// so would one offering only `h3` or any other protocol. The marker says
-/// what the code checks, an unsupported offer, not which protocol it was.
+/// The audit marker of a box TLS handshake that offered ALPN protocols and none the proxy speaks.
 pub const ALPN_UNSUPPORTED: &str = "alpn_unsupported";
 
 /// The entry form of a box connection that opened with a CONNECT head.
 pub const ENTRY_CONNECT: &str = "connect";
 
 /// The entry form of a box connection that opened with a TLS ClientHello,
-/// as `dns` steering sends it to port 443 (BEP-080).
+/// as `dns` steering sends it to port 443.
 pub const ENTRY_DIRECT_TLS: &str = "direct_tls";
 
 /// The content type of a TLS handshake record, the first byte of a
@@ -128,7 +75,6 @@ pub trait StoreAuthorities: Send + Sync {
     fn authorities(&self) -> Vec<(String, u16)>;
 }
 
-/// The store authorities of an [`Admission`]: a fixed list, or a source.
 #[derive(Clone)]
 enum Store {
     Fixed(Vec<(String, u16)>),
@@ -182,7 +128,7 @@ impl Admission {
     }
 
     /// The host sets of `modules`, and the store authorities that `source`
-    /// gives at each CONNECT (BEP-032).
+    /// gives at each CONNECT.
     #[must_use]
     pub fn with_source(modules: &[Module], source: Arc<dyn StoreAuthorities>) -> Self {
         Self {
@@ -239,7 +185,7 @@ pub trait LeafIssuer: Send + Sync {
     /// The CA's refusal.
     fn issue(&self, hostname: &str, now: SystemTime) -> Result<Leaf, CaError>;
 
-    /// The interception root, which the upstream leg never trusts (BEP-055).
+    /// The interception root, which the upstream leg never trusts.
     /// `None` only for an issuer that issues no leaves.
     fn root(&self) -> Option<CertificateDer<'static>> {
         None
@@ -373,13 +319,7 @@ impl fmt::Debug for Proxy {
     }
 }
 
-/// The `box_connection` span of one box connection. It carries the box id,
-/// the entry form (`connect` or `direct_tls`), the authority the box asked
-/// for, the upstream's validation outcome, the
-/// last substitution decision, whether an admission was cohort-attributed,
-/// and the outcome. When a store reference is redeemed it also carries the
-/// `store` and the `identifier`, with the names the audit record uses
-/// (BEP-028, Gatehouse 6.10). It never carries a credential or a stored
+/// The `box_connection` span of one box connection. It never carries a credential or a stored
 /// value.
 pub(crate) fn connection_span(box_id: &str, source: &dyn std::fmt::Display) -> tracing::Span {
     tracing::info_span!(
@@ -398,13 +338,10 @@ pub(crate) fn connection_span(box_id: &str, source: &dyn std::fmt::Display) -> t
 }
 
 impl Proxy {
-    /// A proxy that admits `admission`, issues leaves from `leaves`, and
-    /// validates upstreams against `upstream_roots`. The interception root
-    /// of `leaves` is taken out of `upstream_roots` (BEP-055). The decision
-    /// is [`Unwired`] until [`Proxy::with_redeemer`] replaces it. [`Unwired`]
-    /// declares no egress for any box, so it refuses every request inside a
-    /// tunnel. Issue #2483 wires the real redeemer and each box's declared
-    /// egress into `bep serve`.
+    /// A proxy that admits `admission`, issues leaves from `leaves`, and validates upstreams
+    /// against `upstream_roots` less the interception root of `leaves`. The decision is
+    /// [`Unwired`], which refuses every request inside a tunnel, until [`Proxy::with_redeemer`]
+    /// replaces it.
     ///
     /// # Errors
     ///
@@ -420,7 +357,7 @@ impl Proxy {
         let mut upstream_roots = upstream_roots;
         if let Some(root) = leaves.root() {
             // Fail closed: a root that cannot be parsed cannot be removed,
-            // so the proxy refuses to start rather than trust it (BEP-055).
+            // so the proxy refuses to start rather than trust it.
             let mut interception = RootCertStore::empty();
             interception.add(root)?;
             upstream_roots
@@ -431,7 +368,6 @@ impl Proxy {
             .with_safe_default_protocol_versions()?
             .with_root_certificates(upstream_roots)
             .with_no_client_auth();
-        // BEP-073: the upstream leg is HTTP/1.1 too.
         upstream.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
         let redeemer: Arc<dyn Redeemer> = Arc::new(Unwired);
         Ok(Self {
@@ -476,8 +412,8 @@ impl Proxy {
         // One deadline covers the first byte and the rest of the head, so
         // HEAD_TIMEOUT stays the whole time the box has to send it.
         let head_deadline = tokio::time::Instant::now() + HEAD_TIMEOUT;
-        // BEP-080: a connection that opens with a TLS handshake record is a
-        // box whose `dns` steering sent it here as the upstream itself.
+        // A connection that opens with a TLS handshake record is a `dns`-steered box that treats
+        // the proxy as the upstream.
         let mut first = [0u8; 1];
         let read = match tokio::time::timeout_at(head_deadline, stream.read(&mut first)).await {
             Err(_) => return Ended::Closed("head_timeout"),
@@ -495,8 +431,8 @@ impl Proxy {
                 Ok(Ok(head)) => head,
             };
         if let Some(word) = tunnel_refusal(&request) {
-            // BEP-029: a tunnel request outside the admitted set is an
-            // audited `off_module` refusal, though its answer stays `501`.
+            // A tunnel request outside the admitted set is audited `off_module`, though its answer
+            // stays `501`.
             let target = if request.method == "CONNECT" {
                 split_authority(&request.target)
             } else {
@@ -563,14 +499,11 @@ impl Proxy {
                 .await;
                 Ended::Refused(reason.rule())
             }
-            // BEP-074: the preface, a closed or a failed read end the
-            // connection with no answer.
+            // The preface, a closed or a failed read end the connection with no answer.
             _ => Ended::Closed(reason.rule()),
         }
     }
 
-    /// A refusal outside the admitted set, or of plain HTTP to a
-    /// credentialed host, with its audit record.
     fn audit_refusal(&self, box_id: &str, authority: &str, marker: &str) {
         self.audit.write(&Decision {
             kind: Kind::Decision,
@@ -599,8 +532,7 @@ impl Proxy {
         let authority = format!("{host}:{port}");
         tracing::Span::current().record("authority", authority.as_str());
         if self.admission.credentialed(host) {
-            // BEP-055: no v1 authority is plain HTTP, so a credentialed host
-            // never rides a plaintext leg.
+            // A credentialed host never rides a plaintext leg.
             self.audit_refusal(box_id, &authority, UPSTREAM_NOT_TLS);
             respond(
                 stream,
@@ -657,8 +589,7 @@ impl Proxy {
         };
         let authority = format!("{host}:{port}");
         tracing::debug!(entry = ENTRY_CONNECT, authority, "box connection entered");
-        // BEP-029, and BEP-031's port discipline: the authority is admitted
-        // only as `host:port`.
+        // The authority is admitted only as `host:port`.
         if !self.admission.admits(&host, port) {
             return self.off_module(box_id, &mut stream, &authority).await;
         }
@@ -676,7 +607,6 @@ impl Proxy {
         {
             return Ended::Closed("box_closed");
         }
-        // BEP-073: the box's leg offers `http/1.1` alone.
         let accepted = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
             TlsAcceptor::from(server).accept(Prefixed::new(rest, stream)),
@@ -700,11 +630,9 @@ impl Proxy {
         self.relay_flow(box_id, host, port, boxed, upstream).await
     }
 
-    /// BEP-080: a box connection that opens with a TLS ClientHello. The
-    /// authority is the SNI at the port the box connected to, and it enters
-    /// the same admission, termination, substitution and egress re-check a
-    /// CONNECT to that authority enters. A refusal closes the connection,
-    /// because a TLS client reads no HTTP answer.
+    /// A box connection that opens with a TLS ClientHello. The authority is the SNI at the port
+    /// the box connected to. A refusal closes the connection, because a TLS client reads no HTTP
+    /// answer.
     async fn direct_tls<S>(&self, box_id: &str, port: u16, stream: S) -> Ended
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -733,7 +661,6 @@ impl Proxy {
             "box connection entered"
         );
         let Some(host) = host.filter(|host| self.admission.admits(host, port)) else {
-            // BEP-029: nothing is dialed for an authority outside the set.
             self.audit_refusal(box_id, &authority, OFF_MODULE);
             return Ended::Refused(OFF_MODULE);
         };
@@ -741,7 +668,6 @@ impl Proxy {
             Ok(opened) => opened,
             Err(failed) => return failed.ended,
         };
-        // BEP-073: the box's leg offers `http/1.1` alone.
         let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, start.into_stream(server)).await;
         let boxed = match accepted {
             Ok(Ok(tls)) => tls,
@@ -794,7 +720,6 @@ impl Proxy {
                 Ok((server, upstream))
             }
             Err(err @ (UpstreamError::Invalid(_) | UpstreamError::Handshake(_))) => {
-                // BEP-055: nothing goes on a leg that did not validate.
                 let (outcome, log, reason) = if matches!(err, UpstreamError::Invalid(_)) {
                     (
                         "invalid",
@@ -828,7 +753,6 @@ impl Proxy {
         }
     }
 
-    /// Relays a terminated box flow to its validated upstream leg.
     async fn relay_flow<B>(
         &self,
         box_id: &str,
@@ -848,7 +772,7 @@ impl Proxy {
             upstream.proof(),
         )
         // An admitted store reference reads its value from this host's
-        // store, per request (BEP-032, BEP-033).
+        // store, per request.
         .with_store(Arc::new(HostStore));
         relay(flow, boxed, upstream, IDLE_TIMEOUT).await;
         Ended::Relayed
@@ -895,15 +819,12 @@ impl Proxy {
     }
 }
 
-/// Whether a failed box handshake failed because the box offered no ALPN
-/// protocol the proxy speaks.
 fn no_application_protocol(err: &io::Error) -> bool {
     err.get_ref()
         .and_then(|inner| inner.downcast_ref::<rustls::Error>())
         .is_some_and(|tls| matches!(tls, rustls::Error::NoApplicationProtocol))
 }
 
-/// The upstream leg's TLS stream.
 type UpstreamTls = tokio_rustls::client::TlsStream<TcpStream>;
 
 /// An upstream leg that did not open: how the connection ends, and the
@@ -916,7 +837,6 @@ struct Failed {
 /// How one box connection ended, for the span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ended {
-    /// Both TLS legs came up and the flow was relayed.
     Relayed,
     /// The proxy answered a refusal.
     Refused(&'static str),
@@ -1067,9 +987,6 @@ pub(crate) fn absolute_form(target: &str) -> Option<(&'static str, String, u16)>
 /// The flow ends when it passes no bytes in either direction for `idle`.
 /// It also ends when the upstream closes: the request half then reads end
 /// of file from the box, so its blocking thread returns at once.
-///
-/// The leg is a [`Validated`] stream, so a request reaches only an upstream
-/// whose chain and hostname validated (BEP-055).
 async fn relay<B, U>(flow: Flow, boxed: B, upstream: Validated<U>, idle: Duration)
 where
     B: AsyncRead + AsyncWrite + Send + 'static,
@@ -1276,7 +1193,6 @@ pub(crate) mod tests {
     use crate::module::GITHUB;
     use crate::seal::ProxyPublicKey;
 
-    /// A software key in place of a keychain key.
     struct TestKey {
         role: Role,
         pair: KeyPair,
@@ -1319,7 +1235,6 @@ pub(crate) mod tests {
         }))
     }
 
-    /// The interception CA, and its root for the box's trust store.
     pub(crate) fn interception_ca() -> (Arc<dyn LeafIssuer>, CertificateDer<'static>) {
         let ca = Ca::new(
             test_key(Role::Root),
@@ -1332,10 +1247,8 @@ pub(crate) mod tests {
         (Arc::new(Mutex::new(ca)), root)
     }
 
-    /// A stand-in for `api.github.com`: a TLS server under a test CA that
-    /// offers `h2` and `http/1.1`. It records the ALPN list each client
-    /// offered and the protocol it negotiated, and answers each request
-    /// head with `200` and the body `ok`.
+    /// A stand-in for `api.github.com` that records the ALPN list each client offered and the
+    /// protocol it negotiated.
     struct Upstream {
         addr: SocketAddr,
         roots: RootCertStore,
@@ -1415,8 +1328,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every upstream name resolves to one address, and the calls are
-    /// counted.
     pub(crate) struct To(pub(crate) SocketAddr, pub(crate) AtomicUsize);
 
     impl Resolve for To {
@@ -1503,7 +1414,6 @@ pub(crate) mod tests {
         h
     }
 
-    /// An issuer whose interception root is not a certificate.
     struct UnparsableRoot;
 
     impl LeafIssuer for UnparsableRoot {
@@ -1518,8 +1428,6 @@ pub(crate) mod tests {
         }
     }
 
-    // BEP-055: a root the proxy cannot take out of the upstream roots stops
-    // the proxy, so the upstream leg never trusts it.
     #[test]
     fn upstream_tls_refuses_to_start_when_interception_root_unparsable() {
         let result = Proxy::new(
@@ -1535,17 +1443,57 @@ pub(crate) mod tests {
         assert!(result.is_err());
     }
 
-    /// A box connection to the proxy, already admitted by the listener.
-    pub(crate) fn box_connection(proxy: &Arc<Proxy>) -> tokio::io::DuplexStream {
-        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    /// The token a test's box connection presents to the listener.
+    pub(crate) const BOX_TOKEN: [u8; TOKEN_LEN] = [0x5a; TOKEN_LEN];
+
+    /// Serves `proxy` behind a [`Listener`] at a fresh socket, with the token and attachment check
+    /// the `bep` binary serves with. Gives the socket's path and the first delivery the listener
+    /// admits.
+    pub(crate) fn listen(
+        proxy: &Arc<Proxy>,
+    ) -> (std::path::PathBuf, tokio::sync::oneshot::Receiver<Delivery>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listener.sock");
+        let listener = Listener::bind(&path, BOX_TOKEN, Arc::new(PeerAttested)).unwrap();
+        let (admitted, first) = tokio::sync::oneshot::channel();
+        let admitted = Arc::new(Mutex::new(Some(admitted)));
         let proxy = Arc::clone(proxy);
-        tokio::spawn(async move { proxy.serve(delivery(), theirs).await });
-        ours
+        tokio::spawn(async move {
+            let _dir = dir;
+            listener
+                .run(move |delivery, stream| {
+                    if let Some(admitted) = admitted.lock().unwrap().take() {
+                        let _ = admitted.send(delivery);
+                    }
+                    let proxy = Arc::clone(&proxy);
+                    async move { proxy.serve(delivery, stream).await }
+                })
+                .await
+        });
+        (path, first)
     }
 
-    /// Everything the proxy answers to `bytes` before it closes.
+    /// A box's connection to `proxy` through its listener, after the listener admitted it.
+    pub(crate) async fn box_connection(proxy: &Arc<Proxy>) -> UnixStream {
+        box_connection_as(proxy, delivery()).await
+    }
+
+    /// A box's connection that presents `delivery` to `proxy`'s listener.
+    pub(crate) async fn box_connection_as(proxy: &Arc<Proxy>, delivery: Delivery) -> UnixStream {
+        let (path, admitted) = listen(proxy);
+        let mut stream = UnixStream::connect(&path).await.unwrap();
+        stream.write_all(&BOX_TOKEN).await.unwrap();
+        stream.write_all(&delivery.emit()).await.unwrap();
+        let admitted = tokio::time::timeout(crate::listener::PRESENT_TIMEOUT, admitted)
+            .await
+            .expect("the listener admits a connection that presents the token and a header")
+            .unwrap();
+        assert_eq!(admitted, delivery);
+        stream
+    }
+
     async fn exchange(proxy: &Arc<Proxy>, bytes: &[u8]) -> String {
-        let mut stream = box_connection(proxy);
+        let mut stream = box_connection(proxy).await;
         stream.write_all(bytes).await.unwrap();
         let mut out = Vec::new();
         tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut out))
@@ -1586,31 +1534,87 @@ pub(crate) mod tests {
     pub(crate) const CONNECT_GITHUB: &[u8] =
         b"CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n";
 
-    // BEP-073: through the listener, a box's CONNECT to a GitHub host
-    // completes TLS with HTTP/1.1, the upstream is offered `http/1.1` alone,
-    // and a client that requires `h2` is refused at the handshake.
+    /// A writer that keeps what the listener and the proxy log, so a test can show the refusal.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logged {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_requests_pass_the_listener_checks() {
+        let log = Logged::default();
+        let sink = log.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || sink.clone())
+                .finish(),
+        );
+        let h = harness().await;
+
+        let (path, mut admitted) = listen(&h.proxy);
+        let mut skipped = UnixStream::connect(&path).await.unwrap();
+        skipped.write_all(&delivery().emit()).await.unwrap();
+        skipped.write_all(CONNECT_GITHUB).await.unwrap();
+        // The listener closes with bytes unread, so the close can arrive as a reset.
+        let mut answer = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), skipped.read_to_end(&mut answer))
+            .await
+            .expect("the listener closes a connection that skips the token");
+        if let Err(err) = read {
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionReset, "{err}");
+        }
+        assert!(
+            answer.is_empty(),
+            "the proxy answered a connection that skipped the token: {}",
+            String::from_utf8_lossy(&answer)
+        );
+        assert!(
+            admitted.try_recv().is_err(),
+            "the listener admitted a connection that skipped the token"
+        );
+        assert!(
+            log.text().contains("token_mismatch"),
+            "the listener logged no token refusal:\n{}",
+            log.text()
+        );
+        assert!(
+            h.audit.lock().unwrap().is_empty(),
+            "the proxy audited a request from a connection the listener refused"
+        );
+
+        let mut stream = box_connection(&h.proxy).await;
+        stream.write_all(CONNECT_GITHUB).await.unwrap();
+        let head = response_head(&mut stream).await;
+        assert!(
+            head.starts_with("HTTP/1.1 200 "),
+            "the proxy refused a connection that presented the token: {head}\n{}",
+            log.text()
+        );
+    }
+
     #[tokio::test]
     async fn proxy_offers_http11_only_on_both_legs() {
         let h = harness().await;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("listener.sock");
-        let token = [0x5a; TOKEN_LEN];
-        let listener = Listener::bind(&path, token, Arc::new(PeerAttested)).unwrap();
-        let proxy = Arc::clone(&h.proxy);
-        tokio::spawn(listener.run(move |delivery, stream| {
-            let proxy = Arc::clone(&proxy);
-            async move { proxy.serve(delivery, stream).await }
-        }));
-
-        // The switch peer's delivery, then the box's own bytes.
-        let mut stream = UnixStream::connect(&path).await.unwrap();
-        stream.write_all(&token).await.unwrap();
-        stream.write_all(&delivery().emit()).await.unwrap();
+        let mut stream = box_connection(&h.proxy).await;
         stream.write_all(CONNECT_GITHUB).await.unwrap();
         let head = response_head(&mut stream).await;
         assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
 
-        // The box offers `h2, http/1.1`, as curl and most clients do.
         let name = ServerName::try_from("api.github.com").unwrap();
         let mut tls = box_tls(&h.root, &[b"h2", ALPN_HTTP11])
             .connect(name.clone(), stream)
@@ -1623,7 +1627,6 @@ pub(crate) mod tests {
         let answer = response_head(&mut tls).await;
         assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
 
-        // The upstream leg offered `http/1.1` alone, and got it.
         assert_eq!(
             *h.upstream.offered.lock().unwrap(),
             [vec![ALPN_HTTP11.to_vec()]]
@@ -1637,8 +1640,7 @@ pub(crate) mod tests {
             ["GET /zen HTTP/1.1\r\nhost: api.github.com\r\n\r\n"]
         );
 
-        // A client that requires `h2` gets a handshake refusal.
-        let mut stream = box_connection(&h.proxy);
+        let mut stream = box_connection(&h.proxy).await;
         stream.write_all(CONNECT_GITHUB).await.unwrap();
         assert!(
             response_head(&mut stream)
@@ -1648,8 +1650,7 @@ pub(crate) mod tests {
         let refused = box_tls(&h.root, &[b"h2"]).connect(name, stream).await;
         assert!(refused.is_err(), "an h2-only client completed TLS");
 
-        // ...and the audit log says why. The proxy writes the record after
-        // the handshake fails; give it a moment to land.
+        // The proxy writes the record after the handshake fails, so poll for it.
         for _ in 0..50 {
             if h.audit
                 .lock()
@@ -1670,10 +1671,6 @@ pub(crate) mod tests {
         assert_eq!(refusal.authority, "api.github.com:443");
     }
 
-    // BEP-080 with BEP-073: the same refusal on the direct-TLS entry. A box
-    // that opens TLS to the proxy's port 443 offering `h2` alone fails the
-    // handshake, nothing is relayed, and the audit log records the refusal
-    // under the ALPN marker for the SNI's authority.
     #[tokio::test]
     async fn direct_tls_h2_only_client_is_refused_alpn_unsupported() {
         let upstream = upstream().await;
@@ -1694,12 +1691,11 @@ pub(crate) mod tests {
 
         let name = ServerName::try_from("api.github.com").unwrap();
         let refused = box_tls(&root, &[b"h2"])
-            .connect(name, direct_tls_connection(&proxy))
+            .connect(name, direct_tls_connection(&proxy).await)
             .await;
         assert!(refused.is_err(), "an h2-only client completed direct TLS");
 
-        // The proxy writes the record after the handshake fails; give it a
-        // moment to land.
+        // The proxy writes the record after the handshake fails, so poll for it.
         for _ in 0..50 {
             if audit
                 .lock()
@@ -1724,9 +1720,6 @@ pub(crate) mod tests {
         );
     }
 
-    // BEP-029: a CONNECT or an absolute-form request outside the modules'
-    // host sets and the registered store authorities is refused, nothing
-    // is dialed, and the audit log records it `off_module` for the box.
     #[tokio::test]
     async fn request_outside_modules_is_refused_off_module() {
         let dir = tempfile::tempdir().unwrap();
@@ -1746,7 +1739,6 @@ pub(crate) mod tests {
         }
         assert_eq!(h.resolver.1.load(Ordering::SeqCst), 0);
 
-        // What `min box audit <box>` reads.
         let entries = LogReader::new(dir.path()).read_new().unwrap().entries;
         let records: Vec<_> = entries
             .iter()
@@ -1784,7 +1776,6 @@ pub(crate) mod tests {
             ]
         );
 
-        // The admitted set is the module host sets and the store authorities.
         let admission = Admission::new(&[GITHUB], [("Vault.Example.com.", 443)]);
         assert!(admission.admits("api.github.com", 443));
         assert!(admission.admits("vault.example.com", 443));
@@ -1792,21 +1783,16 @@ pub(crate) mod tests {
         assert!(!admission.admits("example.com", 443));
     }
 
-    // BEP-075: CONNECT and absolute-form requests are taken over HTTP/1.1
-    // only, and Extended CONNECT and `connect-udp` are refused in either
-    // form.
     #[tokio::test]
     async fn connect_and_absolute_form_accepted_over_http11_only() {
         let h = harness().await;
 
-        let mut stream = box_connection(&h.proxy);
+        let mut stream = box_connection(&h.proxy).await;
         stream.write_all(CONNECT_GITHUB).await.unwrap();
         let head = response_head(&mut stream).await;
         assert_eq!(head, "HTTP/1.1 200 Connection Established\r\n\r\n");
         drop(stream);
 
-        // An absolute-form request is read and decided: plain HTTP to a
-        // credentialed host is refused `upstream_not_tls`.
         let answer = exchange(
             &h.proxy,
             b"GET http://api.github.com/zen HTTP/1.1\r\nHost: api.github.com\r\n\r\n",
@@ -1819,8 +1805,6 @@ pub(crate) mod tests {
             Some(UPSTREAM_NOT_TLS)
         );
 
-        // An https:// absolute-form target is refused the same way, and the
-        // message names CONNECT, not the URL the box already used.
         let answer = exchange(
             &h.proxy,
             b"GET https://api.github.com/zen HTTP/1.1\r\nHost: api.github.com\r\n\r\n",
@@ -1837,7 +1821,6 @@ pub(crate) mod tests {
             Some(UPSTREAM_NOT_TLS)
         );
 
-        // HTTP/1.1 only, in both forms.
         for request in [
             &b"CONNECT api.github.com:443 HTTP/1.0\r\nHost: api.github.com:443\r\n\r\n"[..],
             b"GET http://example.com/ HTTP/1.0\r\nHost: example.com\r\n\r\n",
@@ -1845,7 +1828,6 @@ pub(crate) mod tests {
             let answer = exchange(&h.proxy, request).await;
             assert!(answer.starts_with("HTTP/1.1 505 "), "{answer}");
         }
-        // The HTTP/2 prior-knowledge preface is closed with no answer.
         assert_eq!(exchange(&h.proxy, H2_PREFACE_FULL).await, "");
 
         // Extended CONNECT and `connect-udp`, in either form. A request to
@@ -1877,7 +1859,6 @@ pub(crate) mod tests {
             }
         }
 
-        // An origin-form request is not a proxy request.
         let answer = exchange(&h.proxy, b"GET / HTTP/1.1\r\nHost: proxy\r\n\r\n").await;
         assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
     }
@@ -1900,7 +1881,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn relay_ends_an_idle_flow_and_an_upstream_close() {
         let audit: Arc<dyn AuditWriter> = Arc::new(Mutex::new(Vec::<Decision>::new()));
-        // Neither side sends: the idle limit ends the flow.
         let (boxed, _box_peer) = tokio::io::duplex(1024);
         let (upstream, _up_peer) = tokio::io::duplex(1024);
         let upstream = Validated::unchecked(upstream);
@@ -1915,8 +1895,6 @@ pub(crate) mod tests {
         )
         .await
         .expect("an idle flow ends at its idle limit");
-        // The upstream closes while the box stays open and silent: the
-        // request half ends with it, long before the idle limit.
         let (boxed, _box_peer) = tokio::io::duplex(1024);
         let (upstream, up_peer) = tokio::io::duplex(1024);
         drop(up_peer);
@@ -1934,15 +1912,11 @@ pub(crate) mod tests {
         .expect("the flow ends when the upstream closes");
     }
 
-    // HEAD_TIMEOUT is the whole time a box has to send its first request
-    // head. A box that sends the first byte just before the limit, and
-    // never completes the head, is closed HEAD_TIMEOUT after its
-    // connection arrived, not HEAD_TIMEOUT after that first byte.
     #[tokio::test(start_paused = true)]
     async fn head_split_after_its_first_byte_times_out_at_head_timeout_total() {
         let h = harness().await;
         let start = tokio::time::Instant::now();
-        let mut stream = box_connection(&h.proxy);
+        let mut stream = box_connection(&h.proxy).await;
         tokio::time::sleep(HEAD_TIMEOUT.checked_sub(Duration::from_secs(1)).unwrap()).await;
         stream.write_all(b"G").await.unwrap();
         stream.write_all(b"ET / HTTP/1.1\r\n").await.unwrap();
@@ -1956,7 +1930,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The credential the admitting redeemer gives.
     const REAL: &str = "ghs_real_credential";
 
     /// A redeemer whose box declares the GitHub host set as its egress. It
@@ -1986,20 +1959,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// A box connection that `dns` steering sent to the proxy's port 443.
-    fn direct_tls_connection(proxy: &Arc<Proxy>) -> tokio::io::DuplexStream {
+    async fn direct_tls_connection(proxy: &Arc<Proxy>) -> UnixStream {
         let mut delivery = delivery();
         delivery.destination.set_port(443);
-        let (ours, theirs) = tokio::io::duplex(64 * 1024);
-        let proxy = Arc::clone(proxy);
-        tokio::spawn(async move { proxy.serve(delivery, theirs).await });
-        ours
+        box_connection_as(proxy, delivery).await
     }
 
-    // BEP-080: a box that opens TLS to the proxy on port 443, with no
-    // CONNECT, is routed by its SNI. The upstream leg is dialed for that
-    // name, the box's leg is terminated under the interception root, and
-    // the sealed value is substituted.
     #[tokio::test]
     async fn direct_tls_on_443_routes_by_sni() {
         use base64::Engine as _;
@@ -2022,7 +1987,7 @@ pub(crate) mod tests {
 
         let name = ServerName::try_from("api.github.com").unwrap();
         let mut tls = box_tls(&root, &[b"h2", ALPN_HTTP11])
-            .connect(name, direct_tls_connection(&proxy))
+            .connect(name, direct_tls_connection(&proxy).await)
             .await
             .expect("the box's direct TLS completes under the interception root");
         assert_eq!(tls.get_ref().1.alpn_protocol(), Some(ALPN_HTTP11));
@@ -2041,7 +2006,6 @@ pub(crate) mod tests {
         let answer = response_head(&mut tls).await;
         assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
 
-        // The SNI chose the upstream, and the upstream got the credential.
         assert_eq!(resolver.1.load(Ordering::SeqCst), 1);
         let heads = upstream.heads.lock().unwrap().clone();
         assert_eq!(heads.len(), 1, "{heads:?}");
@@ -2049,7 +2013,6 @@ pub(crate) mod tests {
         assert!(heads[0].contains(&format!("Bearer {REAL}")), "{heads:?}");
         assert!(!heads[0].contains(&sealed), "{heads:?}");
 
-        // The audit record names the authority the SNI routed to.
         let records = audit.lock().unwrap();
         assert!(
             records.iter().any(|d| d.authority == "api.github.com:443"
@@ -2059,9 +2022,6 @@ pub(crate) mod tests {
         );
     }
 
-    // BEP-080 with BEP-029: a ClientHello with an SNI outside the module
-    // host sets and the registered store authorities, or with no SNI, is
-    // closed, nothing is dialed, and the audit log records it `off_module`.
     #[tokio::test]
     async fn direct_tls_without_admitted_sni_is_refused_off_module() {
         let dir = tempfile::tempdir().unwrap();
@@ -2077,7 +2037,7 @@ pub(crate) mod tests {
             let refused = tokio::time::timeout(
                 Duration::from_secs(10),
                 box_tls(&h.root, &[ALPN_HTTP11])
-                    .connect(name.clone(), direct_tls_connection(&h.proxy)),
+                    .connect(name.clone(), direct_tls_connection(&h.proxy).await),
             )
             .await
             .expect("the proxy closes the connection");
@@ -2085,7 +2045,6 @@ pub(crate) mod tests {
         }
         assert_eq!(h.resolver.1.load(Ordering::SeqCst), 0);
 
-        // What `min box audit <box>` reads.
         let entries = LogReader::new(dir.path()).read_new().unwrap().entries;
         let records: Vec<_> = entries
             .iter()

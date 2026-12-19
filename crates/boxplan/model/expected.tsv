@@ -1,0 +1,162 @@
+# What every check of the launch model (crates/boxplan-model) must show. crates/fv-boxplan runs each row and fails on any other result.
+# This table is the prediction: change a row only when the design changes, never to make a run pass.
+# checker: search (a complete search of the instance's states) or invariant (Kani, runs of any length: the found::* proofs of crates/boxplan-model).
+# expect: ok (the invariant holds on every reachable state) or violation.
+# via: for a violation, the action that breaks it in the shortest counterexample; ~name where several shortest
+#      counterexamples end differently and the named action is in every one (- for ok rows).
+# states: for a complete search, the exact number of distinct states. A pin, not a prediction: it is filled in
+#      after the first run and must not move unless the model does.
+# checker	instance	invariant	expect	via	states	why
+search	launchOutside	core	ok	-	2180	outside rearm=T lifeline=T: the order, gate, maps and honest-start properties hold whatever the design
+search	launchOutside	noSpuriousEnd	ok	-	2180	outside rearm=T lifeline=T: a lifeline follows the daemon process, not a thread
+search	launchOutside	noOrphan	violation	daemonDies	-	outside rearm=T lifeline=T: outside the pid namespace the supervisor's death is not the box's death; this is what the architecture's rule costs
+search	launchOutside	orphanNeedsSupervisorKilled	ok	-	2180	outside rearm=T lifeline=T: a box outlives its daemon only if something outside the box killed its supervisor first
+search	launchOutside	orphanNeedsKillAndDisarm	ok	-	2180	outside rearm=T lifeline=T: and only if the program also disarmed its own signal: no box orphans itself, and no single failure orphans a box
+search	launchOutside	startedMeansExeced	violation	daemonSeesTheClose	-	outside rearm=T lifeline=T: the pipe cannot tell an exec from a death before it: why the daemon reads the pidfd too
+search	launchOutsideNoRearm	core	violation	childExecs	-	outside rearm=F lifeline=T: the program is exec'd with its parent-death signal cleared by the id switch and never re-armed, which the kernel's full drop (C3) refuses
+search	launchOutsideNoRearm	noSpuriousEnd	ok	-	2642	outside rearm=F lifeline=T: a lifeline follows the daemon process, not a thread
+search	launchOutsideNoRearm	noOrphan	violation	~supervisorDies	-	outside rearm=F lifeline=T: outside the pid namespace the supervisor's death is not the box's death
+search	launchOutsideNoRearm	orphanNeedsSupervisorKilled	ok	-	2642	outside rearm=F lifeline=T: a box outlives its daemon only if something outside the box killed its supervisor first
+search	launchOutsideNoRearm	orphanNeedsKillAndDisarm	violation	~supervisorDies	-	outside rearm=F lifeline=T: without the re-arm the supervisor's death alone is enough: outside, the re-arm is load-bearing
+search	launchOutsideAutokill	core	ok	-	1944	outside rearm=T lifeline=T, a kernel that ends the box when the supervisor's descriptor closes: the order, gate, maps and honest-start properties hold whatever the design
+search	launchOutsideAutokill	noSpuriousEnd	ok	-	1944	outside rearm=T lifeline=T, a kernel that ends the box when the supervisor's descriptor closes: a lifeline follows the daemon process, not a thread
+search	launchOutsideAutokill	safety	ok	-	1944	outside rearm=T lifeline=T, a kernel that ends the box when the supervisor's descriptor closes: no orphan at all
+search	launchMutNoLook	orphanNeedsKillAndDisarm	violation	~supervisorDies	-	broken on purpose (the signal is armed again with no look at the supervisor): a supervisor killed between the id switch and the re-arm leaves an orphan with no help from the box
+search	launchMutNoLook	orphanNeedsSupervisorKilled	ok	-	2642	broken on purpose (no look at the supervisor): no other property fails
+search	launchMutNoLook	core	ok	-	2642	broken on purpose (no look at the supervisor): no other property fails
+invariant	launchOutside	core	ok	-	-	a second checker on the proposed design, runs of any length
+invariant	launchOutside	orphanNeedsKillAndDisarm	ok	-	-	a second checker on the proposed design, runs of any length
+invariant	launchOutsideAutokill	safety	ok	-	-	a second checker on the proposed design with the newer kernel's help, runs of any length
+search	launchOutsideAutokill	not(running)	violation	childExecs	-	coverage: with the newer kernel's help the program can run
+search	launchSupervised	core	ok	-	1944	inside rearm=T lifeline=T: the order, gate, maps and honest-start properties hold whatever the design
+search	launchSupervised	noOrphan	ok	-	1944	inside rearm=T lifeline=T: a box whose first process is its supervisor dies with its daemon and with its supervisor
+search	launchSupervised	noSpuriousEnd	ok	-	1944	inside rearm=T lifeline=T: a lifeline follows the daemon process, not a thread
+search	launchSupervisedNoRearm	core	violation	childExecs	-	inside rearm=F lifeline=T: the program is exec'd with its parent-death signal cleared by the id switch and never re-armed, which the kernel's full drop (C3) refuses
+search	launchSupervisedNoRearm	noOrphan	ok	-	1944	inside rearm=F lifeline=T: a box whose first process is its supervisor dies with its daemon and with its supervisor
+search	launchSupervisedNoRearm	noSpuriousEnd	ok	-	1944	inside rearm=F lifeline=T: a lifeline follows the daemon process, not a thread
+search	launchSupervisedSignal	core	ok	-	1184	inside rearm=T lifeline=F: the order, gate, maps and honest-start properties hold whatever the design
+search	launchSupervisedSignal	noOrphan	ok	-	1184	inside rearm=T lifeline=F: a box whose first process is its supervisor dies with its daemon and with its supervisor
+search	launchSupervisedSignal	noSpuriousEnd	violation	forkingThreadExits	-	inside rearm=T lifeline=F: a parent-death signal follows the forking thread
+search	launchSupervisedSignalNoRearm	core	violation	childExecs	-	inside rearm=F lifeline=F: the program is exec'd with its parent-death signal cleared by the id switch and never re-armed, which the kernel's full drop (C3) refuses
+search	launchSupervisedSignalNoRearm	noOrphan	ok	-	1184	inside rearm=F lifeline=F: a box whose first process is its supervisor dies with its daemon and with its supervisor
+search	launchSupervisedSignalNoRearm	noSpuriousEnd	violation	forkingThreadExits	-	inside rearm=F lifeline=F: a parent-death signal follows the forking thread
+search	launchRearmLifeline	core	ok	-	644	no supervisor rearm=T lifeline=T: the order, gate, maps and honest-start properties hold whatever the design
+search	launchRearmLifeline	noOrphan	violation	daemonDies	-	no supervisor rearm=T lifeline=T: without a supervisor the program holds the tie
+search	launchRearmLifeline	noSpuriousEnd	violation	forkingThreadExits	-	no supervisor rearm=T lifeline=T: the launch's own signal follows the forking thread
+search	launchRearmLifeline	orphanNeedsDisarm	ok	-	644	no supervisor rearm=T lifeline=T: with the re-arm, an orphan needs the program to disarm its signal
+search	launchNaiveLifeline	core	violation	childExecs	-	no supervisor rearm=F lifeline=T: the program is exec'd with its parent-death signal cleared by the id switch and never re-armed, which the kernel's full drop (C3) refuses
+search	launchNaiveLifeline	noOrphan	violation	~daemonDies	-	no supervisor rearm=F lifeline=T: without a supervisor the program holds the tie
+search	launchNaiveLifeline	noSpuriousEnd	violation	forkingThreadExits	-	no supervisor rearm=F lifeline=T: the launch's own signal follows the forking thread
+search	launchNaiveLifeline	orphanNeedsDisarm	violation	~daemonDies	-	no supervisor rearm=F lifeline=T: without the re-arm, an orphan needs no help from the box
+search	launchRearm	core	ok	-	644	no supervisor rearm=T lifeline=F: the order, gate, maps and honest-start properties hold whatever the design
+search	launchRearm	noOrphan	violation	daemonDies	-	no supervisor rearm=T lifeline=F: without a supervisor the program holds the tie
+search	launchRearm	noSpuriousEnd	violation	forkingThreadExits	-	no supervisor rearm=T lifeline=F: the launch's own signal follows the forking thread
+search	launchRearm	orphanNeedsDisarm	ok	-	644	no supervisor rearm=T lifeline=F: with the re-arm, an orphan needs the program to disarm its signal
+search	launchNaive	core	violation	childExecs	-	no supervisor rearm=F lifeline=F: the program is exec'd with its parent-death signal cleared by the id switch and never re-armed, which the kernel's full drop (C3) refuses
+search	launchNaive	noOrphan	violation	~daemonDies	-	no supervisor rearm=F lifeline=F: without a supervisor the program holds the tie
+search	launchNaive	noSpuriousEnd	violation	forkingThreadExits	-	no supervisor rearm=F lifeline=F: the launch's own signal follows the forking thread
+search	launchNaive	orphanNeedsDisarm	violation	~daemonDies	-	no supervisor rearm=F lifeline=F: without the re-arm, an orphan needs no help from the box
+search	launchSupervised	safety	ok	-	1944	inside: everything a safe design holds, with no second mechanism
+search	launchMutGate	gateRespected	violation	childReports	-	broken on purpose (no wait for the gate): this property must fail
+search	launchMutGate	coreButGate	ok	-	5120	broken on purpose (no wait for the gate): no other property fails
+search	launchMutMaps	mapsRespected	violation	childReports	-	broken on purpose (no wait for the id maps): this property must fail
+search	launchMutMaps	coreButMaps	ok	-	4416	broken on purpose (no wait for the id maps): no other property fails
+search	launchMutFilter	noEarlyProgram	violation	childExecs	-	broken on purpose (the filter step installs nothing): this property must fail
+search	launchMutFilter	coreButProgram	ok	-	2180	broken on purpose (the filter step installs nothing): no other property fails
+search	launchMutStarted	startedIsHonest	violation	daemonReads	-	broken on purpose (the last record read as started): this property must fail
+search	launchMutStarted	coreButStarted	ok	-	2098	broken on purpose (the last record read as started): no other property fails
+search	launchMutSilentStage	reading != Started	ok	-	776	broken on purpose (the launch passes its network stage with no report): the daemon never reads that launch as started (status.rs S2 and S3)
+search	launchMutSilentStage	last != "childSkipsReport"	violation	childSkipsReport	-	coverage: the action childSkipsReport is taken in some run
+search	launchOutside	last != "childReports"	violation	childReports	-	coverage: the action childReports is taken in some run
+search	launchOutside	last != "childFails"	violation	childFails	-	coverage: the action childFails is taken in some run
+search	launchOutside	last != "childSwitchesIds"	violation	childSwitchesIds	-	coverage: the action childSwitchesIds is taken in some run
+search	launchOutside	last != "childArms"	violation	childArms	-	coverage: the action childArms is taken in some run
+search	launchOutside	last != "childFilters"	violation	childFilters	-	coverage: the action childFilters is taken in some run
+search	launchOutside	last != "childExecs"	violation	childExecs	-	coverage: the action childExecs is taken in some run
+search	launchOutside	last != "boxDisarmsItsSignal"	violation	boxDisarmsItsSignal	-	coverage: the action boxDisarmsItsSignal is taken in some run
+search	launchOutside	last != "boxIsKilled"	violation	boxIsKilled	-	coverage: the action boxIsKilled is taken in some run
+search	launchOutside	last != "daemonReads"	violation	daemonReads	-	coverage: the action daemonReads is taken in some run
+search	launchOutside	last != "daemonSeesTheClose"	violation	daemonSeesTheClose	-	coverage: the action daemonSeesTheClose is taken in some run
+search	launchOutside	last != "daemonWritesMaps"	violation	daemonWritesMaps	-	coverage: the action daemonWritesMaps is taken in some run
+search	launchOutside	last != "daemonOpensGate"	violation	daemonOpensGate	-	coverage: the action daemonOpensGate is taken in some run
+search	launchOutside	last != "daemonEndsBox"	violation	daemonEndsBox	-	coverage: the action daemonEndsBox is taken in some run
+search	launchOutside	last != "daemonDies"	violation	daemonDies	-	coverage: the action daemonDies is taken in some run
+search	launchOutside	last != "forkingThreadExits"	violation	forkingThreadExits	-	coverage: the action forkingThreadExits is taken in some run
+search	launchOutside	last != "supervisorDies"	violation	supervisorDies	-	coverage: the action supervisorDies is taken in some run
+search	launchOutside	reading != Started	violation	daemonSeesTheClose	-	coverage: a launch can be read as started
+search	launchOutside	not(running)	violation	childExecs	-	coverage: the program can run
+search	launchOutside	reading != Failed({ stage: 8, errno: 5 })	violation	daemonReads	-	coverage: a failed exec is read with its stage
+search	launchOutside	not(running and not(pdeathsig))	violation	boxDisarmsItsSignal	-	coverage: a running program can have its signal disarmed
+search	launchOutside	not(running and supKilled)	violation	supervisorDies	-	coverage: a running program can outlive its killed supervisor
+search	launchOutside	not(supKilled and pc == 7 and boxAlive)	violation	supervisorDies	-	coverage: the supervisor can be killed between the id switch and the re-arm, and the box is still there to look
+search	launchOutside	last != "supervisorClosesItsCopy"	violation	supervisorClosesItsCopy	-	coverage: the action supervisorClosesItsCopy is taken in some run
+search	launchOutside	not(reading == Started and running and not(supKilled))	violation	daemonSeesTheClose	-	coverage: a launch can be read as started while its program runs and its supervisor lives, which needs the supervisor to have closed its copy of the status pipe
+search	launchMutKeepsStatus	not(reading == Started and running and not(supKilled))	ok	-	1049	broken on purpose (the supervisor keeps its copy of the status pipe's write end): while the supervisor lives the pipe never reads as closed, so a running program is read as started only once its supervisor is dead
+search	launchMutKeepsStatus	core	ok	-	1049	broken on purpose (the supervisor keeps its copy of the status pipe): no other property fails
+search	launchMutKeepsStatus	orphanNeedsKillAndDisarm	ok	-	1049	broken on purpose (the supervisor keeps its copy of the status pipe): no other property fails
+search	launchMutLeaksLifeline	orphanNeedsSupervisorKilled	violation	~daemonDies	-	broken on purpose (a process of the box holds the lifeline's write end): the supervisor never sees the daemon go, so the daemon's death alone leaves an orphan
+search	launchMutLeaksLifeline	core	ok	-	2910	broken on purpose (the lifeline's write end is held in the box): no other property fails
+search	launchOutsideOwes	core	ok	-	3260	a tap and sent binds, outside rearm=T lifeline=T: the order, gate, maps and honest-start properties hold with the two further things owed
+search	launchOutsideOwes	owedRespected	ok	-	3260	a tap and sent binds: the gate is open only once the daemon is attached to the tap, and the launch is past its mounts only once its binds were sent (duty.rs G1, on the two-sided protocol)
+search	launchOutsideOwes	orphanNeedsKillAndDisarm	ok	-	3260	a tap and sent binds: what is owed changes nothing about orphans
+search	launchOutsideOwes	noSpuriousEnd	ok	-	3260	a tap and sent binds: a lifeline follows the daemon process, not a thread
+# No invariant row for launchOutsideOwes: the search of it is complete, and the invariants cover the design it extends.
+search	launchOutsideOwes	last != "childSendsItsTap"	violation	childSendsItsTap	-	coverage: the action childSendsItsTap is taken in some run
+search	launchOutsideOwes	last != "daemonTakesTheTap"	violation	daemonTakesTheTap	-	coverage: the action daemonTakesTheTap is taken in some run
+search	launchOutsideOwes	last != "daemonAttaches"	violation	daemonAttaches	-	coverage: the action daemonAttaches is taken in some run
+search	launchOutsideOwes	last != "daemonSendsBinds"	violation	daemonSendsBinds	-	coverage: the action daemonSendsBinds is taken in some run
+search	launchOutsideOwes	not(running)	violation	childExecs	-	coverage: with a tap and sent binds a launch still reaches its exec: the two waits do not block it for ever
+search	launchMutGateBeforeAttach	gateWaitsForTheTap	violation	daemonOpensGate	-	broken on purpose (the gate opens without the attach): this property must fail
+search	launchMutGateBeforeAttach	mountsWaitForTheBinds	ok	-	6352	broken on purpose (the gate opens without the attach): no other property fails
+search	launchMutGateBeforeAttach	core	ok	-	6352	broken on purpose (the gate opens without the attach): no other property fails
+search	launchMutMountsBeforeBinds	mountsWaitForTheBinds	violation	childReports	-	broken on purpose (the mounts do not wait for the binds): this property must fail
+search	launchMutMountsBeforeBinds	gateWaitsForTheTap	ok	-	6216	broken on purpose (the mounts do not wait for the binds): no other property fails
+search	launchMutMountsBeforeBinds	core	ok	-	6216	broken on purpose (the mounts do not wait for the binds): no other property fails
+search	launchOutside	owedRespected	ok	-	2180	a box that is owed neither a tap nor binds: both waits hold of every state, and the state graph is the one it was before the model knew them
+search	launchOutsideTerminal	core	ok	-	3956	a tap, sent binds and a terminal, outside rearm=T lifeline=T: the order, gate, maps and honest-start properties hold with the three things owed
+search	launchOutsideTerminal	owedRespected	ok	-	3956	a tap, sent binds and a terminal: the gate is open only once the daemon is attached to the tap and holds the master of the box's terminal, and the launch is past its mounts only once its binds were sent (duty.rs G1 and G3, on the two-sided protocol)
+search	launchOutsideTerminal	orphanNeedsKillAndDisarm	ok	-	3956	a tap, sent binds and a terminal: what is owed changes nothing about orphans
+search	launchOutsideTerminal	noSpuriousEnd	ok	-	3956	a tap, sent binds and a terminal: a lifeline follows the daemon process, not a thread
+search	launchOutsideTerminal	last != "childSendsItsTerminal"	violation	childSendsItsTerminal	-	coverage: the action childSendsItsTerminal is taken in some run
+search	launchOutsideTerminal	last != "daemonTakesTheTerminal"	violation	daemonTakesTheTerminal	-	coverage: the action daemonTakesTheTerminal is taken in some run
+search	launchOutsideTerminal	not(running)	violation	childExecs	-	coverage: with a tap, sent binds and a terminal a launch still reaches its exec: the three waits do not block it for ever
+search	launchMutGateBeforeTerminal	gateWaitsForTheTerminal	violation	daemonOpensGate	-	broken on purpose (the gate opens while nobody holds the terminal's master): this property must fail
+search	launchMutGateBeforeTerminal	gateWaitsForTheTap	ok	-	5452	broken on purpose (the gate opens without the terminal): no other property fails
+search	launchMutGateBeforeTerminal	mountsWaitForTheBinds	ok	-	5452	broken on purpose (the gate opens without the terminal): no other property fails
+search	launchMutGateBeforeTerminal	core	ok	-	5452	broken on purpose (the gate opens without the terminal): no other property fails
+search	launchOutsideHeld	core	ok	-	7609	a held gate, with a tap, sent binds and a terminal, outside rearm=T lifeline=T: the order, gate, maps and honest-start properties hold
+search	launchOutsideHeld	owedRespected	ok	-	7609	a held gate: it is open only once the daemon has released it, and only with the tap attached and the terminal's master held (duty.rs G1 and G4, on the two-sided protocol)
+search	launchOutsideHeld	everExeced implies released	ok	-	7609	a held gate: the program of a held launch runs only after the daemon's word, whatever else happens
+search	launchOutsideHeld	orphanNeedsKillAndDisarm	ok	-	7609	a held gate: the hold changes nothing about orphans
+search	launchOutsideHeld	noSpuriousEnd	ok	-	7609	a held gate: a lifeline follows the daemon process, not a thread
+search	launchOutsideHeld	last != "daemonReleases"	violation	daemonReleases	-	coverage: the action daemonReleases is taken in some run
+search	launchOutsideHeld	not(running)	violation	childExecs	-	coverage: a held launch still reaches its exec: the hold does not block it for ever
+search	launchOutsideHeld	not(awaits(GATE) and tap == 3 and terminal == 2 and not(released) and not(gateReleased))	violation	-	-	coverage: a held launch does stand at its gate, complete, with the gate shut
+search	launchMutGateBeforeRelease	gateWaitsForTheRelease	violation	daemonOpensGate	-	broken on purpose (a held gate opens without the daemon's word): this property must fail
+search	launchMutGateBeforeRelease	gateWaitsForTheTerminal	ok	-	9205	broken on purpose (a held gate opens without the word): no other property fails
+search	launchMutGateBeforeRelease	gateWaitsForTheTap	ok	-	9205	broken on purpose (a held gate opens without the word): no other property fails
+search	launchMutGateBeforeRelease	mountsWaitForTheBinds	ok	-	9205	broken on purpose (a held gate opens without the word): no other property fails
+search	launchMutGateBeforeRelease	core	ok	-	9205	broken on purpose (a held gate opens without the word): no other property fails
+search	launchMutGateBeforeRelease	everExeced implies released	violation	childExecs	-	broken on purpose (a held gate opens without the word): the program of a held launch runs before the daemon's word
+search	launchOutsideSelfMapped	core	ok	-	2076	self-mapped, outside rearm=T lifeline=T: the order, gate, maps and honest-start properties hold, and the program runs holding exactly its daemon's groups (C6's residual)
+search	launchOutsideSelfMapped	groupsAsTheStartFixes	ok	-	2076	self-mapped: the program runs holding the daemon's groups, which the launch never clears (A38)
+search	launchOutsideSelfMapped	noSpuriousEnd	ok	-	2076	self-mapped: a lifeline follows the daemon process, not a thread
+search	launchOutsideSelfMapped	orphanNeedsSupervisorKilled	ok	-	2076	self-mapped: a box outlives its daemon only if something outside the box killed its supervisor first
+search	launchOutsideSelfMapped	noOrphan	violation	daemonDies	-	self-mapped: outside the pid namespace the supervisor's death is not the box's death, as for a box with an id range
+search	launchOutsideSelfMapped	not(running)	violation	childExecs	-	coverage: a self-mapped launch reaches its exec
+search	launchMutGroupsKept	noEarlyProgram	violation	childExecs	-	broken on purpose (a range launch keeps its daemon's groups): this property must fail
+search	launchMutGroupsKept	groupsAsTheStartFixes	violation	childExecs	-	broken on purpose (a range launch keeps its daemon's groups): C6 fails at the exec too
+search	launchMutGroupsKept	coreButProgram	ok	-	2180	broken on purpose (a range launch keeps its daemon's groups): no property but the drop's and C6 fails
+search	launchMutSelfMappedClears	groupsAsTheStartFixes	violation	childExecs	-	broken on purpose (a self-mapped launch is taken to have cleared groups it cannot clear): C6 must fail
+search	launchMutSelfMappedClears	noEarlyProgram	ok	-	2076	broken on purpose (a self-mapped launch is taken to have cleared its groups): the drop itself is still complete
+search	launchOutside	execAccepted	ok	-	2180	outside rearm=T lifeline=T: the program runs only from a state in which the kernel's own exec step is accepted: the full drop, and nothing of the daemon's left (C2 to C4)
+search	launchOutsideSelfMapped	execAccepted	ok	-	2076	self-mapped: the same for a launch that starts as the box user
+search	launchOutsideHeld	execAccepted	ok	-	7609	a held gate, with a tap, sent binds and a terminal: what is owed changes nothing about the exec
+search	launchMutDescriptorsKept	execAccepted	violation	childExecs	-	broken on purpose (the launch does not mark its descriptors to close at the exec): this property must fail
+search	launchMutDescriptorsKept	core	violation	childExecs	-	broken on purpose (the descriptors are not marked): core holds the exec to the kernel's whole gate, so it fails with it
+search	launchMutDescriptorsKept	noEarlyProgram	ok	-	2180	broken on purpose (the descriptors are not marked): the drop itself is complete
+search	launchMutDescriptorsKept	coreButProgram	ok	-	2180	broken on purpose (the descriptors are not marked): no other property fails
+search	launchMutFilter	execAccepted	violation	childExecs	-	broken on purpose (the filter step installs nothing): the kernel's exec step refuses it too
+search	launchMutGroupsKept	execAccepted	violation	childExecs	-	broken on purpose (a range launch keeps its daemon's groups): the kernel's exec step refuses it too
+search	launchOutsideNoRearm	execAccepted	violation	childExecs	-	outside rearm=F lifeline=T: without the re-arm the kernel's exec step refuses the exec (C3)
+search	launchMutSelfMappedClears	execAccepted	ok	-	2076	broken on purpose (a self-mapped launch is taken to have cleared its groups): the kernel's exec step would accept what it holds, and only C6's row notices

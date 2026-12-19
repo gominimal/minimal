@@ -6,12 +6,12 @@
 //! warns and drops it.
 //!
 //! [`Session`]: crate::Session
-//! [`Composable`]: boxes::core::compose::Composable
-//! [`Source::Project`]: boxes::core::source::Source::Project
-//! [`Loadout`]: boxes::core::loadout::Loadout
+//! [`Composable`]: boxtypes::core::compose::Composable
+//! [`Source::Project`]: boxtypes::core::source::Source::Project
+//! [`Loadout`]: boxtypes::core::loadout::Loadout
 
-use boxes::core::compose::{Composable, Contribution, Error, contribute_primitives};
-use boxes::core::source::Source;
+use boxtypes::core::compose::{Composable, Contribution, Error, contribute_primitives};
+use boxtypes::core::source::Source;
 use paths::HostPath;
 
 use crate::Session;
@@ -38,7 +38,7 @@ impl Composable for ProjectComposable {
     /// Materialize the block as a [`Contribution`], tagging every primitive with
     /// [`Source::Project`].
     ///
-    /// [`Source::Project`]: boxes::core::source::Source::Project
+    /// [`Source::Project`]: boxtypes::core::source::Source::Project
     fn contribute(
         self,
         env: &dyn Fn(&str) -> Result<String, std::env::VarError>,
@@ -54,7 +54,7 @@ impl Composable for ProjectComposable {
             self.session.packages,
             self.session.vars,
             self.session.vars_lenient,
-            self.session.patches,
+            self.session.attachments,
             self.session.lifecycle_hooks,
             env,
         )
@@ -64,7 +64,7 @@ impl Composable for ProjectComposable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boxes::core::source::Provenanced;
+    use boxtypes::core::source::Provenanced;
     use indoc::indoc;
 
     #[test]
@@ -73,7 +73,7 @@ mod tests {
             r#"
             [defaults.session]
             packages = ["rustc", "cargo"]
-            patches = [
+            attachments = [
                 { dest = "~/.cargo/config.toml", source = "config/cargo.toml" },
             ]
 
@@ -96,7 +96,7 @@ mod tests {
         let contribution = comp.contribute(&env).expect("contribute succeeds");
 
         assert_eq!(contribution.vars().len(), 2);
-        assert_eq!(contribution.patches().len(), 1);
+        assert_eq!(contribution.attachments().len(), 1);
         assert_eq!(contribution.packages().len(), 2);
         assert_eq!(contribution.lifecycle_hooks().len(), 1);
 
@@ -104,7 +104,7 @@ mod tests {
         for pv in contribution.vars() {
             assert_eq!(pv.source(), &expected_source);
         }
-        for pp in contribution.patches() {
+        for pp in contribution.attachments() {
             assert_eq!(pp.source(), &expected_source);
         }
         for pp in contribution.packages() {
@@ -118,7 +118,7 @@ mod tests {
     /// A project diverges from [`Loadout::contribute`]: a `{ inherit = true }` var whose env lookup
     /// returns `NotPresent` is a composition [`Error`], where a loadout warns and drops it.
     ///
-    /// [`Loadout::contribute`]: boxes::core::loadout::Loadout::contribute
+    /// [`Loadout::contribute`]: boxtypes::core::loadout::Loadout::contribute
     #[test]
     fn inherit_without_env_surfaces_as_error() {
         let mf = crate::File::from_toml_bytes(

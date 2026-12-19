@@ -31,6 +31,7 @@ layers="$here/metrics/layers.py"
 schema="$here/metrics/schema.py"
 prune="$here/metrics/prune.py"
 dashboard="$here/metrics/dashboard.py"
+parts="$here/metrics/parts.py"
 command -v python3 >/dev/null 2>&1 || { echo "python3 required" >&2; exit 1; }
 
 tmp="$(mktemp -d 2>/dev/null || mktemp -d -t minimal-metrics)"
@@ -1363,6 +1364,474 @@ PY
     grep -q 'changed crates not covered here: graph' "$tmp/strict-pinned.err" && ok "a pinned scope says which changed crate it leaves out" || bad "pinned: $(cat "$tmp/strict-pinned.err")"
 }
 
+named_parts_stay_outside_the_largest_cycle() {   # parts.py over a crate root with inline parts
+    local status=0 out
+    out="$(cd "$root" && python3 "$parts" --root scripts/metrics/testdata/parts/cycle.rs)" || status=$?
+    [ "$status" -eq 2 ] && ok "a named part in the largest cycle exits 2" || bad "cycle exit $status: $out"
+    grep -q '^parts: `net` (networking) is in the daemon'"'"'s largest import cycle, with 3 parts: `audit`, `net`, `server`$' <<<"$out" \
+        && ok "the networking part is named with the cycle" || bad "net not named: $out"
+    grep -q '^parts: `audit` (audit) is in the daemon' <<<"$out" && ok "the audit part is named" || bad "audit not named: $out"
+    grep -q '^  scripts/metrics/testdata/parts/cycle.rs:7: `net` imports `server`$' <<<"$out" \
+        && ok "an import in the cycle is shown with its file and line" || bad "no site: $out"
+    grep -q '`hooks` (hooks)' <<<"$out" && bad "an import from tests put hooks in the cycle" || ok "imports in tests make no cycle"
+    grep -q 'creates, runs or ends boxes' <<<"$out" && bad "a test-only or string import was counted: $out" || ok "imports in tests and strings are not counted"
+    # Without the imports from `net` and `audit` into the cycle, `server` imports them and nothing closes.
+    sed -e 's/use crate::server::Listener;/use crate::audit::Log as Listener;/' \
+        -e 's/super::net::route(&crate::server::Listener);//' "$data/parts/cycle.rs" > "$tmp/no-cycle.rs"
+    status=0
+    out="$(python3 "$parts" --rules "$root/metrics/parts.toml" --root "$tmp/no-cycle.rs")" || status=$?
+    [ "$status" -eq 0 ] && ok "a sample whose named parts are in no cycle exits 0" || bad "no-cycle exit $status: $out"
+}
+
+networking_imports_no_box_running_part() {   # parts.py over a crate whose parts are files
+    local crate="$tmp/parts-crate"
+    mkdir -p "$crate/net" "$crate/box_runtime"
+    cat > "$crate/lib.rs" <<'EOF'
+pub mod audit;
+pub mod box_actor;
+pub mod box_manager;
+pub mod box_runtime;
+pub mod build_boxes;
+pub mod env;
+pub mod hooks;
+pub mod net;
+EOF
+    for m in audit box_actor box_manager build_boxes env hooks; do : > "$crate/$m.rs"; done
+    printf 'pub mod pty;\n' > "$crate/box_runtime.rs"
+    printf 'pub struct Pty;\n' > "$crate/box_runtime/pty.rs"
+    cat > "$crate/net.rs" <<'EOF'
+mod proxy;
+#[cfg(test)]
+mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+fn seed() {
+    crate::box_actor::start();
+}
+EOF
+    cat > "$crate/net/proxy.rs" <<'EOF'
+//! Forwards a box's connections.
+
+use crate::box_runtime::pty::Pty;
+
+pub fn forward(_: &Pty) {}
+EOF
+    printf 'use crate::box_manager::track;\n' > "$crate/net/tests.rs"
+    local status=0 out
+    out="$(cd "$tmp" && python3 "$parts" --rules "$root/metrics/parts.toml" --root parts-crate/lib.rs)" || status=$?
+    [ "$status" -eq 2 ] && ok "networking that imports a box part exits 2" || bad "forbidden exit $status: $out"
+    grep -q '^parts: `net` (networking) imports `box_runtime`, a part that creates, runs or ends boxes$' <<<"$out" \
+        && ok "the report names both parts" || bad "parts not named: $out"
+    grep -q '^  parts-crate/net/proxy.rs:3: `net` imports `box_runtime`$' <<<"$out" \
+        && ok "the import is shown with its file and line" || bad "no site: $out"
+    grep -q 'box_manager\|box_actor' <<<"$out" && bad "an import in tests was counted: $out" || ok "imports in tests are not counted"
+    printf 'pub fn forward() {}\n' > "$crate/net/proxy.rs"
+    status=0
+    out="$(cd "$tmp" && python3 "$parts" --rules "$root/metrics/parts.toml" --root parts-crate/lib.rs)" || status=$?
+    [ "$status" -eq 0 ] && ok "networking that imports no box part exits 0" || bad "clean exit $status: $out"
+    sed 's/^kept_from = .*/kept_from = ["dns"]/' "$root/metrics/parts.toml" > "$tmp/parts-unknown.toml"
+    status=0
+    out="$(cd "$tmp" && python3 "$parts" --rules parts-unknown.toml --root parts-crate/lib.rs 2>&1)" || status=$?
+    [ "$status" -eq 1 ] && grep -qF "parts-unknown.toml: [box_running].kept_from names 'dns', which is not in [named]" <<<"$out" \
+        && ok "an unknown part in kept_from is named with its file" || bad "unknown kept_from exit $status: $out"
+}
+
+nested_inline_modules_are_not_parts() {   # an inline module inside another inline module
+    local status=0 out
+    out="$(cd "$root" && python3 "$parts" --json --root scripts/metrics/testdata/parts/nested.rs)" || status=$?
+    [ "$status" -eq 0 ] && ok "a sample with a nested inline module exits 0" || bad "nested exit $status: $out"
+    printf '%s' "$out" > "$tmp/nested.json"
+    [ "$(py "$tmp/nested.json" '"inner" in s["parts"]')" = False ] \
+        && ok "a nested inline module is not a part" || bad "inner listed as a part: $out"
+    [ "$(py "$tmp/nested.json" '[e["from"] for e in s["edges"]]')" = "['net']" ] \
+        && ok "an import in a nested inline module counts for its top-level part" || bad "edges: $out"
+    sed -e 's/^hooks = "hooks"$/hooks = "inner"/' "$root/metrics/parts.toml" > "$tmp/nested-parts.toml"
+    status=0
+    out="$(cd "$root" && python3 "$parts" --rules "$tmp/nested-parts.toml" --root scripts/metrics/testdata/parts/nested.rs)" || status=$?
+    [ "$status" -eq 2 ] && ok "a rule naming a nested inline module exits 2" || bad "nested rule exit $status: $out"
+    grep -q '^parts: `inner` is named in metrics/parts.toml, but the crate has no top-level module with that name$' <<<"$out" \
+        && ok "a nested inline module named in the rules is reported missing" || bad "inner not missing: $out"
+}
+
+# The messages on the box-name channel are defined once, in boxes, and every
+# program reads and writes them through that definition. A second `struct` or
+# `enum` of one of their names anywhere under crates/ fails the case.
+box_name_messages_owner="crates/boxes/src/core/zone_answer.rs"
+box_name_message_definitions() {   # prints each definition outside the owner as path:line: text
+    python3 - "$1" "$box_name_messages_owner" <<'PY'
+import pathlib, re, sys
+root, owner = pathlib.Path(sys.argv[1]), sys.argv[2]
+names = ["Hello", "RegisteredRow", "PublishRequest", "AllocateRequest",
+         "ReleaseAddressRequest", "NodeLine", "RefusedRow", "RegistrationReply"]
+pattern = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum)\s+(" + "|".join(names) + r")\b")
+found = {name: [] for name in names}
+for path in sorted((root / "crates").rglob("*.rs")):
+    if "target" in path.relative_to(root).parts:
+        continue
+    for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+        match = pattern.match(line)
+        if match:
+            found[match.group(1)].append((str(path.relative_to(root)), number, line.strip()))
+for name in names:
+    if [where for where, _, _ in found[name]] != [owner]:
+        for where, number, text in found[name]:
+            if where != owner:
+                print(f"{where}:{number}: {text}")
+        if owner not in [where for where, _, _ in found[name]]:
+            print(f"{owner}: no definition of {name}")
+PY
+}
+
+box_name_messages_have_one_definition() {
+    local out
+    out="$(box_name_message_definitions "$root")"
+    [ -z "$out" ] && ok "every box-name channel message is defined once, in $box_name_messages_owner" \
+        || bad "box-name channel messages defined outside $box_name_messages_owner: $out"
+    # A copy of a message in another crate is reported with its place.
+    local fixture="$tmp/one-definition"
+    mkdir -p "$fixture/crates/boxes/src/core" "$fixture/crates/minvmd/src/net"
+    cp "$root/$box_name_messages_owner" "$fixture/$box_name_messages_owner"
+    printf 'use serde::Deserialize;\n\n#[derive(Deserialize)]\nstruct RegisteredRow {\n    name: String,\n}\n' \
+        > "$fixture/crates/minvmd/src/net/answerer.rs"
+    out="$(box_name_message_definitions "$fixture")"
+    [ "$out" = "crates/minvmd/src/net/answerer.rs:4: struct RegisteredRow {" ] \
+        && ok "a second definition of a box-name channel message is reported" || bad "second definition: '$out'"
+}
+
+# Both daemons read an allowed name through boxes::core::dns_name, the one
+# rule that puts a name in its ASCII `xn--` form. In the non-test source of
+# minimald and minvmd, each of these is a second reading of the name and
+# fails the case: a function that copies the rule, a hickory `Name` read as
+# text through to_ascii or to_utf8 (its Display decodes an `xn--` label to
+# Unicode), the idna or punycode crates, and an `"xn--"` literal in code.
+# Each daemon must also call dns_name::list_holds, so the rule decides there.
+allowed_name_rule_owner="crates/boxes/src/core/dns_name.rs"
+allowed_name_rule_daemons=(crates/minimald/src crates/minvmd/src)
+allowed_name_second_readings() {   # prints each second reading as path:line: text
+    python3 - "$1" "$allowed_name_rule_owner" "${allowed_name_rule_daemons[@]}" <<'PY'
+import pathlib, re, sys
+root, owner, daemons = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3:]
+rules = [
+    re.compile(r"\bfn\s+(ascii_form|ascii_form_of|list_holds|punycode)\b"),
+    re.compile(r"\.to_(ascii|utf8)\(\)"),
+    re.compile(r"\b(idna|punycode)::"),
+    re.compile(r'"xn--'),
+]
+owner_text = (root / owner).read_text(errors="replace") if (root / owner).is_file() else ""
+for name in ("ascii_form", "ascii_form_of", "list_holds"):
+    if not re.search(r"\bpub fn " + name + r"\b", owner_text):
+        print(f"{owner}: no definition of {name}")
+
+def without_comments(text, blank_strings=False):
+    """The text with each comment blanked to spaces, and each string too when asked. Line breaks are kept."""
+    def literal(chunk):
+        return re.sub(r"[^\n]", " ", chunk) if blank_strings else chunk
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i)); i = j
+        elif text.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith("/*", j): depth, j = depth + 1, j + 2
+                elif text.startswith("*/", j): depth, j = depth - 1, j + 2
+                else: j += 1
+            out.append(re.sub(r"[^\n]", " ", text[i:j])); i = j
+        elif (m := re.compile(r'b?r(#*)"').match(text, i)) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            end = text.find('"' + m.group(1), m.end())
+            j = n if end < 0 else end + 1 + len(m.group(1))
+            out.append(literal(text[i:j])); i = j
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(literal(text[i:j + 1])); i = j + 1
+        elif c == "'" and (m := re.compile(r"'(\\.[^']*|[^\\'])'").match(text, i)):
+            out.append(literal(m.group(0))); i = m.end()
+        else:
+            out.append(c); i += 1
+    return "".join(out)
+
+attribute = re.compile(r"\s*#\[[^\]]*\]")
+test_attribute = re.compile(r"\s*#\[cfg\(test\)\]")
+
+def source_lines(path, test_mods=None):
+    """The lines outside the file's test items, with comments removed.
+
+    A test item is the item after a #[cfg(test)], with any other attributes
+    between them. Each `mod name;` among them is added to test_mods as a path.
+    """
+    lines = path.read_text(errors="replace").splitlines()
+    code_lines = without_comments("\n".join(lines)).split("\n")
+    bare_lines = without_comments("\n".join(lines), blank_strings=True).split("\n")
+    item_depth, opened, depth, in_test = None, False, 0, False
+    for number, (code, bare, line) in enumerate(zip(code_lines, bare_lines, lines), 1):
+        before = depth
+        depth += bare.count("{") - bare.count("}")
+        rest = code
+        if item_depth is None:
+            while (m := attribute.match(rest)):
+                in_test = in_test or bool(test_attribute.match(rest))
+                rest = rest[m.end():]
+            if not rest.strip():
+                if not in_test:
+                    yield number, code, line.strip()
+                continue
+            if in_test:
+                in_test, item_depth, opened = False, before, False
+                m = re.match(r"\s*(pub(\([^)]*\))?\s+)?mod\s+(\w+)\s*;", rest)
+                if m and test_mods is not None:
+                    test_mods.append(m.group(3))
+        if item_depth is not None:
+            opened = opened or depth > item_depth or "{" in bare
+            if depth <= item_depth and (opened or ";" in bare):
+                item_depth = None
+            continue
+        yield number, code, line.strip()
+
+def test_module_paths(path):
+    """The files and directories of the modules this file declares under #[cfg(test)]."""
+    names = []
+    for _ in source_lines(path, names):
+        pass
+    here = path.parent if path.name in ("mod.rs", "lib.rs", "main.rs") else path.with_suffix("")
+    return [p for name in names for p in (here / (name + ".rs"), here / name)]
+
+for daemon in daemons:
+    calls = False
+    paths = sorted((root / daemon).rglob("*.rs"))
+    test_only = [t for path in paths for t in test_module_paths(path)]
+    for path in paths:
+        where = path.relative_to(root)
+        if path.name == "tests.rs" or "tests" in where.parts or "target" in where.parts:
+            continue
+        if any(path == t or t in path.parents for t in test_only):
+            continue
+        for number, code, text in source_lines(path):
+            if "dns_name::list_holds" in code:
+                calls = True
+            if any(rule.search(code) for rule in rules):
+                print(f"{where}:{number}: {text}")
+    if not calls:
+        print(f"{daemon}: no call of dns_name::list_holds")
+PY
+}
+
+allowed_name_rule_has_one_definition() {
+    local out
+    out="$(allowed_name_second_readings "$root")"
+    [ -z "$out" ] && ok "both daemons read an allowed name only through $allowed_name_rule_owner" \
+        || bad "a second reading of an allowed name, or a daemon that does not call the rule: $out"
+    # A copy of the rule, or a name read as text, in either daemon is reported with its place.
+    local fixture="$tmp/one-rule"
+    mkdir -p "$fixture/crates/boxes/src/core" "$fixture/crates/minimald/src/net" "$fixture/crates/minvmd/src/net"
+    cp "$root/$allowed_name_rule_owner" "$fixture/$allowed_name_rule_owner"
+    printf 'fn admits(list: &[String], host: &str) -> bool {\n    dns_name::list_holds(list, host)\n}\n' \
+        > "$fixture/crates/minimald/src/net/dns_gate.rs"
+    printf 'fn admits(list: &[String], host: &str) -> bool {\n    dns_name::list_holds(list, host)\n}\n' \
+        > "$fixture/crates/minvmd/src/net/dns_pins.rs"
+    out="$(allowed_name_second_readings "$fixture")"
+    [ -z "$out" ] && ok "daemons that call the rule and copy nothing pass" || bad "clean fixture reported: '$out'"
+    printf '\nfn ascii_form_of(name: &str) -> String {\n    name.to_ascii_lowercase()\n}\n' \
+        >> "$fixture/crates/minvmd/src/net/dns_pins.rs"
+    printf '\nfn asked(name: &Name) -> String {\n    name.to_ascii()\n}\n' \
+        >> "$fixture/crates/minimald/src/net/dns_gate.rs"
+    out="$(allowed_name_second_readings "$fixture")"
+    [ "$out" = "crates/minimald/src/net/dns_gate.rs:6: name.to_ascii()
+crates/minvmd/src/net/dns_pins.rs:5: fn ascii_form_of(name: &str) -> String {" ] \
+        && ok "a copy of the rule and a name read as text are reported" || bad "second readings: '$out'"
+    # A daemon that stops calling the rule is reported, and a test module is not read.
+    printf 'fn admits(list: &[String], host: &str) -> bool {\n    list.iter().any(|entry| entry == host)\n}\n\n#[cfg(test)]\nmod tests {\n    const NAME: &str = "xn--bcher-kva.example";\n}\n' \
+        > "$fixture/crates/minvmd/src/net/dns_pins.rs"
+    out="$(allowed_name_second_readings "$fixture" | grep -v '^crates/minimald/')"
+    [ "$out" = "crates/minvmd/src: no call of dns_name::list_holds" ] \
+        && ok "a daemon that does not call the rule is reported" || bad "missing call: '$out'"
+    # Code after an early test module, a reading after "//" inside a string, and a block comment.
+    cat > "$fixture/crates/minvmd/src/net/dns_pins.rs" <<'RS'
+#[cfg(test)]
+mod tests {
+    fn brace() -> char { '{' }
+}
+
+fn admits(list: &[String], host: &str) -> bool {
+    dns_name::list_holds(list, host)
+}
+
+fn hidden(host: &str) -> bool {
+    /* a note
+       name.to_ascii() */
+    host.starts_with("https://") && host.contains("xn--")
+}
+RS
+    out="$(allowed_name_second_readings "$fixture" | grep -v '^crates/minimald/')"
+    [ "$out" = 'crates/minvmd/src/net/dns_pins.rs:13: host.starts_with("https://") && host.contains("xn--")' ] \
+        && ok "code after a test module and a reading after a string with // are reported" || bad "late readings: '$out'"
+    # Test-only code in every form is not read: a file declared by `mod name;`, a
+    # function or use under #[cfg(test)], and #[cfg(test)] before another attribute.
+    cat > "$fixture/crates/minvmd/src/net/dns_pins.rs" <<'RS'
+#[cfg(test)]
+mod mock;
+#[cfg(test)] mod fake;
+
+#[cfg(test)]
+use hickory_proto::rr::Name;
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn helper(name: &Name) -> String { name.to_ascii() }
+
+#[cfg(test)]
+fn other(name: &Name) -> String {
+    name.to_utf8()
+}
+
+#[derive(Debug)]
+struct Gate;
+
+fn admits(list: &[String], host: &str) -> bool {
+    dns_name::list_holds(list, host)
+}
+
+fn late(name: &Name) -> String {
+    name.to_ascii()
+}
+RS
+    mkdir -p "$fixture/crates/minvmd/src/net/dns_pins/fake"
+    printf 'const NAME: &str = "xn--bcher-kva.example";\n' > "$fixture/crates/minvmd/src/net/dns_pins/mock.rs"
+    printf 'mod inner;\n' > "$fixture/crates/minvmd/src/net/dns_pins/fake/mod.rs"
+    printf 'fn f(n: &Name) -> String { n.to_ascii() }\n' > "$fixture/crates/minvmd/src/net/dns_pins/fake/inner.rs"
+    out="$(allowed_name_second_readings "$fixture" | grep -v '^crates/minimald/')"
+    [ "$out" = 'crates/minvmd/src/net/dns_pins.rs:25: name.to_ascii()' ] \
+        && ok "test-only files, functions and attributed items are not read" || bad "test-only readings: '$out'"
+}
+
+# Prints each line of the Kani list <list> whose crate, under <root>/crates, holds no file for the
+# harness's module path that names the harness, as `<line number>: <line>`. A name is enough, not
+# a `fn`, because a macro defines some harnesses. A list name that is not a crate
+# (boxplan-model-found) names the crate its longest `-` prefix names.
+misplaced_proofs() {
+    python3 - "$1" "$2" <<'PY'
+import os, re, sys
+listing, root = sys.argv[1], sys.argv[2]
+for number, line in enumerate(open(listing), 1):
+    fields = line.split()
+    if line.startswith("#") or len(fields) != 3:
+        continue
+    name, path = fields[0], fields[2]
+    parts = name.split("-")
+    crate = next((d for d in ("-".join(parts[:n]) for n in range(len(parts), 0, -1))
+                  if os.path.isdir(os.path.join(root, "crates", d, "src"))), None)
+    segments = path.split("::")
+    harness = segments[-1]
+    holds = False
+    if crate is not None:
+        src = os.path.join(root, "crates", crate, "src")
+        for n in range(len(segments) - 1, -1, -1):
+            module = segments[:n]
+            candidates = ([os.path.join(src, *module) + ".rs", os.path.join(src, *module, "mod.rs")]
+                          if module else [os.path.join(src, "lib.rs"), os.path.join(src, "main.rs")])
+            found = next((c for c in candidates if os.path.isfile(c)), None)
+            if found:
+                holds = re.search(r"\b" + re.escape(harness) + r"\b", open(found).read()) is not None
+                break
+    if not holds:
+        print(f"{number}: {line.rstrip()}")
+PY
+}
+
+proof_list_names_the_crate_that_holds_each_proof() {
+    local out
+    out="$(misplaced_proofs "$root/scripts/kani-harnesses.txt" "$root")"
+    [ -z "$out" ] && ok "every proof in scripts/kani-harnesses.txt is in the crate its line names" \
+        || bad "proofs listed under a crate that does not hold them: $out"
+    # The attachment policy's proofs listed under the crate they left.
+    sed 's/^boxtypes /boxes /' "$root/scripts/kani-harnesses.txt" > "$tmp/kani-moved.txt"
+    out="$(misplaced_proofs "$tmp/kani-moved.txt" "$root")"
+    grep -q ': boxes - core::policy::kani_proofs::combine_is_associative$' <<<"$out" \
+        && ok "a proof listed under a crate that does not hold it is named" || bad "wrong crate not named: '$out'"
+    [ "$(grep -c . <<<"$out")" -eq "$(grep -c '^boxtypes ' "$root/scripts/kani-harnesses.txt")" ] \
+        && ok "only the misplaced lines are named" || bad "misplaced lines: '$out'"
+    printf 'boxes - core::policy::kani_proofs::no_such_proof\n' > "$tmp/kani-missing.txt"
+    out="$(misplaced_proofs "$tmp/kani-missing.txt" "$root")"
+    [ "$out" = '1: boxes - core::policy::kani_proofs::no_such_proof' ] \
+        && ok "a proof that no file defines is named" || bad "missing proof: '$out'"
+}
+
+# Prints `<manifest>: <feature>` for each Cargo feature under the given root that
+# offers a mesh between hosts: one named for a mesh, or one that gates code
+# that mentions a mesh within four lines of the gate and before a blank line.
+mesh_build_options() {
+    python3 - "$1" <<'PY'
+import os, re, sys, tomllib
+root = sys.argv[1]
+named = re.compile(r"mesh|wireguard", re.I)
+
+
+def item_after(lines, i):
+    """The gate line and up to four lines after it, up to the first blank line."""
+    out = []
+    for line in lines[i:i + 5]:
+        if not line.strip():
+            break
+        out.append(line)
+    return out
+
+
+for top, dirs, files in os.walk(root):
+    dirs[:] = sorted(d for d in dirs if d not in ("target", ".git", "node_modules"))
+    if "Cargo.toml" not in files:
+        continue
+    manifest = os.path.join(top, "Cargo.toml")
+    with open(manifest, "rb") as f:
+        features = tomllib.load(f).get("features", {})
+    rel = os.path.relpath(manifest, root)
+    sources = []
+    for src_top, src_dirs, src_files in os.walk(top):
+        src_dirs[:] = sorted(d for d in src_dirs if d != "target")
+        for name in sorted(src_files):
+            if name.endswith(".rs"):
+                with open(os.path.join(src_top, name), encoding="utf-8", errors="replace") as f:
+                    sources.append(f.read().splitlines())
+    for feature in sorted(features):
+        gate = f'feature = "{feature}"'
+        gated = any(
+            gate in line and named.search(" ".join(item_after(lines, i)))
+            for lines in sources
+            for i, line in enumerate(lines)
+        )
+        if named.search(feature) or gated:
+            print(f"{rel}: {feature}")
+PY
+}
+
+no_mesh_build_option() {
+    local out
+    out="$(mesh_build_options "$root")"
+    [ -z "$out" ] && ok "no crate offers a mesh build option" || bad "mesh build options: $out"
+    # A feature that gates unrelated code passes, and one named for a mesh, or
+    # one whose gated code is a mesh command, is reported.
+    local fixture="$tmp/no-mesh"
+    mkdir -p "$fixture/crates/cli/src" "$fixture/crates/daemon/src"
+    printf '[package]\nname = "cli"\n\n[features]\nfast-tests = []\nremote-access = []\n' \
+        > "$fixture/crates/cli/Cargo.toml"
+    printf '#[cfg(feature = "fast-tests")]\nfn quick() {}\n' > "$fixture/crates/cli/src/lib.rs"
+    printf '[package]\nname = "daemon"\n' > "$fixture/crates/daemon/Cargo.toml"
+    out="$(mesh_build_options "$fixture")"
+    [ -z "$out" ] && ok "features that gate no mesh code pass" || bad "clean fixture reported: '$out'"
+    printf '\n#[cfg(feature = "remote-access")]\npub enum MeshCommand { Join }\n' \
+        >> "$fixture/crates/cli/src/lib.rs"
+    printf '[package]\nname = "daemon"\n\n[features]\nwireguard-mesh = []\n' \
+        > "$fixture/crates/daemon/Cargo.toml"
+    out="$(mesh_build_options "$fixture")"
+    [ "$out" = "crates/cli/Cargo.toml: remote-access
+crates/daemon/Cargo.toml: wireguard-mesh" ] \
+        && ok "a feature named for a mesh and one that gates a mesh command are reported" \
+        || bad "mesh build options: '$out'"
+}
+
 # -------------------------------------------------------------------- run
 
 # The hotspot cases share a tiny layers file.
@@ -1412,6 +1881,13 @@ all_cases=(
     darwin_scope_lists_uncovered_crates_in_report
     gate_fits_probe_budget
     clippy_strict_unchanged
+    named_parts_stay_outside_the_largest_cycle
+    networking_imports_no_box_running_part
+    nested_inline_modules_are_not_parts
+    box_name_messages_have_one_definition
+    allowed_name_rule_has_one_definition
+    proof_list_names_the_crate_that_holds_each_proof
+    no_mesh_build_option
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")

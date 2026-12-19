@@ -21,6 +21,7 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 
 use super::policy::PolicyWarnLimiter;
 use super::switch::L4Packet;
+use boxes::core::dns_name;
 use boxes::core::egress::{self, EgressRules, InfrastructureDenySet};
 
 const DNS_PORT: u16 = 53;
@@ -193,10 +194,10 @@ fn warn_refused_past_bound(label: &str, count: u64) {
     );
 }
 
-/// ASCII-lowercased with the root dot stripped: `github.com` for `GitHub.com.`.
-fn normalized(name: &str) -> String {
-    let lowered = name.to_ascii_lowercase();
-    lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
+/// The name a question asks for, in the ASCII form the allow list is compared in: `xn--bcher-kva.example` for
+/// `Xn--Bcher-kva.example.`. `Name`'s `Display` decodes an `xn--` label to Unicode, so it is never read here.
+fn asked_name(name: &Name) -> String {
+    dns_name::ascii_form(name.iter())
 }
 
 /// Whether a box that admits something may look up `host`. A box with no names, or the empty list, is refused
@@ -208,8 +209,8 @@ pub(crate) fn admits_name(policy: Option<&boxes::EgressPolicy>, host: &str) -> b
     else {
         return true;
     };
-    let host = normalized(host);
-    names.iter().any(|name| normalized(name) == host) || super::dns::is_zone_name(&host)
+    let host = dns_name::ascii_form_of(host);
+    dns_name::list_holds(names, &host) || super::dns::is_zone_name(&host)
 }
 
 /// The SOA an NXDOMAIN for a name off the allow list cites. Its owner is the root and its 15 s minimum bounds the
@@ -257,7 +258,12 @@ impl DnsGate {
         Self {
             names: policy
                 .and_then(|policy| policy.allow_dns_hosts.as_ref())
-                .map(|hosts| hosts.iter().map(|host| normalized(host)).collect()),
+                .map(|hosts| {
+                    hosts
+                        .iter()
+                        .map(|host| dns_name::ascii_form_of(host))
+                        .collect()
+                }),
             deny_all: policy.is_some_and(boxes::EgressPolicy::admits_nothing),
             rules,
             infrastructure,
@@ -290,7 +296,10 @@ impl DnsGate {
             .as_ref()
             .is_some_and(|upstream| upstream.bep.resolved_steering().needs_resolver());
         self.steering = steered.then(|| Steered {
-            names: module_hosts.iter().map(|host| normalized(host)).collect(),
+            names: module_hosts
+                .iter()
+                .map(|host| dns_name::ascii_form_of(host))
+                .collect(),
             proxy,
             listener,
         });
@@ -302,11 +311,9 @@ impl DnsGate {
     }
 
     fn steers(&self, question: &Query) -> bool {
-        self.steering.as_ref().is_some_and(|steering| {
-            steering
-                .names
-                .contains(&normalized(&question.name().to_lowercase().to_string()))
-        })
+        self.steering
+            .as_ref()
+            .is_some_and(|steering| steering.names.contains(&asked_name(question.name())))
     }
 
     #[cfg(test)]
@@ -340,7 +347,7 @@ impl DnsGate {
         else {
             return false;
         };
-        if names.contains(&normalized(&question.name().to_lowercase().to_string())) {
+        if names.contains(&asked_name(question.name())) {
             return false;
         }
         if self.deny_all {
@@ -390,7 +397,7 @@ impl DnsGate {
                     .iter()
                     .any(|q| q.query_type() == RecordType::A && self.steers(q));
             if !steered_a {
-                let name = normalized(&question.name().to_lowercase().to_string());
+                let name = asked_name(question.name());
                 let rtype = question.query_type();
                 // `decide` checks the refused question first, so an NXDOMAIN for it is the refusal, never the
                 // zone's own NXDOMAIN.
@@ -417,7 +424,7 @@ impl DnsGate {
     fn answer_steered(&self, query: Message) -> Option<Vec<u8>> {
         let steering = self.steering.as_ref()?;
         let question = query.queries.iter().find(|q| self.steers(q))?.clone();
-        let name = normalized(&question.name().to_lowercase().to_string());
+        let name = asked_name(question.name());
         if query.queries.iter().any(|q| !self.steers(q)) {
             return self.answer(query, ResponseCode::ServFail, &name, question.query_type());
         }
@@ -601,7 +608,7 @@ impl DnsGate {
         let Some(question) = message.queries.first() else {
             return;
         };
-        let asked = normalized(&question.name().to_lowercase().to_string());
+        let asked = asked_name(question.name());
         if !self.allows_name(&asked) {
             return;
         }
@@ -2567,7 +2574,7 @@ pub(crate) mod tests {
                 name = name.to_ascii_uppercase();
             }
             name.push('.');
-            let matched = patterns.contains(&normalized(&name));
+            let matched = patterns.contains(&dns_name::ascii_form_of(&name));
             let parsed = Name::from_ascii(&name).unwrap();
             let zone = if patterns.is_empty() {
                 answered_on_the_switch(&parsed)
@@ -2995,13 +3002,8 @@ pub(crate) mod tests {
     #[test]
     fn the_deciding_question_is_the_one_named() {
         let decided = |gate: &DnsGate, questions: &[(&str, RecordType)]| {
-            gate.decide(&multi_query(questions)).map(|(q, rcode)| {
-                (
-                    normalized(&q.name().to_lowercase().to_string()),
-                    q.query_type(),
-                    rcode,
-                )
-            })
+            gate.decide(&multi_query(questions))
+                .map(|(q, rcode)| (asked_name(q.name()), q.query_type(), rcode))
         };
 
         let deny_all = gate_for(&deny_all_egress());
@@ -3126,6 +3128,114 @@ pub(crate) mod tests {
         assert!(
             !gate.admits_destination([198, 51, 100, 9], now),
             "a name outside the declared set pins nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn allowed_xn_name_resolves_and_connects() {
+        let host = "xn--bcher-kva.example.";
+        let address = Ipv4Addr::new(203, 0, 113, 44);
+        let policy = boxes::BoxPolicy {
+            egress: Some(boxes::EgressPolicy {
+                allow_protocols: Some(vec![boxes::IpProto::Tcp]),
+                allow_subnets: Some(Vec::new()),
+                allow_dns_hosts: Some(vec!["xn--bcher-kva.example".to_string()]),
+                deny_subnets: None,
+            }),
+            ingress: None,
+            credentialed_upstream: None,
+            quic443: None,
+        };
+        let mut harness = spawn_test_relay(&policy);
+
+        let query = udp_payload_frame(LEASE, 40100, RESOLVER, 53, &dns_query(host, RecordType::A));
+        harness.box_end.write_all(&query).unwrap();
+        let forwarded =
+            tokio::time::timeout(Duration::from_secs(5), read_framed(&mut harness.switch))
+                .await
+                .expect("the query for the allowed xn-- name is forwarded")
+                .expect("the switch side stays open");
+        assert_eq!(forwarded, query, "the query reaches the resolver verbatim");
+
+        let response = dns_response(host, &[address]);
+        let response_frame = udp_payload_frame(RESOLVER, 53, LEASE, 40100, &response);
+        harness
+            .switch
+            .write_all(&wire_frame(&response_frame))
+            .await
+            .unwrap();
+        let passed = read_box_frame(&harness)
+            .await
+            .expect("the reply passes through to the box");
+        assert_eq!(passed, response_frame);
+
+        let connect = egress_tcp_segment(LEASE, 50100, address, 443, SYN);
+        harness.box_end.write_all(&connect).unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(5), read_framed(&mut harness.switch))
+            .await
+            .expect("the answered address is reachable")
+            .expect("the switch side stays open");
+        assert_eq!(out, connect, "{address} answered for {host} is admitted");
+
+        // The same name asked in another case and with Unicode letters in the allow list still matches.
+        let unicode = boxes::BoxPolicy {
+            egress: Some(boxes::EgressPolicy {
+                allow_dns_hosts: Some(vec!["B\u{fc}cher.example".to_string()]),
+                ..policy.egress.clone().unwrap()
+            }),
+            ..policy.clone()
+        };
+        for gate in [gate_for(&policy), gate_for(&unicode)] {
+            assert_eq!(
+                rcode_of(
+                    &gate,
+                    &multi_query(&[("Xn--Bcher-KVA.example.", RecordType::A)])
+                ),
+                None,
+                "the allowed xn-- name is forwarded"
+            );
+            let now = Instant::now();
+            gate.observe_response(
+                &SocketAddrV4::new(RESOLVER, 53),
+                &dns_response(host, &[address]),
+                now,
+            );
+            assert!(gate.admits_destination(address.octets(), now));
+            assert!(admits_name(unicode.egress.as_ref(), host));
+        }
+    }
+
+    #[test]
+    fn refused_xn_name_is_logged_in_ascii() {
+        let capture = captured_log();
+        let gate = gate_for(&github_only_egress());
+        let logged = |name: &str| {
+            capture.contents().lines().any(|line| {
+                line.contains("answered NXDOMAIN for a name the box's allow_dns_hosts")
+                    && line.contains(&format!("name={name} "))
+                    && line.contains(&format!("session_id={LEASE}"))
+            })
+        };
+
+        let reply = reply_to(&gate, "b\u{fc}cher.example.", RecordType::A);
+        assert_eq!(reply.metadata.response_code, ResponseCode::NXDomain);
+        assert!(
+            logged("xn--bcher-kva.example"),
+            "a name the box sent in xn-- form is logged in that form"
+        );
+
+        let raw = Name::from_labels(["M\u{fc}nchen".as_bytes(), b"example"]).unwrap();
+        let mut query = Message::query();
+        query.add_query(Query::query(raw, RecordType::A));
+        assert_eq!(rcode_of(&gate, &query), Some(ResponseCode::NXDomain));
+        assert!(
+            logged("xn--mnchen-3ya.example"),
+            "a name sent with raw non-ASCII letters is logged in its xn-- form"
+        );
+        assert!(
+            !capture.contents().contains("b\u{fc}cher.example")
+                && !capture.contents().contains("m\u{fc}nchen.example"),
+            "no refused name is logged with non-ASCII letters"
         );
     }
 

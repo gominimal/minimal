@@ -1,0 +1,41 @@
+name: cancel closed PR runs
+
+# Cancels the unfinished pull_request runs of a pull request that was merged
+# or closed. Each CI workflow's concurrency group cancels a run only when a
+# newer run of the same pull request replaces it. So a run that started before
+# the merge keeps its runner until it ends, and on the self-hosted Mac minis it
+# holds up the queue. scripts/cancel-closed-pr-runs.sh holds the logic.
+
+on:
+    # pull_request_target, because the token of a fork's pull_request run is
+    # read-only and cannot cancel runs. Checkout takes the base branch, and no
+    # step runs code from the pull request.
+    pull_request_target: # zizmor: ignore[dangerous-triggers]
+        types: [closed]
+
+permissions: {}
+
+concurrency:
+    group: cancel-closed-pr-runs-${{ github.event.pull_request.number }}
+    cancel-in-progress: false
+
+jobs:
+    cancel:
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        permissions:
+            actions: write
+            contents: read
+            pull-requests: read
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+              with:
+                  persist-credentials: false
+
+            - name: Cancel the pull request's unfinished runs
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  HEAD_REF: ${{ github.event.pull_request.head.ref }}
+                  HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+                  REPO: ${{ github.repository }}
+              run: scripts/cancel-closed-pr-runs.sh "$REPO" "$HEAD_REPO" "$HEAD_REF"

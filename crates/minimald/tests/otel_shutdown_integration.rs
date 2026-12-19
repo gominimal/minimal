@@ -1,17 +1,8 @@
-//! minimald's telemetry at shutdown, through the real binary (spec TEL-038,
-//! TEL-011): the spans of work still alive at a `Shutdown` are exported, and a
-//! collector that never answers costs the stop no more than its bounds
-//! (runtime 2 s, then flush 5 s, in `main`).
-//!
-//! Each test runs `minimald run` against a fresh state dir under `/tmp` (the
-//! SSH socket path must fit `sun_path`), with every ambient `OTEL_*`,
-//! `MINIMAL_*`, `DO_NOT_TRACK` and `RUST_LOG` variable removed, asks it to
-//! shut down over its socket, and reads what a stub collector received.
+//! Shutdown telemetry of the real `minimald` binary against a stub collector.
+//! The state dir is under `/tmp` so the SSH socket path fits `sun_path`.
 #![cfg(target_os = "linux")]
-// The answerer's channel-socket and install-marker path overrides (the
-// `MINIMAL_ANSWERER_*` variables set below) are honoured by debug builds
-// only, so a release-profile `minimald` would ignore them and register with
-// the machine-global answerer. These tests run only where the overrides hold.
+// The `MINIMAL_ANSWERER_*` path overrides set below are honoured by debug builds only.
+// A release `minimald` would ignore them and register with the machine-global answerer.
 #![cfg(debug_assertions)]
 #![expect(
     clippy::unwrap_used,
@@ -100,17 +91,12 @@ impl russh::client::Handler for Accept {
     }
 }
 
-/// A `minimald run` on a fresh state dir, exporting to `endpoint` with the
-/// spool off (so what reaches the collector is the export's alone).
+/// A `minimald run` on a fresh state dir, exporting to `endpoint` with the spool off.
 ///
-/// The daemon is kept off the host's own name services: a native `run`
-/// starts the hostname proxy at the documented 7654 when that port is free,
-/// and the zone answerer's acquisition publishes into the machine-global
-/// channel or hosts the interim at 7656. So the proxy is pinned to an
-/// OS-picked port, the answerer's hook port is one this test holds (the
-/// acquisition finds it held and binds nothing), and its channel and install
-/// marker are paths in the test's own dir (honoured by test and debug builds
-/// only, which is what this test runs).
+/// A native `run` would otherwise start the hostname proxy on port 7654 and publish into the
+/// machine-global answerer channel or host the interim answerer on 7656. So the proxy takes an
+/// OS-picked port, the test holds the answerer's hook port, and the answerer's channel and
+/// install marker are paths in the test's own dir.
 struct Daemon {
     child: Child,
     sock: PathBuf,
@@ -188,8 +174,7 @@ impl Daemon {
         handle
     }
 
-    /// Send `Shutdown` (forced) over a connection of its own and wait for
-    /// the answer; returns when it came.
+    /// Send a forced `Shutdown` over its own connection and return when the answer arrives.
     async fn shut_down(&self) -> Instant {
         use minimald_rpc::OneshotSshRpc as _;
         let handle = self.connect().await;
@@ -254,15 +239,11 @@ fn spans_named(bodies: &[Vec<u8>], name: &str) -> usize {
         .sum()
 }
 
-/// TEL-038 (patch 23): a span of a task still alive when `Shutdown` arrives is
-/// exported: here the `conn` span of a client connection held open across
-/// it, which the server's drain aborts after its grace (`SHUTDOWN_GRACE`).
+/// The `conn` span of a client connection held open across `Shutdown` is exported after the
+/// drain aborts it.
 ///
-/// What this does not pin: the order in `main` (runtime shutdown, then the
-/// flush). Today the drain ends every connection inside `async_main`, so
-/// the spans end before either step and the test passes with the two steps
-/// swapped too (checked by hand); the order matters for a task that outlives
-/// the drain, which no client can produce here.
+/// This does not pin the order of runtime shutdown and flush in `main`. The drain ends every
+/// connection before either step, so the test passes with the two swapped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connection_open_at_shutdown_still_exports_its_span() {
     let col = collector(true);
@@ -281,9 +262,8 @@ async fn a_connection_open_at_shutdown_still_exports_its_span() {
     );
 }
 
-/// TEL-011: against a collector that accepts and never answers,
-/// minimald exits within its shutdown bounds (runtime 2 s, then flush 5 s)
-/// of answering `Shutdown`, plus slack, instead of waiting out the export.
+/// Against a collector that never answers, minimald exits within its shutdown bounds (runtime
+/// 2 s, then flush 5 s) of answering `Shutdown`, plus slack.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_collector_does_not_hold_the_daemons_exit() {
     let col = collector(false);
