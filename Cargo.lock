@@ -4454,6 +4454,7 @@ dependencies = [
  "uuid",
  "version",
  "vmhost",
+ "zoneanswerer",
 ]
 
 [[package]]
@@ -4462,10 +4463,14 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "clap",
- "minvmd",
+ "libc",
+ "minimald-rpc",
+ "serde_json_lenient",
  "switch",
+ "tempfile",
  "tracing-subscriber",
  "version",
+ "zoneanswerer",
 ]
 
 [[package]]
@@ -9401,6 +9406,24 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zoneanswerer"
+version = "0.9.0"
+dependencies = [
+ "boxes",
+ "hickory-proto",
+ "libc",
+ "minimald-rpc",
+ "paths",
+ "serde",
+ "serde_json_lenient",
+ "switch",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "vmhost",
+]
 
 [[package]]
 name = "zruntime"

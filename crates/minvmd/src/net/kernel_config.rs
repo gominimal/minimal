@@ -2445,8 +2445,8 @@ mod tests {
     use netcore::split::First;
 
     use crate::box_registry::{BoxRegistration, BoxRegistry};
-    use crate::net::answerer::DEFAULT_ANSWERER_PORT;
     use crate::net::egress_gate::test_support::{NC7_EXPOSURE, gate_decides};
+    use zoneanswerer::answerer::DEFAULT_ANSWERER_PORT;
 
     /// A /24 carved from the default block: the gateway is .1, the cohort
     /// .251, the proxy peer .252, the node .253 and the host alias .254.
