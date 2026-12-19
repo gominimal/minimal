@@ -89,13 +89,6 @@ verify = ["leaf", "verify"]
 # Edges the tree carries today. Remove the entry when the edge goes.
 
 [[exception]]
-from = "mfile"
-to = "boxes"
-reason = "the [session] and [tasks] tables of minimal.toml are typed in `boxes`; splitting the types out is tracked"
-since = "2026-10-14"
-issue = "unassigned"
-
-[[exception]]
 from = "minimal"
 to = "minvmd"
 reason = "autospawn embeds the VM host daemon; the libkrun feature is the opt-out"

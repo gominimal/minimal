@@ -11,7 +11,7 @@
 use std::fmt;
 use std::path::Path;
 
-use boxes::core::loadout::{LegacyVarKey, Loadout};
+use boxtypes::core::loadout::{LegacyVarKey, Loadout};
 
 use crate::{Error, File, Session};
 
@@ -709,11 +709,11 @@ pub(crate) fn check_session_network(
         )))
     };
     if let Some(value) = network.get("quic443") {
-        toml::Value::try_into::<boxes::core::bep::Quic443>(value.clone())
+        toml::Value::try_into::<boxtypes::core::bep::Quic443>(value.clone())
             .map_err(|e| value_error("quic443", e))?;
     }
     if let Some(value) = network.get("bep") {
-        toml::Value::try_into::<boxes::core::bep::BepSettings>(value.clone())
+        toml::Value::try_into::<boxtypes::core::bep::BepSettings>(value.clone())
             .map_err(|e| value_error("bep", e))?;
     }
     Ok(())
@@ -1196,9 +1196,9 @@ mod tests {
     }
 
     fn loadout(src: &str, path: &str) -> Loadout {
-        toml::from_str::<boxes::core::loadout::LoadoutFile>(src)
+        toml::from_str::<boxtypes::core::loadout::LoadoutFile>(src)
             .expect("test loadout parses")
-            .into_loadout(boxes::core::loadout::LoadoutName::try_new("ed").expect("a name"))
+            .into_loadout(boxtypes::core::loadout::LoadoutName::try_new("ed").expect("a name"))
             .with_path(path)
     }
 

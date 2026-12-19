@@ -1066,15 +1066,15 @@ pub struct ServiceContext<'a> {
 /// secret form.
 #[must_use]
 pub fn service_grant(
-    service: &boxes::core::services::Service,
+    service: &boxtypes::core::services::Service,
 ) -> Option<(&'static str, toml::Table)> {
-    use boxes::core::services::ServiceSecret;
+    use boxtypes::core::services::ServiceSecret;
     let variable = service.env?;
     let mut grant = toml::Table::new();
     match service.secret {
         ServiceSecret::Store { .. } => {
             grant.insert("source".to_owned(), "store".into());
-            grant.insert("store".to_owned(), boxes::core::bep::NATIVE_STORE.into());
+            grant.insert("store".to_owned(), boxtypes::core::bep::NATIVE_STORE.into());
             grant.insert("id".to_owned(), service.name.into());
         }
         ServiceSecret::Module {
@@ -1099,10 +1099,10 @@ pub fn service_grant(
 ///
 /// The first [`ServiceMisfit`] that applies, checked in the order of its variants.
 pub fn service_fits(
-    service: &boxes::core::services::Service,
+    service: &boxtypes::core::services::Service,
     ctx: &ServiceContext<'_>,
 ) -> Result<(), ServiceMisfit> {
-    use boxes::core::services::ServiceSecret;
+    use boxtypes::core::services::ServiceSecret;
     let spec = &ctx.expansion.spec;
     let has_grant = !matches!(service.secret, ServiceSecret::None) && service.env.is_some();
     let variable = service.env.filter(|_| has_grant);
@@ -1189,7 +1189,7 @@ pub fn service_fits(
 /// [`Error::DerivedGrantConflictsWithClientEnv`] and
 /// [`Error::OneNameTwoDeliveries`]. Both exit 3.
 fn derive_service_grants(expansion: &mut Expansion, facts: ServiceFacts) -> Result<(), Error> {
-    use boxes::core::services::service;
+    use boxtypes::core::services::service;
     let uses: Vec<String> = expansion
         .spec
         .get("network")
@@ -1241,7 +1241,7 @@ fn derive_service_grants(expansion: &mut Expansion, facts: ServiceFacts) -> Resu
         };
         let github_sign_in = matches!(
             entry.secret,
-            boxes::core::services::ServiceSecret::Module {
+            boxtypes::core::services::ServiceSecret::Module {
                 module: "github",
                 ..
             }
@@ -1355,11 +1355,11 @@ fn read_loadout_network(
                     .and_then(|names| names)
                     .ok_or_else(|| key_error("network.uses"))?;
                 for name in names {
-                    if boxes::core::services::service(name).is_none() {
+                    if boxtypes::core::services::service(name).is_none() {
                         return Err(Error::LoadoutUnknownService {
                             loadout_file: file.clone(),
                             name: name.to_owned(),
-                            known: boxes::core::services::service_names().join(", "),
+                            known: boxtypes::core::services::service_names().join(", "),
                         });
                     }
                     uses.push(name.to_owned());
@@ -1412,7 +1412,7 @@ fn take_loadout_services(
     facts: ServiceFacts,
     expansion: &mut Expansion,
 ) -> Result<(), Error> {
-    use boxes::core::services::{ServiceSecret, service};
+    use boxtypes::core::services::{ServiceSecret, service};
     if loadout_uses.iter().all(|(_, uses)| uses.is_empty()) {
         return Ok(());
     }
@@ -1707,7 +1707,7 @@ fn refuse_github_grant_without_mode(
     ordered: &[(Origin, &toml::Table)],
     spec: &toml::Table,
 ) -> Result<(), Error> {
-    if entry.root != Some(boxes::UNTYPED_BOX_TYPE) {
+    if entry.root != Some(boxtypes::UNTYPED_BOX_TYPE) {
         return Ok(());
     }
     let Some(secrets) = spec.get("secrets").and_then(toml::Value::as_table) else {
@@ -7655,7 +7655,7 @@ mod tests {
         .unwrap();
         assert_eq!(e.spec["secrets"]["GH_TOKEN"]["mode"].as_str(), Some("user"));
         let mut filled = e.spec.clone();
-        crate::projection::fill_effective(&mut filled, boxes::UNTYPED_BOX_TYPE);
+        crate::projection::fill_effective(&mut filled, boxtypes::UNTYPED_BOX_TYPE);
         assert_eq!(filled["secrets"]["GH_TOKEN"]["mode"].as_str(), Some("user"));
 
         let e = expand_uses(
@@ -7670,8 +7670,8 @@ mod tests {
             .as_table_mut()
             .unwrap()
             .remove("mode");
-        crate::projection::fill_effective(&mut with_mode, boxes::SESSION_BOX_TYPE);
-        crate::projection::fill_effective(&mut without_mode, boxes::SESSION_BOX_TYPE);
+        crate::projection::fill_effective(&mut with_mode, boxtypes::SESSION_BOX_TYPE);
+        crate::projection::fill_effective(&mut without_mode, boxtypes::SESSION_BOX_TYPE);
         assert_eq!(with_mode, without_mode);
 
         let e = expand_uses(
@@ -8144,7 +8144,7 @@ mod tests {
 
     #[test]
     fn box_uses_and_loadout_derive_the_same_grant() {
-        for service in boxes::core::services::SERVICE_LIBRARY {
+        for service in boxtypes::core::services::SERVICE_LIBRARY {
             let by_box = expand_uses(
                 &format!(
                     "[sessions.dev]\nnetwork = {{ mode = \"own_ip\", uses = [{:?}] }}\n",
@@ -8198,7 +8198,7 @@ mod tests {
         };
         let fits = |e: &Expansion, name: &str, facts: ServiceFacts| {
             service_fits(
-                boxes::core::services::service(name).unwrap(),
+                boxtypes::core::services::service(name).unwrap(),
                 &ServiceContext {
                     expansion: e,
                     plain: &[],
