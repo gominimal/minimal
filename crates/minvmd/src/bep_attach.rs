@@ -146,6 +146,16 @@ impl Attachments {
             .cloned()
             .collect()
     }
+
+    /// Whether some address resolves to `id`. A withdrawn attachment's id leaves the lookup.
+    #[must_use]
+    pub fn holds_id(&self, id: BoxId) -> bool {
+        self.rows
+            .read()
+            .expect("the attachment lock is never held across a panic, so it cannot be poisoned")
+            .values()
+            .any(|attachment| attachment.box_id == id)
+    }
 }
 
 /// Lets the `bep` proxy's own listener check a delivery against this table: the header's box id
