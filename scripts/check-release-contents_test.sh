@@ -142,7 +142,70 @@ released_programs_hold_no_test_hook() {
         -- "$stage" --artifacts-dir "$a" --version test --allow-missing --dry-run
 }
 
-cases=(released_programs_hold_no_comparison released_programs_hold_no_test_hook)
+# sample_release <dir>: write one clean Linux amd64 release under the names
+# stage-release.sh looks for, with a gzip initramfs beside the programs.
+sample_release() {
+    mkdir -p "$1"
+    sample "$1/minimald-linux-amd64" 'minimald::network::decide crates/minimald/src/network/mod.rs'
+    sample "$1/mip-linux-amd64" 'mip::build::run crates/mip/src/main.rs'
+    sample "$1/minimal-linux-amd64" 'minimal::cmd::shell crates/minimal/src/main.rs'
+    sample "$1/minzoned-linux-amd64" 'minzoned::answer crates/minzoned/src/main.rs'
+    sample "$1/gvproxy-linux-amd64" 'gvisor.dev/gvisor/pkg/tcpip'
+    sample "$1/minvmd-linux-amd64" 'MINVMD_BEP_BIN crates/minvmd/src/cmd/run.rs minvmd::cmd::run::start_bep_proxy'
+    sample "$1/bep-linux-amd64" 'bep::proxy::serve crates/bep/src/main.rs'
+    sample "$1/initramfs-raw" 'init crates/minvmd/src/guest/init.rs'
+    gzip -c "$1/initramfs-raw" >"$1/initramfs-amd64.cpio"
+    rm "$1/initramfs-raw"
+}
+
+whole_release_passes_every_check() {
+    local a="$root/release"
+    sample_release "$a"
+    local programs=("$a"/*)
+
+    expect 0 "${#programs[@]} file(s) checked, no test code found" \
+        "every program of a clean release passes the contents check" \
+        -- "$script" "${programs[@]}"
+
+    expect 0 "dry run, nothing uploaded" "staging a clean release goes on to the upload list" \
+        -- "$stage" --artifacts-dir "$a" --version test --allow-missing --dry-run
+    local out rc=0 missing=()
+    out="$("$stage" --artifacts-dir "$a" --version test --allow-missing --dry-run 2>&1)" || rc=$?
+    for p in "${programs[@]}"; do
+        [[ "$out" == *"$p"* ]] || missing+=("$p")
+    done
+    if [ "$rc" -eq 0 ] && [ "${#missing[@]}" -eq 0 ]; then
+        ok "staging lists every program of the release it checked"
+    else
+        bad "staging lists every program of the release it checked (rc=$rc, not listed: ${missing[*]:-none}, out: $out)"
+    fi
+
+    expect 0 "no crate offers a mesh build option" "no crate of the release offers a mesh build option" \
+        -- bash "$here/metrics_test.sh" no_mesh_build_option
+
+    # Each marker, put into one program, refuses the whole release and names
+    # only that program.
+    local marker target dirty
+    for marker in decision_comparison bep_stub MINVMD_BEP_STUB; do
+        dirty="$root/release-$marker"
+        rm -rf "$dirty"
+        cp -R "$a" "$dirty"
+        target="$dirty/minvmd-linux-amd64"
+        sample "$target" "crates/minvmd/src/$marker.rs"
+        expect 1 "$target contains test code: $marker" \
+            "a release with $marker in one program is refused before any upload" \
+            -- "$stage" --artifacts-dir "$dirty" --version test --allow-missing --dry-run
+        rc=0
+        out="$("$script" "$dirty"/* 2>&1)" || rc=$?
+        if [ "$rc" -eq 1 ] && [ "$(grep -c 'contains test code' <<<"$out")" -eq 1 ]; then
+            ok "a release with $marker names only the program that holds it"
+        else
+            bad "a release with $marker names only the program that holds it (rc=$rc, out: $out)"
+        fi
+    done
+}
+
+cases=(released_programs_hold_no_comparison released_programs_hold_no_test_hook whole_release_passes_every_check)
 if [ $# -gt 0 ]; then
     cases=("$@")
 fi
