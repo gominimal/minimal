@@ -13,10 +13,12 @@ allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
 allow-dbg-in-tests = true
 
-# tokio-vsock's connect leaves its socket open across exec, and its listener's
-# accept sets close-on-exec only after the accept returns, so a process the
-# daemon starts can hold the stream.
+# In tokio-vsock before 0.7.3 (with vsock before 0.5.5), connect leaves its
+# socket open across exec, and the listener's accept sets close-on-exec only
+# after the accept returns, so a process the daemon starts can hold the
+# stream. minimald's cloexec_vsock holds the property whatever the lock
+# resolves.
 disallowed-methods = [
-    { path = "tokio_vsock::VsockStream::connect", reason = "its socket is not close-on-exec; use minimald's cloexec_vsock::connect" },
-    { path = "tokio_vsock::VsockListener::bind", reason = "its accepted streams are not close-on-exec from the accept; use minimald's cloexec_vsock::VsockListener" },
+    { path = "tokio_vsock::VsockStream::connect", reason = "in tokio-vsock before 0.7.3 its socket is not close-on-exec; use minimald's cloexec_vsock::connect" },
+    { path = "tokio_vsock::VsockListener::bind", reason = "in vsock before 0.5.5 its accepted streams are not close-on-exec from the accept; use minimald's cloexec_vsock::VsockListener" },
 ]
