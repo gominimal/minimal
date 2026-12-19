@@ -5452,7 +5452,7 @@ proof_own_ip_box_registers_with_the_vm_host_without_a_provider_flag() {
   # The box declares reach to every address: it is the live control for the
   # declared box's refusal below, and a bare own-address box now has the
   # deny-all default (NET-074), so it could not be one.
-  boxreg_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug" mnl session start --verbose --detach \
+  boxreg_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug,zoneanswerer=debug" mnl session start --verbose --detach \
     --no-input --name e2e-box-reg --network own_ip --allow-subnets 0.0.0.0/0 \
     2>"$WORK/boxreg-activate.err")" || {
     echo "::error::'min session start --network own_ip' (no provider flag) failed"
@@ -5595,7 +5595,7 @@ proof_own_ip_box_registers_with_the_vm_host_without_a_provider_flag() {
   # ignores SIGINT; exec the binary so the pid is `min`'s and Ctrl-C reaches
   # it.
   # shellcheck disable=SC2086
-  ( cd "$BOXREG_CTRLC_SEED_DIR" && RUST_LOG="warn,minvmd=debug" exec min ${E2E_MINIMAL_ARGS:-} session start --detach \
+  ( cd "$BOXREG_CTRLC_SEED_DIR" && RUST_LOG="warn,minvmd=debug,zoneanswerer=debug" exec min ${E2E_MINIMAL_ARGS:-} session start --detach \
     --no-input --name e2e-box-ctrlc --network own_ip ) \
     >"$WORK/boxreg-ctrlc.out" 2>"$WORK/boxreg-ctrlc.err" &
   BOXREG_CTRLC_PID=$!
@@ -5745,7 +5745,7 @@ proof_own_ip_box_registers_with_the_vm_host_without_a_provider_flag() {
   # register request carries the expanded declaration verbatim, so the row
   # the VM host daemon holds for this box is the declared one the host gate
   # decides by.
-  boxreg_declared_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug" mnl session start --verbose --detach --no-input \
+  boxreg_declared_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug,zoneanswerer=debug" mnl session start --verbose --detach --no-input \
     --name e2e-box-declared --network own_ip \
     --allow-subnets 203.0.113.0/24 \
     --allow-dns-hosts example.com \
@@ -11918,11 +11918,11 @@ proof_native_resolution_from_host_answerer_on_vm_host() {
   # left behind in the shared log dir, and the macOS lane runs no install
   # proof, so nothing had. Take the VM down first — on a VM target that is the
   # daemon itself (the restart proof pins sessions survive it) — and let the
-  # ONE command that autospawns carry `minvmd` at info: command-local, never
-  # an export, and `minvmd` is the daemon's crate, so the CLI's own stdout
-  # stays quiet.
+  # ONE command that autospawns carry `minvmd` and `zoneanswerer` at info: command-local,
+  # never an export, and both are the daemon's crates, so the CLI's own
+  # stdout stays quiet. The answerer's records carry the `zoneanswerer` target.
   mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true # a standalone run has no daemon yet
-  if ! RUST_LOG="warn,minvmd=info" mnl ls -o wide >/dev/null 2>&1; then
+  if ! RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl ls -o wide >/dev/null 2>&1; then
     echo "::error::'min ls' could not bring this VM lane's daemon up (the host answerer serves beside it)"
     fail
   fi
@@ -12341,7 +12341,7 @@ proof_host_address_names_and_host_alias() {
     # warn. Take the VM down and let the one command that autospawns it carry
     # minvmd at info, as the answerer case does.
     mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true
-    if ! RUST_LOG="warn,minvmd=info" mnl ls -o wide >/dev/null 2>&1; then
+    if ! RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl ls -o wide >/dev/null 2>&1; then
       echo "::error::'min ls' could not bring this VM lane's daemon up"
       fail
     fi
@@ -13599,7 +13599,7 @@ print(json.load(sys.stdin).get("loopback_address") or "")' 2>/dev/null || true)"
     # The case's subject is the box's name row, not the compose time.
     local sid attempt
     for attempt in 1 2; do
-      if sid="$(cd "$ASR_SEED_DIR" && RUST_LOG="warn,minvmd=info" "$1" session start --detach \
+      if sid="$(cd "$ASR_SEED_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" "$1" session start --detach \
           --no-input --no-loadouts --name "$2" --network own_ip 2>"$3")"; then
         printf '%s\n' "$sid" | tail -n1 | tr -d '\r'
         return 0
@@ -13624,7 +13624,7 @@ print(json.load(sys.stdin).get("loopback_address") or "")' 2>/dev/null || true)"
     # $1: which daemon, for the error.
     local _i
     for _i in 1 2 3; do
-      if RUST_LOG="warn,minvmd=info" mnl ls -o wide >/dev/null 2>"$WORK/asr-up.err"; then
+      if RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl ls -o wide >/dev/null 2>"$WORK/asr-up.err"; then
         return 0
       fi
       sleep 2
@@ -15563,7 +15563,7 @@ while True:
     # The activate below autospawns the VM host daemon, which inherits the
     # pin and the filter that keeps its retry records.
     export MINVMD_NODE_PROXY_PORT="$prf_pin"
-    export RUST_LOG="warn,minimald::exec=info,minvmd=info"
+    export RUST_LOG="warn,minimald::exec=info,minvmd=info,zoneanswerer=info"
     echo "daemon: the VM host daemon, its proxy port pinned to $prf_pin (MINVMD_NODE_PROXY_PORT)"
   else
     export RUST_LOG="warn,minimald::server=info"
@@ -23061,7 +23061,7 @@ proof_unpublished_port_refused_on_vm_host() {
   # nothing, so a name's answer can never be the grant, NET-072) — and the
   # target declares its one published port: the control the refusal below
   # is read against, never a substitute for it.
-  upr_t_sid="$(cd "$UPR_T_SEED_DIR" && RUST_LOG="warn,minimald::exec=info,minvmd=info" \
+  upr_t_sid="$(cd "$UPR_T_SEED_DIR" && RUST_LOG="warn,minimald::exec=info,minvmd=info,zoneanswerer=info" \
     mnl session start --detach --no-input \
     --name "$upr_t_name" --network own_ip \
     --allow-subnets 100.64.0.0/10 --allow-protocols tcp \
@@ -23465,7 +23465,7 @@ proof_proxy_sees_each_vm_box_by_its_switch_address() {
   # widened value rides the guest's kernel boot line too, where it only
   # names host-side modules, so the guest daemon's records are unchanged.
   bep_rust_log0="${RUST_LOG:-}"
-  export RUST_LOG="warn,minimald::exec=info,minvmd=info,switch::bep_host=debug"
+  export RUST_LOG="warn,minimald::exec=info,minvmd=info,zoneanswerer=info,switch::bep_host=debug"
 
   # This case's failures must name the host daemon's own log, which the
   # global fail() cannot: its tail pass matches `*.log`, and the
@@ -23850,7 +23850,7 @@ cred_begin() {
   if [ -n "$E2E_VM" ]; then
     minvmd stop >/dev/null 2>&1 || true
   fi
-  export RUST_LOG="warn,minimald::exec=info,minvmd=info"
+  export RUST_LOG="warn,minimald::exec=info,minvmd=info,zoneanswerer=info"
   CRED_LOG0="$(cred_host_log)"
   CRED_LOG0_LINES=0
   if [ -n "$CRED_LOG0" ]; then
@@ -24393,7 +24393,7 @@ proof_proxy_sees_boxes_by_address() {
   # filter before bep_live_gate starts this case's daemon. bep_live_gate
   # adds bep=info, for the proxy's refusal line in bep.log. cred_restore
   # puts the lane's own filter back on every exit.
-  export RUST_LOG="warn,minimald::exec=info,minvmd=info,switch::bep_host=debug"
+  export RUST_LOG="warn,minimald::exec=info,minvmd=info,zoneanswerer=info,switch::bep_host=debug"
   BEP_LIVE_DAEMON=""
   if ! bep_live_gate proxy_sees_boxes_by_address no_sign_in; then
     cred_restore
@@ -25262,7 +25262,7 @@ ESU_LISTENER_EOF
     minvmd stop >/dev/null 2>&1 || true
   fi
 
-  esu_sid_a="$(cd "$ESU_A_SEED_DIR" && RUST_LOG="warn,minvmd=info" mnl session start --detach \
+  esu_sid_a="$(cd "$ESU_A_SEED_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl session start --detach \
     --no-input --name e2e-esc-a --network own_ip \
     --allow-subnets 198.18.0.0/16 --allow-subnets 100.64.0.0/16 \
     --allow-subnets "$esu_host/32" \
@@ -25279,7 +25279,7 @@ ESU_LISTENER_EOF
     cat "$WORK/esu-activate-a.err" 2>/dev/null || true
     esu_fail
   fi
-  esu_sid_b="$(cd "$ESU_B_SEED_DIR" && RUST_LOG="warn,minvmd=info" mnl session start --detach \
+  esu_sid_b="$(cd "$ESU_B_SEED_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl session start --detach \
     --no-input --name e2e-esc-b --network own_ip \
     --allow-subnets 198.19.0.0/16 --allow-subnets 100.64.0.0/16 \
     --allow-subnets "$esu_host/32" \
@@ -26044,7 +26044,7 @@ proof_a_build_box_fetches_its_source() {
   if [ -n "$E2E_VM" ]; then
     minvmd stop >/dev/null 2>&1 || true
   fi
-  local bbf_filter="warn,minimald::exec=info,minimald::build_boxes=info,minvmd=info"
+  local bbf_filter="warn,minimald::exec=info,minimald::build_boxes=info,minvmd=info,zoneanswerer=info"
   # The daemon log this proof reads its grant from: the native daemon's own,
   # or on a VM lane the VM host daemon's. Each day's file in date order, so a
   # line count taken before the build marks where the build's lines begin.
@@ -26456,7 +26456,7 @@ EBR_LISTENER_EOF
     ebr_boot0_lines="$(wc -l <"$ebr_boot" 2>/dev/null)" || ebr_boot0_lines=0
   fi
 
-  ebr_sid="$(cd "$EBR_SEED_DIR" && RUST_LOG="warn,minvmd=info" mnl session start --detach \
+  ebr_sid="$(cd "$EBR_SEED_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl session start --detach \
     --no-input --name e2e-ebr --network own_ip --deny-all-egress \
     2>"$WORK/ebr-activate.err")" || {
     echo "::error::'min session start --network own_ip --deny-all-egress' failed"
@@ -26857,7 +26857,7 @@ proof_host_ip_rules_follow_the_running_box() {
   minvmd stop >/dev/null 2>&1 || true
 
   hrf_sid="$(cd "$HRF_SEED_DIR" \
-    && RUST_LOG="warn,minvmd=info,minvmd::egress_gate::marked=debug" \
+    && RUST_LOG="warn,minvmd=info,zoneanswerer=info,minvmd::egress_gate::marked=debug" \
       mnl session start --detach --no-input --name "$hrf_name" --network host_ip \
       </dev/null 2>"$WORK/hrf-activate.err")" || {
     echo "::error::'min session start --network host_ip' failed for $hrf_name"
@@ -28461,7 +28461,7 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
     elif [ -n "${E2E_VM:-}" ]; then
       mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true # a standalone run has no daemon yet
       PO_SAVED_RUST_LOG="${RUST_LOG:-}" # the filter is command-local; restore exactly
-      if ! RUST_LOG="warn,minvmd=info" mnl ls -o wide >/dev/null 2>&1; then
+      if ! RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl ls -o wide >/dev/null 2>&1; then
         echo "::error::'min ls' could not bring this VM lane's daemon up (this half reads the egress gate's revocation records off it)"
         fail
       fi
@@ -33158,7 +33158,7 @@ drive_installed_vm_pair() {
   local dvp_activate_label="$4" dvp_ls_label="$5"
   local dvp_sid
   mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true
-  dvp_sid="$(cd "$dvp_seed" && RUST_LOG="warn,minvmd=info" mnl session start --detach --no-input --name "$dvp_name" 2>"$dvp_err")" || {
+  dvp_sid="$(cd "$dvp_seed" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl session start --detach --no-input --name "$dvp_name" 2>"$dvp_err")" || {
     echo "::error::$dvp_activate_label" >&2
     echo "--- activate stderr ---" >&2
     cat "$dvp_err" 1>&2 2>/dev/null || true
@@ -33954,11 +33954,11 @@ proof_two_named_vms_on_one_machine() {
   TWO_VM_SEED_B_DIR="$(hook_mktemp /tmp/mnltwb.XXXXXX)"
   hook_seed_preamble > "$TWO_VM_SEED_B_DIR/minimal.toml"
   mkdir "$TWO_VM_SEED_B_DIR/.git"
-  ( cd "$TWO_VM_SEED_A_DIR" && RUST_LOG="warn,minvmd=info" \
+  ( cd "$TWO_VM_SEED_A_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" \
       mnl session start --detach --no-input --name "$TWO_VM_A_NAME" ) \
     >"$WORK/two-vm-a-activate.out" 2>"$WORK/two-vm-a-activate.err" &
   tw_a_pid=$!
-  ( cd "$TWO_VM_SEED_B_DIR" && RUST_LOG="warn,minvmd=info" \
+  ( cd "$TWO_VM_SEED_B_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" \
       two_vm_mn session start --detach --no-input --name "$TWO_VM_B_NAME" ) \
     >"$WORK/two-vm-b-activate.out" 2>"$WORK/two-vm-b-activate.err" &
   tw_b_pid=$!
@@ -34481,7 +34481,7 @@ while True:
   tw_log_lines=0
   if [ -n "$tw_log" ]; then tw_log_lines="$(wc -l < "$tw_log" | tr -d ' ')"; fi
   TWO_VM_NAME="$tw_name" # alive again: teardown stops it
-  RUST_LOG="warn,minvmd=info" minvmd --vm "$tw_name" run --detach \
+  RUST_LOG="warn,minvmd=info,zoneanswerer=info" minvmd --vm "$tw_name" run --detach \
       --timeout "${MINIMAL_SPAWN_TIMEOUT_SECS:-150}" \
       </dev/null >"$WORK/two-vm-redraw.out" 2>"$WORK/two-vm-redraw.err" \
     || { echo "::error::the named VM did not boot with its default proxy port held by another listener — a drawn port must be redrawn (T93)"
@@ -34528,7 +34528,7 @@ while True:
   # `min ls` names the held port as the cause.
   if [ -n "$tw_log" ]; then tw_log_lines="$(wc -l < "$tw_log" | tr -d ' ')"; fi
   TWO_VM_NAME="$tw_name" # alive again: teardown stops it
-  MINVMD_NODE_PROXY_PORT="$tw_held" RUST_LOG="warn,minvmd=info" \
+  MINVMD_NODE_PROXY_PORT="$tw_held" RUST_LOG="warn,minvmd=info,zoneanswerer=info" \
     minvmd --vm "$tw_name" run --detach \
       --timeout "${MINIMAL_SPAWN_TIMEOUT_SECS:-150}" \
       </dev/null >"$WORK/two-vm-pinned.out" 2>"$WORK/two-vm-pinned.err" \
@@ -34829,11 +34829,11 @@ for row in lines:
   # keeps the VM host daemon's INFO records for the log copy.
   # Each runs in a subshell, so its `cd` leaves the case's directory alone.
   lt_seed_a() {
-    ( cd "$TWO_VM_SEED_A_DIR" && RUST_LOG="warn,minvmd=info" \
+    ( cd "$TWO_VM_SEED_A_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" \
         mnl session start --detach --no-input --name "$lt_a" )
   }
   lt_seed_b() {
-    ( cd "$TWO_VM_SEED_B_DIR" && RUST_LOG="warn,minvmd=info" \
+    ( cd "$TWO_VM_SEED_B_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" \
         lt_mn session start --detach --no-input --name "$lt_b" --network own_ip \
           --dynamic-ingress allow --dynamic-range "$lt_lo-$lt_hi" )
   }
@@ -35275,7 +35275,7 @@ proof_names_survive_restart_and_second_vm() {
   # the start record this case reads (the harness quiets the run to warn).
   mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true
   # shellcheck disable=SC2086
-  a_sid="$(cd "$NRV_SEED_A_DIR" && RUST_LOG="warn,minvmd=info" mnl session start --detach --no-input \
+  a_sid="$(cd "$NRV_SEED_A_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl session start --detach --no-input \
     --name "$a_name" --network own_ip --dynamic-ingress allow --dynamic-range "$lo-$hi" \
     ${E2E_ACTIVATE_ARGS:-} 2>"$WORK/nrv-a-activate.err")" || {
     echo "::error::'min session start --network own_ip --dynamic-ingress allow' failed for box $a_name on the default VM"
@@ -35379,7 +35379,7 @@ proof_names_survive_restart_and_second_vm() {
   nrv_beta_mark="$(nrv_log_mark)"
   NRV_VM_NAME="$vm"
   # shellcheck disable=SC2086
-  b_sid="$(cd "$NRV_SEED_B_DIR" && RUST_LOG="warn,minvmd=info" \
+  b_sid="$(cd "$NRV_SEED_B_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" \
     min ${E2E_MINIMAL_ARGS:-} --vm "$NRV_VM_NAME" session start --detach --no-input \
     --name "$b_name" --network own_ip 2>"$WORK/nrv-b-activate.err")" || {
     echo "::error::'min --vm $NRV_VM_NAME session start' failed to boot a second VM and mint box $b_name"
