@@ -68,14 +68,11 @@ platform from [Install](./install.md).
   directory. A `state_key` in an entry, or in a `[defaults.<type>]` table such
   as `[defaults.task]`, takes the place of the `[defaults]` key for those
   boxes.
-- A start or a run of an entry fails with exit code 3 when a table that the
-  entry takes its settings from sets `profile`. A `profile` under
-  `[defaults]` so stops every entry. Loading the file prints a warning that
-  names the table, and the error names it too:
-
-  ```text
-  `[tasks.build]` in minimal.toml sets `profile`, which is not a box setting. Profiles were removed. Remove `profile`, and list the packages the box needs in `packages` of the same table.
-  ```
+- `min` starts a box from a table that sets `profile`. Loading the file
+  prints a warning that names the table. A `profile` under `[defaults]` moves
+  to `[defaults.task]`, and loading the file also prints a hint that says so.
+  `profile` is deprecated. List the packages a box needs in that table's
+  `packages` instead.
 - A task cannot set `interactive = true`. Each `min` command that reads
   the project's `minimal.toml` fails with exit code 3 until you change it:
 
