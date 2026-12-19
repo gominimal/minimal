@@ -2005,8 +2005,12 @@ fn exec_box_program(
     // SAFETY: `mark_fds_cloexec_from` is async-signal-safe, and the
     // descriptors it marks are this child's own copies.
     if let Err(e) = unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) } {
-<<<<<<< HEAD
-        exit_child("marking inherited descriptors close-on-exec", &e, &exit);
+        exit_child_hinted(
+            "marking inherited descriptors close-on-exec",
+            &e,
+            cloexec_walk_refusal_hint(&e),
+            &exit,
+        );
     }
     // A program that must not be the PID namespace's first process runs
     // under the init (#4174): the child goes on to the exec below, and this
@@ -2016,14 +2020,6 @@ fn exec_box_program(
         // async-signal-safe: it forks, then only calls `sigaction`, `kill`,
         // `waitpid` and `_exit`.
         unsafe { init::fork_into_init(init_end.as_ref()) };
-=======
-        exit_child_hinted(
-            "marking inherited descriptors close-on-exec",
-            &e,
-            cloexec_walk_refusal_hint(&e),
-            closure_report,
-        );
->>>>>>> f743b17 (fix(sandbox): bound the descriptor number walk; name the vsock versions worked around (#4082))
     }
     // `command_from_closure` replaces the program with this closure; exec
     // into the real program so the spawn runs what the caller asked for, now
