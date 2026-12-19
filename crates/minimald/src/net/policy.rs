@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio_vsock::{VsockAddr, VsockStream};
+use tokio_vsock::VsockAddr;
 
 use sessions::core::egress::{DynamicPortVerdict, IngressRules};
 use sessions::{IngressPolicy, IpProto, PortMapping};
@@ -1576,7 +1576,7 @@ pub(crate) async fn post_json_within<T: Serialize>(
                 exchange(UnixStream::connect(sock).await?, &request).await
             }
             ControlChannel::Vsock { cid, port } => {
-                let stream = VsockStream::connect(VsockAddr::new(*cid, *port)).await?;
+                let stream = crate::cloexec_vsock::connect(VsockAddr::new(*cid, *port)).await?;
                 exchange(stream, &request).await
             }
         }
