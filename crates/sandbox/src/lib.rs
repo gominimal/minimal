@@ -2430,7 +2430,8 @@ impl<C: Channel> Sandbox<C> {
             .uidmap(config::BOX_UID)
             .gidmap(config::BOX_GID)
             .devfsmount("/dev")
-            .tmpfsmount("/tmp");
+            .tmpfsmount("/tmp")
+            .runctl(hakoniwa::Runctl::IgnoreCgroupSetupFailed);
 
         // The IPC namespace is part of box isolation whatever the network plan. Every box maps onto
         // the daemon's one kernel uid, so IPC permission bits cannot keep boxes apart and only the
@@ -2761,6 +2762,34 @@ impl<C: Channel> Sandbox<C> {
         // The plan's static hosts entries, written the same way — a name the
         // box's resolver does not know still answers from `/etc/hosts`.
         write_hosts(&self.rootfs(), plan.hosts(), ipv6_disabled())?;
+
+        // A weight's scope would move the box's first process out of the daemon's tree before the
+        // closure joins the leaf, which the kernel then refuses (see
+        // `Config::hakoniwa_cpu_weight`). Without systemd no weight is applied, so there is nothing
+        // to drop and nothing to log.
+        if let Some(weight) = self.config.cpu_weight
+            && booted_with_systemd()
+        {
+            match self.config.hakoniwa_cpu_weight() {
+                Some(s) => {
+                    container.cgroups_resources({
+                        let mut resources = hakoniwa::cgroups::Resources::default();
+                        resources.cpu({
+                            let mut cpu = hakoniwa::cgroups::Cpu::default();
+                            cpu.shares(s);
+                            cpu
+                        });
+                        resources
+                    });
+                }
+                None => tracing::debug!(
+                    leaf = ?self.config.classifier_leaf.as_ref().map(|l| l.dir()),
+                    cpu_weight = weight,
+                    "sandbox launch: the build's CPU weight is not applied: it runs in the box's \
+                     classifier leaf, which a cgroup scope of its own would take it out of"
+                ),
+            }
+        }
 
         Ok(Container {
             container,
@@ -3238,6 +3267,15 @@ impl Sandbox {
 
         Ok(())
     }
+}
+
+// Mirrors the systemd check in libcgroups, which panics unless cpu resources are set only when
+// this check holds.
+#[cfg(target_os = "linux")]
+fn booted_with_systemd() -> bool {
+    std::fs::symlink_metadata("/run/systemd/system")
+        .map(|p| p.is_dir())
+        .unwrap_or_default()
 }
 
 /// Copies `src` into `build_dir` under `name`, which a linked package file needs because the
