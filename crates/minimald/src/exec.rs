@@ -33,16 +33,7 @@ use tokio::{
 };
 use tracing::Instrument as _;
 
-<<<<<<< HEAD
-use diagnostics::redact::scrub_secrets;
-=======
-// Every task this module spawns carries the caller's span (TEL-022): the
-// clippy `disallowed-methods` for the crate names tokio's own spawn.
-use crate::traced::spawn;
-
 use diagnostics::redact::{scrub_argv, scrub_secrets};
-use minimald_rpc::exec::{ExecId, ExecMode};
->>>>>>> b0a7590 (fix(minimald): scrub the strings of a box's events in a diagnostic bundle (#3724))
 
 use crate::{
     ChannelConfig, MINIMAL_SESSION_ID_ENV,
@@ -1826,19 +1817,8 @@ pub(crate) async fn handle_exec(
     // one it is: an operator reading the log should see what a client asked to
     // run, whether it was serviced by the daemon, handed to the session, or
     // refused below. The command is scrubbed so a credential passed as an
-<<<<<<< HEAD
     // argument never lands in the log verbatim.
-    tracing::info!(%session_id, command = %scrub_secrets(&argv), "exec request");
-=======
-    // argument never lands in the log verbatim. For a client that opted out
-    // of telemetry the line says so and carries no command at all: the log
-    // exporter would otherwise ship the one record of what it ran.
-    if minimald_rpc::trace::opted_out(&config.env_vars) {
-        tracing::info!(%session_id, telemetry = OPT_OUT, "exec request (command not recorded)");
-    } else {
-        tracing::info!(%session_id, command = %logged_command(&argv), "exec request");
-    }
->>>>>>> b0a7590 (fix(minimald): scrub the strings of a box's events in a diagnostic bundle (#3724))
+    tracing::info!(%session_id, command = %logged_command(&argv), "exec request");
 
     // Parsed, never sniffed. The vocabulary in `minimald_rpc::exec` is the only
     // way to ask for one of the daemon's own forms, so a session command can no
@@ -1981,49 +1961,32 @@ fn unsupported_command_message(reason: &str) -> String {
 /// with the daemon's. A missing or malformed value mints a fresh context:
 /// propagation is a diagnostic aid and must never fail a request. The command
 /// rides on the span, so every record the exec emits names what was asked for.
-<<<<<<< HEAD
 fn exec_span(config: &ChannelConfig, session_id: SessionId, argv: &str) -> tracing::Span {
-=======
-/// The exec span, and its context as a `TRACEPARENT` (what a box gets on
-/// opt-in, so a `min` run inside joins this trace) — `None` unless the span
-/// is actually recorded (see [`box_traceparent`]).
-fn exec_span(
-    config: &ChannelConfig,
-    session_id: SessionId,
-    argv: &str,
-) -> (tracing::Span, Option<String>) {
-    // Two callsites, not one span with a recorded field: the opted-out
-    // request's span never carries the command, not even in the file log's
-    // span fields, and the recorded one is what the exec-span tests read
-    // at creation.
-    let span = if minimald_rpc::trace::opted_out(&config.env_vars) {
-        tracing::info_span!(
-            "exec",
-            %session_id,
-            command = tracing::field::Empty,
-            exec_id = tracing::field::Empty,
-            exec_mode = tracing::field::Empty,
-            telemetry = OPT_OUT,
-            trace_id = tracing::field::Empty,
-            span_id = tracing::field::Empty,
-            parent_span_id = tracing::field::Empty,
-        )
-    } else {
-        tracing::info_span!(
-            "exec",
-            %session_id,
-            command = %logged_command(argv),
-            exec_id = tracing::field::Empty,
-            exec_mode = tracing::field::Empty,
-            telemetry = tracing::field::Empty,
-            trace_id = tracing::field::Empty,
-            span_id = tracing::field::Empty,
-            parent_span_id = tracing::field::Empty,
-        )
-    };
-    let adopted = adopt_client_trace(&span, config);
-    let tp = box_traceparent(&adopted);
-    (span, tp)
+    use minimald_rpc::trace::{TRACEPARENT_ENV, TraceContext};
+
+    let client_ctx = config
+        .env_vars
+        .get(TRACEPARENT_ENV)
+        .and_then(|v| TraceContext::parse_traceparent(v));
+    let ctx = client_ctx
+        .as_ref()
+        .map(TraceContext::child)
+        .unwrap_or_else(TraceContext::mint);
+    let span = tracing::info_span!(
+        "exec",
+        %session_id,
+        command = %logged_command(argv),
+        trace_id = %ctx.trace_id_hex(),
+        span_id = %ctx.span_id_hex(),
+        parent_span_id = tracing::field::Empty,
+    );
+    if let Some(client_ctx) = &client_ctx {
+        span.record(
+            "parent_span_id",
+            tracing::field::display(client_ctx.span_id_hex()),
+        );
+    }
+    span
 }
 
 /// The command of an exec request as the daemon log records it, with its
@@ -2032,10 +1995,9 @@ fn exec_span(
 /// The whole line is scrubbed first with [`scrub_secrets`], so nothing that
 /// rule masks reaches the log: the task name and the cwd of a task run, a
 /// bare `min://task/run <payload>`, a shell command and a payload that does
-/// not parse among them. The three forms that carry an argv are then
+/// not parse among them. The two forms that carry an argv are then
 /// scrubbed again element by element with [`scrub_argv`]: the words of
-/// `min://argv [...]`, the `argv` of `min://exec {...}`, and the task's args
-/// of `min://task/run`. A value is masked whole however many words it holds,
+/// `min://argv [...]` and the task's args of `min://task/run`. A value is masked whole however many words it holds,
 /// and the value after a sensitive flag is masked as its own element. The
 /// request is logged in the encoding the client sends, and the encoded line
 /// goes through [`scrub_secrets`] once more, so every branch ends in the line
@@ -2056,13 +2018,9 @@ fn logged_command(command: &str) -> Cow<'_, str> {
 /// argv scrubbed by [`scrub_argv`]; `None` when it is no form that carries an
 /// argv, does not parse, or the argv scrub masks nothing more.
 fn scrubbed_request(line: &str) -> Option<String> {
-    use minimald_rpc::exec::{ExecRequest, ExecSpec};
+    use minimald_rpc::exec::ExecRequest;
     let request = match ExecRequest::parse(line).ok()? {
         ExecRequest::Argv(words) => ExecRequest::Argv(scrubbed_argv(&words)?),
-        ExecRequest::Exec(spec) => ExecRequest::Exec(ExecSpec {
-            argv: scrubbed_argv(&spec.argv)?,
-            ..spec
-        }),
         ExecRequest::TaskRun {
             task,
             owns_box,
@@ -2086,64 +2044,6 @@ fn scrubbed_argv(argv: &[String]) -> Option<Vec<String>> {
         return None;
     }
     Some(scrubbed.into_iter().map(Cow::into_owned).collect())
-}
-
-/// The value of a request span's `telemetry` field when its client opted
-/// out: the one mark the file log keeps of such a request (the span is
-/// recorded nowhere else).
-pub(crate) const OPT_OUT: &str = "opt-out";
-
-/// A span's trace context, and whether that span is recorded by the export
-/// (its ids are the exported span's ids).
-pub(crate) struct AdoptedTrace {
-    ctx: minimald_rpc::trace::TraceContext,
-    /// False with export off, and with the export filter not admitting the
-    /// span (`MINIMAL_OTEL_FILTER=warn` against an info-level span): the ids
-    /// were minted for the file log only, and no exporter or spool ever sees
-    /// a span with them.
-    recorded: bool,
-}
-
-/// The `TRACEPARENT` a box may be given for `adopted`: only one that names a
-/// recorded span. Under `MINIMAL_OTEL_FILTER=warn`
-/// the daemon handed the box a `TRACEPARENT` whose span id was spooled and
-/// exported nowhere, so a `min` run inside parented itself to an orphan. A
-/// trace nobody can follow is worse than a fresh one: hand the box nothing.
-pub(crate) fn box_traceparent(adopted: &AdoptedTrace) -> Option<String> {
-    adopted.recorded.then(|| adopted.ctx.traceparent())
-}
-
-/// Makes `span` a child of the client's `TRACEPARENT` (channel env) and
-/// records its ids. With OTel export on and the span admitted, the exported
-/// span's ids are the ids; otherwise adopt-or-mint exactly as before. The
-/// span must declare the `trace_id`, `span_id` and `parent_span_id` fields.
-pub(crate) fn adopt_client_trace(span: &tracing::Span, config: &ChannelConfig) -> AdoptedTrace {
->>>>>>> b0a7590 (fix(minimald): scrub the strings of a box's events in a diagnostic bundle (#3724))
-    use minimald_rpc::trace::{TRACEPARENT_ENV, TraceContext};
-
-    let client_ctx = config
-        .env_vars
-        .get(TRACEPARENT_ENV)
-        .and_then(|v| TraceContext::parse_traceparent(v));
-    let ctx = client_ctx
-        .as_ref()
-        .map(TraceContext::child)
-        .unwrap_or_else(TraceContext::mint);
-    let span = tracing::info_span!(
-        "exec",
-        %session_id,
-        command = %scrub_secrets(argv),
-        trace_id = %ctx.trace_id_hex(),
-        span_id = %ctx.span_id_hex(),
-        parent_span_id = tracing::field::Empty,
-    );
-    if let Some(client_ctx) = &client_ctx {
-        span.record(
-            "parent_span_id",
-            tracing::field::display(client_ctx.span_id_hex()),
-        );
-    }
-    span
 }
 
 /// Runs `argv` inside the session's sandbox, streamed over the SSH channel.
@@ -2672,7 +2572,7 @@ async fn handle_git_upload(
 mod logged_command_tests {
     use super::logged_command;
     use diagnostics::redact::scrub_secrets;
-    use minimald_rpc::exec::{ExecMode, ExecRequest, ExecSpec};
+    use minimald_rpc::exec::ExecRequest;
 
     /// The `min://argv` encoding of `words`, as a client sends it.
     fn argv(words: &[&str]) -> String {
@@ -2700,18 +2600,6 @@ mod logged_command_tests {
         assert_eq!(
             logged_command(&argv(&["tool", "-token", "value"])),
             r#"min://argv ["tool","-token","<redacted:len=5>"]"#
-        );
-    }
-
-    /// The argv of a `min://exec` request is scrubbed the same way, and the
-    /// request keeps its mode.
-    #[test]
-    fn the_argv_of_an_exec_request_is_masked() {
-        let logged =
-            logged_command(r#"min://exec {"argv":["tool","-token","value"],"mode":"detached"}"#);
-        assert_eq!(
-            logged,
-            r#"min://exec {"argv":["tool","-token","<redacted:len=5>"],"mode":"detached"}"#
         );
     }
 
@@ -2846,7 +2734,7 @@ mod logged_command_tests {
         #[test]
         fn the_log_never_keeps_what_the_line_rule_masks(
             picks in proptest::collection::vec(proptest::sample::select(ELEMENTS), 1..6),
-            form in 0..6usize,
+            form in 0..5usize,
             task in proptest::sample::select(TASKS),
             cwd in proptest::sample::select(CWDS),
         ) {
@@ -2854,21 +2742,15 @@ mod logged_command_tests {
             let words: Vec<String> = picks.iter().map(|w| w.replace("{m}", MARKER)).collect();
             let command = match form {
                 0 => ExecRequest::Argv(words).encode(),
-                1 => ExecRequest::Exec(ExecSpec {
-                    argv: words,
-                    mode: ExecMode::Detached,
-                    timeout_secs: None,
-                })
-                .encode(),
-                2 => ExecRequest::TaskRun {
+                1 => ExecRequest::TaskRun {
                     task: plant(task),
                     owns_box: false,
                     args: words,
                     cwd: plant(cwd),
                 }
                 .encode(),
-                3 => format!("min://task/run {} {}", plant(task), words.join(" ")),
-                4 => format!("min://shell {}", words.join(" ")),
+                2 => format!("min://task/run {} {}", plant(task), words.join(" ")),
+                3 => format!("min://shell {}", words.join(" ")),
                 _ => words.join(" "),
             };
             let logged = logged_command(&command);

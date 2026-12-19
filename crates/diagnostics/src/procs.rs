@@ -686,8 +686,8 @@ mod tests {
         assert_eq!(scrubbed[3], "--flag", "non key=value untouched");
     }
 
-    /// The process table scrubs an argv with the rules a bundle's events
-    /// get: the userinfo of a URL whose user name holds a sensitive word is
+    /// The process table scrubs an argv with the shared argv rule: the
+    /// userinfo of a URL whose user name holds a sensitive word is
     /// masked, and so is the value after a sensitive flag given as its own
     /// element.
     #[cfg(target_os = "linux")]
