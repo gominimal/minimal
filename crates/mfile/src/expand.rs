@@ -3248,9 +3248,6 @@ pub(crate) fn is_spec_key(key: &str) -> bool {
     SPEC_KEYS.iter().any(|(k, _)| *k == key)
 }
 
-<<<<<<< HEAD
-/// Checks every key of the expanded spec, in key order.
-=======
 /// The first key of the section `key` that the Box Spec schema refuses, as
 /// [`Error::InvalidSpecKey`] names it, with its problem.
 /// `None` when every key of the section is the schema's.
@@ -3286,7 +3283,7 @@ pub(crate) fn layer_key_problem(
     section_problem(key, value)
 }
 
->>>>>>> f2219e4 (fix(mfile): load the network keys that [defaults.session] passes to its entries (#4343))
+/// Checks every key of the expanded spec, in key order.
 fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
     let keys: BTreeSet<&String> = expansion.spec.keys().collect();
     for key in keys {
@@ -3304,16 +3301,10 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
                     check_upstream(entry, value, origin)?;
                     continue;
                 }
-<<<<<<< HEAD
                 // BOX-076: a section's own keys follow the Box Spec schema.
-                None => match crate::spec::check_section(key, value) {
-                    Ok(()) => continue,
-                    Err(bad) => {
-=======
                 None => match section_problem(key, value) {
                     None => continue,
                     Some((bad_key, problem)) => {
->>>>>>> f2219e4 (fix(mfile): load the network keys that [defaults.session] passes to its entries (#4343))
                         // The `network` table merges by its own keys, so a
                         // bad subkey is named by the layer that set that
                         // subkey, not by the last layer of the table.

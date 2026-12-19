@@ -627,29 +627,11 @@ impl From<Session> for SessionTable {
     }
 }
 
-<<<<<<< HEAD
-/// The `[session.network]` table: the UDP 443 stance and the Box Egress
-/// Proxy settings.
-#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct SessionNetwork {
-    /// `[session.network] quic443`: the box's stance on UDP to port 443.
-    /// `None` reads as `auto`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quic443: Option<boxes::core::bep::Quic443>,
-    /// `[session.network.bep]`: steering, `proxy_env`, `no_proxy`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bep: Option<boxes::core::bep::BepSettings>,
-}
-
 // No `impl Eq for Session`: the `extra: HashMap<String, toml::Value>`
 // field means we can't honestly promise reflexivity, because
 // `toml::Value::Float(NaN)` participates in `PartialEq` but breaks
 // `x == x`. `Session` stays `PartialEq` only; no downstream API
 // requires `Eq`.
-=======
-// No `impl Eq for Session`: `extra` holds `toml::Value`, and `Float(NaN)` breaks `x == x`.
->>>>>>> f2219e4 (fix(mfile): load the network keys that [defaults.session] passes to its entries (#4343))
 
 impl Session {
     /// Returns true iff no primitive-carrying field on the session
@@ -5394,40 +5376,9 @@ mod tests {
         assert!(session.extra.contains_key("weird_new_thing"));
     }
 
-    /// `quic443` is a `[session.network]` setting: it loads there, and the
-    /// `[session.network.bep]` table refuses it as an unknown field.
-    #[test]
-<<<<<<< HEAD
-    fn session_network_quic443_loads() {
-        let mf: File = toml::from_str(indoc! {
-            r#"
-            [session.network]
-            quic443 = "auto"
-            "#
-        })
-        .unwrap();
-        let network = mf
-            .session
-            .and_then(|session| session.network)
-            .expect("network table parses");
-        assert_eq!(network.quic443, Some(boxes::core::bep::Quic443::Auto));
-        assert!(network.bep.is_none());
-
-        let err = toml::from_str::<File>(indoc! {
-            r#"
-            [session.network.bep]
-            quic443 = "auto"
-            "#
-        })
-        .expect_err("quic443 is not a [network.bep] field");
-        assert!(err.to_string().contains("quic443"), "{err}");
-    }
-
     /// BEP-057: a project's `[session.secrets]` acknowledgement loads, is
     /// dropped, and leaves the grants beside it intact.
     #[test]
-=======
->>>>>>> f2219e4 (fix(mfile): load the network keys that [defaults.session] passes to its entries (#4343))
     fn session_secrets_drop_project_acknowledgement() {
         let mf: File = toml::from_str(indoc! {
             r#"

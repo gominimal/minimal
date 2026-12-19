@@ -885,9 +885,6 @@ mod tests {
         (expand(entry, &layers).expect("expands").spec, hints)
     }
 
-<<<<<<< HEAD
-    /// Settles a loaded file at `release`.
-=======
     // The legacy `[session]` reads as `[defaults.session]`,
     // so its `network` takes the same keys and is checked the same way. The
     // table stays raw for the expansion.
@@ -912,7 +909,7 @@ mod tests {
         );
     }
 
->>>>>>> f2219e4 (fix(mfile): load the network keys that [defaults.session] passes to its entries (#4343))
+    /// Settles a loaded file at `release`.
     fn settled(src: &str, release: &str) -> Result<(File, Vec<LegacyTable>), Error> {
         let mut file: File = toml::from_str(src).expect("test TOML parses");
         let hints = settle(&mut file, release, None)?;
