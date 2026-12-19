@@ -2952,12 +2952,12 @@ pub(crate) fn proxy_reclaim_check(
 /// Asks the switch at `switch_sock` to listen on `127.0.0.1:<preferred>` and forward to the guest
 /// proxy at `node`'s `<substitute>` port.
 ///
-/// The forward is noted in the egress gate's publish ledger only after the switch accepts the
-/// expose, so a refused or unanswered expose leaves no note. A gate that is not running, or a
-/// ledger that holds the listener for another forward, publishes nothing. The switch's
-/// `proxy already running` answer counts as success only when the ledger already held this same
-/// forward. When the ledger refuses the note after the switch accepted, the forward is unexposed
-/// again so that the switch carries no forward the gate does not track.
+/// The forward is noted in the egress gate's publish ledger before the expose, so the gate tracks
+/// the forward's connections from the first one. A gate that is not running, or a ledger that
+/// refuses the note, publishes nothing. The switch's `proxy already running` answer counts as
+/// success only when the ledger already held this same forward. A note this attempt made is
+/// forgotten before the attempt returns when the switch answers with a refusal. An unanswered
+/// expose may have bound the listener, so its note stays and the gate keeps tracking the forward.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 pub(crate) fn proxy_reclaim_publisher(
     switch_sock: std::path::PathBuf,
@@ -2969,38 +2969,28 @@ pub(crate) fn proxy_reclaim_publisher(
         let ledger = table
             .mirror_ledger()
             .ok_or_else(|| "the egress gate is not running".to_string())?;
-        let held = ledger
-            .holds_forward(listener, preferred, node, substitute)
+        let noted = ledger
+            .note_forward(listener, preferred, node, substitute)
             .map_err(|refused| refused.to_string())?;
         let body = format!(
             r#"{{"local":"{listener}:{preferred}","remote":"{node}:{substitute}","protocol":"tcp"}}"#
         );
-        match post_switch_forwarder(&switch_sock, "expose", &body) {
-            Ok((status, _)) if (200..300).contains(&status) => {}
-            Ok((500, answer)) if answer.trim() == SWITCH_ALREADY_BOUND && held => return Ok(()),
-            Ok((status, answer)) => {
-                return Err(format!(
+        let (result, refused) = match post_switch_forwarder(&switch_sock, "expose", &body) {
+            Ok((status, _)) if (200..300).contains(&status) => (Ok(()), false),
+            Ok((500, answer)) if answer.trim() == SWITCH_ALREADY_BOUND && !noted => (Ok(()), false),
+            Ok((status, answer)) => (
+                Err(format!(
                     "the switch answered the expose with HTTP {status}: {:?}",
                     answer.trim()
-                ));
-            }
-            Err(error) => return Err(format!("the expose went unanswered: {error}")),
-        }
-        let Err(refused) = ledger.note_forward(listener, preferred, node, substitute) else {
-            return Ok(());
-        };
-        let unexpose = format!(r#"{{"local":"{listener}:{preferred}","protocol":"tcp"}}"#);
-        let undone = match post_switch_forwarder(&switch_sock, "unexpose", &unexpose) {
-            Ok((status, _)) if (200..300).contains(&status) => "it was unexposed again".to_string(),
-            Ok((status, answer)) => format!(
-                "the switch answered the unexpose with HTTP {status}: {:?}",
-                answer.trim()
+                )),
+                true,
             ),
-            Err(error) => format!("the unexpose went unanswered: {error}"),
+            Err(error) => (Err(format!("the expose went unanswered: {error}")), false),
         };
-        Err(format!(
-            "the switch exposed the forward but the ledger refused it ({refused}), and {undone}"
-        ))
+        if noted && refused {
+            ledger.forget_bind(listener, preferred, node);
+        }
+        result
     }
 }
 
