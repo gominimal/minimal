@@ -921,8 +921,8 @@ async fn register_box_at(
                 tracing::warn!(
                     box = %name,
                     "the VM host registered {} of {} task addresses for this box: its \
-                     address run is nearly full, so at most {} task runs may be in \
-                     progress at once",
+                     address run is nearly full, so at most {} processes of the package \
+                     builds it asks for may be attached at once",
                     web.task_addresses.len(),
                     minimald_rpc::TASK_SLOTS_PER_BOX,
                     web.task_addresses.len(),

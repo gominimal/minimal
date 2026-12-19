@@ -27,8 +27,8 @@ impl BoxMessage {
             Self::DestroyIfUnfinalized(_) => "DestroyIfUnfinalized",
             Self::GetRecord { .. } => "GetRecord",
             Self::GetRecordHandle(_) => "GetRecordHandle",
+            #[cfg(test)]
             Self::GetNetSwitch { .. } => "GetNetSwitch",
-            Self::GetDenyAllOptOut(_) => "GetDenyAllOptOut",
             Self::GetComposition { .. } => "GetComposition",
             Self::GetAttachmentsUploadLock { .. } => "GetAttachmentsUploadLock",
             Self::GetHookScriptsUploadLock { .. } => "GetHookScriptsUploadLock",
