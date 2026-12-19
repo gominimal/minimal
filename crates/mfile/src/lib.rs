@@ -34,10 +34,7 @@ pub const MFILE_NAME: &str = "minimal.toml";
 
 use box_types::BOX_TYPES_TABLE;
 
-/// The warning for a project `minimal.toml` with a `[host-exposures]` table.
-pub const PROJECT_HOST_EXPOSURES_IGNORED: &str = "minimal.toml has a [host-exposures] table. \
-     A project cannot open host ports to its boxes, so the table is ignored. Put the table in \
-     your own config.toml instead. Run `min dirs` to find that file.";
+use client_config::host_exposures::PROJECT_HOST_EXPOSURES_IGNORED;
 
 /// Overrides how many seconds an edit of `minimal.toml` waits for another
 /// command's lock before it fails.
