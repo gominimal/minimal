@@ -106,7 +106,43 @@ released_programs_hold_no_comparison() {
         -- "$stage" --artifacts-dir "$a" --version test --allow-missing --dry-run
 }
 
-cases=(released_programs_hold_no_comparison)
+released_programs_hold_no_test_hook() {
+    local d="$root/hooks"
+    mkdir -p "$d"
+    sample "$d/clean" 'MINVMD_BEP_BIN crates/minvmd/src/cmd/run.rs minvmd::cmd::run::start_bep_proxy'
+    sample "$d/symbol" '_ZN6minvmd3net8bep_stub5spawn17h0123456789abcdefE'
+    sample "$d/path" 'crates/minvmd/src/net/bep_stub.rs'
+    sample "$d/variable" 'MINVMD_BEP_STUB'
+    sample "$d/zipped-raw" 'crates/minvmd/src/net/bep_stub.rs'
+    gzip -c "$d/zipped-raw" >"$d/zipped.gz"
+    rm "$d/zipped-raw"
+
+    expect 0 "1 file(s) checked, no test code found" "a program without a test hook passes" \
+        -- "$script" "$d/clean"
+    expect 1 "$d/symbol contains test code: bep_stub" "a program with the stand-in's symbol is refused" \
+        -- "$script" "$d/symbol"
+    expect 1 "$d/path contains test code: bep_stub" "a stripped program with the stand-in's source path is refused" \
+        -- "$script" "$d/path"
+    expect 1 "$d/variable contains test code: MINVMD_BEP_STUB" "a program that names the stand-in's variable is refused" \
+        -- "$script" "$d/variable"
+    expect 1 "$d/zipped.gz contains test code: bep_stub" "a gzip file with the stand-in inside is refused" \
+        -- "$script" "$d/zipped.gz"
+    expect 1 "$d/variable contains test code" "every program with a test hook is named when clean ones are beside them" \
+        -- "$script" "$d/clean" "$d/path" "$d/variable"
+
+    local a="$root/hook-artifacts"
+    mkdir -p "$a"
+    cp "$d/clean" "$a/mip-linux-amd64"
+    cp "$d/variable" "$a/minvmd-linux-amd64"
+    expect 1 "$a/minvmd-linux-amd64 contains test code: MINVMD_BEP_STUB" \
+        "staging a release with a test hook stops before any upload" \
+        -- "$stage" --artifacts-dir "$a" --version test --allow-missing --dry-run
+    rm "$a/minvmd-linux-amd64"
+    expect 0 "dry run, nothing uploaded" "staging a release without a test hook goes on" \
+        -- "$stage" --artifacts-dir "$a" --version test --allow-missing --dry-run
+}
+
+cases=(released_programs_hold_no_comparison released_programs_hold_no_test_hook)
 if [ $# -gt 0 ]; then
     cases=("$@")
 fi
