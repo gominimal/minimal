@@ -10845,12 +10845,11 @@ async fn task_box_exits_with_code_and_output_after_client_drop() {
     );
     assert_eq!(record.exit_code, Some(3));
 
-    let mut events = manager.box_events(id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = crate::box_actor::tests::events_once_exited(&manager, id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
-        .unwrap_or_else(|| panic!("the end records an exited event: {events:?}"));
+        .expect("the events hold an exited event");
     assert_eq!(exited.data["reason"], "exit");
     assert_eq!(exited.data["exit_code"], 3);
 
