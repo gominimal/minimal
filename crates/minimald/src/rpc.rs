@@ -726,11 +726,11 @@ fn refuse_unhanded_vm_box(
     Ok(())
 }
 
-/// The advisory a create owes the start it answers, only for a host-address box on a native host
-/// whose egress declares rules. In the guest the start-up line and each launch's record already
-/// say the interim's state. An own-address box's verdict is decided on address leases, and a box
-/// that declared nothing asked for no enforcement. The text is [`classifier::advisory_text`], the
-/// same the daemon's log line for an advisory-carrying create carries.
+/// The advisory a create owes the start it answers, only for a host-address box on a native host.
+/// In the guest the start-up line and each launch's record already say the interim's state. An
+/// own-address box's verdict is decided on address leases. Which causes a box that declared nothing
+/// is told about is [`classifier::create_advisory`]'s, the text the daemon's log line for an
+/// advisory-carrying create carries.
 fn create_classifier_advisory(
     in_microvm: bool,
     network: minimald_rpc::NetworkMode,
@@ -740,8 +740,7 @@ fn create_classifier_advisory(
     if in_microvm || network != minimald_rpc::NetworkMode::HostNet {
         return None;
     }
-    let egress = egress?;
-    cause.map(|cause| classifier::advisory_text(cause, egress))
+    cause.and_then(|cause| classifier::create_advisory(cause, egress))
 }
 
 /// The bind probe over the reserved local range, on the blocking pool. It costs 254 binds with
@@ -2672,7 +2671,7 @@ async fn read_log_stream(
             let offset = reader.as_ref().map_or(0, boxes::store::LogReader::offset);
             return write_log_update(c, &ReadLogUpdate::Done { offset }).await;
         }
-        if !is_box_retained(&dir).await {
+        if !is_box_retained(s, req.id).await {
             // Output written after the read above and before the reap is
             // still sent: the stream ends on the first empty read after the
             // box is gone.
@@ -2723,11 +2722,12 @@ async fn read_log_chunk(
     chunk
 }
 
-/// Whether the box `dir` holds is still retained, checked on the blocking
-/// pool. A failed check counts as retained, so the next poll asks again.
-async fn is_box_retained(dir: &boxes::store::BoxDir) -> bool {
-    let dir = dir.clone();
-    crate::traced::spawn_blocking(move || dir.is_retained())
+/// Whether the box `id` is still retained, read through the box store. A
+/// failed check counts as retained, so the next poll asks again.
+async fn is_box_retained(s: &ServerStateHandle, id: BoxId) -> bool {
+    s.box_manager()
+        .await
+        .is_box_retained(id)
         .await
         .unwrap_or(true)
 }
@@ -4125,6 +4125,73 @@ mod read_log_tests {
         let (updates, err) = read_log(&mut client, unknown).await;
         assert!(updates.is_empty(), "{updates:?}");
         assert!(err.contains(minimald_rpc::UNKNOWN_SESSION_ID_LEAD), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn followed_read_ends_with_reaped_after_the_box_is_reaped() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let server = TestServer::new().await;
+        let mut client = server.connect().await;
+        let id = crate::test_harness::create_configured_box(&mut client, "followed", "/tmp").await;
+        let manager = server.state.box_manager().await;
+        let dir = manager.box_dir(id).await.unwrap().unwrap();
+        let mut log = BoxOutputLog::open(id, &box_paths(&dir)).unwrap();
+        log.write(b"before the reap\r\n");
+
+        let mut channel = client
+            .open_subsystem(minimald_rpc::READ_LOG_SUBSYSTEM, &[])
+            .await;
+        let req = ReadLogRequest {
+            id,
+            offset: 0,
+            follow: true,
+        };
+        let mut writer = channel.make_writer();
+        writer
+            .write_all(&serde_json_lenient::to_vec(&req).unwrap())
+            .await
+            .unwrap();
+        drop(writer);
+        channel.eof().await.unwrap();
+
+        let mut out = Vec::new();
+        let mut updates = Vec::<ReadLogUpdate>::new();
+        let mut deleted = false;
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    russh::ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                    russh::ChannelMsg::Close | russh::ChannelMsg::Eof => break,
+                    _ => continue,
+                }
+                while let Some(end) = out.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = out.drain(..=end).collect();
+                    updates.push(serde_json_lenient::from_slice(&line).unwrap());
+                }
+                if !deleted && !updates.is_empty() {
+                    manager.delete_box(id).await.unwrap();
+                    deleted = true;
+                }
+                if updates.last() == Some(&ReadLogUpdate::Reaped) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the followed read ends in time");
+
+        assert_eq!(
+            updates,
+            [
+                ReadLogUpdate::Output {
+                    offset: 0,
+                    data: b"before the reap\r\n".to_vec()
+                },
+                ReadLogUpdate::Reaped,
+            ],
+            "the follower gets the output, then the reap"
+        );
     }
 }
 

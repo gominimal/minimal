@@ -16,14 +16,21 @@ anyhow.workspace = true
 clap.workspace = true
 tracing-subscriber.workspace = true
 version.workspace = true
-# default-features = false drops minvmd's `libkrun` feature, so this program
-# carries no libkrun load command: the service manager runs it from a
-# root-owned copy, and a dylib it resolved through an rpath into a
+libc.workspace = true
+# The control requests the `release` verbs send to each VM host daemon.
+minimald-rpc.workspace = true
+serde_json_lenient.workspace = true
+# The name service this program runs. It links nothing of the VM program, so
+# this program carries no libkrun load command: the service manager runs it
+# from a root-owned copy, and a dylib it resolved through an rpath into a
 # user-writable dir would hand that copy to whoever can write there.
-minvmd = { path = "../minvmd", default-features = false }
+zoneanswerer.workspace = true
 # The reserved local range the `reserve-local-range` verb applies on macOS: the
 # same constant `min` and the daemon probe.
 switch.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

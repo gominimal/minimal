@@ -17,8 +17,12 @@
 //! ([`refuse_host_entries_in_a_vm`]). A loadout's attachments, which `min` judges against the policy too, copy host
 //! files into the box at activation; they are not a live mount.
 //!
-//! A nested `run <task>` from a task's sandbox is judged by [`NestedTaskAttachmentGate`]. That path
-//! expands `~/` against the daemon's own home, so it refuses every entry.
+//! A `min task run <task>` typed inside a box runs the task as a process of
+//! that box, and the box mounts no host path for a task. So
+//! [`crate::in_box_task::refusal`] refuses a task that declares any
+//! attachment entry, under `~/` or not. The daemon sets
+//! [`NestedTaskAttachmentGate`] on every context it builds
+//! ([`config_builder`]), and no path of the daemon asks that gate.
 
 use std::sync::Arc;
 
@@ -36,28 +40,6 @@ fn kind(is_file: bool) -> &'static str {
     } else {
         "attachments.dir"
     }
-}
-
-/// Refuses task `task_name` when `attachment` declares an entry that is not under `~/`.
-///
-/// # Errors
-///
-/// The refusal text, naming the task and the first such entry.
-pub(crate) fn refuse_attachments_outside_home(
-    task_name: &str,
-    attachment: &mfile::EnvAttachments,
-) -> Result<(), String> {
-    let Some((entry, is_file)) = first_entry_outside_home(attachment) else {
-        return Ok(());
-    };
-    Err(format!(
-        "refused task '{task}': its `{kind}` entry `{entry}` is not under `~/`, the session's \
-         home, and a task may attach in only paths there; a loadout copies host files in at \
-         activation, not as a live mount",
-        task = task_name.escape_debug(),
-        kind = kind(is_file),
-        entry = entry.escape_debug(),
-    ))
 }
 
 /// Refuses a create that carries `held`, task attachment entries outside
@@ -289,25 +271,22 @@ mod tests {
     #[test]
     fn an_entry_under_home_passes() {
         let attachment = attachments(&["~/.cache/tool"], &["~/.toolrc"]);
-        assert_eq!(refuse_attachments_outside_home("t", &attachment), Ok(()));
-        assert_eq!(
-            refuse_attachments_outside_home("t", &attachments(&[], &[])),
-            Ok(())
-        );
+        let kept = launch_attachments("t", attachment, &[]).unwrap();
+        assert_eq!(kept.dir.len(), 1);
+        assert_eq!(kept.file.len(), 1);
+        assert!(launch_attachments("t", attachments(&[], &[]), &[]).is_ok());
     }
 
     #[test]
-    fn an_absolute_entry_is_refused_with_the_task_and_the_entry() {
-        let err = refuse_attachments_outside_home("peek", &attachments(&["~/ok", "/etc"], &[]))
-            .unwrap_err();
+    fn an_absolute_entry_the_record_does_not_hold_is_refused_with_the_task_and_the_entry() {
+        let err = launch_attachments("peek", attachments(&["~/ok", "/etc"], &[]), &[]).unwrap_err();
         assert_eq!(
             err,
-            "refused task 'peek': its `attachments.dir` entry `/etc` is not under `~/`, the session's \
-             home, and a task may attach in only paths there; a loadout copies host files in at \
-             activation, not as a live mount"
+            "refused task 'peek': its `attachments.dir` entry `/etc` is not under `~/`, and the \
+             entry in the box's minimal.toml does not match what was approved when the box was \
+             created; start a new run from the host with `min task run peek`"
         );
-        let err = refuse_attachments_outside_home("peek", &attachments(&[], &["/run/x.sock"]))
-            .unwrap_err();
+        let err = launch_attachments("peek", attachments(&[], &["/run/x.sock"]), &[]).unwrap_err();
         assert!(
             err.contains("`attachments.file` entry `/run/x.sock`"),
             "{err}"
@@ -317,15 +296,14 @@ mod tests {
     #[test]
     fn an_entry_that_is_neither_absolute_nor_under_home_is_refused() {
         for entry in ["relative/dir", "~", "~other/x", "./x"] {
-            let err =
-                refuse_attachments_outside_home("t", &attachments(&[entry], &[])).unwrap_err();
+            let err = launch_attachments("t", attachments(&[entry], &[]), &[]).unwrap_err();
             assert!(err.contains(&format!("entry `{entry}`")), "{entry}: {err}");
         }
     }
 
     #[test]
     fn a_control_character_in_an_entry_is_escaped() {
-        let err = refuse_attachments_outside_home("t", &attachments(&["/a\nb"], &[])).unwrap_err();
+        let err = launch_attachments("t", attachments(&["/a\nb"], &[]), &[]).unwrap_err();
         assert!(err.contains("`/a\\nb`"), "{err}");
         assert!(!err.contains('\n'), "{err}");
     }

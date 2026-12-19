@@ -82,70 +82,12 @@ impl Exec for TaskExec {
     }
 }
 
-/// The network a task gets: the provider for its session's mode, under the session's effective
-/// egress and with none of its ingress. `phase` is the egress rollout phase to resolve under.
-///
-/// A gate is attached only where the egress has rules to enforce. A gate with no ingress
-/// declaration also blocks the task's inbound traffic, which the allow-all opt-out must not change.
-///
-/// For a task with no box leaf. A host-address task in a box leaf takes
-/// [`task_network_in_box_leaf`].
-#[cfg(test)]
-pub(crate) fn task_network(
-    record: &boxes::Record,
-    switch: &std::sync::Arc<tokio::sync::Mutex<crate::net::SwitchClient>>,
-    phase: boxes::EgressDefaultPhase,
-    deny_all_opt_out: bool,
-) -> std::sync::Arc<dyn sandbox::Network> {
-    task_network_in_box_leaf(record, switch, phase, deny_all_opt_out, None)
-}
-
-/// [`task_network`] for a task that runs in `box_leaf`, the classifier leaf of its box. A
-/// host-address task follows the verdict of that leaf. A deny leaf also gives the decision the
-/// launch planned over, with the carve-out its tree records now, so the task's plan refuses a stale
-/// carve-out as the launch does. `None`, or any mode but `host_ip`, is the plain [`task_network`].
-pub(crate) fn task_network_in_box_leaf(
-    record: &boxes::Record,
-    switch: &std::sync::Arc<tokio::sync::Mutex<crate::net::SwitchClient>>,
-    phase: boxes::EgressDefaultPhase,
-    deny_all_opt_out: bool,
-    box_leaf: Option<&sandbox::config::ClassifierLeaf>,
-) -> std::sync::Arc<dyn sandbox::Network> {
-    let placed = crate::net::classifier::task_box_leaf(record.network, box_leaf);
-    let box_decision = placed
-        .as_ref()
-        .and_then(|(leaf, _)| crate::net::classifier::task_box_decision(leaf));
-    let box_verdict = placed.map(|(_, verdict)| verdict);
-    let id = record.id.to_string();
-    let session = record.name.as_deref().unwrap_or(&id);
-    let egress = crate::box_actor::effective_egress_section(
-        &record.policy,
-        record.network,
-        phase,
-        deny_all_opt_out,
-    );
-    crate::net::provider::task_network_for(
-        record.network,
-        switch,
-        &format!("{session}-task"),
-        egress.map(|section| boxes::BoxPolicy::new(Some(section), None)),
-        // Not the record's box addresses: attaching at the session box's address would key the
-        // task's frames to the session's row. A task attaches at one of the task addresses filed
-        // with the box. A native daemon, whose record holds none, draws from its reserve
-        // (`crate::net::self_allocation_run`). An in-VM one refuses the draw
-        // (`SwitchClient::attach`).
-        record.task_addresses.clone(),
-        box_verdict,
-        box_decision,
-    )
-}
-
-/// Refuses a task run when the host-side row of its box no longer stands. A task attaches at one of
-/// the task addresses filed with the box's row, and those rows stand exactly as long as the box's
-/// row, so the run never attaches under another box's row. The run asks the VM
-/// host daemon whether the row of the box's id still stands at its switch address. A row the host
-/// gave another box answers no. A record without a box id, and a host that cannot be asked, count
-/// as no row. A box the host registered nothing for (a native host, a `host_ip` or `none` box) asks
+/// Refuses a build when the host-side row of its box no longer stands. A build on the box's own
+/// rules attaches at one of the task addresses filed with the box's row, and those rows stand exactly
+/// as long as the box's row, so the build never attaches under another box's row. The build asks the
+/// VM host daemon whether the row of the box's id still stands at its switch address. A row the host
+/// gave another box answers no. A record without a box id, and a host that cannot be asked, count as
+/// no row. A box the host registered nothing for (a native host, a `host_ip` or `none` box) asks
 /// nothing.
 pub(crate) async fn ensure_task_rows_stand(
     record: &boxes::Record,
@@ -331,7 +273,7 @@ pub(crate) fn entrypoint_launch_exit(error: &crate::box_actor::AttachError) -> i
         crate::box_actor::AttachError::SpawnFailed(err)
             if crate::box_runtime::TaskAttachmentRefused::of(err).is_some() =>
         {
-            i32::from(crate::env::EXIT_CONFIG)
+            i32::from(mctx::commands::EXIT_CONFIG)
         }
         _ => RUN_START_FAILED_EXIT,
     }
@@ -524,126 +466,6 @@ async fn relay_entrypoint_stream(
         }
     }
     let _ = out.shutdown().await;
-}
-
-/// The stdin that the in-box `min task run` forwards over its minenv connection, as it goes to
-/// the task's stdin pipe.
-///
-/// A thread copies the connection to the pipe and closes the pipe at the connection's EOF. When the
-/// task closes its stdin or ends first, the thread reads on and drops the rest until the helper
-/// closes its side, so the helper's writes never fail and the run's last lines (its `exit:` line
-/// among them) reach it.
-pub(crate) struct ForwardedStdin {
-    connection: std::os::unix::net::UnixStream,
-    done: std::sync::mpsc::Receiver<io::Result<()>>,
-    ended: bool,
-    task_ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl ForwardedStdin {
-    pub(crate) fn start(
-        connection: &std::os::unix::net::UnixStream,
-        task_stdin: impl io::Write + Send + 'static,
-    ) -> io::Result<Self> {
-        let reader = connection.try_clone()?;
-        let connection = connection.try_clone()?;
-        let (tx, done) = std::sync::mpsc::channel();
-        let task_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ended_flag = task_ended.clone();
-        std::thread::Builder::new()
-            .name("task-stdin".to_string())
-            .spawn(move || {
-                let _ = tx.send(copy_forwarded_stdin(reader, task_stdin, &ended_flag));
-            })?;
-        Ok(Self {
-            connection,
-            done,
-            ended: false,
-            task_ended,
-        })
-    }
-
-    /// Records that the task ended. A read of the connection that fails
-    /// after this is not an error: the task no longer reads its stdin.
-    pub(crate) fn task_ended(&self) {
-        self.task_ended
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Waits for the copy to end, and keeps its result for [`Self::failure`].
-    #[cfg(test)]
-    pub(crate) fn wait_for_copy_end(&mut self) {
-        let result = self.done.recv().unwrap_or(Ok(()));
-        let (tx, done) = std::sync::mpsc::channel();
-        let _ = tx.send(result);
-        self.done = done;
-    }
-
-    /// The error that stopped the copy while the task still read its
-    /// stdin, if the copy ended with one. Does not wait.
-    pub(crate) fn failure(&mut self) -> Option<io::Error> {
-        match self.done.try_recv() {
-            Ok(Err(error)) => {
-                self.ended = true;
-                Some(error)
-            }
-            Ok(Ok(())) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.ended = true;
-                None
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-        }
-    }
-
-    /// Waits, up to `wait`, for the helper to close its side once the run
-    /// sent its last line. Past `wait`, the connection's read side closes
-    /// and the copy ends. Blocks, so call it off the runtime.
-    pub(crate) fn finish(self, wait: Duration) {
-        if self.ended {
-            return;
-        }
-        if self.done.recv_timeout(wait).is_err() {
-            tracing::warn!(
-                wait_secs = wait.as_secs(),
-                "the in-box min task run did not close its forwarded stdin; closed it"
-            );
-            let _ = self.connection.shutdown(std::net::Shutdown::Read);
-            let _ = self.done.recv();
-        }
-    }
-}
-
-/// Copies `from` to `to` until `from` ends, and closes `to` then. A write
-/// that fails means the task closed its stdin or ended. The copy then
-/// drops the rest of `from` and reads on to its end. Only a read that
-/// fails while the task reads its stdin is an error. A read that fails
-/// once `task_ended` is set is not.
-fn copy_forwarded_stdin(
-    mut from: impl io::Read,
-    to: impl io::Write,
-    task_ended: &std::sync::atomic::AtomicBool,
-) -> io::Result<()> {
-    let mut to = Some(to);
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = match from.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if to.is_some() && !task_ended.load(std::sync::atomic::Ordering::SeqCst) => {
-                return Err(e);
-            }
-            Err(_) => return Ok(()),
-        };
-        if let Some(pipe) = to.as_mut()
-            && pipe
-                .write_all(&buf[..n])
-                .and_then(|()| pipe.flush())
-                .is_err()
-        {
-            to = None;
-        }
-    }
 }
 
 /// The [`Process`] of a task run whose task is its box's entrypoint. Its stdio is the
@@ -954,27 +776,37 @@ impl Exec for BoxExec {
                 .command_in_box_env(&program, &args, self.extra_env)
                 .await?;
 
-            let mut command = Command::from(command);
-            command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            // This spawns the shim — us, re-exec'd — not the user's command, so
-            // a bare ENOENT reads as a missing shell. Name the path.
-            let shim = command.as_std().get_program().to_owned();
-            command.spawn().map(TokioProcess::shim).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!(
-                        "re-execing {} as the session-namespace shim: {e}",
-                        std::path::Path::new(&shim).display()
-                    ),
-                )
-            })
+            spawn_shim(command)
         })
         .boxed()
     }
+}
+
+/// Starts `command`, which the box's host built to run a program in the box
+/// ([`crate::box_runtime::HostHandle::command_in_box_env`]), on pipes.
+///
+/// # Errors
+///
+/// The spawn's error, naming the shim it could not start.
+pub(crate) fn spawn_shim(command: std::process::Command) -> io::Result<TokioProcess> {
+    let mut command = Command::from(command);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // This spawns the shim — us, re-exec'd — not the user's command, so
+    // a bare ENOENT reads as a missing shell. Name the path.
+    let shim = command.as_std().get_program().to_owned();
+    command.spawn().map(TokioProcess::shim).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "re-execing {} as the session-namespace shim: {e}",
+                std::path::Path::new(&shim).display()
+            ),
+        )
+    })
 }
 
 /// `Process` implementation backed by [`tokio::process::Child`].
@@ -1008,6 +840,11 @@ impl TokioProcess {
             graceful: true,
             ..Self::new(child)
         }
+    }
+
+    /// The child's pid, or `None` once it has been reaped.
+    pub(crate) fn id(&self) -> Option<u32> {
+        self.child.id()
     }
 }
 

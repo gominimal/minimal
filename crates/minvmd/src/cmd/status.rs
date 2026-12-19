@@ -2,7 +2,7 @@
 //! control socket. Exit codes are 0 for a running daemon or a live row, 1 for a stopped daemon or
 //! the no-row marker, and 2 when the advisory read lock on `lifecycle.lock` cannot be taken.
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -82,18 +82,17 @@ fn read_box_row(sock_path: &Path, name: &str) -> Result<BoxControlReply> {
     stream
         .set_read_timeout(Some(ROW_READ_TIMEOUT))
         .context("setting the row read's reply timeout")?;
-    let mut line = serde_json_lenient::to_string(&BoxControlRequest::ReadRow(ReadRowRequest {
+    let request = BoxControlRequest::ReadRow(ReadRowRequest {
         name: name.to_string(),
-    }))
-    .context("serialising the row read request")?;
-    line.push('\n');
-    stream
-        .write_all(line.as_bytes())
+    });
+    minimald_rpc::lines::write_json_line(&mut stream, &request)
         .context("writing the row read request")?;
-    let mut reply = String::new();
-    BufReader::new(&mut stream)
-        .read_line(&mut reply)
-        .context("reading the row read reply")?;
+    let reply = minimald_rpc::lines::read_line(
+        &mut BufReader::new(&mut stream),
+        minimald_rpc::lines::MAX_REPLY_LINE_BYTES,
+    )
+    .context("reading the row read reply")?
+    .unwrap_or_default();
     if reply.trim().is_empty() {
         anyhow::bail!(
             "the VM host daemon closed its control socket without answering the row read"
@@ -470,6 +469,7 @@ mod tests {
         let (sent_tx, sent_rx) = std::sync::mpsc::channel::<String>();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            use std::io::BufRead as _;
             let mut line = String::new();
             std::io::BufReader::new(&mut stream)
                 .read_line(&mut line)

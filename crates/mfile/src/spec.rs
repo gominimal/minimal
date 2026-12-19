@@ -7,7 +7,7 @@
 //! - `execution.exec` is an argv array, not a string, and a shell entrypoint leaves the key out.
 //! - `execution.timeout` is a whole number of seconds, not a duration string, and a spec with no
 //!   timeout leaves the key out in place of `"0"`.
-//! - `network.ingress` keeps the [`boxes::IngressPolicy`] shape (`port_mappings`,
+//! - `network.ingress` keeps the [`boxtypes::network::IngressPolicy`] shape (`port_mappings`,
 //!   `dynamic_allowed_range`, `dynamic_ingress`), not a `[{proto, port}]` list.
 //! - A declared `credentialed_upstream` writes under `[network]`. In `box.toml` that set comes
 //!   from `[secrets]` and is never declared.
@@ -247,7 +247,7 @@ fn until_complete() -> Lifetime {
 }
 
 fn untyped_box_type() -> String {
-    boxes::UNTYPED_BOX_TYPE.to_owned()
+    boxtypes::UNTYPED_BOX_TYPE.to_owned()
 }
 
 /// The network half of a [`BoxSpec`]. It serializes as the `[network]`
@@ -255,8 +255,8 @@ fn untyped_box_type() -> String {
 /// `credentialed_upstream` and `quic443` when it sets them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecNetwork {
-    pub mode: boxes::NetworkMode,
-    pub policy: boxes::BoxPolicy,
+    pub mode: boxtypes::NetworkMode,
+    pub policy: boxtypes::network::BoxPolicy,
     /// The entry's `network.vpn_network_names` in listed order, then each name a
     /// `--vpn-network-names` flag adds. The daemon keeps the list and does not enforce it.
     pub vpn_network_names: Vec<String>,
@@ -266,10 +266,10 @@ pub struct SpecNetwork {
 /// layer, so each value here replaces the one an entry sets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecFlags {
-    pub network: boxes::NetworkMode,
+    pub network: boxtypes::NetworkMode,
     /// The policy that the egress and ingress flags and the project's
     /// `[session]` table resolve to.
-    pub policy: boxes::BoxPolicy,
+    pub policy: boxtypes::network::BoxPolicy,
     /// Cleared by `--no-hooks`.
     pub hooks_enabled: bool,
 }
@@ -277,8 +277,8 @@ pub struct SpecFlags {
 impl Default for SpecFlags {
     fn default() -> Self {
         Self {
-            network: boxes::NetworkMode::default(),
-            policy: boxes::BoxPolicy::default(),
+            network: boxtypes::NetworkMode::default(),
+            policy: boxtypes::network::BoxPolicy::default(),
             hooks_enabled: true,
         }
     }
@@ -322,7 +322,7 @@ impl Default for EntrySource<'_> {
     /// The implicit `default` session entry, with no settings.
     fn default() -> Self {
         Self {
-            root: boxes::SESSION_BOX_TYPE,
+            root: boxtypes::SESSION_BOX_TYPE,
             entry: DEFAULT_SESSION_ENTRY,
             settings: EntrySettings::None,
             run: None,
@@ -827,7 +827,7 @@ kept_fields!(DocInstall, "install", [raw_packages]);
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DocNetwork {
     #[serde(with = "mode_word")]
-    mode: boxes::NetworkMode,
+    mode: boxtypes::NetworkMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dynamic_ingress: Option<StoredExport>,
     #[serde(default, skip_serializing, deserialize_with = "refuse_flat_allow_dns")]
@@ -854,7 +854,7 @@ struct DocNetwork {
     )]
     vpn_network_names: Vec<String>,
     #[serde(flatten)]
-    policy: boxes::BoxPolicy,
+    policy: boxtypes::network::BoxPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bep: Option<StoredExport>,
 }
@@ -912,7 +912,7 @@ fn refuse_flat_deny_subnets<'de, D: serde::Deserializer<'de>>(
     Err(refuse_flat_egress("egress_deny_subnets"))
 }
 
-/// The `mode` key in its spec word, [`boxes::NetworkMode::word`], not the
+/// The `mode` key in its spec word, [`boxtypes::NetworkMode::word`], not the
 /// mode's serde form. `NetworkMode` is `#[non_exhaustive]`, so a match on it
 /// here needs a wildcard. Writing through `word`, whose match in `boxes` is
 /// exhaustive, stores a new mode under its own word, never as `host_ip`.
@@ -920,7 +920,7 @@ mod mode_word {
     const WORDS: &[&str] = &["none", "host_ip", "own_ip"];
 
     pub(super) fn serialize<S: serde::Serializer>(
-        mode: &boxes::NetworkMode,
+        mode: &boxtypes::NetworkMode,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(mode.word())
@@ -928,12 +928,12 @@ mod mode_word {
 
     pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<boxes::NetworkMode, D::Error> {
+    ) -> Result<boxtypes::NetworkMode, D::Error> {
         let word = <String as serde::Deserialize>::deserialize(deserializer)?;
         match word.as_str() {
-            "none" => Ok(boxes::NetworkMode::NoNet),
-            "host_ip" => Ok(boxes::NetworkMode::HostNet),
-            "own_ip" => Ok(boxes::NetworkMode::OwnIp),
+            "none" => Ok(boxtypes::NetworkMode::NoNet),
+            "host_ip" => Ok(boxtypes::NetworkMode::HostNet),
+            "own_ip" => Ok(boxtypes::NetworkMode::OwnIp),
             other => Err(serde::de::Error::unknown_variant(other, WORDS)),
         }
     }
@@ -1185,7 +1185,7 @@ const EGRESS_KEYS: &[SectionKey] = &[
 ];
 
 /// `[network.bep]`: the egress proxy's settings, the fields of
-/// [`boxes::core::bep::BepSettings`].
+/// [`boxtypes::core::bep::BepSettings`].
 const BEP_KEYS: &[SectionKey] = &[
     ("no_proxy", KeyShape::StrList),
     ("proxy_env", KeyShape::Bool),
@@ -1403,7 +1403,7 @@ impl HookDeclarer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecHook {
     /// The hook as the project or the loadout wrote it.
-    pub hook: boxes::core::lifecyclehook::LifecycleHook,
+    pub hook: boxtypes::core::lifecyclehook::LifecycleHook,
     pub declared_by: HookDeclarer,
 }
 
@@ -1462,11 +1462,11 @@ pub fn hook_without_declarer(hook: &toml::Value) -> toml::Value {
 /// only the user's own `config.toml` sets.
 #[must_use]
 pub fn ignored_section_warning(section: &str) -> String {
-    if section == boxes::core::bep::STORE_RULES_TABLE {
-        return boxes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned();
+    if section == boxtypes::core::bep::STORE_RULES_TABLE {
+        return boxtypes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned();
     }
-    if section == boxes::credential_rules::CREDENTIAL_RULES_TABLE {
-        return boxes::credential_rules::PROJECT_CREDENTIAL_RULES_IGNORED.to_owned();
+    if section == client_config::credential_rules::CREDENTIAL_RULES_TABLE {
+        return client_config::credential_rules::PROJECT_CREDENTIAL_RULES_IGNORED.to_owned();
     }
     format!(
         "minimal.toml has a [{section}] table. A project cannot set {section}, \
@@ -1501,7 +1501,7 @@ mod tests {
         let settings = settings_of(&task.extra, &task.packages);
         Some(BoxSpec::from_entry(
             EntrySource {
-                root: boxes::TASK_BOX_TYPE,
+                root: boxtypes::TASK_BOX_TYPE,
                 entry: name,
                 settings: EntrySettings::Expanded {
                     spec: &settings,
@@ -1878,12 +1878,12 @@ mod tests {
             "#,
         )
         .unwrap();
-        let policy = boxes::BoxPolicy {
-            egress: Some(boxes::EgressPolicy::deny_all()),
+        let policy = boxtypes::network::BoxPolicy {
+            egress: Some(boxtypes::EgressPolicy::deny_all()),
             ..Default::default()
         };
         let flags = SpecFlags {
-            network: boxes::NetworkMode::OwnIp,
+            network: boxtypes::NetworkMode::OwnIp,
             policy: policy.clone(),
             hooks_enabled: false,
         };
@@ -1906,7 +1906,7 @@ mod tests {
                 timeout: None,
                 state_key: None,
                 network: SpecNetwork {
-                    mode: boxes::NetworkMode::OwnIp,
+                    mode: boxtypes::NetworkMode::OwnIp,
                     policy: policy.clone(),
                     vpn_network_names: Vec::new(),
                 },
@@ -1920,7 +1920,7 @@ mod tests {
 
         let empty = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         assert!(empty.packages.is_empty());
-        assert_eq!(empty.network.mode, boxes::NetworkMode::default());
+        assert_eq!(empty.network.mode, boxtypes::NetworkMode::default());
         assert!(empty.hooks_enabled, "the default flags leave hooks on");
 
         let lint = task_spec("lint", &file.tasks["lint"], flags.clone())
@@ -1960,9 +1960,9 @@ mod tests {
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), session);
 
         for (mode, word) in [
-            (boxes::NetworkMode::NoNet, "none"),
-            (boxes::NetworkMode::HostNet, "host_ip"),
-            (boxes::NetworkMode::OwnIp, "own_ip"),
+            (boxtypes::NetworkMode::NoNet, "none"),
+            (boxtypes::NetworkMode::HostNet, "host_ip"),
+            (boxtypes::NetworkMode::OwnIp, "own_ip"),
         ] {
             let spec = session_spec(
                 None,
@@ -2311,7 +2311,7 @@ mod tests {
         assert_eq!(spec.lifetime, Lifetime::UntilStopped, "{:?}", dev.spec);
         assert_eq!(spec.entry, "dev");
         assert_eq!(spec.packages, vec!["git".to_string()]);
-        assert_eq!(spec.box_type, boxes::SESSION_BOX_TYPE);
+        assert_eq!(spec.box_type, boxtypes::SESSION_BOX_TYPE);
         assert!(spec.pty_enabled);
         let text = toml::to_string(&spec).unwrap();
         let value: toml::Value = toml::from_str(&text).unwrap();
@@ -2613,7 +2613,7 @@ mod tests {
         }
 
         let mut lint = expand_in(file, "lint").expect("a flat egress key is accepted");
-        crate::network::canonicalize(&mut lint.spec).expect("canonicalises");
+        crate::network::canonicalize_at(&mut lint.spec, "0.8.0").expect("canonicalises");
         let net = lint.spec["network"].as_table().expect("a table");
         assert!(!net.contains_key("egress_allow_dns"), "{net:?}");
         assert_eq!(
@@ -2737,7 +2737,7 @@ mod tests {
                  loadout-file-rules, so the table is ignored. Put the rules in your own \
                  config.toml instead. Run `min dirs` to find that file."
                     .to_owned(),
-                boxes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned(),
+                boxtypes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned(),
             ],
             "one warning per section, each naming it"
         );
@@ -2775,8 +2775,8 @@ mod tests {
         let (net, chain) = expand_typed(file, "net");
         let spec = entry_spec("net", &net.spec, &net.report, &chain, SpecFlags::default());
         assert_eq!(spec.box_type, "netsess");
-        assert_eq!(spec.type_root.as_deref(), Some(boxes::SESSION_BOX_TYPE));
-        assert_eq!(spec.root(), boxes::SESSION_BOX_TYPE);
+        assert_eq!(spec.type_root.as_deref(), Some(boxtypes::SESSION_BOX_TYPE));
+        assert_eq!(spec.root(), boxtypes::SESSION_BOX_TYPE);
         assert_eq!(spec.entrypoint, Entrypoint::Shell);
         let stored = toml::Table::try_from(&spec).unwrap();
         assert_eq!(
@@ -2798,7 +2798,7 @@ mod tests {
 
         let dev = expand_in(file, "dev").expect("dev expands");
         let spec = entry_spec("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
-        assert_eq!(spec.box_type, boxes::SESSION_BOX_TYPE);
+        assert_eq!(spec.box_type, boxtypes::SESSION_BOX_TYPE);
         assert_eq!(spec.type_root, None);
         let stored = toml::Table::try_from(&spec).unwrap();
         assert!(stored.get("type").is_none(), "{stored:?}");
@@ -2809,12 +2809,12 @@ mod tests {
         expanded.insert("type".to_owned(), toml::Value::String("ci".to_owned()));
         task.take_entry_type_in(&expanded, &[]);
         assert_eq!(task.box_type, "ci");
-        assert_eq!(task.root(), boxes::TASK_BOX_TYPE);
+        assert_eq!(task.root(), boxtypes::TASK_BOX_TYPE);
         let mut stored = toml::Table::try_from(&task).unwrap();
         stored.remove("execution");
         let read: BoxSpec = stored.try_into().unwrap();
         assert_eq!(read.entrypoint, Entrypoint::Unstartable);
-        assert_eq!(read.type_root.as_deref(), Some(boxes::TASK_BOX_TYPE));
+        assert_eq!(read.type_root.as_deref(), Some(boxtypes::TASK_BOX_TYPE));
         let written = toml::Table::try_from(&read).unwrap();
         assert!(written.get("execution").is_none(), "{written:?}");
         let again: BoxSpec = written.try_into().unwrap();
@@ -2833,17 +2833,17 @@ mod tests {
     #[test]
     fn typeless_entry_spec_names_box_type_and_root() {
         let report = crate::expand::ExpansionReport::default();
-        let chain = [boxes::UNTYPED_BOX_TYPE.to_owned()];
+        let chain = [boxtypes::UNTYPED_BOX_TYPE.to_owned()];
         let spec = entry_spec(
             "bare",
-            &typed_expansion(boxes::UNTYPED_BOX_TYPE),
+            &typed_expansion(boxtypes::UNTYPED_BOX_TYPE),
             &report,
             &chain,
             SpecFlags::default(),
         );
-        assert_eq!(spec.box_type, boxes::UNTYPED_BOX_TYPE);
+        assert_eq!(spec.box_type, boxtypes::UNTYPED_BOX_TYPE);
         assert_eq!(spec.type_root, None);
-        assert_eq!(spec.root(), boxes::UNTYPED_BOX_TYPE);
+        assert_eq!(spec.root(), boxtypes::UNTYPED_BOX_TYPE);
         let stored = toml::Table::try_from(&spec).unwrap();
         assert_eq!(stored["box"]["type"].as_str(), Some("box"), "{stored:?}");
         assert!(stored.get("type").is_none(), "{stored:?}");
@@ -2856,7 +2856,7 @@ mod tests {
         // So does a stored spec with no `box` table.
         untyped.remove("box");
         let read = untyped.try_into::<BoxSpec>().unwrap();
-        assert_eq!(read.box_type, boxes::UNTYPED_BOX_TYPE);
+        assert_eq!(read.box_type, boxtypes::UNTYPED_BOX_TYPE);
         let facts =
             crate::projection::TypeFacts::of_spec(&stored).expect("the spec names its root");
         assert_eq!(facts.name, "box");
@@ -2865,15 +2865,15 @@ mod tests {
 
         let file: crate::File = toml::from_str("[tasks.check]\nexec = [\"true\"]\n").unwrap();
         let mut task = task_spec("check", &file.tasks["check"], SpecFlags::default()).unwrap();
-        task.take_entry_type_in(&typed_expansion(boxes::UNTYPED_BOX_TYPE), &chain);
-        assert_eq!(task.box_type, boxes::UNTYPED_BOX_TYPE);
+        task.take_entry_type_in(&typed_expansion(boxtypes::UNTYPED_BOX_TYPE), &chain);
+        assert_eq!(task.box_type, boxtypes::UNTYPED_BOX_TYPE);
         assert_eq!(task.type_root, None);
     }
 
     #[test]
     fn project_type_extending_box_stores_box_root() {
         let report = crate::expand::ExpansionReport::default();
-        let chain = [boxes::UNTYPED_BOX_TYPE.to_owned(), "shell".to_owned()];
+        let chain = [boxtypes::UNTYPED_BOX_TYPE.to_owned(), "shell".to_owned()];
         let spec = entry_spec(
             "dev",
             &typed_expansion("shell"),
@@ -2882,7 +2882,7 @@ mod tests {
             SpecFlags::default(),
         );
         assert_eq!(spec.box_type, "shell");
-        assert_eq!(spec.type_root.as_deref(), Some(boxes::UNTYPED_BOX_TYPE));
+        assert_eq!(spec.type_root.as_deref(), Some(boxtypes::UNTYPED_BOX_TYPE));
         let stored = toml::Table::try_from(&spec).unwrap();
         assert_eq!(stored["type"]["root"].as_str(), Some("box"), "{stored:?}");
         let facts =
@@ -2894,7 +2894,7 @@ mod tests {
         let mut task = task_spec("check", &file.tasks["check"], SpecFlags::default()).unwrap();
         task.take_entry_type_in(&typed_expansion("shell"), &chain);
         assert_eq!(task.box_type, "shell");
-        assert_eq!(task.root(), boxes::UNTYPED_BOX_TYPE);
+        assert_eq!(task.root(), boxtypes::UNTYPED_BOX_TYPE);
     }
 
     #[test]

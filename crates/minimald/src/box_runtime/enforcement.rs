@@ -175,9 +175,14 @@ pub(crate) async fn re_read_classifier_fact(
         // An unplaced native daemon places no box and so refuses none, so its unreadable probe is
         // re-spelled as its placement. The placement is read once, before the probe.
         let unplaced = !guest && crate::net::classifier::daemon_unplaced(&root);
-        let decision = crate::net::classifier::decide(&root, mountinfo.as_deref(), guest, || {
-            classifier_reading(&root, guest)
-        })
+        let resolv_conf = crate::net::classifier::host_resolv_conf();
+        let decision = crate::net::classifier::decide(
+            &root,
+            mountinfo.as_deref(),
+            guest,
+            &resolv_conf,
+            || classifier_reading(&root, guest),
+        )
         .over_daemon_placement(guest, unplaced);
         set_host_ip_enforcement_fact(&decision);
         (mountinfo, decision)
@@ -240,6 +245,12 @@ pub async fn read_fact_and_watch_placement(
     read: impl FnOnce(),
 ) -> Option<tokio::task::JoinHandle<()>> {
     let at_reading = if in_guest { None } else { own_cgroup() };
+    // A guest table records no DNS servers, so comparing it with the guest's resolv.conf says nothing.
+    // A native table records the host's DNS servers, so it is compared with the host's resolv.conf.
+    if !in_guest {
+        let resolv_conf = crate::net::classifier::host_resolv_conf();
+        crate::net::classifier::log_installed_rules(&root, &resolv_conf);
+    }
     read();
     let at_reading = at_reading?;
     *FACT_CGROUP.lock().await = Some(at_reading);
@@ -718,6 +729,9 @@ enum ProcessScope {
     Namespace((u64, u64)),
     /// The supervisor and its descendants, in the daemon's own namespace.
     Tree,
+    /// The one process `root`: the shim of an in-box task run. Its command
+    /// is a process of the box, which the shim ends when it is signalled.
+    Alone,
     /// No process: the supervisor is not this daemon's child, or its
     /// namespace could not be read.
     Gone,
@@ -758,13 +772,26 @@ impl BoxProcesses {
         Self { root, scope }
     }
 
+    /// The one process `root`, a child of this daemon: the shim of an in-box
+    /// task run. `/proc/<root>/ns/pid_for_children` names the box's PID
+    /// namespace once the shim has joined it, so [`Self::of_container`]
+    /// would take every process of the box for the shim's.
+    pub(crate) fn of_shim(root: u32) -> Self {
+        let scope = if parent_of(root) == Some(std::process::id()) {
+            ProcessScope::Alone
+        } else {
+            ProcessScope::Gone
+        };
+        Self { root, scope }
+    }
+
     /// Whether `pid` is still one of the box's processes, read again from
     /// `/proc` after a scan that found it: a process in the box's PID
     /// namespace, or, in the daemon's own namespace, a child of a process in
     /// `scanned`, the processes that scan found.
     fn still_holds(&self, pid: i32, scanned: &[i32]) -> bool {
         match self.scope {
-            ProcessScope::Gone => false,
+            ProcessScope::Gone | ProcessScope::Alone => false,
             ProcessScope::Namespace(namespace) => {
                 namespace_id(std::path::Path::new(&format!("/proc/{pid}/ns/pid")))
                     == Some(namespace)
@@ -790,6 +817,11 @@ impl BoxProcesses {
                 .filter(|pid| is_live(*pid))
                 .collect(),
             ProcessScope::Tree => tree_pids_reading(self.root, children_of),
+            ProcessScope::Alone => i32::try_from(self.root)
+                .ok()
+                .filter(|root| is_live(*root))
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -1062,7 +1094,9 @@ fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<boxes::BoxId> 
 /// ([`TaskRun`]), so a stop waits for that delivery before it signals the box's own processes.
 #[derive(Debug, Default)]
 pub(crate) struct TaskContainers {
-    by_box: BTreeMap<(boxes::BoxId, u32), std::sync::Arc<std::os::fd::OwnedFd>>,
+    /// By run and supervisor pid. A reaped supervisor's pid can go to a process of another run while
+    /// the first run still holds its record, so the pid alone names no record.
+    by_run: BTreeMap<(TaskRunId, u32), (std::sync::Arc<std::os::fd::OwnedFd>, Recorded)>,
     stopping: BTreeMap<boxes::BoxId, usize>,
     /// The task runs under way, by box and run number. `true` for a run
     /// that a stop of its box overtook: it records no container again.
@@ -1078,6 +1112,20 @@ pub(crate) struct TaskRunId {
     run: u64,
 }
 
+/// What a record of [`TaskContainers`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recorded {
+    /// The supervisor of a container of its own.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no run starts a task container")
+    )]
+    Container,
+    /// The shim of a task that runs as a process of its box. A stop signals
+    /// the shim alone, and the shim ends its command's process group.
+    Shim,
+}
+
 impl TaskContainers {
     /// Records the task container `supervisor` of box `id`, pinned by
     /// `pidfd`. Refused, and nothing is recorded, while a stop of the box
@@ -1087,6 +1135,7 @@ impl TaskContainers {
         run: TaskRunId,
         supervisor: u32,
         pidfd: std::sync::Arc<std::os::fd::OwnedFd>,
+        recorded: Recorded,
     ) -> Result<(), TaskContainerRefused> {
         if self.stopping.contains_key(&run.id) {
             return Err(TaskContainerRefused::BoxStopping);
@@ -1094,7 +1143,7 @@ impl TaskContainers {
         if self.runs.get(&run) == Some(&true) {
             return Err(TaskContainerRefused::BoxStopped);
         }
-        self.by_box.insert((run.id, supervisor), pidfd);
+        self.by_run.insert((run, supervisor), (pidfd, recorded));
         // The run delivers an exit from now on, even once a stop has taken
         // this record: the stop waits for it.
         if self.runs.contains_key(&run) {
@@ -1106,7 +1155,7 @@ impl TaskContainers {
     /// Drops the record of task run `run`'s container `supervisor`, which
     /// was reaped. The run's exit stays pending until the run ends.
     fn forget(&mut self, run: TaskRunId, supervisor: u32) {
-        self.by_box.remove(&(run.id, supervisor));
+        self.by_run.remove(&(run, supervisor));
     }
 
     /// Ends task run `run`: its exit was delivered, or the run is gone.
@@ -1123,11 +1172,14 @@ impl TaskContainers {
 
     /// Takes every task container record of box `id`, so the stop that
     /// signals them cannot race a second take.
-    fn take(&mut self, id: boxes::BoxId) -> Vec<(u32, std::sync::Arc<std::os::fd::OwnedFd>)> {
+    fn take(
+        &mut self,
+        id: boxes::BoxId,
+    ) -> Vec<(u32, std::sync::Arc<std::os::fd::OwnedFd>, Recorded)> {
         let mut supervisors = Vec::new();
-        self.by_box.retain(|(boxed, supervisor), pidfd| {
-            if *boxed == id {
-                supervisors.push((*supervisor, std::sync::Arc::clone(pidfd)));
+        self.by_run.retain(|(run, supervisor), (pidfd, recorded)| {
+            if run.id == id {
+                supervisors.push((*supervisor, std::sync::Arc::clone(pidfd), *recorded));
                 false
             } else {
                 true
@@ -1158,7 +1210,7 @@ impl TaskContainers {
 
 /// The running boxes' task containers ([`TaskContainers`]).
 static TASK_CONTAINERS: std::sync::Mutex<TaskContainers> = std::sync::Mutex::new(TaskContainers {
-    by_box: BTreeMap::new(),
+    by_run: BTreeMap::new(),
     stopping: BTreeMap::new(),
     runs: BTreeMap::new(),
     exits_pending: BTreeMap::new(),
@@ -1238,9 +1290,9 @@ pub(crate) fn begin_task_run(id: boxes::BoxId) -> TaskRun {
 #[cfg(test)]
 pub(crate) fn task_containers_recorded(id: boxes::BoxId) -> usize {
     task_containers()
-        .by_box
+        .by_run
         .keys()
-        .filter(|(boxed, _)| *boxed == id)
+        .filter(|(run, _)| run.id == id)
         .count()
 }
 
@@ -1291,6 +1343,7 @@ pub(crate) enum TaskContainerRefused {
 /// kernel gives its pid to another process. A container with no pidfd is
 /// refused: a stop could only signal it by pid, which a reaped container
 /// may have left to another process.
+#[cfg(test)]
 pub(crate) fn record_task_container(
     run: TaskRunId,
     supervisor: u32,
@@ -1298,14 +1351,41 @@ pub(crate) fn record_task_container(
     record_task_container_opening(run, supervisor, pidfd_open)
 }
 
+/// Records `shim`, the shim of a command that task run `run` just started
+/// as a process of its box, so `min box stop` ends that command
+/// before the box's other processes. Refused as [`record_task_container`]
+/// is.
+///
+/// A stop signals the shim alone, through the pidfd opened here. The shim
+/// forwards the signal to its command's process group and ends that group
+/// after its grace period. No other process of the box is signalled at this
+/// step.
+pub(crate) fn record_task_shim(
+    run: TaskRunId,
+    shim: u32,
+) -> Result<TaskContainerRecord, TaskContainerRefused> {
+    let pidfd = pidfd_open(shim).map_err(TaskContainerRefused::Unpinned)?;
+    task_containers().record(run, shim, std::sync::Arc::new(pidfd), Recorded::Shim)?;
+    Ok(TaskContainerRecord {
+        run,
+        supervisor: shim,
+    })
+}
+
 /// [`record_task_container`], pinning `supervisor` with `open`.
+#[cfg(test)]
 pub(crate) fn record_task_container_opening(
     run: TaskRunId,
     supervisor: u32,
     open: impl FnOnce(u32) -> std::io::Result<std::os::fd::OwnedFd>,
 ) -> Result<TaskContainerRecord, TaskContainerRefused> {
     let pidfd = open(supervisor).map_err(TaskContainerRefused::Unpinned)?;
-    task_containers().record(run, supervisor, std::sync::Arc::new(pidfd))?;
+    task_containers().record(
+        run,
+        supervisor,
+        std::sync::Arc::new(pidfd),
+        Recorded::Container,
+    )?;
     Ok(TaskContainerRecord { run, supervisor })
 }
 
@@ -1452,23 +1532,14 @@ pub(crate) fn take_task_containers(id: boxes::BoxId) -> Vec<TaskContainer> {
     let taken = task_containers().take(id);
     taken
         .into_iter()
-        .map(|(supervisor, pidfd)| TaskContainer {
-            processes: BoxProcesses::of_container(supervisor),
+        .map(|(supervisor, pidfd, recorded)| TaskContainer {
+            processes: match recorded {
+                Recorded::Container => BoxProcesses::of_container(supervisor),
+                Recorded::Shim => BoxProcesses::of_shim(supervisor),
+            },
             pidfd,
         })
         .collect()
-}
-
-/// Pins the task container `supervisor` that a run just spawned and has not
-/// reaped, so the run itself can stop it, as a stop of the box does
-/// ([`TaskContainer::signal`]). The caller has not reaped `supervisor` yet,
-/// so the pidfd names that process for as long as the container is held.
-pub(crate) fn pin_task_container(supervisor: u32) -> std::io::Result<TaskContainer> {
-    let pidfd = pidfd_open(supervisor)?;
-    Ok(TaskContainer {
-        processes: BoxProcesses::of_container(supervisor),
-        pidfd: std::sync::Arc::new(pidfd),
-    })
 }
 
 /// The `(device, inode)` of process `pid`'s PID namespace, or `None` when
@@ -1519,6 +1590,22 @@ mod namespace_tests {
         child.wait().unwrap();
     }
 
+    // A reaped supervisor's pid can go to another run of the box while the first run still holds its
+    // record.
+    #[test]
+    fn a_task_record_drops_only_its_own_runs_entry() {
+        let id = boxes::BoxId::mint();
+        let (first, second) = (TaskRunId { id, run: 1 }, TaskRunId { id, run: 2 });
+        let pid = std::process::id();
+        let mut containers = TaskContainers::default();
+        for run in [first, second] {
+            let pidfd = std::sync::Arc::new(pidfd_open(pid).unwrap());
+            containers.record(run, pid, pidfd, Recorded::Shim).unwrap();
+        }
+        containers.forget(first, pid);
+        assert_eq!(containers.take(id).len(), 1, "the second run's shim");
+    }
+
     /// A plain child shares this process's namespace, which is the case the launcher must refuse.
     #[test]
     fn owner_by_pid_namespace_without_classifier_leaf_refuses_unrecorded_launch() {
@@ -1539,6 +1626,191 @@ mod namespace_tests {
         assert!(
             !host_address_namespaces().by_box.contains_key(&id),
             "no record"
+        );
+    }
+}
+
+#[cfg(test)]
+mod rules_version_tests {
+    use super::refused_unenforced_host_address_box;
+    use crate::net::classifier::{
+        Cause, Decision, InstalledRules, Reading, advisory_text, decide_over, installed_rules,
+    };
+    use boxes::NetworkMode;
+    use sandbox::config::Verdict;
+
+    /// A stand-in cgroup2 mount with the tree's two subtrees delegated, and its mount table line.
+    fn delegated_tree() -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let scratch = tempfile::tempdir().expect("a temp dir standing in for the cgroup2 mount");
+        let mountpoint = scratch.path().join("cgroup");
+        let root = mountpoint.join("minimald.slice");
+        for verdict in [Verdict::Deny, Verdict::Allow] {
+            let subtree = root
+                .join(sandbox::classifier::BOXES_DIR)
+                .join(verdict.dir_name());
+            std::fs::create_dir_all(&subtree).expect("the step makes the subtree");
+            for file in ["cgroup.procs", "cgroup.threads", "cgroup.subtree_control"] {
+                std::fs::write(subtree.join(file), "").expect("the step delegates the subtree");
+            }
+        }
+        let mountinfo = format!(
+            "35 30 0:26 / {} rw,relatime shared:2 - cgroup2 cgroup2 rw,nsdelegate\n",
+            mountpoint.display()
+        );
+        (scratch, root, mountinfo)
+    }
+
+    fn launch_refusal(
+        decision: &crate::net::classifier::Decision,
+        verdict: Verdict,
+        placed: bool,
+    ) -> Option<String> {
+        refused_unenforced_host_address_box(
+            false,
+            NetworkMode::HostNet,
+            verdict,
+            placed,
+            Some(decision),
+        )
+    }
+
+    #[test]
+    fn host_address_box_starts_where_host_cannot_decide() {
+        let (_scratch, root, mountinfo) = delegated_tree();
+
+        // No table: the host cannot decide per box, and a host-address box of
+        // either verdict starts unplaced, as it did before the table existed.
+        assert_eq!(installed_rules(&root, ""), InstalledRules::Absent);
+        let undecided = decide_over(
+            &root,
+            Some(&mountinfo),
+            false,
+            "",
+            || panic!("a host without the table runs no probe"),
+            || unreachable!("a native host lists no table"),
+        );
+        assert_eq!(undecided.cause(), Some(Cause::StepNotInstalled));
+        for verdict in [Verdict::Deny, Verdict::Allow] {
+            assert_eq!(
+                launch_refusal(&undecided, verdict, false),
+                None,
+                "a host that cannot decide per box starts the {verdict:?} box"
+            );
+        }
+
+        // A table installed before the rules carried a version: it still
+        // decides per box, and every box starts as it did over it.
+        std::fs::create_dir(root.join(sandbox::classifier::TABLE_MARKER)).expect("the marker");
+        std::fs::create_dir(root.join("ct-mark-mask-0x30000000")).expect("the mask record");
+        assert_eq!(
+            installed_rules(&root, ""),
+            InstalledRules::OutOfDate { recorded: None }
+        );
+        let older = decide_over(
+            &root,
+            Some(&mountinfo),
+            false,
+            "",
+            || Reading::Refused(Vec::new()),
+            || unreachable!("a native host lists no table"),
+        );
+        assert!(
+            older.can_decide_per_box(),
+            "an older table decides per box: {older:?}"
+        );
+        assert_eq!(older.cause(), Some(Cause::RulesOutOfDate));
+        for verdict in [Verdict::Deny, Verdict::Allow] {
+            assert_eq!(
+                launch_refusal(&older, verdict, true),
+                None,
+                "an older table starts the placed {verdict:?} box"
+            );
+        }
+
+        std::fs::create_dir(root.join(format!(
+            "rules-version-{}",
+            crate::net::classifier::RULES_VERSION
+        )))
+        .expect("the version record");
+        assert_eq!(installed_rules(&root, ""), InstalledRules::Current);
+    }
+
+    #[test]
+    fn older_table_is_named_at_box_create() {
+        let _fact_window = crate::box_runtime::PROBE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ClearFact;
+        impl Drop for ClearFact {
+            fn drop(&mut self) {
+                crate::net::clear_host_ip_enforcement_fact();
+            }
+        }
+        let _clear = ClearFact;
+        let (_scratch, root, mountinfo) = delegated_tree();
+        std::fs::create_dir(root.join(sandbox::classifier::TABLE_MARKER)).expect("the marker");
+        std::fs::create_dir(root.join("ct-mark-mask-0x30000000")).expect("the mask record");
+        let older = decide_over(
+            &root,
+            Some(&mountinfo),
+            false,
+            "",
+            || Reading::Refused(Vec::new()),
+            || unreachable!("a native host lists no table"),
+        );
+        crate::net::set_host_ip_enforcement_fact(&older);
+        let fact = crate::net::host_ip_enforcement_fact();
+
+        // The create reply's advisory is built from the fact's cause, and the box still starts
+        // decided per box.
+        assert_eq!(fact.cause, Some(Cause::RulesOutOfDate));
+        assert!(fact.can_decide_per_box());
+        assert_eq!(
+            super::displayed_host_ip_enforcement(
+                false,
+                NetworkMode::HostNet,
+                Verdict::Allow,
+                &fact,
+                None,
+            ),
+            Some(minimald_rpc::HostIpEnforcement::PerBox)
+        );
+        let cause = fact.cause.expect("the fact carries the cause");
+        assert_eq!(
+            cause.install_command().as_deref(),
+            Some("min finalize-install")
+        );
+        let allow = boxes::EgressPolicy {
+            allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
+            ..boxes::EgressPolicy::deny_all()
+        };
+        assert_eq!(
+            advisory_text(cause, &allow),
+            "note: the box network rules on this machine are out of date, so this box can still \
+             reach link-local addresses, such as 169.254.169.254, and 100.64.0.0/10.\n  \
+             Update them: min finalize-install"
+        );
+        assert_eq!(
+            advisory_text(cause, &boxes::EgressPolicy::deny_all()),
+            "note: the box network rules on this machine are out of date.\n  \
+             Update them: min finalize-install"
+        );
+        assert_eq!(launch_refusal(&older, Verdict::Deny, true), None);
+
+        // A table at the current version whose recorded DNS servers no longer match is named
+        // the same way, with its own reason.
+        std::fs::create_dir(root.join(format!(
+            "rules-version-{}",
+            crate::net::classifier::RULES_VERSION
+        )))
+        .expect("the version record");
+        let moved = Decision::decided()
+            .over_installed_rules(&installed_rules(&root, "nameserver 169.254.169.253\n"));
+        assert!(moved.can_decide_per_box());
+        assert_eq!(moved.cause(), Some(Cause::DnsServersChanged));
+        assert!(
+            advisory_text(Cause::DnsServersChanged, &allow)
+                .contains("Update them: min finalize-install"),
         );
     }
 }

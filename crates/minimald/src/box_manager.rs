@@ -2504,6 +2504,9 @@ enum ManagerMessage {
     /// for a box being torn down, as to [`GetRecord`](Self::GetRecord).
     /// It never starts an actor.
     BoxDir(BoxId, Responder<Option<boxes::store::BoxDir>>),
+    /// Whether the box `id` is still retained, read through the store. A
+    /// failed check counts as retained. It never starts an actor.
+    IsRetained(BoxId, Responder<bool>),
     GetBox(BoxKeyPredicate, Responder<Option<BoxHandle>>),
     /// The handle of the box's live actor, if it has one. Unlike
     /// [`GetBox`](Self::GetBox) it never starts an actor, so a stopped box stays without
@@ -2574,6 +2577,7 @@ impl ManagerMessage {
             Self::EventsSource(..) => "EventsSource",
             Self::EndedSource(..) => "EndedSource",
             Self::BoxDir(..) => "BoxDir",
+            Self::IsRetained(..) => "IsRetained",
             Self::GetBox(..) => "GetSession",
             #[cfg(target_os = "linux")]
             Self::GetRunning(..) => "GetRunning",
@@ -5477,6 +5481,10 @@ impl BoxManager {
                 })
                 .await;
             }
+            ManagerMessage::IsRetained(id, r) => {
+                r.handle(async { Ok::<_, BoxManagerError>(self.store.is_retained(id).await) })
+                    .await;
+            }
             ManagerMessage::BoxDir(id, r) => {
                 let tearing_down = self
                     .tearing_down
@@ -6983,6 +6991,19 @@ impl BoxManagerHandle {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
         let _ = self.sender.send(ManagerMessage::BoxDir(id, send)).await;
+        recv.await.expect("corresponding sessions manager is dead")
+    }
+
+    /// Whether the box `id` is still retained, read through the box store.
+    /// A failed check counts as retained. It never starts an actor.
+    ///
+    /// # Errors
+    ///
+    /// An error if the manager does not answer.
+    pub(crate) async fn is_box_retained(&self, id: BoxId) -> Result<bool, BoxManagerError> {
+        let (send, recv) = Responder::channel();
+        // Ignore send errors - the recv will also fail.
+        let _ = self.sender.send(ManagerMessage::IsRetained(id, send)).await;
         recv.await.expect("corresponding sessions manager is dead")
     }
 

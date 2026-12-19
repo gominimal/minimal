@@ -362,6 +362,12 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::NetworkFlagRefusal>().is_some() {
         return minimal::NetworkFlagRefusal::EXIT_CODE;
     }
+    if e.downcast_ref::<minimal::FileIngressRefusal>().is_some() {
+        return minimal::FileIngressRefusal::EXIT_CODE;
+    }
+    if e.downcast_ref::<minimal::AddSessionRefusal>().is_some() {
+        return minimal::AddSessionRefusal::EXIT_CODE;
+    }
     if e.downcast_ref::<minimal::task::ProjectFileNotFound>()
         .is_some()
     {
@@ -408,6 +414,11 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if let Some(refusal) = e.downcast_ref::<minimal::StartEntryRefusal>() {
         return refusal.exit_code();
     }
+    // An entry the command's type noun does not cover.
+    if e.downcast_ref::<minimal::EntryExcluded>().is_some() {
+        return minimal::EntryExcluded::EXIT_CODE;
+    }
+    // A start whose name a running box holds.
     if e.downcast_ref::<minimal::StartNameHeld>().is_some() {
         return minimal::StartNameHeld::EXIT_CODE;
     }
@@ -418,9 +429,7 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimald_rpc::HeldNameRefusal>().is_some() {
         return minimald_rpc::HeldNameRefusal::EXIT_CODE;
     }
-    if e.downcast_ref::<minimal::SessionEntryUndecided>().is_some() {
-        return minimal::SessionEntryUndecided::EXIT_CODE;
-    }
+    // An invalid project `minimal.toml` refuses the activation with exit 3.
     if e.downcast_ref::<minimal::ProjectFileInvalid>().is_some() {
         return 3;
     }
@@ -1416,37 +1425,43 @@ mod tests {
 
     #[test]
     fn start_entry_refusals_exit_with_their_codes() {
-        use minimal::{StartEntryRefusal, StartVerb};
+        use minimal::{StartEntryRefusal, TypeFilter};
         let entry = || "build".to_owned();
         for (refusal, code) in [
             (
                 StartEntryRefusal::Unknown {
-                    verb: StartVerb::Box,
+                    filter: TypeFilter::ANY,
                     entry: entry(),
                     entries: Vec::new(),
-                },
-                4,
-            ),
-            (
-                StartEntryRefusal::NotSession {
-                    entry: entry(),
-                    box_type: Some("task".to_owned()),
-                    hint: None,
                 },
                 4,
             ),
             (
                 StartEntryRefusal::Several {
-                    verb: StartVerb::Session,
+                    filter: TypeFilter::SESSION,
                     entries: Vec::new(),
                 },
                 2,
             ),
-            (StartEntryRefusal::DefaultBlocked { box_type: None }, 2),
+            (
+                StartEntryRefusal::DefaultBlocked {
+                    filter: TypeFilter::SESSION,
+                    box_type: None,
+                },
+                2,
+            ),
         ] {
             let err = anyhow::Error::new(refusal);
             assert_eq!(failure_exit_code(&err), code, "{err:#}");
         }
+        let excluded = anyhow::Error::new(minimal::EntryExcluded {
+            filter: TypeFilter::SESSION,
+            action: "start",
+            entry: entry(),
+            box_type: Some("task".to_owned()),
+            hint: None,
+        });
+        assert_eq!(failure_exit_code(&excluded), 4, "{excluded:#}");
     }
 
     #[test]
@@ -1718,12 +1733,18 @@ mod tests {
                 2,
             ),
             (
-                minimal::BoxAttachRefusal::AmbiguousSessions {
+                minimal::BoxAttachRefusal::Ambiguous {
+                    filter: minimal::TypeFilter::SESSION,
                     candidates: Vec::new(),
                 },
                 2,
             ),
-            (minimal::BoxAttachRefusal::NoSessionCandidate, 4),
+            (
+                minimal::BoxAttachRefusal::NoCandidate {
+                    filter: minimal::TypeFilter::SESSION,
+                },
+                4,
+            ),
         ] {
             let err = anyhow::Error::new(refusal);
             assert_eq!(failure_exit_code(&err), code, "{err:#}");
@@ -2320,6 +2341,13 @@ mod tests {
                 "output_failed",
                 1,
             ),
+            (
+                anyhow::Error::new(minimal::AddSessionRefusal {
+                    message: "min add --session is now --box. Run min add --box jq".into(),
+                }),
+                "unspecified",
+                2,
+            ),
             (anyhow::anyhow!("something else"), "unspecified", 1),
         ];
         for (err, kind, exit) in rows {
@@ -2370,7 +2398,7 @@ mod tests {
             ),
             (
                 anyhow::Error::new(minimal::StartEntryRefusal::Unknown {
-                    verb: minimal::StartVerb::Box,
+                    filter: minimal::TypeFilter::ANY,
                     entry: "nope".into(),
                     entries: vec!["web".into(), "default".into()],
                 }),

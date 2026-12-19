@@ -1443,15 +1443,57 @@ pub(crate) mod tests {
         assert!(result.is_err());
     }
 
-    pub(crate) fn box_connection(proxy: &Arc<Proxy>) -> tokio::io::DuplexStream {
-        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    /// The token a test's box connection presents to the listener.
+    pub(crate) const BOX_TOKEN: [u8; TOKEN_LEN] = [0x5a; TOKEN_LEN];
+
+    /// Serves `proxy` behind a [`Listener`] at a fresh socket, with the token and attachment check
+    /// the `bep` binary serves with. Gives the socket's path and the first delivery the listener
+    /// admits.
+    pub(crate) fn listen(
+        proxy: &Arc<Proxy>,
+    ) -> (std::path::PathBuf, tokio::sync::oneshot::Receiver<Delivery>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listener.sock");
+        let listener = Listener::bind(&path, BOX_TOKEN, Arc::new(PeerAttested)).unwrap();
+        let (admitted, first) = tokio::sync::oneshot::channel();
+        let admitted = Arc::new(Mutex::new(Some(admitted)));
         let proxy = Arc::clone(proxy);
-        tokio::spawn(async move { proxy.serve(delivery(), theirs).await });
-        ours
+        tokio::spawn(async move {
+            let _dir = dir;
+            listener
+                .run(move |delivery, stream| {
+                    if let Some(admitted) = admitted.lock().unwrap().take() {
+                        let _ = admitted.send(delivery);
+                    }
+                    let proxy = Arc::clone(&proxy);
+                    async move { proxy.serve(delivery, stream).await }
+                })
+                .await
+        });
+        (path, first)
+    }
+
+    /// A box's connection to `proxy` through its listener, after the listener admitted it.
+    pub(crate) async fn box_connection(proxy: &Arc<Proxy>) -> UnixStream {
+        box_connection_as(proxy, delivery()).await
+    }
+
+    /// A box's connection that presents `delivery` to `proxy`'s listener.
+    pub(crate) async fn box_connection_as(proxy: &Arc<Proxy>, delivery: Delivery) -> UnixStream {
+        let (path, admitted) = listen(proxy);
+        let mut stream = UnixStream::connect(&path).await.unwrap();
+        stream.write_all(&BOX_TOKEN).await.unwrap();
+        stream.write_all(&delivery.emit()).await.unwrap();
+        let admitted = tokio::time::timeout(crate::listener::PRESENT_TIMEOUT, admitted)
+            .await
+            .expect("the listener admits a connection that presents the token and a header")
+            .unwrap();
+        assert_eq!(admitted, delivery);
+        stream
     }
 
     async fn exchange(proxy: &Arc<Proxy>, bytes: &[u8]) -> String {
-        let mut stream = box_connection(proxy);
+        let mut stream = box_connection(proxy).await;
         stream.write_all(bytes).await.unwrap();
         let mut out = Vec::new();
         tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut out))
@@ -1492,22 +1534,83 @@ pub(crate) mod tests {
     pub(crate) const CONNECT_GITHUB: &[u8] =
         b"CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n";
 
+    /// A writer that keeps what the listener and the proxy log, so a test can show the refusal.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logged {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_requests_pass_the_listener_checks() {
+        let log = Logged::default();
+        let sink = log.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || sink.clone())
+                .finish(),
+        );
+        let h = harness().await;
+
+        let (path, mut admitted) = listen(&h.proxy);
+        let mut skipped = UnixStream::connect(&path).await.unwrap();
+        skipped.write_all(&delivery().emit()).await.unwrap();
+        skipped.write_all(CONNECT_GITHUB).await.unwrap();
+        // The listener closes with bytes unread, so the close can arrive as a reset.
+        let mut answer = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), skipped.read_to_end(&mut answer))
+            .await
+            .expect("the listener closes a connection that skips the token");
+        if let Err(err) = read {
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionReset, "{err}");
+        }
+        assert!(
+            answer.is_empty(),
+            "the proxy answered a connection that skipped the token: {}",
+            String::from_utf8_lossy(&answer)
+        );
+        assert!(
+            admitted.try_recv().is_err(),
+            "the listener admitted a connection that skipped the token"
+        );
+        assert!(
+            log.text().contains("token_mismatch"),
+            "the listener logged no token refusal:\n{}",
+            log.text()
+        );
+        assert!(
+            h.audit.lock().unwrap().is_empty(),
+            "the proxy audited a request from a connection the listener refused"
+        );
+
+        let mut stream = box_connection(&h.proxy).await;
+        stream.write_all(CONNECT_GITHUB).await.unwrap();
+        let head = response_head(&mut stream).await;
+        assert!(
+            head.starts_with("HTTP/1.1 200 "),
+            "the proxy refused a connection that presented the token: {head}\n{}",
+            log.text()
+        );
+    }
+
     #[tokio::test]
     async fn proxy_offers_http11_only_on_both_legs() {
         let h = harness().await;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("listener.sock");
-        let token = [0x5a; TOKEN_LEN];
-        let listener = Listener::bind(&path, token, Arc::new(PeerAttested)).unwrap();
-        let proxy = Arc::clone(&h.proxy);
-        tokio::spawn(listener.run(move |delivery, stream| {
-            let proxy = Arc::clone(&proxy);
-            async move { proxy.serve(delivery, stream).await }
-        }));
-
-        let mut stream = UnixStream::connect(&path).await.unwrap();
-        stream.write_all(&token).await.unwrap();
-        stream.write_all(&delivery().emit()).await.unwrap();
+        let mut stream = box_connection(&h.proxy).await;
         stream.write_all(CONNECT_GITHUB).await.unwrap();
         let head = response_head(&mut stream).await;
         assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
@@ -1537,7 +1640,7 @@ pub(crate) mod tests {
             ["GET /zen HTTP/1.1\r\nhost: api.github.com\r\n\r\n"]
         );
 
-        let mut stream = box_connection(&h.proxy);
+        let mut stream = box_connection(&h.proxy).await;
         stream.write_all(CONNECT_GITHUB).await.unwrap();
         assert!(
             response_head(&mut stream)
@@ -1588,7 +1691,7 @@ pub(crate) mod tests {
 
         let name = ServerName::try_from("api.github.com").unwrap();
         let refused = box_tls(&root, &[b"h2"])
-            .connect(name, direct_tls_connection(&proxy))
+            .connect(name, direct_tls_connection(&proxy).await)
             .await;
         assert!(refused.is_err(), "an h2-only client completed direct TLS");
 
@@ -1684,7 +1787,7 @@ pub(crate) mod tests {
     async fn connect_and_absolute_form_accepted_over_http11_only() {
         let h = harness().await;
 
-        let mut stream = box_connection(&h.proxy);
+        let mut stream = box_connection(&h.proxy).await;
         stream.write_all(CONNECT_GITHUB).await.unwrap();
         let head = response_head(&mut stream).await;
         assert_eq!(head, "HTTP/1.1 200 Connection Established\r\n\r\n");
@@ -1813,7 +1916,7 @@ pub(crate) mod tests {
     async fn head_split_after_its_first_byte_times_out_at_head_timeout_total() {
         let h = harness().await;
         let start = tokio::time::Instant::now();
-        let mut stream = box_connection(&h.proxy);
+        let mut stream = box_connection(&h.proxy).await;
         tokio::time::sleep(HEAD_TIMEOUT.checked_sub(Duration::from_secs(1)).unwrap()).await;
         stream.write_all(b"G").await.unwrap();
         stream.write_all(b"ET / HTTP/1.1\r\n").await.unwrap();
@@ -1856,13 +1959,10 @@ pub(crate) mod tests {
         }
     }
 
-    fn direct_tls_connection(proxy: &Arc<Proxy>) -> tokio::io::DuplexStream {
+    async fn direct_tls_connection(proxy: &Arc<Proxy>) -> UnixStream {
         let mut delivery = delivery();
         delivery.destination.set_port(443);
-        let (ours, theirs) = tokio::io::duplex(64 * 1024);
-        let proxy = Arc::clone(proxy);
-        tokio::spawn(async move { proxy.serve(delivery, theirs).await });
-        ours
+        box_connection_as(proxy, delivery).await
     }
 
     #[tokio::test]
@@ -1887,7 +1987,7 @@ pub(crate) mod tests {
 
         let name = ServerName::try_from("api.github.com").unwrap();
         let mut tls = box_tls(&root, &[b"h2", ALPN_HTTP11])
-            .connect(name, direct_tls_connection(&proxy))
+            .connect(name, direct_tls_connection(&proxy).await)
             .await
             .expect("the box's direct TLS completes under the interception root");
         assert_eq!(tls.get_ref().1.alpn_protocol(), Some(ALPN_HTTP11));
@@ -1937,7 +2037,7 @@ pub(crate) mod tests {
             let refused = tokio::time::timeout(
                 Duration::from_secs(10),
                 box_tls(&h.root, &[ALPN_HTTP11])
-                    .connect(name.clone(), direct_tls_connection(&h.proxy)),
+                    .connect(name.clone(), direct_tls_connection(&h.proxy).await),
             )
             .await
             .expect("the proxy closes the connection");

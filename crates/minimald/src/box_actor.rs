@@ -463,13 +463,9 @@ enum BoxMessage {
     /// The actor's handle to its record in the box store. The handle reads
     /// through the store after the actor stops.
     GetRecordHandle(oneshot::Sender<BoxRecordHandle>),
-    /// The daemon's shared gvproxy switch, reached through the session because
-    /// that is the handle the task path holds.
+    /// The daemon's shared gvproxy switch, for a test to read its leases.
+    #[cfg(test)]
     GetNetSwitch(oneshot::Sender<Arc<Mutex<crate::net::SwitchClient>>>),
-    /// Whether this daemon opted out of the deny-all egress default,
-    /// read by the task path so a task resolves its session's
-    /// effective egress the same way the launcher does.
-    GetDenyAllOptOut(oneshot::Sender<bool>),
     /// Hand back the box's composition, if it has one. Sourced from
     /// the persisted snapshot: `BoxActor::run` loads it at spawn, so this
     /// answers for an actor brought up from disk after a restart.
@@ -607,6 +603,39 @@ enum BoxMessage {
     /// can queue messages behind it in a known order.
     #[cfg(test)]
     HoldUntil(oneshot::Sender<()>, oneshot::Receiver<()>),
+}
+
+/// How a stop of the box ended, as its caller is answered.
+type StopResult = Result<boxes::core::record::StopEnding, std::io::Error>;
+
+/// The answer to the message that ended the actor, with the channel it goes back on.
+#[derive(Debug)]
+enum EndingReply {
+    Stop(oneshot::Sender<StopResult>, StopResult),
+    Restart(
+        oneshot::Sender<Result<bool, RestartError>>,
+        Result<bool, RestartError>,
+    ),
+    Resume(
+        oneshot::Sender<Result<bool, AttachError>>,
+        Result<bool, AttachError>,
+    ),
+}
+
+impl EndingReply {
+    fn send(self) {
+        match self {
+            Self::Stop(reply, stopped) => {
+                let _ = reply.send(stopped);
+            }
+            Self::Restart(reply, restarted) => {
+                let _ = reply.send(restarted);
+            }
+            Self::Resume(reply, resumed) => {
+                let _ = reply.send(resumed);
+            }
+        }
+    }
 }
 
 /// Manages one box from the moment its record is allocated. It owns its record's writes and
@@ -799,6 +828,9 @@ pub struct BoxActor {
     /// nothing: a launch could run an `until_complete` entrypoint a second
     /// time.
     exit_unsettled: bool,
+    /// The answer to the stop, restart or resume that ends this actor, sent once the manager has
+    /// been told to evict it.
+    ending_reply: Option<EndingReply>,
     /// Set by [`Self::end_on_failed_start`] once it set the record to
     /// `stopped`, for the `EnsureHost` arm to end the actor.
     start_failed_recorded: bool,
@@ -931,6 +963,7 @@ impl BoxActor {
             held_spec: None,
             entrypoint_watch: None,
             exit_unsettled: false,
+            ending_reply: None,
             start_failed_recorded: false,
             resume_in_flight: false,
             resume_attach_minted: false,
@@ -2388,10 +2421,16 @@ impl BoxActor {
         if matches!(teardown, Teardown::SelfInitiated) {
             let box_id = *self.record.id();
             let manager = self.manager.clone();
+            let ending_reply = self.ending_reply.take();
             // Close the mailbox first (see above), then notify the manager.
             drop(self);
             if let Some(manager) = manager.upgrade() {
                 manager.evict(box_id).await;
+            }
+            // After the eviction: the request the caller sends next is not given the handle of this
+            // actor.
+            if let Some(reply) = ending_reply {
+                reply.send();
             }
         }
     }
@@ -2833,7 +2872,7 @@ impl BoxActor {
                     // The stop wrote the kept timeout ending. The
                     // box is `exited`, and the manager answers from its
                     // record. No actor hosts an ended box.
-                    let _ = reply.send(stopped);
+                    self.ending_reply = Some(EndingReply::Stop(reply, stopped));
                     return ControlFlow::Break(Teardown::SelfInitiated);
                 }
                 if stopped.is_err() {
@@ -2842,7 +2881,7 @@ impl BoxActor {
                     let _ = reply.send(stopped);
                     return ControlFlow::Continue(());
                 }
-                let _ = reply.send(stopped);
+                self.ending_reply = Some(EndingReply::Stop(reply, stopped));
                 // The actor ends with the box, and evicts itself: no actor
                 // hosts a stopped box.
                 return ControlFlow::Break(Teardown::SelfInitiated);
@@ -2866,10 +2905,12 @@ impl BoxActor {
                         | boxes::core::record::RecordState::Exited(_)))
                 ) && self.unrecorded_stop.is_none()
                     && !self.has_live_host();
-                let _ = reply.send(restarted);
                 if ended {
+                    // Answered by the teardown, after the eviction, as a stop is.
+                    self.ending_reply = Some(EndingReply::Restart(reply, restarted));
                     return ControlFlow::Break(Teardown::SelfInitiated);
                 }
+                let _ = reply.send(restarted);
             }
             BoxMessage::ResumeDetached {
                 box_hnd,
@@ -2888,10 +2929,12 @@ impl BoxActor {
                         | boxes::core::record::RecordState::Exited(_)))
                 ) && self.unrecorded_stop.is_none()
                     && !self.has_live_host();
-                let _ = reply.send(resumed);
                 if ended {
+                    // Answered by the teardown, after the eviction, as a stop is.
+                    self.ending_reply = Some(EndingReply::Resume(reply, resumed));
                     return ControlFlow::Break(Teardown::SelfInitiated);
                 }
+                let _ = reply.send(resumed);
             }
             BoxMessage::RunDetachHooks(r) => {
                 self.run_hooks_headless(crate::hooks::HookEvent::Detach)
@@ -2996,15 +3039,9 @@ impl BoxActor {
             BoxMessage::GetRecordHandle(r) => {
                 let _ = r.send(self.record.clone());
             }
+            #[cfg(test)]
             BoxMessage::GetNetSwitch(r) => {
                 let _ = r.send(Arc::clone(&self.net_switch));
-            }
-            BoxMessage::GetDenyAllOptOut(r) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "the asker may already be gone; there is nothing to answer then"
-                )]
-                let _ = r.send(self.deny_all_opt_out);
             }
             #[cfg(test)]
             BoxMessage::PeekComposition(r) => {

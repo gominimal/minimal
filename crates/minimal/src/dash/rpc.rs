@@ -991,7 +991,7 @@ pub(super) async fn resolve_project_off_worker(
     dir: &camino::Utf8Path,
 ) -> Result<(camino::Utf8PathBuf, bool), anyhow::Error> {
     let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_in_one_project_reading(move || {
         // The TUI owns the screen: the create puts the file's hints on the
         // status line.
         let root = crate::resolve_upload_root_quiet(&dir)?;
@@ -1027,7 +1027,9 @@ impl PickedEntry {
 /// network and policy `min box start` gives the entry, the
 /// entry's expansion, the project root `upload_root`, and the
 /// box's spec with its hooks. The request's `name` is the spec's
-/// `[box] name`, as `min box start --name` gives it.
+/// `[box] name`, as `min box start --name` gives it. The request's network
+/// mode is the form's: when it is the entry's own mode the start runs with no
+/// `--network`, and otherwise the form's mode is the start's `--network`.
 ///
 /// # Errors
 ///
@@ -1051,7 +1053,7 @@ fn put_picked_entry(
 }
 
 /// [`put_picked_entry`] with `store` as the host's native store.
-fn put_picked_entry_with(
+pub(crate) fn put_picked_entry_with(
     request: &mut CreateSessionRequest,
     contribution: &mut boxes::wire::request::WireContribution,
     upload_root: &camino::Utf8Path,
@@ -1077,7 +1079,12 @@ fn put_picked_entry_with(
         .and_then(|bytes| crate::sole_startable_entry(bytes, &entries));
     let picked_entry = match sole {
         Some(entry) if picked.name.as_deref().is_none_or(|name| name == entry.name) => entry,
-        _ => crate::pick_session_start_entry(&entries, picked.name.as_deref())?,
+        _ => crate::pick_start_entry(
+            crate::TypeFilter::SESSION,
+            None,
+            &entries,
+            picked.name.as_deref(),
+        )?,
     };
     // The entry's attributes must fit a start, as for `min session start`. The refusal names the
     // dashboard, where the person started it.
@@ -1093,39 +1100,21 @@ fn put_picked_entry_with(
         .map(|bytes| crate::picked_spec_io(bytes, &picked_entry))
         .transpose()?;
     let entry = picked_entry.name;
-    // The form's mode acts as `--network`, so it would replace the entry's `network.mode`. An
-    // entry whose declared mode differs is refused, and the request gets no spec and no
-    // expansion. It stays only until the create form preselects the entry's declared
-    // `network.mode`.
-    let egress = crate::project_egress(&dir, Some(&entry))?;
-    if let Some(declared) = egress.mode
-        && declared != request.config.network
-    {
-        anyhow::bail!(
-            "the entry {entry} declares network mode {declared}, but the create form has \
-             {form}. Run min box start {entry} to start it with its own network mode.",
-            declared = declared.word(),
-            form = request.config.network.word(),
-        );
-    }
-    // `check_project` reads the form's mode as a `--network` flag, so its
-    // ingress refusal names a flag the dashboard does not have. Refuse
-    // here with the form's own next step.
-    if egress.ingress.is_some() && request.config.network != boxes::NetworkMode::OwnIp {
-        anyhow::bail!(
-            "the entry {entry} declares network.ingress, which needs network mode own_ip. \
-             Pick own_ip in the create form."
-        );
-    }
     // The entry's `[network]`, `[secrets]` and Box Egress Proxy settings,
-    // through the checks `min box start` runs. The form's network mode is
+    // through the checks `min box start` runs. The form opens with the
+    // entry's own mode, so a form left as it opened starts the entry as
+    // `min box start <entry>` does. A mode the person changed in the form is
     // the create's `--network`, and the form sets no other flag.
+    let form_network = request.config.network;
+    let own_network = entry_network_mode(&dir, &entry)?;
     let global = picked.global.clone().unwrap_or_default();
     let mut args = crate::cli::ActivateArgs::unflagged();
-    args.network = Some(
-        crate::cli::parse_network_mode(request.config.network.word())
-            .map_err(|error| anyhow::anyhow!(error))?,
-    );
+    if form_network != own_network {
+        args.network = Some(
+            crate::cli::parse_network_mode(form_network.word())
+                .map_err(|error| anyhow::anyhow!(error))?,
+        );
+    }
     let checks = crate::check_project(
         &global,
         &mut args,
@@ -1142,6 +1131,7 @@ fn put_picked_entry_with(
     tracing::debug!(
         entry = %entry,
         network = request.config.network.word(),
+        form_changed_network = form_network != own_network,
         egress = request.config.policy.egress.is_some(),
         github_grants = checks.github_grants.len(),
         store_grants = checks.store_grants.len(),
@@ -1186,6 +1176,23 @@ pub(crate) struct BoxGrants {
     proxy_log: Option<PathBuf>,
 }
 
+/// The network mode `min box start <entry>` gives `entry` of the project at `dir` with no
+/// `--network`: the entry's `network.mode`, else the default mode.
+///
+/// # Errors
+///
+/// Fails on a `minimal.toml` that does not load, and on network settings that a start refuses to
+/// read.
+pub(crate) fn entry_network_mode(
+    dir: &camino::Utf8Path,
+    entry: &str,
+) -> Result<NetworkMode, anyhow::Error> {
+    let egress = crate::project_egress(dir, Some(entry))?;
+    Ok(egress
+        .mode
+        .unwrap_or_else(|| crate::cli::default_network_mode().into()))
+}
+
 /// [`put_picked_entry`], off the async worker: it reads the project's
 /// `minimal.toml` and the client configuration, and a stalled mount must
 /// not stall the dashboard.
@@ -1202,7 +1209,7 @@ async fn put_picked_entry_off_worker(
     ),
     anyhow::Error,
 > {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_in_one_project_reading(move || {
         let grants = put_picked_entry(&mut request, &mut contribution, &upload_root, &picked)?;
         Ok::<_, anyhow::Error>((request, contribution, grants))
     })
@@ -1213,6 +1220,31 @@ async fn put_picked_entry_off_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dashboard resolves the upload root on a blocking thread from the start's one reading,
+    /// so a `minimal.toml` written nearer the directory during the start does not move the root.
+    #[tokio::test]
+    async fn the_upload_root_comes_from_the_starts_reading() {
+        let project = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(project.path())
+            .unwrap()
+            .to_path_buf();
+        std::fs::write(root.join(mfile::MFILE_NAME), "[project]\nname = \"web\"\n").unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let (during, _) = crate::with_one_project_reading(async {
+            crate::project_file_quiet(&sub).unwrap();
+            std::fs::write(sub.join(mfile::MFILE_NAME), "[project]\nname = \"api\"\n").unwrap();
+            resolve_project_off_worker(&sub).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(during, root);
+
+        let (after, _) = resolve_project_off_worker(&sub).await.unwrap();
+        assert_eq!(after, sub);
+    }
 
     /// A stand-in VM host daemon on `control_sock`: it answers one connection per reply in
     /// `replies`, in order, and hands back the request lines it read. Each connection is held
@@ -2055,7 +2087,8 @@ mod tests {
         ] {
             let entries = crate::project_entries(&root).unwrap();
             let start = crate::StartEntry {
-                verb: crate::StartVerb::Box,
+                filter: crate::TypeFilter::ANY,
+                command: "min box start",
                 entry: entry.map(str::to_owned),
                 name: None,
                 detach: true,
@@ -2303,7 +2336,8 @@ mod tests {
 
         let entries = crate::project_entries(&root).unwrap();
         let start = crate::StartEntry {
-            verb: crate::StartVerb::Box,
+            filter: crate::TypeFilter::ANY,
+            command: "min box start",
             entry: Some("dev".to_owned()),
             name: None,
             detach: true,
@@ -2484,36 +2518,41 @@ mod tests {
         assert!(contribution.entry.is_some());
     }
 
+    /// A form left with the entry's own mode starts the entry with that mode, and a mode the person
+    /// picked in the form is the start's `--network`.
     #[test]
-    fn dashboard_create_refuses_an_entry_whose_network_mode_differs_from_the_form() {
+    fn dashboard_create_takes_the_form_mode_as_network_only_when_changed() {
         let (result, request, contribution) = dashboard_request_for_entry_with(
+            "[sessions.dev.network]\nmode = \"none\"\n",
+            NetworkMode::NoNet,
+        );
+        result.expect("the entry starts with its own mode");
+        assert_eq!(request.config.network, NetworkMode::NoNet);
+        assert!(contribution.entry.is_some());
+
+        let (result, request, _) = dashboard_request_for_entry_with(
             "[sessions.dev.network]\nmode = \"none\"\n",
             NetworkMode::HostNet,
         );
-        let error = result.expect_err("an entry whose network.mode differs is refused");
-        assert_eq!(
-            format!("{error:#}"),
-            "the entry dev declares network mode none, but the create form has host_ip. \
-             Run min box start dev to start it with its own network mode."
-        );
-        assert!(request.spec.is_none());
-        assert!(contribution.entry.is_none());
+        result.expect("the form's mode replaces the entry's");
+        assert_eq!(request.config.network, NetworkMode::HostNet);
     }
 
+    /// The entry's own mode is its `network.mode`, else the mode a start with no `--network` gives.
     #[test]
-    fn dashboard_create_refuses_an_entry_with_ingress_off_own_ip() {
-        let (result, request, contribution) = dashboard_request_for_entry_with(
-            "[[sessions.dev.network.ingress]]\nproto = \"tcp\"\nport = 8080\n",
-            NetworkMode::HostNet,
-        );
-        let error = result.expect_err("an entry with ingress off own_ip is refused");
+    fn entry_network_mode_is_the_mode_a_start_gives() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[sessions.dev.network]\nmode = \"own_ip\"\n\n[sessions.web]\n",
+        )
+        .unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        assert_eq!(entry_network_mode(root, "dev").unwrap(), NetworkMode::OwnIp);
         assert_eq!(
-            format!("{error:#}"),
-            "the entry dev declares network.ingress, which needs network mode own_ip. Pick \
-             own_ip in the create form."
+            entry_network_mode(root, "web").unwrap(),
+            crate::cli::default_network_mode().into()
         );
-        assert!(request.spec.is_none());
-        assert!(contribution.entry.is_none());
     }
 
     #[test]

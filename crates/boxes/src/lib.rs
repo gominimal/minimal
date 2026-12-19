@@ -1,6 +1,6 @@
 //! The box record and name, plus the modules for the store, wire, daemon and client sides. The
-//! box id, the network rules and the terminal text escaping are defined in `boxtypes` and
-//! re-exported here under their old paths.
+//! box id, the network rules, the terminal text escaping, the composition types and their wire
+//! messages are defined in `boxtypes` and re-exported here under their old paths.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -17,7 +17,7 @@ pub use client_config::credential_rules;
 pub use client_config::keys;
 pub mod events;
 pub mod store;
-pub mod wire;
+pub use boxtypes::wire;
 
 pub use boxtypes::network::{
     BoxPolicy, CredentialedUpstream, DynamicIngress, EGRESS_DEFAULT_PHASE, EffectiveBoxPolicy,
@@ -279,11 +279,12 @@ pub struct Record {
     #[serde(default)]
     pub box_addresses: Option<BoxAddresses>,
 
-    /// The task addresses the same registration handed: the switch addresses this box's task runs
-    /// attach at, one run per address at a time. Each is a row on the host carrying the box's id and
-    /// egress, withdrawn with the box. Kept off [`BoxAddresses`] so that pair stays `Copy`. Empty for
-    /// a record that handed no box addresses, and a VM-backed task run under such a record is
-    /// refused and the session must be re-activated.
+    /// The task addresses the same registration handed: the switch addresses the package builds this
+    /// box asks for attach at, one process per address at a time. Each is a row on the host carrying
+    /// the box's id and egress, withdrawn with the box. Kept off [`BoxAddresses`] so that pair stays
+    /// `Copy`. Empty for a record that handed no box addresses: a `host_ip` box on a VM host then
+    /// refuses a package build that needs the network until an attach registers the addresses. A task
+    /// that runs in the box does not read this list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_addresses: Vec<std::net::Ipv4Addr>,
 

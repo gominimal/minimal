@@ -13964,6 +13964,70 @@ async fn stop_ends_the_recorded_task_containers() {
     entrypoint.await.unwrap().unwrap();
 }
 
+/// A stop signals the shim of an in-box task run and no other process. The shim ends its own
+/// command. Every other process of the box is left for the stop's next step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_signals_only_the_shim_of_an_in_box_task_run() {
+    let box_id = BoxId::mint();
+    let dir = tempfile::tempdir().unwrap();
+    let (trapped, termed) = (dir.path().join("trapped"), dir.path().join("termed"));
+    let checked = dir.path().join("checked");
+    // The stand-in shim exits 0 at TERM. Its child stands in for another
+    // process of the box: it notes a TERM in a file, and runs on until the
+    // test has checked it. The counts bound both loops when the test fails.
+    let child = spawn_stand_in_box(&format!(
+        "(trap ': > \"{termed}\"' TERM; \
+         echo \"$(exec sh -c 'echo $PPID')\" > \"{trapped}.new\"; \
+         mv \"{trapped}.new\" \"{trapped}\"; i=0; \
+         while [ ! -e \"{checked}\" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done) & \
+         trap 'exit 0' TERM; i=0; \
+         while [ ! -e \"{trapped}\" ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i+1)); done",
+        termed = termed.display(),
+        trapped = trapped.display(),
+        checked = checked.display(),
+    ));
+    let cleanup = KillOnDrop::pin(&child);
+    let _record = crate::box_runtime::record_task_shim(
+        crate::box_runtime::untracked_task_run(box_id),
+        child.id(),
+    )
+    .unwrap();
+    let entrypoint = stand_in_entrypoint(child);
+
+    let started = std::time::Instant::now();
+    let _stop = super::stop_task_containers(
+        box_id,
+        &entrypoint,
+        false,
+        Duration::from_secs(5),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the shim ends within the stop's grace period"
+    );
+    // The drop on a timeout kills the shim, so its blocking waiter ends.
+    let exit = tokio::time::timeout(Duration::from_secs(10), entrypoint).await;
+    drop(cleanup);
+    let exit = exit.expect("the stop ends the shim").unwrap().unwrap();
+    assert_eq!(exit.code, 0, "the shim got the stop's SIGTERM");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let other: libc::pid_t = std::fs::read_to_string(&trapped)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 delivers nothing.
+    let runs = unsafe { libc::kill(other, 0) } == 0;
+    std::fs::write(&checked, "").unwrap();
+    assert!(runs, "the other process outlives the shim");
+    assert!(
+        !termed.exists(),
+        "the stop signalled a process other than the shim"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_forces_the_recorded_task_containers() {
     let box_id = BoxId::mint();
@@ -14427,6 +14491,44 @@ fn a_task_run_begun_during_a_stop_records_no_container_after_it() {
     drop(begun);
 }
 
+/// Makes each box directory of `server` read-only, and gives their paths.
+/// A record write then cannot create its staging file, and record reads
+/// still work. Root ignores the mode, so where a probe write still succeeds
+/// this restores the directories and gives `None`, and the caller skips.
+async fn make_box_dirs_read_only(server: &TestServer) -> Option<Vec<std::path::PathBuf>> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let sessions = server
+        .state
+        .minimal_state_dir()
+        .await
+        .as_utf8_path()
+        .join("sessions");
+    let mut dirs = Vec::new();
+    for entry in std::fs::read_dir(&sessions).unwrap() {
+        let dir = entry.unwrap().path();
+        if dir.is_dir() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let probe = dir.join("probe");
+            dirs.push(dir);
+            if std::fs::write(&probe, b"").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                restore_box_dirs(&dirs);
+                return None;
+            }
+        }
+    }
+    Some(dirs)
+}
+
+/// Gives each directory that [`make_box_dirs_read_only`] changed its owner's
+/// write permission back.
+fn restore_box_dirs(dirs: &[std::path::PathBuf]) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for dir in dirs {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
     use boxes::core::record::RecordState;
@@ -14445,24 +14547,11 @@ async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
         .await
         .expect("an Active session should be able to launch a headless host");
 
-    // A directory where the record's staging file belongs: every record
-    // write fails, and record reads still work.
-    let sessions = server
-        .state
-        .minimal_state_dir()
-        .await
-        .as_utf8_path()
-        .join("sessions");
-    let mut staged = Vec::new();
-    for entry in std::fs::read_dir(&sessions).unwrap() {
-        let dir = entry.unwrap().path();
-        if dir.is_dir() {
-            let tmp = dir.join("record.json.tmp");
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::create_dir(&tmp).unwrap();
-            staged.push(tmp);
-        }
-    }
+    // A box directory that takes no new file: every record write fails,
+    // and record reads still work.
+    let Some(staged) = make_box_dirs_read_only(&server).await else {
+        return;
+    };
     assert_eq!(staged.len(), 1, "the server holds one box");
 
     handle
@@ -14482,9 +14571,7 @@ async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
         "the refusal says why: {refused}"
     );
 
-    for tmp in &staged {
-        std::fs::remove_dir(tmp).unwrap();
-    }
+    restore_box_dirs(&staged);
     let ending = handle
         .stop_box(false, Duration::from_secs(5))
         .await
@@ -14530,25 +14617,12 @@ async fn stop_box_with_an_unwritable_record_still_marks_name_stopped() {
         .unwrap()
         .expect("the box resolves while it runs");
 
-    // A directory where the record's staging file belongs: every record
-    // write fails, and record reads still work.
-    let sessions = server
-        .state
-        .minimal_state_dir()
-        .await
-        .as_utf8_path()
-        .join("sessions");
-    let mut staged = 0;
-    for entry in std::fs::read_dir(&sessions).unwrap() {
-        let dir = entry.unwrap().path();
-        if dir.is_dir() {
-            let tmp = dir.join("record.json.tmp");
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::create_dir(&tmp).unwrap();
-            staged += 1;
-        }
-    }
-    assert_eq!(staged, 1, "the server holds one box");
+    // A box directory that takes no new file: every record write fails,
+    // and record reads still work.
+    let Some(staged) = make_box_dirs_read_only(&server).await else {
+        return;
+    };
+    assert_eq!(staged.len(), 1, "the server holds one box");
 
     handle
         .stop_box(false, Duration::from_secs(5))
@@ -14575,6 +14649,7 @@ async fn stop_box_with_an_unwritable_record_still_marks_name_stopped() {
         None,
         "the proxy does not forward a box whose stop could not write its record"
     );
+    restore_box_dirs(&staged);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -17918,9 +17993,9 @@ async fn until_complete_timeout_task_run_exits_124() {
     );
 }
 
-/// A stand-in task container recorded beside box `id`, as a task run
-/// records one, whose TERM trap appends `task` to `order` and exits 0.
-/// Returns the record, which must be held, and the stand-in's host loop.
+/// A stand-in for the shim of a task that runs as a process of box `id`, recorded as a task run
+/// records one. Its TERM trap appends `task` to `order` and exits 0. Returns the record, which must
+/// be held, and the stand-in's host loop.
 fn recorded_stand_in_task(
     id: BoxId,
     order: &std::path::Path,
@@ -17932,7 +18007,7 @@ fn recorded_stand_in_task(
         "trap 'echo task >> {}; exit 0' TERM",
         order.display()
     ));
-    let record = crate::box_runtime::record_task_container(
+    let record = crate::box_runtime::record_task_shim(
         crate::box_runtime::untracked_task_run(id),
         child.id(),
     )
@@ -18635,6 +18710,74 @@ async fn restart_refuses_box_not_until_stopped_keeps_state() {
         read_record(&server, bare).await.state().unwrap(),
         RecordState::Running
     );
+}
+
+/// A refused restart of a stopped box ends its actor, and the answer comes once the manager has
+/// evicted it: a restart sent right after the answer reaches a fresh actor and is refused again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_restart_of_a_stopped_box_answers_after_the_eviction() {
+    use minimald_rpc::RestartRefusalKind;
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_session_with_spec(
+        &mut client,
+        Some("restart-evicted"),
+        "/uwu",
+        Some(resume_spec(true)),
+    )
+    .await;
+    stop_through_daemon(&server, id).await;
+    let manager = server.state.box_manager().await;
+    let before = manager.running_count().await;
+
+    for _ in 0..2 {
+        let refusal = match restart_box_in(&server, id).await {
+            Err(super::RestartError::Refused(refusal)) => refusal,
+            other => panic!("the restart was not refused: {other:?}"),
+        };
+        assert_eq!(refusal.kind, RestartRefusalKind::Lifetime);
+        assert_eq!(
+            manager.running_count().await,
+            before,
+            "the restart was answered before its actor was evicted"
+        );
+    }
+}
+
+/// A refused detached resume of a stopped box ends its actor, and the answer comes once the manager
+/// has evicted it: a resume sent right after the answer reaches a fresh actor and is refused again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_detached_resume_of_a_stopped_box_answers_after_the_eviction() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_session_with_spec(
+        &mut client,
+        Some("resume-evicted"),
+        "/uwu",
+        Some(resume_spec(false)),
+    )
+    .await;
+    stop_through_daemon(&server, id).await;
+    let manager = server.state.box_manager().await;
+    let before = manager.running_count().await;
+
+    // Asked of the manager with no connection in between, as the restart above is: a reply that
+    // crosses a connection arrives after the eviction either way.
+    for _ in 0..2 {
+        match manager.resume_detached(id).await {
+            Err(super::AttachError::ResumeRefused(error, _)) => assert!(
+                error.to_string().contains("runs without a terminal"),
+                "{error}"
+            ),
+            other => panic!("the detached resume was not refused: {other:?}"),
+        }
+        assert_eq!(
+            manager.running_count().await,
+            before,
+            "the resume was answered before its actor was evicted"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -19378,25 +19521,4 @@ fn a_scaffold_over_a_link_out_of_the_workspace_is_refused() {
     );
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "# outside\n");
     assert_eq!(std::fs::read_link(&link).unwrap(), outside);
-}
-
-#[test]
-fn a_daemon_side_task_runs_in_the_box_leaf() {
-    use sandbox::config::Verdict;
-
-    let tree = tempfile::tempdir().unwrap();
-    let root = tree.path();
-    assert_eq!(super::setup::box_task_leaf(root, "sealed"), None);
-
-    let deny_dir = sandbox::classifier::box_leaf(root, "sealed", Verdict::Deny);
-    std::fs::create_dir_all(&deny_dir).unwrap();
-    let allow_dir = sandbox::classifier::box_leaf(root, "open", Verdict::Allow);
-    std::fs::create_dir_all(&allow_dir).unwrap();
-
-    let sealed = super::setup::box_task_leaf(root, "sealed").expect("the deny-all box's leaf");
-    assert_eq!(sealed.dir(), deny_dir);
-    assert!(sealed.is_deny());
-    let open = super::setup::box_task_leaf(root, "open").expect("the allowed box's leaf");
-    assert_eq!(open.dir(), allow_dir);
-    assert!(!open.is_deny());
 }

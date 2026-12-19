@@ -92,6 +92,12 @@
 #                                    restart` of an until_stopped box ends it
 #                                    with 254 and the restart line, on the
 #                                    first try (#3635).
+#   attached_box_runs_past_its_timeout
+#                                    a box runs past its timeout while
+#                                    attached: the terminal names the
+#                                    timeout and `min box attach`, the
+#                                    attach exits 0, and `min ls` lists the
+#                                    box as exited (timeout)
 #   session_rename                   `min box rename`; rename-to-self refused
 #   session_outbound_request         an outbound request from inside the session (NET-107)
 #   own_ip                           `--network own_ip` tap + switch attach
@@ -130,6 +136,10 @@
 #                                    defaults.network: example.com reached,
 #                                    example.org refused at resolution
 #                                    (N176, gominimal/minimal#3990)
+#   allowed_xn_name_connects         a box whose allow list holds a name in
+#                                    its xn-- form looks it up and connects
+#                                    to it; example.com in the same list
+#                                    tells weather from a refusal
 #   box_start_attaches_a_box_entry   an attached min box start of a
 #                                    [boxes.*] entry, plain and with exec,
 #                                    reaches the box's shell
@@ -551,10 +561,13 @@ TASK_SEED_DIR="" # seeded by the `min task run` proof below; removed on teardown
 TN_SEED_DIR="" # seeded by the task-network proof below; removed on teardown
 PT_SEED_DIR="" # seeded by the project-Box-Type network proof below; removed on teardown
 PT_SIDS="" # the boxes the project-Box-Type network proof started; removed on teardown
+XN_SEED_DIR="" # seeded by the allowed xn-- name proof below; removed on teardown
+XN_SID="" # the box the allowed xn-- name proof started; removed on teardown
 PK_SEED_DIR="" # seeded by the project task Box Type proof below; removed on teardown
 TN_LISTENER_PID="" # the task-network proof's host-side http.server; killed on teardown
 HOOK_SEED_DIR="" # seeded by the lifecycle-hooks proof below; removed on teardown
 AE_SEED_DIR="" # seeded by the attach-end proof's restart step; removed on teardown
+ATO_SEED_DIR="" # seeded by the attached-timeout proof; removed on teardown
 ATTACHMENT_SRC_DIR="" # attachment sources for the attachment-modes proof; removed on teardown
 SKIP_SEED_DIR="" # seeded by the skip-lane scaffold proof below; removed on teardown
 OWNIP_SEED_DIR="" # seeded by the own-IP proof below; removed on teardown
@@ -1421,6 +1434,8 @@ teardown() {
   [ -n "$TN_SEED_DIR" ] && rm -rf "$TN_SEED_DIR"
   for pt_sid in $PT_SIDS; do mnl box rm --force "$pt_sid" >/dev/null 2>&1 || true; done
   [ -n "$PT_SEED_DIR" ] && rm -rf "$PT_SEED_DIR"
+  [ -n "$XN_SID" ] && mnl box rm --force "$XN_SID" >/dev/null 2>&1 || true
+  [ -n "$XN_SEED_DIR" ] && rm -rf "$XN_SEED_DIR"
   if [ -n "$PK_SEED_DIR" ]; then
     for pk_box in e2e-pk-run e2e-pk-start; do mnl box rm --force "$pk_box" </dev/null >/dev/null 2>&1 || true; done
     rm -rf "$PK_SEED_DIR"
@@ -1431,6 +1446,7 @@ teardown() {
   fi
   [ -n "$HOOK_SEED_DIR" ] && rm -rf "$HOOK_SEED_DIR"
   [ -n "$AE_SEED_DIR" ] && rm -rf "$AE_SEED_DIR"
+  [ -n "$ATO_SEED_DIR" ] && rm -rf "$ATO_SEED_DIR"
   [ -n "$ATTACHMENT_SRC_DIR" ] && rm -rf "$ATTACHMENT_SRC_DIR"
   [ -n "$SKIP_SEED_DIR" ] && rm -rf "$SKIP_SEED_DIR"
   [ -n "$OWNIP_SEED_DIR" ] && rm -rf "$OWNIP_SEED_DIR"
@@ -2737,6 +2753,147 @@ echo "::endgroup::"
 }
 
 # ---------------------------------------------------------------------------
+# Attached-timeout proof: a box whose entry sets a timeout runs past it while
+# a terminal is attached. The attached terminal says once that the box ran
+# past its timeout and kept its files, and names `min box attach <name>` to
+# start it again. `min box attach` exits 0, because the box ended as
+# `exited`. `min ls` lists the box as `exited (timeout)`, and `min ls --json`
+# gives state `exited` with reason `timeout`. On a native lane the daemon log
+# holds one line that the box ran past its timeout. Each failure names its
+# step: the terminal, the exit code, the listing or the daemon log.
+ato_restore_log() {
+  if hook_log_readable; then
+    if [ -n "$ATO_SAVED_RUST_LOG" ]; then export RUST_LOG="$ATO_SAVED_RUST_LOG"; else unset RUST_LOG; fi
+  fi
+}
+ato_fail() {
+  mnl box rm --force "$ato_name" </dev/null >/dev/null 2>&1 || true
+  rm -rf "$ATO_SEED_DIR"; ATO_SEED_DIR=""
+  ato_restore_log
+  fail
+}
+
+proof_attached_box_runs_past_its_timeout() {
+if ! command -v python3 >/dev/null 2>&1; then
+  not_run attached_box_runs_past_its_timeout "python3 is not on PATH, and the attach needs it to drive a real pty"
+  return 0
+fi
+echo "::group::attached-timeout proof (a box runs past its timeout while attached)"
+ato_name="e2e-attach-timeout"
+ato_secs=30
+ATO_SEED_DIR="$(hook_mktemp /tmp/mnlato.XXXXXX)"
+{
+  hook_seed_preamble
+  printf '\n[sessions.ato]\ntimeout = %s\n' "$ato_secs"
+} > "$ATO_SEED_DIR/minimal.toml"
+mkdir "$ATO_SEED_DIR/.git"
+# The timeout record is INFO from minimald::box_actor, and the lane filter
+# keeps only warn and minimald::exec=info. A daemon reads its filter once at
+# spawn, so stop the daemon here and let the start below spawn one that
+# keeps the record.
+if hook_log_readable; then
+  mnl host stop "$E2E_HOST" >/dev/null 2>&1 || true # a standalone run has no daemon yet
+  ATO_SAVED_RUST_LOG="${RUST_LOG:-}"
+  export RUST_LOG="warn,minimald::exec=info,minimald::box_actor=info"
+fi
+# The timeout starts when the box's entrypoint starts, which is after this
+# clock reading, so an attach that the timeout ends takes at least the
+# timeout measured from here.
+ato_t0=$(date +%s)
+# shellcheck disable=SC2086
+out="$(cd "$ATO_SEED_DIR" && mnl session start ato --detach --name "$ato_name" ${E2E_ACTIVATE_ARGS:-} 2>"$WORK/ato-start.err")" || {
+  echo "::error::'min session start ato --detach --name $ato_name' failed for the attached-timeout proof"
+  echo "--- stderr ---"; cat "$WORK/ato-start.err" 2>/dev/null || true
+  ato_fail
+}
+ato_sid="$(printf '%s\n' "$out" | tail -n1 | tr -d '\r')"
+
+# The shell sleeps longer than the timeout, so only the timeout ends the
+# attach. The driver kills an attach at its own deadline of 240 s, and it
+# exits 0 only when `min box attach` exits 0.
+ato_rc=0
+# shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+E2E_PTY_COMMANDS="sleep 600" E2E_PTY_EXPECT_EXIT=0 \
+  python3 "$ROOT/scripts/e2e-attach-pty.py" - min ${E2E_MINIMAL_ARGS:-} box attach "$ato_name" \
+  >"$WORK/ato.out" 2>"$WORK/ato.err" || ato_rc=$?
+ato_t1=$(date +%s)
+if [ "$((ato_t1 - ato_t0))" -lt "$ato_secs" ]; then
+  echo "::error::the terminal: the attach to $ato_name ended $((ato_t1 - ato_t0)) s after the box was started, before its timeout of $ato_secs s"
+  echo "--- transcript ---"; cat "$WORK/ato.out" 2>/dev/null || true
+  echo "--- stderr ---"; cat "$WORK/ato.err" 2>/dev/null || true
+  ato_fail
+fi
+
+ato_line="$ato_name ran past its timeout and ended. Its files are kept."
+ato_lines="$(grep -cF "$ato_line" "$WORK/ato.out" || true)"
+if [ "$ato_lines" != 1 ]; then
+  echo "::error::the terminal: the attach printed '$ato_line' $ato_lines times (expected once)"
+  echo "--- transcript ---"; cat "$WORK/ato.out" 2>/dev/null || true
+  echo "--- stderr ---"; cat "$WORK/ato.err" 2>/dev/null || true
+  ato_fail
+fi
+if ! grep -qF "min box attach $ato_name" "$WORK/ato.out"; then
+  echo "::error::the terminal: the attach did not name 'min box attach $ato_name' to start the box again"
+  echo "--- transcript ---"; cat "$WORK/ato.out" 2>/dev/null || true
+  ato_fail
+fi
+if grep -qF "Exit, leaving the session filesystem" "$WORK/ato.out" \
+  || grep -qF "No files changed since activation." "$WORK/ato.out"; then
+  echo "::error::the terminal: the attach that the timeout ended showed the shell-exit prompt"
+  echo "--- transcript ---"; cat "$WORK/ato.out" 2>/dev/null || true
+  ato_fail
+fi
+if [ "$ato_rc" != 0 ]; then
+  echo "::error::the exit code: 'min box attach $ato_name' did not exit 0 after the timeout (the box ended as exited), or the driver killed it at its deadline"
+  echo "--- driver stderr ---"; cat "$WORK/ato.err" 2>/dev/null || true
+  ato_fail
+fi
+
+ato_json="$(mnl ls --json </dev/null 2>"$WORK/ato-ls-json.err")" || ato_json=""
+if ! printf '%s' "$ato_json" | jq -e --arg name "$ato_name" \
+  'map(select(.name == $name)) | length == 1 and .[0].state == "exited" and .[0].reason == "timeout" and .[0].exit_code == null' \
+  >/dev/null 2>&1; then
+  echo "::error::the listing: 'min ls --json' does not show $ato_name as exited with reason timeout and no exit code"
+  echo "--- min ls --json ---"; printf '%s\n' "$ato_json"
+  cat "$WORK/ato-ls-json.err" 2>/dev/null || true
+  ato_fail
+fi
+ato_ls="$(mnl ls -o wide </dev/null 2>"$WORK/ato-ls.err")" || ato_ls=""
+ato_row="$(printf '%s\n' "$ato_ls" | grep -F " $ato_name " || true)"
+if ! grep -qF "exited (timeout)" <<<"$ato_row"; then
+  echo "::error::the listing: 'min ls -o wide' does not list $ato_name as 'exited (timeout)'"
+  echo "--- min ls -o wide ---"; printf '%s\n' "$ato_ls"
+  cat "$WORK/ato-ls.err" 2>/dev/null || true
+  ato_fail
+fi
+
+if hook_log_readable; then
+  ato_logged="$(find "$XDG_STATE_HOME/minimal/logs" -name 'minimald.log.*' -type f \
+    -exec grep -h -- "the box ran past its timeout; ending it" {} + 2>/dev/null \
+    | grep -cF "$ato_sid" || true)"
+  if [ "$ato_logged" != 1 ]; then
+    echo "::error::the daemon log: it records the timeout of box $ato_sid $ato_logged times (expected once)"
+    ato_fail
+  fi
+else
+  not_run attached_box_runs_past_its_timeout_daemon_log "the daemon log is inside the VM on this lane"
+fi
+
+mnl box rm --force "$ato_name" </dev/null >/dev/null 2>&1 || true
+rm -rf "$ATO_SEED_DIR"; ATO_SEED_DIR=""
+ato_restore_log
+# The daemon stop above also stopped the shared session, and a stopped box
+# runs no command. Replace it with a running one for the proofs after this.
+if hook_log_readable && [ -n "${sid:-}" ]; then
+  mnl box rm --force "$SESSION_NAME" </dev/null >/dev/null 2>&1 || true
+  sid=""
+  proof_shared_session
+fi
+echo "attached-timeout proof OK (the attach ended $((ato_t1 - ato_t0)) s after the start with exit 0, listed as exited (timeout))"
+echo "::endgroup::"
+}
+
+# ---------------------------------------------------------------------------
 # Session rename proof: `min box rename` against the live shared session.
 # The new name shows up in `ls --json`, the old name stops resolving, and
 # rename-to-self is an error rather than a silent no-op. The original name is
@@ -2906,8 +3063,8 @@ if [ -n "${MINVMD_GVPROXY_BIN:-}" ] || [ -n "$E2E_NATIVE_SWITCH" ]; then
   mkdir "$OWNIP_SEED_DIR/.git"
 
   ownip_sid="$(cd "$OWNIP_SEED_DIR" && mnl session start --detach --no-input \
-    --name e2e-own-ip --network own-ip 2>"$WORK/ownip.err")" || {
-    echo "::error::'min session start --network own-ip' failed"
+    --name e2e-own-ip --network own_ip 2>"$WORK/ownip.err")" || {
+    echo "::error::'min session start --network own_ip' failed"
     echo "--- stderr ---"; cat "$WORK/ownip.err" 2>/dev/null || true
     fail
   }
@@ -5297,7 +5454,7 @@ proof_own_ip_box_registers_with_the_vm_host_without_a_provider_flag() {
   # The box declares reach to every address: it is the live control for the
   # declared box's refusal below, and a bare own-address box now has the
   # deny-all default (NET-074), so it could not be one.
-  boxreg_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug" mnl session start --verbose --detach \
+  boxreg_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug,zoneanswerer=debug" mnl session start --verbose --detach \
     --no-input --name e2e-box-reg --network own_ip --allow-subnets 0.0.0.0/0 \
     2>"$WORK/boxreg-activate.err")" || {
     echo "::error::'min session start --network own_ip' (no provider flag) failed"
@@ -5440,7 +5597,7 @@ proof_own_ip_box_registers_with_the_vm_host_without_a_provider_flag() {
   # ignores SIGINT; exec the binary so the pid is `min`'s and Ctrl-C reaches
   # it.
   # shellcheck disable=SC2086
-  ( cd "$BOXREG_CTRLC_SEED_DIR" && RUST_LOG="warn,minvmd=debug" exec min ${E2E_MINIMAL_ARGS:-} session start --detach \
+  ( cd "$BOXREG_CTRLC_SEED_DIR" && RUST_LOG="warn,minvmd=debug,zoneanswerer=debug" exec min ${E2E_MINIMAL_ARGS:-} session start --detach \
     --no-input --name e2e-box-ctrlc --network own_ip ) \
     >"$WORK/boxreg-ctrlc.out" 2>"$WORK/boxreg-ctrlc.err" &
   BOXREG_CTRLC_PID=$!
@@ -5590,7 +5747,7 @@ proof_own_ip_box_registers_with_the_vm_host_without_a_provider_flag() {
   # register request carries the expanded declaration verbatim, so the row
   # the VM host daemon holds for this box is the declared one the host gate
   # decides by.
-  boxreg_declared_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug" mnl session start --verbose --detach --no-input \
+  boxreg_declared_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug,zoneanswerer=debug" mnl session start --verbose --detach --no-input \
     --name e2e-box-declared --network own_ip \
     --allow-subnets 203.0.113.0/24 \
     --allow-dns-hosts example.com \
@@ -6551,12 +6708,10 @@ fresh_install_range_lands_on_macos() {
 #   * the chooser is findable: `min session start --help` carries
 #     `--network` with its none|host_ip|own_ip values and `--ingress`
 #     (NET-035), the CLI reference documents both (NET-036), and the old
-#     hyphenated spellings still parse, each printing a one-line hint
-#     naming the current one (NET-037) — `no-net` is driven for real (a
-#     box activated through it), `host-net` and `own-ip` at the parser,
-#     through an invocation whose only failure is the bogus project path
-#     it is given, so acceptance is visible: the hint prints and no clap
-#     error does. The current spellings print no hint.
+#     hyphenated spellings `no-net`, `host-net` and `own-ip` are refused at
+#     the parser with a message naming the current spelling. Each is driven
+#     through an invocation with a bogus project path, so the only refusal
+#     that can print before the path is resolved is the parser's.
 #   * a `--network none` box accepts attach — a REAL pty attach, and the
 #     exec probes below which ride the same session channel — and reaches
 #     nothing outside itself (NET-038, NET-039): its namespace holds no
@@ -6837,92 +6992,48 @@ STUB
     if ! grep -q -- '--network' "$POSTURE_HELP" \
       || ! grep -q -- 'none|host_ip|own_ip' "$POSTURE_HELP" \
       || ! grep -q -- '--ingress' "$POSTURE_HELP" \
-      || ! grep -q -- 'EXT:INT' "$POSTURE_HELP" \
-      || ! grep -q -- 'no-net' "$POSTURE_HELP"; then
-      echo "::error::'min session start --help' does not carry the network posture flags (NET-035): --network with its none|host_ip|own_ip values, --ingress, and the legacy spellings named"
+      || ! grep -q -- 'EXT:INT' "$POSTURE_HELP"; then
+      echo "::error::'min session start --help' does not carry the network posture flags (NET-035): --network with its none|host_ip|own_ip values and --ingress"
       exit 1
     fi
-    echo "help carries --network <none|host_ip|own_ip>, --ingress <EXT:INT[/PROTO]>, and the legacy spellings"
+    echo "help carries --network <none|host_ip|own_ip> and --ingress <EXT:INT[/PROTO]>"
 
     # ---- NET-036: the reference documents the chooser -----------------------
     if ! grep -q -- '--network <none' "$ROOT/docs/reference/cli-min.md" \
       || ! grep -q -- '--ingress <EXT:INT' "$ROOT/docs/reference/cli-min.md" \
       || ! grep -Eq 'no-net.*host-net.*own-ip' "$ROOT/docs/reference/cli-min.md"; then
-      echo "::error::the CLI reference (docs/reference/cli-min.md) does not document --network and --ingress with the legacy spellings (NET-036)"
+      echo "::error::the CLI reference (docs/reference/cli-min.md) does not document --network and --ingress with the refused old spellings (NET-036)"
       grep -n -- '--network' "$ROOT/docs/reference/cli-min.md" | head -5 || true
       exit 1
     fi
-    echo "step: reference check (docs/reference/cli-min.md carries --network, --ingress, legacy spellings) → exit 0"
+    echo "step: reference check (docs/reference/cli-min.md carries --network, --ingress, refused old spellings) → exit 0"
 
-    # ---- NET-037: the legacy spellings parse, each with a rename hint -------
-    # `no-net` is driven for real: a box activated THROUGH the legacy
-    # spelling is the acceptance the requirement names, and its stderr must
-    # carry the hint. `host-net` and `own-ip` are driven at the parser,
-    # through an invocation whose only failure is the bogus project path it
-    # is given: the hint prints while the arguments parse, before any path
-    # is resolved, and a refusal to accept the spelling would be a clap
-    # error instead.
-    local np_hint_seed="$np_root/seeds/hint" np_hint_err="$np_root/hint.err"
-    local np_hint_sid np_hint_rc
-    mkdir -p "$np_hint_seed"
-    hook_seed_preamble >"$np_hint_seed/minimal.toml"
-    mkdir "$np_hint_seed/.git"
-    np_hint_sid="$(cd "$np_hint_seed" && mnl session start --detach --no-input \
-      --name e2e-posture-hint --network no-net 2>"$np_hint_err")"
-    np_hint_rc=$?
-    echo "step: min session start --network no-net (a real activation through the legacy spelling) → exit $np_hint_rc"
-    if [ "$np_hint_rc" -ne 0 ]; then
-      echo "::error::the legacy spelling --network no-net did not activate a session (NET-037)"
-      echo "--- stderr ---"
-      cat "$np_hint_err" 2>/dev/null || true
-      exit 1
-    fi
-    np_hint_sid="$(printf '%s\n' "$np_hint_sid" | tail -n1 | tr -d '\r')"
-    case "$(cat "$np_hint_err")" in
-      *"note: --network no-net"*"--network none"*) ;;
-      *)
-        echo "::error::the legacy spelling --network no-net did not print the rename hint naming the current spelling (NET-037)"
-        echo "--- stderr ---"
-        cat "$np_hint_err" 2>/dev/null || true
-        exit 1
-        ;;
-    esac
-    echo "hint: $(head -n1 "$np_hint_err")"
-    box_ids 2>/dev/null | grep -Fqx "$np_hint_sid" || {
-      echo "::error::the session activated through --network no-net is not listed"
-      exit 1
-    }
-    echo "step: min box list --all lists the legacy-spelling session → exit 0"
-    mnl box rm --force "$np_hint_sid" >/dev/null 2>&1 || true
-    echo "step: min box rm --force (the hint probe's throwaway) → exit 0"
-
-    local np_legacy np_probe_err np_probe_rc
-    for np_legacy in host-net own-ip; do
-      # The path below must NOT exist: the activation's only failure is the
-      # path resolution, after the arguments (the hint) have parsed.
+    # ---- the old hyphenated spellings are refused, naming the current one ---
+    local np_legacy np_current np_probe_err np_probe_rc
+    for np_legacy in no-net:none host-net:host_ip own-ip:own_ip; do
+      np_current="${np_legacy#*:}"
+      np_legacy="${np_legacy%%:*}"
+      # The path below must NOT exist, so a run that got past the parser
+      # still fails, and only the parser can print the refusal.
       np_probe_err="$np_root/legacy-$np_legacy.err"
       mnl session start --detach -C "$np_root/seeds/no-such-dir-$np_legacy" \
         --network "$np_legacy" >/dev/null 2>"$np_probe_err"
       np_probe_rc=$?
       echo "step: min session start <absent-dir> --network $np_legacy → exit $np_probe_rc (parser-level probe)"
       case "$(cat "$np_probe_err")" in
-        *"note: --network $np_legacy"*) ;;
+        *"$np_legacy is now called $np_current. Use --network $np_current."*) ;;
         *)
-          echo "::error::the legacy spelling --network $np_legacy did not print the rename hint (NET-037)"
+          echo "::error::the old spelling --network $np_legacy was not refused with the current spelling $np_current"
           echo "--- stderr ---"
           cat "$np_probe_err" 2>/dev/null || true
           exit 1
           ;;
       esac
-      case "$(cat "$np_probe_err")" in
-        *"invalid value"*)
-          echo "::error::the legacy spelling --network $np_legacy was refused by the parser (NET-037)"
-          echo "--- stderr ---"
-          cat "$np_probe_err" 2>/dev/null || true
-          exit 1
-          ;;
-      esac
-      echo "  hint: $(head -n1 "$np_probe_err")"
+      if [ "$np_probe_rc" -eq 0 ]; then
+        echo "::error::min session start --network $np_legacy exited 0"
+        exit 1
+      fi
+      echo "  refusal: $(grep -m1 'is now called' "$np_probe_err")"
     done
 
     # ---- the stock posture reaches the network (NET-107) ---------------------
@@ -7280,7 +7391,7 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
     fi
     fail
   fi
-  echo "network posture from a stock install OK (chooser in help+reference+hints, none box isolated, own-ip answered on the host, live postures reached the network)"
+  echo "network posture from a stock install OK (chooser in help+reference, old spellings refused, none box isolated, own-ip answered on the host, live postures reached the network)"
   echo "::endgroup::"
 }
 
@@ -8491,6 +8602,15 @@ bash = "echo SESSION_NAME=${MINIMAL_SESSION_NAME:-unset}"
 [tasks.e2e-p-nested]
 bash = "min run e2e-p-echo"
 
+[tasks.e2e-p-nested-missing]
+bash = "min run e2e-p-missing"
+
+[tasks.e2e-p-exit127]
+bash = "exit 127"
+
+[tasks.e2e-p-nested-exit127]
+bash = "min run e2e-p-exit127"
+
 [tasks.e2e-p-pkgs]
 packages = ["base", "coreutils"]
 bash = "echo PKGS=%{std.string.join \" \" task_packages}"
@@ -8749,6 +8869,16 @@ allow = [\"$TP_HOST_DIR\", \"$tp_host_entry\"]"
   tp_run "$TP_DIR" e2e-p-missing
   [ "$tp_rc" = 127 ] || tp_fail "a task whose program is missing did not exit 127"
   echo "task run parity e2e-p-missing: exit 127 OK"
+
+  # Inside a box, a task's missing program is named on stderr. A program that
+  # starts and exits 127 gives the same code and no such line.
+  tp_expect 127 "" e2e-p-nested-missing
+  grep -q "command not found" "$WORK/tp.err" \
+    || tp_fail "an in-box task whose program is missing did not say 'command not found'"
+  tp_expect 127 "" e2e-p-nested-exit127
+  if grep -q "command not found" "$WORK/tp.err"; then
+    tp_fail "an in-box task whose program exits 127 was reported as 'command not found'"
+  fi
 
   # A bad argument exits 2 before any box exists, and the usage line names
   # the verb typed.
@@ -9210,6 +9340,118 @@ fi
 }
 
 # ---------------------------------------------------------------------------
+# A box whose allow list holds a name in its xn-- form looks that name up and
+# connects to it, on native Linux and in a VM. xn--mnchen-3ya.de is the xn--
+# form of a real host that answers HTTPS. example.com sits in the same list as
+# the control: when it answers and the xn-- name does not, the network is up
+# and the box's rules refused the name, so the case fails and prints the
+# daemon log lines that name it.
+XN_NAME="xn--mnchen-3ya.de"
+xn_cleanup() {
+  [ -n "$XN_SID" ] && { mnl box rm --force "$XN_SID" >/dev/null 2>&1 || true; }
+  XN_SID=""
+  rm -rf "$XN_SEED_DIR"; XN_SEED_DIR=""
+}
+# The daemon log lines that name the xn-- name: minvmd's log on a VM lane,
+# minimald's file log on a native one.
+xn_log_lines() {
+  if [ -n "$E2E_VM" ]; then
+    minvmd_log_lines "$XN_NAME" | tail -n 20
+  else
+    find "$XDG_STATE_HOME/minimal/logs" -name 'minimald.log.*' -type f \
+      -exec grep -h -- "$XN_NAME" {} + 2>/dev/null | tail -n 20
+  fi
+}
+# curl from the box to https://$2 with three tries, where a resolve failure
+# (6) or a timeout (28) is retried. Leaves the last exit code in xn_rc.
+xn_curl() {
+  local try
+  for try in 1 2 3; do
+    mnl box exec "$XN_SID" -- curl -sS --max-time 30 -o /dev/null "https://$2" \
+      >/dev/null 2>"$WORK/xn-$1.err"
+    xn_rc=$?
+    echo "exec: min box exec $XN_SID -- curl https://$2 (attempt $try) -> exit $xn_rc"
+    [ "$xn_rc" -eq 0 ] && return 0
+    [ "$xn_rc" -ne 6 ] && [ "$xn_rc" -ne 28 ] && return 1
+    [ "$try" -lt 3 ] && sleep "$((try * 3))"
+  done
+  return 1
+}
+proof_allowed_xn_name_connects() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  if [ -z "${MINVMD_GVPROXY_BIN:-}" ] && [ -z "$E2E_NATIVE_SWITCH" ]; then
+    not_run allowed_xn_name_connects "no switch staged: neither MINVMD_GVPROXY_BIN (VM) nor E2E_NATIVE_SWITCH (native) is set"
+  else
+  echo "::group::allowed xn-- name proof"
+  native_switch_daemon
+  XN_SEED_DIR="$(hook_mktemp /tmp/mnlxn.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[box_types.xnsess]\nextends = "session"\n'
+    printf '\n[box_types.xnsess.defaults.network]\nmode = "own_ip"\negress = { allow_dns_hosts = ["example.com", "%s"] }\n' "$XN_NAME"
+    printf '\n[boxes.e2e-xn]\ntype = "xnsess"\n'
+  } > "$XN_SEED_DIR/minimal.toml"
+  mkdir "$XN_SEED_DIR/.git"
+
+  XN_SID="$(cd "$XN_SEED_DIR" && mnl box start e2e-xn --detach --no-input --name e2e-xn \
+    2>"$WORK/xn-start.err")" || {
+    echo "::error::'min box start e2e-xn' did not start a box whose allow list holds $XN_NAME"
+    echo "--- stderr ---"; cat "$WORK/xn-start.err" 2>/dev/null || true
+    XN_SID=""
+    xn_cleanup
+    fail
+  }
+  XN_SID="$(printf '%s\n' "$XN_SID" | tail -n1 | tr -d '\r')"
+  echo "min box start e2e-xn: box $XN_SID"
+  xn_policy="$(mnl box show "$XN_SID" --network 2>&1)" || true
+  printf '%s\n' "$xn_policy" | sed 's/^/  /'
+  if ! grep -qF "$XN_NAME" <<<"$xn_policy"; then
+    echo "::error::'min box show $XN_SID --network' does not show $XN_NAME, which the box's type lists in allow_dns_hosts"
+    xn_cleanup
+    fail
+  fi
+
+  if ! mnl box exec "$XN_SID" -- sh -c 'command -v curl' >"$WORK/xn-curl.out" 2>"$WORK/xn-curl.err"; then
+    echo "::error::'min box exec $XN_SID -- sh -c \"command -v curl\"' failed: the box cannot run a command, or has no curl"
+    cat "$WORK/xn-curl.err" 2>/dev/null || true
+    xn_cleanup
+    fail
+  fi
+
+  xn_proven=""
+  if ! xn_curl control example.com; then
+    if [ "$xn_rc" -ne 6 ] && [ "$xn_rc" -ne 28 ]; then
+      echo "::error::the box exited $xn_rc on https://example.com, which its allow list holds: not a resolve failure (6) or a timeout (28), so not weather"
+      cat "$WORK/xn-control.err" 2>/dev/null || true
+      xn_cleanup
+      fail
+    fi
+    echo "::warning::the box could not reach https://example.com, the control in its allow list, in 3 attempts (last exit $xn_rc); the $XN_NAME check is skipped as weather"
+  elif xn_curl name "$XN_NAME"; then
+    echo "the box looked up $XN_NAME and connected to it"
+    xn_proven=1
+  else
+    echo "::error::the box reached https://example.com but exited $xn_rc on https://$XN_NAME, and its allow list holds both names: the name in its xn-- form was refused"
+    echo "--- curl stderr ---"; cat "$WORK/xn-name.err" 2>/dev/null || true
+    echo "--- daemon log lines that name $XN_NAME ---"
+    xn_log_lines || true
+    xn_cleanup
+    fail
+  fi
+  echo "--- daemon log lines that name $XN_NAME ---"
+  xn_log_lines || true
+  xn_cleanup
+  if [ -n "$xn_proven" ]; then
+    echo "allowed xn-- name proof OK (a box whose allow list holds $XN_NAME looks it up and connects to it)"
+  else
+    not_run allowed_xn_name_connects "example.com, the control in the allow list, did not answer, so the $XN_NAME lookup did not run"
+  fi
+  echo "::endgroup::"
+  fi
+fi
+}
+
+# ---------------------------------------------------------------------------
 # An attached `min box start` of a `[boxes.*]` entry reaches the box's shell
 # (gominimal/minimal#4277). The seed declares two entries of the built-in
 # `box` type, each with `pty_enabled = true`: `e2e-bsa` with no run
@@ -9489,6 +9731,154 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   echo "min box run --detach e2e-pt-check: box $pk_id ended 0, network mode none"
   pk_cleanup
   echo "project task Box Type proof OK (min task run and min box run run a [boxes] entry of a type that extends task; its box takes the type's defaults.network)"
+  echo "::endgroup::"
+fi
+}
+
+# ---------------------------------------------------------------------------
+# A started box has the network settings that `min box spec` previewed for
+# its entry. The seed declares a session entry with own_ip and one allowed
+# name, and a task entry with no network. Each entry is previewed with
+# `min box spec <entry> -o json`, then started from every command that
+# starts it: `min session start` and `min box start` for the session entry,
+# `min task run` and `min box run` for the task entry. The stored spec of
+# each box must have the preview's network mode and egress. The session
+# entry needs a switch for its own address, so without one only the task
+# entry runs.
+proof_started_box_matches_its_preview() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  echo "::group::started box matches its preview"
+  sp_switch=""
+  if [ -n "${MINVMD_GVPROXY_BIN:-}" ] || [ -n "$E2E_NATIVE_SWITCH" ]; then
+    sp_switch=1
+    native_switch_daemon
+  fi
+  SP_SEED_DIR="$(hook_mktemp /tmp/mnlsp.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[sessions.e2e-sp-web.network]\nmode = "own_ip"\negress = { allow_dns_hosts = ["example.com"] }\n'
+    printf '\n[tasks.e2e-sp-build]\necho = "SP_TASK_OK"\nnetwork = { mode = "none" }\n'
+  } > "$SP_SEED_DIR/minimal.toml"
+  mkdir "$SP_SEED_DIR/.git"
+  SP_SIDS=""
+  sp_cleanup() {
+    for sp_sid in $SP_SIDS; do mnl box rm --force "$sp_sid" </dev/null >/dev/null 2>&1 || true; done
+    SP_SIDS=""
+    rm -rf "$SP_SEED_DIR"; SP_SEED_DIR=""
+  }
+  # sp_network <json>: the network mode and egress of a spec, as one sorted
+  # JSON line per setting. A stored spec writes each unset egress list as
+  # null, and a preview leaves the key out because it renders through TOML,
+  # so null keys are dropped before the two are compared.
+  sp_network() {
+    jq -c -S '.spec.network
+      | {mode: .mode},
+        {egress: (.egress | if . == null then null else del(.. | nulls) end)}' <<<"$1"
+  }
+  # sp_preview <entry>: the network settings `min box spec` previews. It runs
+  # inside a command substitution, where `fail` would end only the subshell,
+  # so it reports on stderr and returns 1, and the caller calls `fail`.
+  sp_preview() {
+    local sp_text sp_lines
+    sp_text="$(cd "$SP_SEED_DIR" && mnl box spec "$1" -o json </dev/null 2>"$WORK/sp-preview.err")" || {
+      echo "::error::'min box spec $1 -o json' failed for the entry $1" >&2
+      cat "$WORK/sp-preview.err" >&2 2>/dev/null || true
+      return 1
+    }
+    sp_lines="$(sp_network "$sp_text")" && [ -n "$sp_lines" ] || {
+      echo "::error::'min box spec $1 -o json' printed no network settings for the entry $1" >&2
+      printf '%s\n' "$sp_text" >&2
+      return 1
+    }
+    printf '%s\n' "$sp_lines"
+  }
+  # sp_check <entry> <command> <box> <preview>: the stored spec of the box
+  # that <command> started has the preview's settings. A difference names
+  # each setting, its previewed value and its started value.
+  sp_check() {
+    local sp_stored sp_started sp_line sp_key sp_differ=""
+    if [ -z "$4" ]; then
+      echo "::error::entry $1, started from '$2': the preview is empty, so there is nothing to compare"
+      sp_cleanup
+      fail
+    fi
+    sp_stored="$(mnl box spec "$3" -o json </dev/null 2>"$WORK/sp-stored.err")" || {
+      echo "::error::'min box spec $3 -o json' failed for the box that '$2 $1' started"
+      cat "$WORK/sp-stored.err" 2>/dev/null || true
+      sp_cleanup
+      fail
+    }
+    sp_started="$(sp_network "$sp_stored")"
+    while IFS= read -r sp_line; do
+      sp_key="$(jq -r 'keys[0]' <<<"$sp_line")"
+      if ! grep -qxF "$sp_line" <<<"$sp_started"; then
+        echo "::error::entry $1, started from '$2': network.$sp_key differs from its preview"
+        echo "  preview: $sp_line"
+        echo "  started: $(grep -F "\"$sp_key\"" <<<"$sp_started" || echo '(absent)')"
+        sp_differ=1
+      fi
+    done <<<"$4"
+    if [ -n "$sp_differ" ]; then
+      echo "--- stored spec of box $3 ---"; printf '%s\n' "$sp_stored"
+      sp_cleanup
+      fail
+    fi
+    echo "$2 $1: box $3 has the previewed settings $(tr '\n' ' ' <<<"$4")"
+  }
+
+  if [ -n "$sp_switch" ]; then
+    sp_web="$(sp_preview e2e-sp-web)" || { sp_cleanup; fail; }
+    for sp_noun in session box; do
+      sp_sid="$(cd "$SP_SEED_DIR" && mnl "$sp_noun" start e2e-sp-web --detach --no-input \
+        --name "e2e-sp-$sp_noun" 2>"$WORK/sp-$sp_noun.err")" || {
+        echo "::error::'min $sp_noun start e2e-sp-web' did not start the entry"
+        echo "--- stderr ---"; cat "$WORK/sp-$sp_noun.err" 2>/dev/null || true
+        sp_cleanup
+        fail
+      }
+      sp_sid="$(printf '%s\n' "$sp_sid" | tail -n1 | tr -d '\r')"
+      SP_SIDS="$SP_SIDS $sp_sid"
+      sp_check e2e-sp-web "min $sp_noun start" "$sp_sid" "$sp_web"
+    done
+  else
+    not_run started_box_matches_its_preview_own_ip "no switch staged: neither MINVMD_GVPROXY_BIN (VM) nor E2E_NATIVE_SWITCH (native) is set, so the own_ip session entry is not started"
+  fi
+
+  sp_build="$(sp_preview e2e-sp-build)" || { sp_cleanup; fail; }
+  sp_out="$(cd "$SP_SEED_DIR" && mnl task run --name e2e-sp-task e2e-sp-build \
+    </dev/null 2>"$WORK/sp-task.err")" || {
+    echo "::error::'min task run e2e-sp-build' did not run the entry"
+    echo "--- stderr ---"; cat "$WORK/sp-task.err" 2>/dev/null || true
+    sp_cleanup
+    fail
+  }
+  SP_SIDS="$SP_SIDS e2e-sp-task"
+  if [[ "$sp_out" != *SP_TASK_OK* ]]; then
+    echo "::error::'min task run e2e-sp-build' printed no SP_TASK_OK"
+    printf '%s\n' "$sp_out"
+    sp_cleanup
+    fail
+  fi
+  sp_check e2e-sp-build "min task run" e2e-sp-task "$sp_build"
+
+  sp_id="$(cd "$SP_SEED_DIR" && mnl box run --detach --name e2e-sp-run e2e-sp-build \
+    </dev/null 2>"$WORK/sp-run.err")" || {
+    echo "::error::'min box run --detach e2e-sp-build' did not run the entry"
+    echo "--- stderr ---"; cat "$WORK/sp-run.err" 2>/dev/null || true
+    sp_cleanup
+    fail
+  }
+  sp_id="$(printf '%s\n' "$sp_id" | tail -n1 | tr -d '\r')"
+  SP_SIDS="$SP_SIDS $sp_id"
+  if ! mnl box wait "$sp_id" </dev/null >/dev/null 2>"$WORK/sp-wait.err"; then
+    echo "::error::'min box wait $sp_id' did not end 0 for the task box of e2e-sp-build"
+    cat "$WORK/sp-wait.err" 2>/dev/null || true
+    sp_cleanup
+    fail
+  fi
+  sp_check e2e-sp-build "min box run" "$sp_id" "$sp_build"
+  sp_cleanup
+  echo "started box matches its preview OK (each box a start command created has the network mode and egress that 'min box spec' previewed for its entry)"
   echo "::endgroup::"
 fi
 }
@@ -11600,11 +11990,11 @@ proof_native_resolution_from_host_answerer_on_vm_host() {
   # left behind in the shared log dir, and the macOS lane runs no install
   # proof, so nothing had. Take the VM down first — on a VM target that is the
   # daemon itself (the restart proof pins sessions survive it) — and let the
-  # ONE command that autospawns carry `minvmd` at info: command-local, never
-  # an export, and `minvmd` is the daemon's crate, so the CLI's own stdout
-  # stays quiet.
+  # ONE command that autospawns carry `minvmd` and `zoneanswerer` at info: command-local,
+  # never an export, and both are the daemon's crates, so the CLI's own
+  # stdout stays quiet. The answerer's records carry the `zoneanswerer` target.
   mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true # a standalone run has no daemon yet
-  if ! RUST_LOG="warn,minvmd=info" mnl ls -o wide >/dev/null 2>&1; then
+  if ! RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl ls -o wide >/dev/null 2>&1; then
     echo "::error::'min ls' could not bring this VM lane's daemon up (the host answerer serves beside it)"
     fail
   fi
@@ -12023,7 +12413,7 @@ proof_host_address_names_and_host_alias() {
     # warn. Take the VM down and let the one command that autospawns it carry
     # minvmd at info, as the answerer case does.
     mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true
-    if ! RUST_LOG="warn,minvmd=info" mnl ls -o wide >/dev/null 2>&1; then
+    if ! RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl ls -o wide >/dev/null 2>&1; then
       echo "::error::'min ls' could not bring this VM lane's daemon up"
       fail
     fi
@@ -13281,7 +13671,7 @@ print(json.load(sys.stdin).get("loopback_address") or "")' 2>/dev/null || true)"
     # The case's subject is the box's name row, not the compose time.
     local sid attempt
     for attempt in 1 2; do
-      if sid="$(cd "$ASR_SEED_DIR" && RUST_LOG="warn,minvmd=info" "$1" session start --detach \
+      if sid="$(cd "$ASR_SEED_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" "$1" session start --detach \
           --no-input --no-loadouts --name "$2" --network own_ip 2>"$3")"; then
         printf '%s\n' "$sid" | tail -n1 | tr -d '\r'
         return 0
@@ -13306,7 +13696,7 @@ print(json.load(sys.stdin).get("loopback_address") or "")' 2>/dev/null || true)"
     # $1: which daemon, for the error.
     local _i
     for _i in 1 2 3; do
-      if RUST_LOG="warn,minvmd=info" mnl ls -o wide >/dev/null 2>"$WORK/asr-up.err"; then
+      if RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl ls -o wide >/dev/null 2>"$WORK/asr-up.err"; then
         return 0
       fi
       sleep 2
@@ -15245,7 +15635,7 @@ while True:
     # The activate below autospawns the VM host daemon, which inherits the
     # pin and the filter that keeps its retry records.
     export MINVMD_NODE_PROXY_PORT="$prf_pin"
-    export RUST_LOG="warn,minimald::exec=info,minvmd=info"
+    export RUST_LOG="warn,minimald::exec=info,minvmd=info,zoneanswerer=info"
     echo "daemon: the VM host daemon, its proxy port pinned to $prf_pin (MINVMD_NODE_PROXY_PORT)"
   else
     export RUST_LOG="warn,minimald::server=info"
@@ -22762,7 +23152,7 @@ proof_unpublished_port_refused_on_vm_host() {
   # nothing, so a name's answer can never be the grant, NET-072) — and the
   # target declares its one published port: the control the refusal below
   # is read against, never a substitute for it.
-  upr_t_sid="$(cd "$UPR_T_SEED_DIR" && RUST_LOG="warn,minimald::exec=info,minvmd=info" \
+  upr_t_sid="$(cd "$UPR_T_SEED_DIR" && RUST_LOG="warn,minimald::exec=info,minvmd=info,zoneanswerer=info" \
     mnl session start --detach --no-input \
     --name "$upr_t_name" --network own_ip \
     --allow-subnets 100.64.0.0/10 --allow-protocols tcp \
@@ -23174,7 +23564,7 @@ proof_proxy_sees_each_vm_box_by_its_switch_address() {
   # widened value rides the guest's kernel boot line too, where it only
   # names host-side modules, so the guest daemon's records are unchanged.
   bep_rust_log0="${RUST_LOG:-}"
-  export RUST_LOG="warn,minimald::exec=info,minvmd=info,switch::bep_host=debug"
+  export RUST_LOG="warn,minimald::exec=info,minvmd=info,zoneanswerer=info,switch::bep_host=debug"
 
   # This case's failures must name the host daemon's own log, which the
   # global fail() cannot: its tail pass matches `*.log`, and the
@@ -23588,7 +23978,7 @@ cred_begin() {
   if [ -n "$E2E_VM" ]; then
     minvmd stop >/dev/null 2>&1 || true
   fi
-  export RUST_LOG="warn,minimald::exec=info,minvmd=info"
+  export RUST_LOG="warn,minimald::exec=info,minvmd=info,zoneanswerer=info"
   CRED_LOG0="$(cred_host_log)"
   CRED_LOG0_LINES=0
   if [ -n "$CRED_LOG0" ]; then
@@ -24075,7 +24465,7 @@ proof_proxy_sees_boxes_by_address() {
   # a DEBUG one, and the delivery assertions below read it, so widen the
   # filter before the first activation autospawns this case's daemon.
   # cred_restore puts the lane's own filter back on every exit.
-  export RUST_LOG="warn,minimald::exec=info,minvmd=info,switch::bep_host=debug"
+  export RUST_LOG="warn,minimald::exec=info,minvmd=info,zoneanswerer=info,switch::bep_host=debug"
 
   local proxy_ip proxy_port sock sock_wait
   local psba_sid_a psba_sid_b psba_sid_c
@@ -24962,7 +25352,7 @@ ESU_LISTENER_EOF
     minvmd stop >/dev/null 2>&1 || true
   fi
 
-  esu_sid_a="$(cd "$ESU_A_SEED_DIR" && RUST_LOG="warn,minvmd=info" mnl session start --detach \
+  esu_sid_a="$(cd "$ESU_A_SEED_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl session start --detach \
     --no-input --name e2e-esc-a --network own_ip \
     --allow-subnets 198.18.0.0/16 --allow-subnets 100.64.0.0/16 \
     --allow-subnets "$esu_host/32" \
@@ -24979,7 +25369,7 @@ ESU_LISTENER_EOF
     cat "$WORK/esu-activate-a.err" 2>/dev/null || true
     esu_fail
   fi
-  esu_sid_b="$(cd "$ESU_B_SEED_DIR" && RUST_LOG="warn,minvmd=info" mnl session start --detach \
+  esu_sid_b="$(cd "$ESU_B_SEED_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl session start --detach \
     --no-input --name e2e-esc-b --network own_ip \
     --allow-subnets 198.19.0.0/16 --allow-subnets 100.64.0.0/16 \
     --allow-subnets "$esu_host/32" \
@@ -25744,7 +26134,7 @@ proof_a_build_box_fetches_its_source() {
   if [ -n "$E2E_VM" ]; then
     minvmd stop >/dev/null 2>&1 || true
   fi
-  local bbf_filter="warn,minimald::exec=info,minimald::build_boxes=info,minvmd=info"
+  local bbf_filter="warn,minimald::exec=info,minimald::build_boxes=info,minvmd=info,zoneanswerer=info"
   # The daemon log this proof reads its grant from: the native daemon's own,
   # or on a VM lane the VM host daemon's. Each day's file in date order, so a
   # line count taken before the build marks where the build's lines begin.
@@ -26156,7 +26546,7 @@ EBR_LISTENER_EOF
     ebr_boot0_lines="$(wc -l <"$ebr_boot" 2>/dev/null)" || ebr_boot0_lines=0
   fi
 
-  ebr_sid="$(cd "$EBR_SEED_DIR" && RUST_LOG="warn,minvmd=info" mnl session start --detach \
+  ebr_sid="$(cd "$EBR_SEED_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl session start --detach \
     --no-input --name e2e-ebr --network own_ip --deny-all-egress \
     2>"$WORK/ebr-activate.err")" || {
     echo "::error::'min session start --network own_ip --deny-all-egress' failed"
@@ -26557,7 +26947,7 @@ proof_host_ip_rules_follow_the_running_box() {
   minvmd stop >/dev/null 2>&1 || true
 
   hrf_sid="$(cd "$HRF_SEED_DIR" \
-    && RUST_LOG="warn,minvmd=info,minvmd::egress_gate::marked=debug" \
+    && RUST_LOG="warn,minvmd=info,zoneanswerer=info,minvmd::egress_gate::marked=debug" \
       mnl session start --detach --no-input --name "$hrf_name" --network host_ip \
       </dev/null 2>"$WORK/hrf-activate.err")" || {
     echo "::error::'min session start --network host_ip' failed for $hrf_name"
@@ -28161,7 +28551,7 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
     elif [ -n "${E2E_VM:-}" ]; then
       mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true # a standalone run has no daemon yet
       PO_SAVED_RUST_LOG="${RUST_LOG:-}" # the filter is command-local; restore exactly
-      if ! RUST_LOG="warn,minvmd=info" mnl ls -o wide >/dev/null 2>&1; then
+      if ! RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl ls -o wide >/dev/null 2>&1; then
         echo "::error::'min ls' could not bring this VM lane's daemon up (this half reads the egress gate's revocation records off it)"
         fail
       fi
@@ -32858,7 +33248,7 @@ drive_installed_vm_pair() {
   local dvp_activate_label="$4" dvp_ls_label="$5"
   local dvp_sid
   mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true
-  dvp_sid="$(cd "$dvp_seed" && RUST_LOG="warn,minvmd=info" mnl session start --detach --no-input --name "$dvp_name" 2>"$dvp_err")" || {
+  dvp_sid="$(cd "$dvp_seed" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl session start --detach --no-input --name "$dvp_name" 2>"$dvp_err")" || {
     echo "::error::$dvp_activate_label" >&2
     echo "--- activate stderr ---" >&2
     cat "$dvp_err" 1>&2 2>/dev/null || true
@@ -33654,11 +34044,11 @@ proof_two_named_vms_on_one_machine() {
   TWO_VM_SEED_B_DIR="$(hook_mktemp /tmp/mnltwb.XXXXXX)"
   hook_seed_preamble > "$TWO_VM_SEED_B_DIR/minimal.toml"
   mkdir "$TWO_VM_SEED_B_DIR/.git"
-  ( cd "$TWO_VM_SEED_A_DIR" && RUST_LOG="warn,minvmd=info" \
+  ( cd "$TWO_VM_SEED_A_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" \
       mnl session start --detach --no-input --name "$TWO_VM_A_NAME" ) \
     >"$WORK/two-vm-a-activate.out" 2>"$WORK/two-vm-a-activate.err" &
   tw_a_pid=$!
-  ( cd "$TWO_VM_SEED_B_DIR" && RUST_LOG="warn,minvmd=info" \
+  ( cd "$TWO_VM_SEED_B_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" \
       two_vm_mn session start --detach --no-input --name "$TWO_VM_B_NAME" ) \
     >"$WORK/two-vm-b-activate.out" 2>"$WORK/two-vm-b-activate.err" &
   tw_b_pid=$!
@@ -34181,7 +34571,7 @@ while True:
   tw_log_lines=0
   if [ -n "$tw_log" ]; then tw_log_lines="$(wc -l < "$tw_log" | tr -d ' ')"; fi
   TWO_VM_NAME="$tw_name" # alive again: teardown stops it
-  RUST_LOG="warn,minvmd=info" minvmd --vm "$tw_name" run --detach \
+  RUST_LOG="warn,minvmd=info,zoneanswerer=info" minvmd --vm "$tw_name" run --detach \
       --timeout "${MINIMAL_SPAWN_TIMEOUT_SECS:-150}" \
       </dev/null >"$WORK/two-vm-redraw.out" 2>"$WORK/two-vm-redraw.err" \
     || { echo "::error::the named VM did not boot with its default proxy port held by another listener — a drawn port must be redrawn (T93)"
@@ -34228,7 +34618,7 @@ while True:
   # `min ls` names the held port as the cause.
   if [ -n "$tw_log" ]; then tw_log_lines="$(wc -l < "$tw_log" | tr -d ' ')"; fi
   TWO_VM_NAME="$tw_name" # alive again: teardown stops it
-  MINVMD_NODE_PROXY_PORT="$tw_held" RUST_LOG="warn,minvmd=info" \
+  MINVMD_NODE_PROXY_PORT="$tw_held" RUST_LOG="warn,minvmd=info,zoneanswerer=info" \
     minvmd --vm "$tw_name" run --detach \
       --timeout "${MINIMAL_SPAWN_TIMEOUT_SECS:-150}" \
       </dev/null >"$WORK/two-vm-pinned.out" 2>"$WORK/two-vm-pinned.err" \
@@ -34529,11 +34919,11 @@ for row in lines:
   # keeps the VM host daemon's INFO records for the log copy.
   # Each runs in a subshell, so its `cd` leaves the case's directory alone.
   lt_seed_a() {
-    ( cd "$TWO_VM_SEED_A_DIR" && RUST_LOG="warn,minvmd=info" \
+    ( cd "$TWO_VM_SEED_A_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" \
         mnl session start --detach --no-input --name "$lt_a" )
   }
   lt_seed_b() {
-    ( cd "$TWO_VM_SEED_B_DIR" && RUST_LOG="warn,minvmd=info" \
+    ( cd "$TWO_VM_SEED_B_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" \
         lt_mn session start --detach --no-input --name "$lt_b" --network own_ip \
           --dynamic-ingress allow --dynamic-range "$lt_lo-$lt_hi" )
   }
@@ -34975,7 +35365,7 @@ proof_names_survive_restart_and_second_vm() {
   # the start record this case reads (the harness quiets the run to warn).
   mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true
   # shellcheck disable=SC2086
-  a_sid="$(cd "$NRV_SEED_A_DIR" && RUST_LOG="warn,minvmd=info" mnl session start --detach --no-input \
+  a_sid="$(cd "$NRV_SEED_A_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" mnl session start --detach --no-input \
     --name "$a_name" --network own_ip --dynamic-ingress allow --dynamic-range "$lo-$hi" \
     ${E2E_ACTIVATE_ARGS:-} 2>"$WORK/nrv-a-activate.err")" || {
     echo "::error::'min session start --network own_ip --dynamic-ingress allow' failed for box $a_name on the default VM"
@@ -35079,7 +35469,7 @@ proof_names_survive_restart_and_second_vm() {
   nrv_beta_mark="$(nrv_log_mark)"
   NRV_VM_NAME="$vm"
   # shellcheck disable=SC2086
-  b_sid="$(cd "$NRV_SEED_B_DIR" && RUST_LOG="warn,minvmd=info" \
+  b_sid="$(cd "$NRV_SEED_B_DIR" && RUST_LOG="warn,minvmd=info,zoneanswerer=info" \
     min ${E2E_MINIMAL_ARGS:-} --vm "$NRV_VM_NAME" session start --detach --no-input \
     --name "$b_name" --network own_ip 2>"$WORK/nrv-b-activate.err")" || {
     echo "::error::'min --vm $NRV_VM_NAME session start' failed to boot a second VM and mint box $b_name"
@@ -35609,6 +35999,7 @@ case "${1:-}" in
     proof_exec_reattach
     proof_box_exec
     proof_attach_ends_on_stop
+    proof_attached_box_runs_past_its_timeout
     proof_session_rename
     proof_session_outbound_request
     proof_own_ip
@@ -35621,9 +36012,11 @@ case "${1:-}" in
     proof_box_stop_while_creating_is_refused
     proof_task_network_inherits_session
     proof_project_box_type_network
+    proof_allowed_xn_name_connects
     proof_box_start_attaches_a_box_entry
     proof_box_exit_names_the_exit
     proof_project_task_box_type
+    proof_started_box_matches_its_preview
     proof_hooks
     proof_skip_scaffold
     proof_tty_relay
@@ -35748,8 +36141,9 @@ case "${1:-}" in
     # rely on the lane's daemon or the host's packet filter as it found them.
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
-  lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | in_box_task_run_interrupt | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
-    | project_box_type_network | box_start_attaches_a_box_entry | box_exit_names_the_exit | project_task_box_type \
+  lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | attached_box_runs_past_its_timeout | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | in_box_task_run_interrupt | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
+    | project_box_type_network | allowed_xn_name_connects | box_start_attaches_a_box_entry | box_exit_names_the_exit | project_task_box_type \
+    | started_box_matches_its_preview \
     | shell_exit_keeps_unpushed_commits \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
@@ -35833,8 +36227,9 @@ case "${1:-}" in
   *)
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
-    echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity in_box_task_run_interrupt box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
-    echo "         project_box_type_network box_start_attaches_a_box_entry box_exit_names_the_exit project_task_box_type"
+    echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop attached_box_runs_past_its_timeout session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity in_box_task_run_interrupt box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
+    echo "         project_box_type_network allowed_xn_name_connects box_start_attaches_a_box_entry box_exit_names_the_exit project_task_box_type"
+    echo "         started_box_matches_its_preview"
     echo "         shell_exit_keeps_unpushed_commits"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"

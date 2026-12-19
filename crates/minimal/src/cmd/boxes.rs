@@ -26,6 +26,8 @@ mod list;
 mod policy;
 #[path = "boxes/show.rs"]
 mod show;
+#[path = "boxes/type_filter.rs"]
+mod type_filter;
 #[path = "boxes/vm_host.rs"]
 mod vm_host;
 #[path = "boxes/wait.rs"]
@@ -47,34 +49,36 @@ pub use list::*;
 pub use policy::*;
 pub(crate) use show::shell_word;
 pub use show::*;
+pub use type_filter::TypeFilter;
 pub(crate) use vm_host::*;
 pub use wait::BoxTimedOut;
 pub(crate) use wait::*;
 
-/// `verb` is the command as the person typed it, for the log.
+/// The box is found among the boxes `filter` admits. `verb` is the
+/// command as the person typed it, for the log.
 pub(crate) async fn cmd_box_logs_or_exec(
     global: &GlobalArgs,
     args: BoxLogsExecArgs,
-    box_type: Option<&str>,
+    filter: TypeFilter,
     verb: &'static str,
 ) -> Result<(), anyhow::Error> {
     match args.exec.as_deref() {
-        Some(exec) => cmd_box_logs_exec(global, &args.logs.target, exec, box_type, verb).await,
-        None => cmd_box_logs(global, args.logs, box_type, verb).await,
+        Some(exec) => cmd_box_logs_exec(global, &args.logs.target, exec, filter, verb).await,
+        None => cmd_box_logs(global, args.logs, filter, verb).await,
     }
 }
 
 async fn cmd_box_logs(
     global: &GlobalArgs,
     args: BoxLogsArgs,
-    box_type: Option<&str>,
+    filter: TypeFilter,
     verb: &'static str,
 ) -> Result<(), anyhow::Error> {
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
     let stdout_is_terminal = std::io::stdout().is_terminal();
     let mut out = std::io::stdout().lock();
-    box_logs_on_hosts(hosts, &args, box_type, verb, stdout_is_terminal, &mut out).await
+    box_logs_on_hosts(hosts, &args, filter, verb, stdout_is_terminal, &mut out).await
 }
 
 /// A box with a terminal writes terminal control sequences into its output. When `out` is not a
@@ -83,18 +87,13 @@ async fn cmd_box_logs(
 pub(crate) async fn box_logs_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     args: &BoxLogsArgs,
-    box_type: Option<&str>,
+    filter: TypeFilter,
     verb: &'static str,
     stdout_is_terminal: bool,
     out: &mut dyn std::io::Write,
 ) -> Result<(), anyhow::Error> {
     let address = args.target.as_str();
-    let resolved = match box_type {
-        None => resolve_box_on_hosts(hosts, address, verb).await?,
-        Some(box_type) => {
-            crate::cmd::session::resolve_box_of_type(hosts, address, box_type, verb).await?
-        }
-    };
+    let resolved = resolve_box_over(hosts, address, filter, verb).await?;
     crate::output::record_box_id(&resolved.box_id.to_string());
     let box_id = resolved.box_id;
     let mut stripped = false;

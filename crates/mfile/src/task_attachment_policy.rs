@@ -31,11 +31,11 @@
 use std::path::Path;
 
 use anyhow::{Context as _, anyhow};
-use boxes::core::compose::ComposeError;
-use boxes::core::decision::{CheckOutcome, Decision};
-use boxes::core::expansion::VarLookup;
-use boxes::core::policy::{AttachmentsPolicy, ExpandedAttachmentsPolicy, UserPolicy};
-use boxes::core::source::{Provenanced, Source};
+use boxtypes::core::compose::ComposeError;
+use boxtypes::core::decision::{CheckOutcome, Decision};
+use boxtypes::core::expansion::VarLookup;
+use boxtypes::core::policy::{AttachmentsPolicy, ExpandedAttachmentsPolicy, UserPolicy};
+use boxtypes::core::source::{Provenanced, Source};
 use camino::{Utf8Path, Utf8PathBuf};
 
 /// The most entries a directory's deny probe walks before it refuses the entry.
@@ -339,7 +339,7 @@ pub fn refuse_entries_inside_read_write(
 pub fn allow_snippet(paths: Vec<String>) -> anyhow::Result<String> {
     let literal: Vec<String> = paths
         .into_iter()
-        .map(|path| boxes::core::expansion::literal_policy_pattern(&path))
+        .map(|path| boxtypes::core::expansion::literal_policy_pattern(&path))
         .collect();
     let policy =
         UserPolicy::empty().with_attachments(AttachmentsPolicy::empty().with_allow(literal));
@@ -804,7 +804,7 @@ fn narrowed_root(on_disk: &Utf8Path, rel: &str) -> ProbeStart {
 /// literal prefix at all can reach anywhere; otherwise a `*` can cross `/`,
 /// so the root only has to agree with `dir/` as far as the shorter of the
 /// two reaches.
-fn deny_reaches_inside(fs: &boxes::core::primitives::FileSet, dir: &str) -> bool {
+fn deny_reaches_inside(fs: &boxtypes::core::primitives::FileSet, dir: &str) -> bool {
     let inside = format!("{}/", dir.trim_end_matches('/'));
     match fs.walk_root() {
         None => true,
@@ -1358,7 +1358,7 @@ mod tests {
     fn a_deny_elsewhere_does_not_walk_the_directory() {
         let reaches = |pattern: &str, dir: &str| {
             deny_reaches_inside(
-                &boxes::core::primitives::FileSet::try_new(pattern).unwrap(),
+                &boxtypes::core::primitives::FileSet::try_new(pattern).unwrap(),
                 dir,
             )
         };

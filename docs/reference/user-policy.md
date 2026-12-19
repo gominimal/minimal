@@ -413,6 +413,6 @@ the key. Only the organization configuration keeps `action` in its
   `[patches]` section. `minimald` and `minvmd` do not read the file. For
   `min task run` and `min box run`, `min` judges each entry outside `~/`
   before it creates the box, and the daemon mounts one only as that
-  judgement recorded it. A task run from inside a box may attach only paths
-  under `~/`, the box's own home, and is refused for any other entry (see
+  judgement recorded it. A task run from inside a box is a process of that
+  box: it attaches nothing, and is refused when it declares an entry (see
   [tasks](./tasks.md#attachments---map-in-filesdirectories-from-the-system)).
