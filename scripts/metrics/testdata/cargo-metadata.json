@@ -621,8 +621,14 @@
     },
     {
      "kind": null,
-     "name": "boxes",
-     "path": "<root>/crates/boxes",
+     "name": "boxtypes",
+     "path": "<root>/crates/boxtypes",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "client-config",
+     "path": "<root>/crates/client-config",
      "source": null
     },
     {
