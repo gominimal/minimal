@@ -1,9 +1,9 @@
-==== functions of the crate in the account (307: 130 spec, 42 proof, 125 exec, 10 const)
+==== functions of the crate in the account (308: 130 spec, 43 proof, 125 exec, 10 const)
 # path, kind, marks, requirements, guarantees, digest of the statement
   creds::after  exec  -  0 1  325dfd189f440e50
   creds::apply  exec  -  0 1  615f73cb2b819450
   creds::drop_plan  exec  -  0 1  b92bbe174d8d2bd9
-  creds::exec_only_when_dropped  spec  -  0 0  76847d59e970c571
+  creds::exec_only_when_dropped  spec  -  0 0  47854a9c17bc0c7f
   creds::impl 10::clone  exec  -  0 1  952489875d448356
   creds::impl 17::clone  exec  -  0 1  af049bad3f28c93d
   creds::impl 24::clone  exec  -  0 1  d97f358e5fe0e6e0
@@ -12,28 +12,29 @@
   creds::impl 29::initial  exec  -  0 9  62e7830a35686688
   creds::impl 32::clone  exec  -  0 1  50e9a7a44d053742
   creds::impl 3::clone  exec  -  0 1  a9a6d7a9c4ce3dad
-  creds::initial_state  spec  -  0 0  006328e8c3d8c395
+  creds::initial_state  spec  -  0 0  5d858074aafde584
   creds::lemma_a_change_of_id_disarms_the_signal  proof  -  0 1  5cce645df2b12aa3
   creds::lemma_a_change_of_id_makes_it_dumpable  proof  -  0 1  2a667d8d669a97a1
   creds::lemma_a_keyring_that_counts_stays_one_made_as_the_box_user  proof  -  0 1  fccb823f9c30ef70
   creds::lemma_an_exec_is_fully_dropped  proof  -  0 1  955d3988e203a8b9
   creds::lemma_an_init_stands_only_by_the_exec_under_one  proof  -  0 1  6a081d629839c12a
-  creds::lemma_cleared_sets_stay_undumpable  proof  -  0 1  b1658f6a41d4099e
-  creds::lemma_one_step  proof  -  0 6  9c0d13a8b0261c96
+  creds::lemma_cleared_sets_stay_undumpable  proof  -  0 1  850a183915c9ca95
+  creds::lemma_one_step  proof  -  0 7  f71fc1a015549864
   creds::lemma_only_the_exec_execs  proof  -  0 2  df26cb2b1791a9c3
+  creds::lemma_the_box_uid_stays_closed  proof  -  0 1  302b04be00c16331
   creds::lemma_the_invariant_is_kept  proof  -  0 1  98aef30211f9a5ed
   creds::lemma_the_planned_drop_reaches_the_exec  proof  -  0 2  063bd31590406c50
   creds::lemma_the_planned_drop_under_init_reaches_the_exec  proof  -  0 3  939fd1e73d0f430f
-  creds::planned_drop  spec  -  0 0  e63713cf67ddf0c8
+  creds::planned_drop  spec  -  0 0  eb3c92fac545fdc0
   creds::planned_drop_under_init  spec  -  0 0  1a4bf53e8d98b2b5
   creds::refused  exec  -  0 1  53143e5c2c9ebcb3
   creds::run  exec  -  1 3  44829f627ba365a2
   creds::run_result  spec  -  0 0  829d068217f17f31
-  creds::state_after  spec  -  0 0  9f81db042f69eb28
-  creds::state_fully_dropped  spec  -  0 0  f834a32e19781478
+  creds::state_after  spec  -  0 0  5bd9e56de0e6f506
+  creds::state_fully_dropped  spec  -  0 0  6cec44edcb11769a
   creds::state_inherits_nothing  spec  -  0 0  0c0ddc89f811c5f7
   creds::step_as_under_init  spec  -  0 0  8a6f699794fa8102
-  creds::step_refused  spec  -  0 0  876f64cda98f772b
+  creds::step_refused  spec  -  0 0  ec42e55ea3d3c0c0
   creds::step_result  spec  -  0 0  02270df97b6bb57f
   creds::steps_under_init  spec  -  0 0  dfcb077404a1bb6a
   creds::under_init  exec  -  0 1  3243cc6035248431
@@ -469,11 +470,11 @@
   status::impl 9::fmt
 
 ==== types of the crate in the account (42): path, digest
-  creds::CredState  f777de7db113f2bd
-  creds::DropStep  5c3c09e2f9a9667e
+  creds::CredState  fe4dd490f420fca4
+  creds::DropStep  5bd940a2b4a6b7d0
   creds::Groups  e74e55b667b976a4
   creds::StartsAs  c715131c68e5e870
-  creds::Violation  95ce52c63dc8440e
+  creds::Violation  be5bf444c1bbf507
   duty::Binds  bd372e26d5fb3d9e
   duty::Daemon  0610955c940d76c9
   duty::DaemonStep  d79c8733b0ebfb67
