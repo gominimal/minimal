@@ -34,6 +34,8 @@ pub const MFILE_NAME: &str = "minimal.toml";
 
 use box_types::BOX_TYPES_TABLE;
 
+use client_config::host_exposures::PROJECT_HOST_EXPOSURES_IGNORED;
+
 /// Overrides how many seconds an edit of `minimal.toml` waits for another
 /// command's lock before it fails.
 const MFILE_LOCK_TIMEOUT_ENV: &str = "MINIMAL_MFILE_LOCK_TIMEOUT_SECS";
@@ -448,18 +450,19 @@ impl Eq for Stack {}
 pub struct Session {
     pub packages: Vec<String>,
     /// The variables of `env_vars` with strict POSIX names.
-    pub vars: BTreeMap<boxes::core::primitives::StrictVarName, boxes::core::primitives::VarValue>,
+    pub vars:
+        BTreeMap<boxtypes::core::primitives::StrictVarName, boxtypes::core::primitives::VarValue>,
     /// The variables of `env_vars` with any other name the kernel accepts.
-    pub vars_lenient: Vec<boxes::core::primitives::LenientVarEntry>,
-    pub attachments: boxes::core::primitives::Attachments,
+    pub vars_lenient: Vec<boxtypes::core::primitives::LenientVarEntry>,
+    pub attachments: boxtypes::core::primitives::Attachments,
     /// Run in declaration order, after any hooks from the client's loadout.
-    pub lifecycle_hooks: Vec<boxes::core::lifecyclehook::LifecycleHook>,
+    pub lifecycle_hooks: Vec<boxtypes::core::lifecyclehook::LifecycleHook>,
     /// `[session.secrets.<VAR>]`: the credential grants, by the environment
     /// variable each one lands in. A project cannot set
     /// `acknowledge_full_breadth_unenrolled` here: the reader ignores it with
     /// a warning, because only the client configuration accepts full
     /// breadth.
-    pub secrets: boxes::core::bep::SecretGrants,
+    pub secrets: boxtypes::core::bep::SecretGrants,
 
     /// Any fields which are not understood by this version of minimal, and
     /// the box settings that only the expansion reads, such as `network`.
@@ -474,29 +477,29 @@ struct SessionTable {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     packages: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    env_vars: BTreeMap<String, boxes::core::primitives::VarValue>,
+    env_vars: BTreeMap<String, boxtypes::core::primitives::VarValue>,
     #[serde(
         default,
         alias = "patches",
         alias = "patch",
-        skip_serializing_if = "boxes::core::primitives::Attachments::is_empty"
+        skip_serializing_if = "boxtypes::core::primitives::Attachments::is_empty"
     )]
-    attachments: boxes::core::primitives::Attachments,
+    attachments: boxtypes::core::primitives::Attachments,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    lifecycle_hooks: Vec<boxes::core::lifecyclehook::LifecycleHook>,
+    lifecycle_hooks: Vec<boxtypes::core::lifecyclehook::LifecycleHook>,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
-        deserialize_with = "boxes::core::bep::deserialize_project_secrets"
+        deserialize_with = "boxtypes::core::bep::deserialize_project_secrets"
     )]
-    secrets: boxes::core::bep::SecretGrants,
+    secrets: boxtypes::core::bep::SecretGrants,
     #[serde(flatten)]
     extra: HashMap<String, toml::Value>,
 }
 
 impl From<SessionTable> for Session {
     fn from(table: SessionTable) -> Self {
-        use boxes::core::primitives::{LenientVarEntry, StrictVarName};
+        use boxtypes::core::primitives::{LenientVarEntry, StrictVarName};
         let mut vars = BTreeMap::new();
         let mut vars_lenient = Vec::new();
         for (name, value) in table.env_vars {
@@ -1450,10 +1453,10 @@ fn refuse_reserved_box_type(bytes: &[u8]) -> Result<(), Error> {
     let declared = doc
         .get(box_types::BOX_TYPES_TABLE)
         .and_then(toml::Value::as_table)
-        .is_some_and(|types| types.contains_key(boxes::UNTYPED_BOX_TYPE));
+        .is_some_and(|types| types.contains_key(boxtypes::UNTYPED_BOX_TYPE));
     if declared {
         return Err(Error::BoxType(Box::new(
-            box_types::BoxTypeError::Redefinition(boxes::UNTYPED_BOX_TYPE.to_owned()),
+            box_types::BoxTypeError::Redefinition(boxtypes::UNTYPED_BOX_TYPE.to_owned()),
         )));
     }
     Ok(())
@@ -2982,32 +2985,35 @@ impl File {
         if !self.extra.is_empty() {
             // A project cannot set secret-store rules. The table is ignored with its own
             // warning, not the generic unknown-field one.
-            if self.extra.contains_key(boxes::core::bep::STORE_RULES_TABLE) {
-                warn(boxes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned());
+            if self
+                .extra
+                .contains_key(boxtypes::core::bep::STORE_RULES_TABLE)
+            {
+                warn(boxtypes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned());
             }
             // A project cannot approve its own credential. The table is ignored with its own
             // warning.
             if self
                 .extra
-                .contains_key(boxes::credential_rules::CREDENTIAL_RULES_TABLE)
+                .contains_key(client_config::credential_rules::CREDENTIAL_RULES_TABLE)
             {
-                warn(boxes::credential_rules::PROJECT_CREDENTIAL_RULES_IGNORED.to_owned());
+                warn(client_config::credential_rules::PROJECT_CREDENTIAL_RULES_IGNORED.to_owned());
             }
             // A project cannot open host ports to its boxes. The table is ignored with its own
             // warning, as the store rules are.
             if self
                 .extra
-                .contains_key(boxes::core::egress::HOST_EXPOSURES_TABLE)
+                .contains_key(client_config::host_exposures::HOST_EXPOSURES_TABLE)
             {
-                warn(boxes::core::egress::PROJECT_HOST_EXPOSURES_IGNORED.to_owned());
+                warn(PROJECT_HOST_EXPOSURES_IGNORED.to_owned());
             }
             let mut unknown = Vec::new();
             let mut keys: Vec<&String> = self.extra.keys().collect();
             keys.sort_unstable();
             for key in keys.into_iter().filter(|key| {
-                key.as_str() != boxes::core::bep::STORE_RULES_TABLE
-                    && key.as_str() != boxes::credential_rules::CREDENTIAL_RULES_TABLE
-                    && key.as_str() != boxes::core::egress::HOST_EXPOSURES_TABLE
+                key.as_str() != boxtypes::core::bep::STORE_RULES_TABLE
+                    && key.as_str() != client_config::credential_rules::CREDENTIAL_RULES_TABLE
+                    && key.as_str() != client_config::host_exposures::HOST_EXPOSURES_TABLE
                     // The entry tables and the project's Box Types are read
                     // by `entry` and `expand`, not by this struct.
                     && !entry::EntryTable::ALL.iter().any(|t| t.key() == key.as_str())
@@ -3090,13 +3096,13 @@ impl File {
         {
             if session
                 .extra
-                .contains_key(boxes::core::bep::STORE_RULES_TABLE)
+                .contains_key(boxtypes::core::bep::STORE_RULES_TABLE)
             {
-                warn(boxes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned());
+                warn(boxtypes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned());
             }
             let unknown: Vec<&str> = unknown_entry_keys(&session.extra)
                 .into_iter()
-                .filter(|key| *key != boxes::core::bep::STORE_RULES_TABLE)
+                .filter(|key| *key != boxtypes::core::bep::STORE_RULES_TABLE)
                 .collect();
             if !unknown.is_empty() {
                 warn(unknown_keys_line(
@@ -3146,7 +3152,7 @@ impl File {
     }
 
     /// The project name: `[project] name` where the file declares it, else the name of the
-    /// project root directory converted by `boxes::box_name::project_name_from_dir_bytes`, else
+    /// project root directory converted by `boxtypes::box_name::project_name_from_dir_bytes`, else
     /// `box` for a file not loaded from disk.
     ///
     /// # Errors
@@ -3163,8 +3169,8 @@ impl File {
             .repo_path()
             .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
         Ok(root.as_deref().and_then(Path::file_name).map_or_else(
-            || boxes::box_name::NO_PROJECT_NAME.to_string(),
-            |dir| boxes::box_name::project_name_from_dir_bytes(dir.as_encoded_bytes()),
+            || boxtypes::box_name::NO_PROJECT_NAME.to_string(),
+            |dir| boxtypes::box_name::project_name_from_dir_bytes(dir.as_encoded_bytes()),
         ))
     }
 
@@ -3174,7 +3180,7 @@ impl File {
         let Some(name) = self.project.as_ref().and_then(|p| p.name.as_deref()) else {
             return Ok(None);
         };
-        if !boxes::box_name::is_dns_label(name) {
+        if !boxtypes::box_name::is_dns_label(name) {
             return Err(Error::InvalidProjectName {
                 value: name.to_string(),
             });
@@ -5457,7 +5463,7 @@ mod tests {
             std::fs::write(root.join(MFILE_NAME), "").unwrap();
             let got = File::from_dir(&root).unwrap().project_name().unwrap();
             assert_eq!(got, want, "{name:?}");
-            assert!(boxes::box_name::is_dns_label(&got), "{got}");
+            assert!(boxtypes::box_name::is_dns_label(&got), "{got}");
         }
     }
 
@@ -5818,7 +5824,7 @@ mod tests {
         let capture = Diags::of(&File::from_dir(dir.path()).expect("the file still reads"));
         let out = capture.contents();
         assert!(
-            out.contains(boxes::credential_rules::PROJECT_CREDENTIAL_RULES_IGNORED),
+            out.contains(client_config::credential_rules::PROJECT_CREDENTIAL_RULES_IGNORED),
             "{out}"
         );
         assert_eq!(count_unknown_warnings(&capture), 0, "{out}");
@@ -5843,7 +5849,7 @@ mod tests {
             let capture = Diags::of(&File::from_dir(dir.path()).expect("the file still reads"));
             let out = capture.contents();
             assert!(
-                out.contains(boxes::core::bep::PROJECT_STORE_RULES_IGNORED),
+                out.contains(boxtypes::core::bep::PROJECT_STORE_RULES_IGNORED),
                 "{body}: {out}"
             );
             assert_eq!(count_unknown_warnings(&capture), 0, "{body}: {out}");
@@ -5851,7 +5857,48 @@ mod tests {
     }
 
     #[test]
+    fn reader_names_no_type_from_the_boxes_crate() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        let manifest: toml::Table = toml::from_str(&manifest).unwrap();
+        for table in ["dependencies", "dev-dependencies"] {
+            let deps = manifest.get(table).and_then(toml::Value::as_table);
+            assert!(
+                deps.is_none_or(|deps| !deps.contains_key("boxes")),
+                "mfile's [{table}] names the boxes crate"
+            );
+        }
+        let mut sources = vec![root.join("src")];
+        let mut named = Vec::new();
+        while let Some(path) = sources.pop() {
+            if path.is_dir() {
+                sources.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (n, line) in text.lines().enumerate() {
+                    let at = line.match_indices(concat!("boxes", "::")).any(|(i, _)| {
+                        !line[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                    });
+                    if at {
+                        named.push(format!("{}:{}", path.display(), n + 1));
+                    }
+                }
+            }
+        }
+        assert!(
+            named.is_empty(),
+            "these lines name the boxes crate: {named:?}"
+        );
+    }
+
+    #[test]
     fn project_host_exposures_are_ignored_with_warning() {
+        assert_eq!(
+            PROJECT_HOST_EXPOSURES_IGNORED,
+            "minimal.toml has a [host-exposures] table. A project cannot open host ports to \
+             its boxes, so the table is ignored. Put the table in your own config.toml \
+             instead. Run `min dirs` to find that file."
+        );
         let dir = tempdir().unwrap();
         std::fs::write(
             dir.path().join(MFILE_NAME),
@@ -5861,8 +5908,7 @@ mod tests {
         let capture = Diags::of(&File::from_dir(dir.path()).expect("the file still reads"));
         let out = capture.contents();
         assert_eq!(
-            out.matches(boxes::core::egress::PROJECT_HOST_EXPOSURES_IGNORED)
-                .count(),
+            out.matches(PROJECT_HOST_EXPOSURES_IGNORED).count(),
             1,
             "{out}"
         );
