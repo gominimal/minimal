@@ -2175,11 +2175,27 @@ fn wait_at_start_gate(gate: std::os::fd::OwnedFd) {
 /// `_exit(2)` rather than the Rust stdio and exit machinery.
 #[cfg(target_os = "linux")]
 fn exit_child(what: &str, err: &std::io::Error, report: Option<&Path>) -> ! {
+    exit_child_hinted(what, err, None, report)
+}
+
+/// [`exit_child`], with what the failure most likely means appended to the
+/// stderr line only: the report file's line keeps the one shape the daemon
+/// parses (`failed <what> errno <n>`).
+#[cfg(target_os = "linux")]
+fn exit_child_hinted(
+    what: &str,
+    err: &std::io::Error,
+    hint: Option<&str>,
+    report: Option<&Path>,
+) -> ! {
     write_closure_report(
         report,
         &format!("failed {what} errno {}", err.raw_os_error().unwrap_or(0)),
     );
-    let msg = format!("minimal: sandbox: {what} failed: {err}\n");
+    let msg = match hint {
+        Some(hint) => format!("minimal: sandbox: {what} failed: {err}: {hint}\n"),
+        None => format!("minimal: sandbox: {what} failed: {err}\n"),
+    };
     // SAFETY: `write` and `_exit` are async-signal-safe; `msg` outlives the
     // write, and `_exit` does not return.
     unsafe {
