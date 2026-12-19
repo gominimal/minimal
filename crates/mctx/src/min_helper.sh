@@ -1,8 +1,33 @@
 #!/usr/bin/bash
 
-# 1 when this release refuses the old spellings of min's flags. The runner
+# 1 when this release refuses the old spellings of min's flags. The host
 # writes the value when it installs this script.
 __min_refuses_old_spellings=__MIN_REFUSES_OLD_SPELLINGS__
+
+# The kind of box this script is installed in: `session` for a box that
+# min box start started, `task` for the box of a running task. The host
+# writes the value when it installs this script. A command that every kind
+# of box offers takes the same flags and prints the same text in each kind.
+__min_box_kind=__MIN_BOX_KIND__
+
+__min_in_session_box() {
+    [[ "$__min_box_kind" == session ]]
+}
+
+# Columns of the terminal stdout writes to, for clipping a progress line so
+# it does not wrap. A wrapped line breaks the in-place redraw. Measured
+# through fd 3, which the caller points at stdout: inside `$(...)` stdout is
+# the capture pipe. 80 when the size cannot be read.
+__min_term_cols() {
+    local size cols
+    size=$(stty size <&3 2>/dev/null) || size=""
+    cols=${size##* }
+    if [[ "$cols" =~ ^[1-9][0-9]*$ ]]; then
+        printf '%s' "$cols"
+    else
+        printf '80'
+    fi
+}
 
 # A help request in a subcommand slot, where `help` cannot be a verb.
 __min_is_help() {
@@ -23,7 +48,8 @@ __min_is_help_flag() {
 
 # A help flag anywhere in the arguments. Only for commands whose every
 # argument is a valueless flag or a package or object name, none of which
-# can be `-h` or `--help`. `min run` forwards later arguments to the task.
+# can be `-h` or `--help`; `min run` forwards later arguments to the task,
+# and `min materialize` uses __min_materialize_has_help_flag.
 __min_has_help_flag() {
     local arg
     for arg in "$@"; do
@@ -34,10 +60,23 @@ __min_has_help_flag() {
     return 1
 }
 
+# A help flag in a `min materialize` argument slot. The value that follows
+# `-o`/`--output` or `--arch` is a path or an arch, never a help request.
+__min_materialize_has_help_flag() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -o|--output|--arch) shift ;;
+            -h|--help) return 0 ;;
+        esac
+        shift
+    done
+    return 1
+}
+
 # Help text for the dispatch level named by $1 (default: top). Help
 # requests print it to stdout and exit 0. Error paths print it to stderr.
-# It never contacts the host. The text of each command that every kind of
-# box offers is the same in the session box's helper.
+# It never contacts the host. The lists in `top` and `package` name only
+# the commands this kind of box offers.
 __min_usage() {
     case "${1:-top}" in
         top)
@@ -51,8 +90,16 @@ Packages:
   add --box <pkg>...       Install packages and record them for this box
   add --build <pkg>...     Install packages and record them as build packages
   add --runtime <pkg>...   Install packages and record them as runtime packages
-  add --task <pkg>...      Install packages and record them for this task
-  package search <query>   Find packages in the registry
+EOF
+            if ! __min_in_session_box; then
+                echo "  add --task <pkg>...      Install packages and record them for this task"
+            fi
+            echo "  package search <query>   Find packages in the registry"
+            if __min_in_session_box; then
+                echo "  package build [--rebuild] [--verbose] <pkg>..."
+                echo "        Build packages from their specs"
+            fi
+            cat <<'EOF'
   package patched-build <pkg>
         Rebuild one package against cached dependencies
 
@@ -60,21 +107,44 @@ Project:
   task run <task> [args]   Run a task from minimal.toml
   check [--fix] [--packages] [--stacks] [<name>...]
         Check the packages and stacks
+EOF
+            if __min_in_session_box; then
+                cat <<'EOF'
+  materialize -o <path> [--arch <arch>] <output>
+        Write a declared output under /workbench or /home
+
+Network:
+  net expose <port>        Publish a port so the host can reach it
+EOF
+            fi
+            cat <<'EOF'
 
 Run 'min <command> --help' for details.
 min pkg, min run and min search are short forms.
 EOF
             ;;
         package)
+            if __min_in_session_box; then
+                echo "Usage: min package <command> [args]"
+                echo ""
+                echo "Find, install and build packages. min pkg is the same command."
+            else
+                echo "Usage: min package <command> [args]"
+                echo ""
+                echo "Find and install packages. min pkg is the same command."
+            fi
             cat <<'EOF'
-Usage: min package <command> [args]
-
-Find and install packages. min pkg is the same command.
 
 Commands:
   add [--box|--build|--runtime|--task] <pkg>...
         Install packages and record them in minimal.toml
   search <query>           Find packages in the registry
+EOF
+            if __min_in_session_box; then
+                echo "  build [--rebuild] [--verbose] <pkg>..."
+                echo "        Build packages from their specs"
+            fi
+            cat <<'EOF'
   patched-build <pkg>
         Rebuild one package against cached dependencies
 
@@ -120,6 +190,23 @@ min search is the same command.
 
 Example:
   min package search ripgrep
+EOF
+            ;;
+        build)
+            cat <<'EOF'
+Usage: min package build [--rebuild] [--verbose] <pkg>...
+
+Build packages from their specs in a build box. The builds go into
+the local cache. A package that a cache already holds is not built
+again unless you pass --rebuild.
+
+Flags:
+  --rebuild    Build the named packages even when a cache holds them
+  --verbose    Print each line of the build logs
+  -h, --help   Print this help
+
+Example:
+  min package build --rebuild my-tool
 EOF
             ;;
         patched-build)
@@ -193,6 +280,67 @@ Example:
   min check --fix
 EOF
             ;;
+        materialize)
+            cat <<'EOF'
+Usage: min materialize -o <path> [--arch <arch>] <output>
+
+Write the output named <output> to <path>. An [outputs.<output>]
+section of minimal.toml declares it. The path must be
+under /workbench or /home.
+
+Flags:
+  -o, --output <path>   The file to write. A relative path is
+                        relative to the current directory. Required.
+  --arch <arch>         The architecture to build for, such as amd64
+                        or arm64. It overrides the arch field in
+                        minimal.toml and the host default.
+  -h, --help            Print this help
+
+Example:
+  min materialize -o image.tar --arch arm64 image
+EOF
+            ;;
+        net)
+            cat <<'EOF'
+Usage: min net <command> [args]
+
+Publish ports of this box.
+
+Commands:
+  expose [--public] <port>   Publish a port so the host can reach it
+
+Run 'min net expose --help' for details.
+
+Example:
+  min net expose 8080
+EOF
+            ;;
+        expose)
+            cat <<'EOF'
+Usage: min net expose [--public] <port>
+
+Ask the host to publish <port> at this box's own address, so the host
+can reach it. The box's network.dynamic_ingress setting decides each
+request. On the host, the --dynamic-ingress flag of min session start
+or min box start sets it. The values are:
+  allow   Publish the port if it is inside the range that the host
+          flag --dynamic-range sets
+  ask     Ask the person attached to the box
+  deny    Refuse the request. A box with no setting refuses it too.
+
+The setting applies only to a --network own_ip box. A host_ip box
+shares the host's network, so its ports need no expose. A
+--network none box refuses the request.
+
+Flags:
+  --public     Ask to publish the port outside the host. Minimal
+               refuses it on every host.
+  -h, --help   Print this help
+
+Example:
+  min net expose 8080
+EOF
+            ;;
     esac
 }
 
@@ -218,9 +366,9 @@ __min_arm_signals() {
     fi
 }
 
-# Ends an interrupted `run`: stops the stdin copy and socat, so
-# the connection to the host closes, then exits with `$1`, 128 + the
-# signal. Reads the locals of the `__min_rpc`
+# Ends an interrupted `run`: stops the stdin copy and socat, so the
+# connection to the host closes, then exits with `$1`, 128 + the signal.
+# In a session box the host then stops the task. Reads the locals of the `__min_rpc`
 # that set the trap.
 __min_run_interrupted() {
     if [[ -n "${feeder:-}" ]]; then
@@ -228,6 +376,9 @@ __min_run_interrupted() {
     fi
     if [[ -n "${sock_pid:-}" ]]; then
         kill -TERM "$sock_pid" 2>/dev/null
+    fi
+    if [[ "${bar_open:-0}" -eq 1 ]]; then
+        printf '\r\033[K'
     fi
     exit "$1"
 }
@@ -240,14 +391,30 @@ __min_rpc() {
     local error="false"
     local relayed=""
     local env_pairs=()
-    local request="${method}%${data}"
+    local bar_open=0
+    # The exec that runs this helper hands the box its TRACEPARENT (the exec
+    # span's W3C context). Forward it ahead of the request so the host's
+    # work for it joins that trace instead of a root of its own. Only a
+    # value in the 55-character W3C form crosses: anything in the box can
+    # set TRACEPARENT, and a `%` in it would shift the host's split of the
+    # line. A box whose request opted out of telemetry has MINIMAL_OTEL=off
+    # instead: send the opt-out ahead of the request, and never a
+    # TRACEPARENT, so the host records nothing for it and a task it runs
+    # is opted out too.
+    local prefix=""
+    if [[ "${MINIMAL_OTEL:-}" == "off" ]]; then
+        prefix="otel%off%"
+    elif [[ "${TRACEPARENT:-}" =~ ^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$ ]]; then
+        prefix="traceparent%${TRACEPARENT}%"
+    fi
+    local request="${prefix}${method}%${data}"
 
     # A SIGINT, SIGTERM or SIGHUP sent to this command alone, as
     # `kill` or a supervisor sends it, leaves socat running and the
     # connection open. End socat and the stdin copy, which closes the
-    # connection. The command exits with 128 + signal, as the shell does.
-    # Nothing stops a nested run's task when its connection closes: the
-    # task runs on. Until socat's pid is recorded, a signal is held back.
+    # connection. In a session box the host then stops the task. In the box
+    # of a running task the nested task runs on. The command exits with
+    # 128 + signal, as the shell does. Until socat's pid is recorded, a signal is held back.
     local __min_pending=""
     if [[ "$method" == "run" ]]; then
         __min_defer_signals
@@ -306,12 +473,40 @@ __min_rpc() {
         local tag="${line%%:*}"
         local rest="${line#*:}"
         case "$tag" in
+            bar)
+                # One live meter. The host sends a fresh line per paint;
+                # reprint it on the same row, and clear the row on an empty
+                # one. A pipe or a log keeps the one-shot `msg:` lines and
+                # drops the redraws. The width is re-read per paint so a
+                # resize mid-download does not wrap the row.
+                if [[ -t 1 ]]; then
+                    if [[ -n "$rest" ]]; then
+                        local cols
+                        { cols=$(__min_term_cols); } 3>&1
+                        printf '\r\033[K%.*s' "$((cols - 1))" "$rest"
+                        bar_open=1
+                    elif [[ "$bar_open" -eq 1 ]]; then
+                        printf '\r\033[K'
+                        bar_open=0
+                    fi
+                fi
+                ;;
             msg)
+                # Clear the meter rather than leave its last frame behind;
+                # the host repaints it below this line.
+                if [[ "$bar_open" -eq 1 ]]; then
+                    printf '\r\033[K'
+                    bar_open=0
+                fi
                 printf '%s\n' "$rest"
                 ;;
             err)
                 # A line for stderr: the task's own stderr and min's notes
                 # about the run, so stdout carries only the task's output.
+                if [[ "$bar_open" -eq 1 ]]; then
+                    printf '\r\033[K'
+                    bar_open=0
+                fi
                 printf '%s\n' "$rest" >&2
                 ;;
             set_env)
@@ -358,6 +553,10 @@ __min_rpc() {
                 break
                 ;;
             error)
+                if [[ "$bar_open" -eq 1 ]]; then
+                    printf '\r\033[K'
+                    bar_open=0
+                fi
                 printf 'error:%s\n' "$rest" >&2
                 error="true"
                 # A `run` refusal is followed by the `exit:` line that gives
@@ -389,6 +588,9 @@ __min_rpc() {
         exec {sock_out}<&-
     fi
 
+    if [[ "$bar_open" -eq 1 ]]; then
+        printf '\r\033[K'
+    fi
 
     if [[ ${#env_pairs[@]} -gt 0 ]]; then
         echo ""
@@ -489,6 +691,18 @@ min_patched_pkg() {
     __min_rpc "patched-pkg" "$pkg"
 }
 
+__min_add() {
+    local prefix="$1"
+    shift
+    local packages="$@"
+    if [[ -z "$prefix" || -z "$packages" ]]; then
+        __min_usage add >&2
+        return 1
+    fi
+
+    __min_rpc "$prefix" "$packages"
+}
+
 min_add() {
     local flag="$1"
 
@@ -509,8 +723,8 @@ min_add() {
         return 1
     fi
 
-    # The request for --box is named `add-session`. `--session` is the 0.8
-    # spelling of --box.
+    # The request for --box is named `add-session`. `--session`
+    # is the 0.8 spelling of --box.
     local prefix
     case "$flag" in
         --box)       prefix="add-session"   ;;
@@ -524,14 +738,20 @@ min_add() {
             ;;
         --build)     prefix="add-build"     ;;
         --runtime)   prefix="add-runtime"   ;;
-        --task)      prefix="add-task"      ;;
+        --task)
+            if __min_in_session_box; then
+                echo "error: min add --task records packages on a running task, and this box runs no task. Use --box, --build or --runtime." >&2
+                return 1
+            fi
+            prefix="add-task"
+            ;;
         *)
             echo "error: unknown flag '$flag'. Expected --box, --build, --runtime or --task." >&2
             return 1
             ;;
     esac
 
-    __min_rpc "$prefix" "$@"
+    __min_add "$prefix" "$@"
 }
 
 min_run() {
@@ -585,8 +805,15 @@ min_package() {
             min_patched_pkg "$@"
             ;;
         build)
-            echo "error: min package build is not available in the box of a running task. Run it in a box that min box start started." >&2
-            return 1
+            if ! __min_in_session_box; then
+                echo "error: min package build is not available in the box of a running task. Run it in a box that min box start started." >&2
+                return 1
+            fi
+            if __min_has_help_flag "$@"; then
+                __min_usage build
+                return 0
+            fi
+            __min_rpc "build" "$@"
             ;;
         search)
             min_search "$@"
@@ -599,7 +826,11 @@ min_package() {
             return 1
             ;;
         *)
-            echo "error: unknown subcommand '$subcmd'. Expected 'add', 'search', or 'patched-build'" >&2
+            if __min_in_session_box; then
+                echo "error: unknown subcommand '$subcmd'. Expected 'add', 'build', 'search', or 'patched-build'" >&2
+            else
+                echo "error: unknown subcommand '$subcmd'. Expected 'add', 'search', or 'patched-build'" >&2
+            fi
             __min_usage package >&2
             return 1
             ;;
@@ -612,6 +843,61 @@ min_check() {
         return 0
     fi
     __min_rpc "check" "$@"
+}
+
+min_materialize() {
+    if __min_materialize_has_help_flag "$@"; then
+        __min_usage materialize
+        return 0
+    fi
+    # The working directory leads the arguments so a relative --output
+    # can be resolved.
+    __min_rpc "materialize" "${PWD}%$*"
+}
+
+min_net() {
+    local subcmd="$1"
+    shift
+
+    if __min_is_help "$subcmd"; then
+        __min_usage net
+        return 0
+    fi
+
+    case "$subcmd" in
+        expose)
+            # `--public` is its own request, never a port string. The
+            # daemon answers it, with or without a port.
+            if [[ "$1" == "--public" ]]; then
+                shift
+                if __min_is_help_flag "$1"; then
+                    __min_usage expose
+                    return 0
+                fi
+                __min_rpc "net-expose-public" "$1"
+                return
+            fi
+            local port="$1"
+            if __min_is_help_flag "$port"; then
+                __min_usage expose
+                return 0
+            fi
+            if [[ -z "$port" ]]; then
+                __min_usage expose >&2
+                return 1
+            fi
+            __min_rpc "net-expose" "$port"
+            ;;
+        "")
+            __min_usage net >&2
+            return 1
+            ;;
+        *)
+            echo "error: unknown subcommand '$subcmd'. Expected 'expose'" >&2
+            __min_usage net >&2
+            return 1
+            ;;
+    esac
 }
 
 # If invoked directly as a script (not sourced), handle invocation
@@ -636,6 +922,20 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
             ;;
         check)
             min_check "$@"
+            ;;
+        materialize)
+            if ! __min_in_session_box; then
+                __min_usage >&2
+                exit 1
+            fi
+            min_materialize "$@"
+            ;;
+        net)
+            if ! __min_in_session_box; then
+                __min_usage >&2
+                exit 1
+            fi
+            min_net "$@"
             ;;
         -h|--help|help)
             __min_usage
