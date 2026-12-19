@@ -32,6 +32,7 @@ schema="$here/metrics/schema.py"
 prune="$here/metrics/prune.py"
 dashboard="$here/metrics/dashboard.py"
 parts="$here/metrics/parts.py"
+single="$here/metrics/single.py"
 command -v python3 >/dev/null 2>&1 || { echo "python3 required" >&2; exit 1; }
 
 tmp="$(mktemp -d 2>/dev/null || mktemp -d -t minimal-metrics)"
@@ -1832,6 +1833,55 @@ crates/daemon/Cargo.toml: wireguard-mesh" ] \
         || bad "mesh build options: '$out'"
 }
 
+# Each internal in metrics/single.toml has one implementation in this
+# repository, or the list gives the reason for each copy. Over a fixture, a
+# copy with no reason is reported with the item and every place found, a
+# listed copy passes, a stale entry is reported, and a copy in test code is
+# not read.
+listed_internals_have_one_implementation() {
+    local out status=0
+    out="$(python3 "$single" --root "$root" 2>&1)" || status=$?
+    [ "$status" -eq 0 ] && ok "every listed internal has one implementation, or a reason for each copy" \
+        || bad "listed internals with a copy and no reason (exit $status):
+$out"
+    local fixture="$tmp/single"
+    mkdir -p "$fixture/crates/owner/src" "$fixture/crates/other/src/net" "$fixture/crates/other/tests"
+    cat > "$fixture/rules.toml" <<'EOF'
+schema = 1
+[[item]]
+name = "the widget writer"
+owner = "crates/owner/src/lib.rs"
+markers = ['fn write_widget\(']
+EOF
+    printf 'pub fn write_widget() {}\n' > "$fixture/crates/owner/src/lib.rs"
+    printf '#[cfg(test)]\nmod net;\n\n#[cfg(test)]\nmod tests {\n    fn write_widget() {}\n}\n' \
+        > "$fixture/crates/other/src/lib.rs"
+    printf 'fn write_widget() {}\n' > "$fixture/crates/other/src/net.rs"
+    printf 'fn write_widget() {}\n' > "$fixture/crates/other/tests/it.rs"
+    status=0
+    out="$(python3 "$single" --root "$fixture" --rules "$fixture/rules.toml" 2>&1)" || status=$?
+    [ "$status" -eq 0 ] && ok "a copy in test code is not an implementation" || bad "test-only copies reported: '$out'"
+    printf 'fn write_widget() {}\n' > "$fixture/crates/other/src/main.rs"
+    status=0
+    out="$(python3 "$single" --root "$fixture" --rules "$fixture/rules.toml" 2>&1)" || status=$?
+    [ "$status" -eq 2 ] && printf '%s\n' "$out" | grep -qx 'the widget writer:' \
+        && printf '%s\n' "$out" | grep -qx '  crates/owner/src/lib.rs:1: the owner' \
+        && printf '%s\n' "$out" | grep -qx '  crates/other/src/main.rs:1: a second implementation, with no reason listed' \
+        && ok "a second implementation with no reason fails and names the item and both places" \
+        || bad "unlisted copy (exit $status): '$out'"
+    printf '[[item.copy]]\npath = "crates/other/src/main.rs"\nreason = "It runs before the owner crate is built."\n' \
+        >> "$fixture/rules.toml"
+    status=0
+    out="$(python3 "$single" --root "$fixture" --rules "$fixture/rules.toml" 2>&1)" || status=$?
+    [ "$status" -eq 0 ] && ok "a copy listed with its reason passes" || bad "listed copy reported: '$out'"
+    rm "$fixture/crates/other/src/main.rs"
+    status=0
+    out="$(python3 "$single" --root "$fixture" --rules "$fixture/rules.toml" 2>&1)" || status=$?
+    [ "$status" -eq 2 ] \
+        && printf '%s\n' "$out" | grep -q '  crates/other/src/main.rs: listed as a copy, and no implementation is found there' \
+        && ok "a listed copy that is gone is reported" || bad "stale copy (exit $status): '$out'"
+}
+
 # -------------------------------------------------------------------- run
 
 # The hotspot cases share a tiny layers file.
@@ -1888,6 +1938,7 @@ all_cases=(
     allowed_name_rule_has_one_definition
     proof_list_names_the_crate_that_holds_each_proof
     no_mesh_build_option
+    listed_internals_have_one_implementation
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")
