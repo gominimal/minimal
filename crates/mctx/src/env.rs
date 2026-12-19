@@ -3704,6 +3704,24 @@ mod tests {
         ))
     }
 
+    /// The helper script carries the line that [`min_helper`] fills in, so
+    /// each kind of box gets a script that names its own kind.
+    #[test]
+    fn min_helper_fills_in_the_box_kind() {
+        let release = mfile::legacy::this_release();
+        assert!(
+            commands::helper_for_release(commands::MIN_HELPER, release).contains(BOX_KIND_LINE)
+        );
+        for (kind, name) in [(BoxKind::Session, "session"), (BoxKind::Task, "task")] {
+            let script = min_helper(kind, release);
+            assert!(!script.contains("__MIN_BOX_KIND__"), "{name}");
+            assert!(
+                script.contains(&format!("\n__min_box_kind={name}\n")),
+                "{name}"
+            );
+        }
+    }
+
     /// The shared in-box commands answer through the shared lines, and the
     /// task box's `min` exits 0 for an answer that ends well and 1 for one
     /// that ends with an `error:` line.
