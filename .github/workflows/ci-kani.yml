@@ -63,6 +63,9 @@ jobs:
                         - "crates/rcache/**"
                         # `sessions`, renamed `boxes`; the old path is gone.
                         - "crates/boxes/**"
+                        # The types crate that boxes re-exports from. A change
+                        # to a box type reaches the proofs through boxes.
+                        - "crates/boxtypes/**"
                         # The rule: this filter lists every crate that
                         # scripts/kani-harnesses.txt names (boxes, rcache,
                         # mlog, minvmd, bep, boxplan, boxplan-model today). A crate that gains a

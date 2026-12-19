@@ -82,70 +82,12 @@ impl Exec for TaskExec {
     }
 }
 
-/// The network a task gets: the provider for its session's mode, under the session's effective
-/// egress and with none of its ingress. `phase` is the egress rollout phase to resolve under.
-///
-/// A gate is attached only where the egress has rules to enforce. A gate with no ingress
-/// declaration also blocks the task's inbound traffic, which the allow-all opt-out must not change.
-///
-/// For a task with no box leaf. A host-address task in a box leaf takes
-/// [`task_network_in_box_leaf`].
-#[cfg(test)]
-pub(crate) fn task_network(
-    record: &boxes::Record,
-    switch: &std::sync::Arc<tokio::sync::Mutex<crate::net::SwitchClient>>,
-    phase: boxes::EgressDefaultPhase,
-    deny_all_opt_out: bool,
-) -> std::sync::Arc<dyn sandbox::Network> {
-    task_network_in_box_leaf(record, switch, phase, deny_all_opt_out, None)
-}
-
-/// [`task_network`] for a task that runs in `box_leaf`, the classifier leaf of its box. A
-/// host-address task follows the verdict of that leaf. A deny leaf also gives the decision the
-/// launch planned over, with the carve-out its tree records now, so the task's plan refuses a stale
-/// carve-out as the launch does. `None`, or any mode but `host_ip`, is the plain [`task_network`].
-pub(crate) fn task_network_in_box_leaf(
-    record: &boxes::Record,
-    switch: &std::sync::Arc<tokio::sync::Mutex<crate::net::SwitchClient>>,
-    phase: boxes::EgressDefaultPhase,
-    deny_all_opt_out: bool,
-    box_leaf: Option<&sandbox::config::ClassifierLeaf>,
-) -> std::sync::Arc<dyn sandbox::Network> {
-    let placed = crate::net::classifier::task_box_leaf(record.network, box_leaf);
-    let box_decision = placed
-        .as_ref()
-        .and_then(|(leaf, _)| crate::net::classifier::task_box_decision(leaf));
-    let box_verdict = placed.map(|(_, verdict)| verdict);
-    let id = record.id.to_string();
-    let session = record.name.as_deref().unwrap_or(&id);
-    let egress = crate::box_actor::effective_egress_section(
-        &record.policy,
-        record.network,
-        phase,
-        deny_all_opt_out,
-    );
-    crate::net::provider::task_network_for(
-        record.network,
-        switch,
-        &format!("{session}-task"),
-        egress.map(|section| boxes::BoxPolicy::new(Some(section), None)),
-        // Not the record's box addresses: attaching at the session box's address would key the
-        // task's frames to the session's row. A task attaches at one of the task addresses filed
-        // with the box. A native daemon, whose record holds none, draws from its reserve
-        // (`crate::net::self_allocation_run`). An in-VM one refuses the draw
-        // (`SwitchClient::attach`).
-        record.task_addresses.clone(),
-        box_verdict,
-        box_decision,
-    )
-}
-
-/// Refuses a task run when the host-side row of its box no longer stands. A task attaches at one of
-/// the task addresses filed with the box's row, and those rows stand exactly as long as the box's
-/// row, so the run never attaches under another box's row. The run asks the VM
-/// host daemon whether the row of the box's id still stands at its switch address. A row the host
-/// gave another box answers no. A record without a box id, and a host that cannot be asked, count
-/// as no row. A box the host registered nothing for (a native host, a `host_ip` or `none` box) asks
+/// Refuses a build when the host-side row of its box no longer stands. A build on the box's own
+/// rules attaches at one of the task addresses filed with the box's row, and those rows stand exactly
+/// as long as the box's row, so the build never attaches under another box's row. The build asks the
+/// VM host daemon whether the row of the box's id still stands at its switch address. A row the host
+/// gave another box answers no. A record without a box id, and a host that cannot be asked, count as
+/// no row. A box the host registered nothing for (a native host, a `host_ip` or `none` box) asks
 /// nothing.
 pub(crate) async fn ensure_task_rows_stand(
     record: &boxes::Record,
@@ -834,27 +776,37 @@ impl Exec for BoxExec {
                 .command_in_box_env(&program, &args, self.extra_env)
                 .await?;
 
-            let mut command = Command::from(command);
-            command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            // This spawns the shim — us, re-exec'd — not the user's command, so
-            // a bare ENOENT reads as a missing shell. Name the path.
-            let shim = command.as_std().get_program().to_owned();
-            command.spawn().map(TokioProcess::shim).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!(
-                        "re-execing {} as the session-namespace shim: {e}",
-                        std::path::Path::new(&shim).display()
-                    ),
-                )
-            })
+            spawn_shim(command)
         })
         .boxed()
     }
+}
+
+/// Starts `command`, which the box's host built to run a program in the box
+/// ([`crate::box_runtime::HostHandle::command_in_box_env`]), on pipes.
+///
+/// # Errors
+///
+/// The spawn's error, naming the shim it could not start.
+pub(crate) fn spawn_shim(command: std::process::Command) -> io::Result<TokioProcess> {
+    let mut command = Command::from(command);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // This spawns the shim — us, re-exec'd — not the user's command, so
+    // a bare ENOENT reads as a missing shell. Name the path.
+    let shim = command.as_std().get_program().to_owned();
+    command.spawn().map(TokioProcess::shim).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "re-execing {} as the session-namespace shim: {e}",
+                std::path::Path::new(&shim).display()
+            ),
+        )
+    })
 }
 
 /// `Process` implementation backed by [`tokio::process::Child`].
@@ -888,6 +840,11 @@ impl TokioProcess {
             graceful: true,
             ..Self::new(child)
         }
+    }
+
+    /// The child's pid, or `None` once it has been reaped.
+    pub(crate) fn id(&self) -> Option<u32> {
+        self.child.id()
     }
 }
 

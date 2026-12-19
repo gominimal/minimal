@@ -4217,8 +4217,8 @@ impl BoxRegistry {
         let dynamic_ingress = registration.dynamic_ingress.unwrap_or(DynamicIngress::Deny);
         let dynamic_range = registration.dynamic_allowed_range;
         // A task row carries its box's id and egress, with the lease on the task's own address,
-        // and nothing else. A task run reaches out under its box's egress and is reached by
-        // nothing.
+        // and nothing else. A build the box asks for reaches out under its box's egress and is
+        // reached by nothing.
         let task_rows: Vec<Arc<BoxRecord>> = registration
             .task_addrs
             .iter()

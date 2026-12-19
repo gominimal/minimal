@@ -7,8 +7,8 @@ use crate::core::source::Source;
 /// One item the policy could not decide, borrowed from the gate loop for the hook call.
 #[derive(Clone, Debug)]
 pub struct Unapproved<'a, T: ?Sized> {
-    pub(crate) item: &'a T,
-    pub(crate) source: &'a Source,
+    pub item: &'a T,
+    pub source: &'a Source,
 }
 
 impl<'a, T: ?Sized> Unapproved<'a, T> {

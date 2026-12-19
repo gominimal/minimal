@@ -685,16 +685,22 @@ dependencies = [
 name = "boxtypes"
 version = "0.0.1"
 dependencies = [
+ "camino",
  "client-config",
+ "common",
+ "globset",
  "indoc",
+ "nutype",
  "paths",
  "proptest",
  "serde",
  "serde_json_lenient",
+ "tempfile",
  "thiserror 2.0.21",
  "toml",
  "tracing",
  "uuid",
+ "walkdir 3.1.1",
 ]
 
 [[package]]
@@ -4063,7 +4069,9 @@ dependencies = [
  "graph",
  "indoc",
  "lcache",
+ "libc",
  "mfile",
+ "nix 0.32.0",
  "op",
  "orchestrator",
  "ot",

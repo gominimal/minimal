@@ -41,7 +41,8 @@ pub use project_setup::ProjectSetup;
 
 pub use env::{
     AttachmentHome, Env, RunCommand, RunCommandError, WdLayout, interpolate_task_strings,
-    session_attachment_error, session_attachment_mappings, task_arg_env, task_run_command,
+    session_attachment_error, session_attachment_mappings, task_arg_env, task_command,
+    task_run_command,
 };
 use tokio::sync::Semaphore;
 use toml_edit::{Array, DocumentMut, Item, TableLike, Value};

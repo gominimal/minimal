@@ -967,6 +967,11 @@ pub struct File {
     /// file, which could have been replaced between parse and validate.
     #[serde(skip)]
     content_hash: Option<u64>,
+    /// The bytes that produced this `File`, when loaded from disk. A reader
+    /// that needs the file's text again takes it from here, so it reads the
+    /// revision that was parsed and does not open the path a second time.
+    #[serde(skip)]
+    source: Option<std::sync::Arc<[u8]>>,
     /// What layout this repo/layer is using, if loaded from disk.
     #[serde(skip)]
     layout: Option<Layout>,
@@ -1048,10 +1053,13 @@ fn misplaced_top_level_key(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Hash the raw bytes of an mfile so warning dedup can key on the content
-/// that actually produced the parsed `File`, rather than re-reading the path
-/// (which may have been replaced between parse and validate).
-fn hash_bytes(bytes: &[u8]) -> u64 {
+/// Hashes the raw bytes of a `minimal.toml` the way a load does.
+///
+/// [`File::content_hash`] holds this hash of the bytes the load parsed, so a
+/// caller that reads the file again can tell whether the bytes it read are the
+/// ones the load used. Warning dedup also keys on it.
+#[must_use]
+pub fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
@@ -1677,12 +1685,13 @@ impl File {
         mut self,
         path: &PathBuf,
         layout: Layout,
-        content_hash: u64,
+        file_data: &[u8],
         tasks: TaskCheck,
     ) -> Result<Self, Refusal> {
         self.mfile_path = Some(path.to_path_buf());
         self.layout = Some(layout);
-        self.content_hash = Some(content_hash);
+        self.content_hash = Some(hash_bytes(file_data));
+        self.source = Some(file_data.into());
         if let Some(u) = self.upstream.as_mut() {
             u.fixup_relative(path);
             for sideload in u.sideloads.iter_mut() {
@@ -1715,6 +1724,12 @@ impl File {
     #[must_use]
     pub fn content_hash(&self) -> Option<u64> {
         self.content_hash
+    }
+
+    /// The bytes this file was loaded from, if it was loaded from disk.
+    #[must_use]
+    pub fn source(&self) -> Option<&[u8]> {
+        self.source.as_deref()
     }
 
     /// Prints [`File::diagnostics`] on stderr, each line on its first print
@@ -1943,7 +1958,7 @@ impl File {
                 Self::parse(&file_data, Some(&path), tasks)?,
                 &path,
                 Layout::Root,
-                hash_bytes(&file_data),
+                &file_data,
                 tasks,
             );
         }
@@ -1954,7 +1969,7 @@ impl File {
                 Self::parse(&file_data, Some(&path), tasks)?,
                 &path,
                 Layout::DotMinimal,
-                hash_bytes(&file_data),
+                &file_data,
                 tasks,
             ),
             None => Err(Error::NotFound.into()),
@@ -4122,6 +4137,7 @@ mod tests {
                 extra: HashMap::new(),
                 mfile_path: None,
                 content_hash: None,
+                source: None,
                 layout: None,
                 diagnostics: Vec::new(),
                 session_tables: "",
@@ -6776,6 +6792,10 @@ bash = \"true\"
 
         assert_eq!(file.file_path(), Some(&path));
         assert!(matches!(file.layout(), Some(Layout::Root)));
+        // The file keeps the bytes it was parsed from, so a later reader of
+        // its text does not open the path again.
+        std::fs::write(&path, "[tasks.later]\nexec = \"true\"\n").unwrap();
+        assert_eq!(file.source(), Some(READABLE.as_bytes()));
     }
 
     #[test]
