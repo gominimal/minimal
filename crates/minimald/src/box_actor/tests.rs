@@ -20017,7 +20017,7 @@ async fn timeout_ends_tasks_inside_the_box_first() {
 
     let manager = server.state.sessions_manager().await;
     manager
-        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves")
