@@ -7306,7 +7306,7 @@ async fn sealed_value_is_placed_in_its_grant_variable_only() {
     }
 
     let output = host
-        .command_in_box("sh", ["-c", "printenv GH_TOKEN"], Default::default())
+        .command_in_box("sh", ["-c", "printenv GH_TOKEN"], Default::default(), None)
         .expect("a host-side command under test")
         .output()
         .expect("printenv runs");
@@ -9008,7 +9008,7 @@ async fn read_to_end(mut rx: mpsc::Receiver<Vec<u8>>) -> String {
 /// the clock jumps ahead while the loop waits, and must not jump past a
 /// process still running. The wait reads the exit without reaping it
 /// (`WNOWAIT`), so the host's own reap still gets the exit code.
-fn await_entrypoint_gone(pid: u32) {
+pub(crate) fn await_entrypoint_gone(pid: u32) {
     let pid = libc::id_t::try_from(pid).expect("pid fits in id_t");
     let (exited, gone) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

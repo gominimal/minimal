@@ -278,7 +278,13 @@ pub(crate) fn spec_name_reaches_no_box(global: &GlobalArgs, name: &str) -> bool 
         Ok(entries) => {
             entries.iter().any(|entry| entry.name == name)
                 || (name == mfile::entry::DEFAULT_ENTRY_NAME
-                    && super::box_verbs::pick_box_start_entry(&entries, Some(name)).is_ok())
+                    && super::box_verbs::pick_start_entry(
+                        crate::TypeFilter::ANY,
+                        None,
+                        &entries,
+                        Some(name),
+                    )
+                    .is_ok())
         }
         Err(_) => true,
     }
@@ -350,9 +356,20 @@ async fn box_spec_render(
     // An entry of the project first, else a box address.
     let is_entry = entries.iter().any(|entry| entry.name == target)
         || (target == mfile::entry::DEFAULT_ENTRY_NAME
-            && super::box_verbs::pick_box_start_entry(&entries, Some(&target)).is_ok());
+            && super::box_verbs::pick_start_entry(
+                crate::TypeFilter::ANY,
+                None,
+                &entries,
+                Some(&target),
+            )
+            .is_ok());
     if is_entry {
-        let entry = super::box_verbs::pick_box_start_entry(&entries, Some(&target))?;
+        let entry = super::box_verbs::pick_start_entry(
+            crate::TypeFilter::ANY,
+            None,
+            &entries,
+            Some(&target),
+        )?;
         tracing::info!(verb = "box spec", entry = %entry.name, "rendering an entry's spec");
         return entry_spec(global, &project, &entry, &args, out).inspect_err(|error| {
             tracing::info!(
@@ -486,8 +503,8 @@ fn project_rows(global: &GlobalArgs, args: &BoxSpecArgs, out: &mut Vec<u8>) -> a
         // applies there.
         Err(error)
             if matches!(
-                error.downcast_ref::<crate::SessionEntryUndecided>(),
-                Some(crate::SessionEntryUndecided::NoDefault { .. })
+                error.downcast_ref::<crate::StartEntryRefusal>(),
+                Some(crate::StartEntryRefusal::Several { .. })
             ) =>
         {
             tracing::debug!(
@@ -619,8 +636,8 @@ fn project_network(
         // egress of those grants.
         Err(error)
             if matches!(
-                error.downcast_ref::<crate::SessionEntryUndecided>(),
-                Some(crate::SessionEntryUndecided::NoDefault { .. })
+                error.downcast_ref::<crate::StartEntryRefusal>(),
+                Some(crate::StartEntryRefusal::Several { .. })
             ) =>
         {
             tracing::debug!(

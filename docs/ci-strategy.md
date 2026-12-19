@@ -31,6 +31,7 @@ runs its jobs only when the pull request changes a path in its filter.
 | `pr-title.yml` | checks the title against Conventional Commits | none, and runs on pull requests and the merge queue only | `ubuntu-latest` |
 | `commitlint.yml` | commitlint on each commit, not required | pull requests to `main` only | `ubuntu-latest` |
 | `spec-lint.yml` | the gominimal/foundry spec linter on changed specs, not required | `docs/specs/`, pull requests only | `ubuntu-latest` |
+| `cancel-closed-pr-runs.yml` | `scripts/cancel-closed-pr-runs.sh`, which cancels the unfinished `pull_request` runs of a merged or closed pull request, not required | none, and runs on `pull_request_target: closed` only | `ubuntu-latest` |
 
 ## Scheduled
 
