@@ -117,8 +117,7 @@ pub(crate) fn launch_attachments(
                     return Err(format!(
                         "refused task '{task}': its `{kind}` entry `{entry}` is not under `~/`, \
                          and the entry in the box's minimal.toml does not match what was approved \
-                         when the box was created; start a new run from the host with \
-                         `min task run {task}`",
+                         when the box was created; start a new run of the task from the host",
                         task = task_name.escape_debug(),
                         kind = kind(is_file),
                         entry = entry.escape_debug(),
@@ -284,7 +283,7 @@ mod tests {
             err,
             "refused task 'peek': its `attachments.dir` entry `/etc` is not under `~/`, and the \
              entry in the box's minimal.toml does not match what was approved when the box was \
-             created; start a new run from the host with `min task run peek`"
+             created; start a new run of the task from the host"
         );
         let err = launch_attachments("peek", attachments(&[], &["/run/x.sock"]), &[]).unwrap_err();
         assert!(

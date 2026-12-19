@@ -24,7 +24,7 @@ orchestrator.workspace = true
 remote-client.workspace = true
 sandbox.workspace = true
 # The user's `[patches]` policy, which a task run by name has its attachments
-# judged against (inbox#1128).
+# judged against.
 boxes.workspace = true
 # The installer's data prefix, for the AppArmor loader path the
 # user-namespace preflight names.

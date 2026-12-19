@@ -2,28 +2,36 @@
 //! `[patches]` policy.
 //!
 //! A task's `attachments.dir` and `attachments.file` entries come from the project's
-//! `minimal.toml`, which is untrusted input. [`judge_task_attachments`] judges them against the
-//! user's `[patches]` policy in `user_policy.toml`, with the precedence `min` uses, before the
-//! sandbox is built. `mip`'s `UserPolicyGate` runs it for every task `mip` runs by name. It
-//! lives here and not in `mctx` because its types are in `boxes`, which the build-plane facade
-//! may not depend on.
+//! `minimal.toml`, which is untrusted input. They are judged against the user's `[patches]`
+//! policy in `user_policy.toml`, with the precedence `min` uses, before anything is mounted. The
+//! judge lives here so that its two callers share it:
 //!
-//! Each entry is decided as one path, since the sandbox binds it whole. The declared path and,
+//! - `mip`'s `UserPolicyGate` runs [`judge_task_attachments`] for every task `mip` runs by
+//!   name, before the sandbox is built.
+//! - `min task run` and `min box run` run [`judge_task_attachment_entries`] on the entries that
+//!   are not under `~/`, before they create the box.
+//!
+//! Each entry is decided as one path, since it is bound whole. The declared path and,
 //! when a symlink resolves it elsewhere, the resolved path must both pass, and the stricter
 //! decision wins. For a directory, a bounded probe of what it holds denies the entry when a `deny`
 //! matches a contained path. The probe runs only when some `deny` pattern can reach inside the
 //! directory and the entry would be mounted, and a tree it cannot read whole is refused.
 //!
-//! The gate judges the entries as they are on disk when it runs, and `Context::make_env` binds
-//! them afterwards from the declared path. Nothing is checked again in between: a symlink swapped
-//! in for an entry, or a path created inside a directory entry, after the check goes unseen. Only
-//! someone who can write the entry or its parent directory can do that, which includes a sandbox
-//! given a read-write mount of it. Binding the resolved path would close the symlink half, but no
-//! check before the mount closes the other, because a bind mount shows the directory live.
+//! The judge reads the entries as they are on disk when it runs, and they are bound afterwards
+//! from the declared path. For `mip`, `Context::make_env` binds them when it builds the sandbox.
+//! For `min task run` and `min box run`, the daemon binds them when the box launches its
+//! command, from the decisions the box's record holds, and again at every later launch of that
+//! box. Nothing is checked again in between: a symlink swapped in for an entry, or a path created
+//! inside a directory entry, after the check goes unseen. Only someone who can write the entry or
+//! its parent directory can do that, which includes a sandbox given a read-write mount of it.
+//! Binding the resolved path would close the symlink half, but no check before the mount closes
+//! the other, because a bind mount shows the directory live.
 //!
-//! A denied entry refuses the run. An ignored entry is dropped from the sandbox, and the caller
-//! says so. An entry no rule decides refuses the run with the `[patches] allow` snippet that would
-//! approve it, since `mip` has no prompt.
+//! A denied entry refuses the run. An ignored entry is left out, and the caller says so. An entry
+//! no rule decides refuses a `mip` run with the `[patches] allow` snippet that would approve it,
+//! since `mip` has no prompt. [`judge_task_attachment_entries`] returns such an entry, so that
+//! `min task run` can ask about it on a terminal, and refuse it with the same snippet where it
+//! cannot ask.
 //!
 //! Package-declared mappings (`env_dir_mappings` / `env_file_mappings`) are not judged here. They
 //! join the task's attachments inside `Env::build`.
@@ -64,8 +72,8 @@ impl Provenanced for Entry<'_> {
 }
 
 /// The invoking user's environment, for `$NAME` references in the policy's
-/// patterns. `mip` has no session and no loadouts, so the variables a
-/// pattern can name are the process's own.
+/// patterns. Neither caller has a session or a loadout when it judges a
+/// task's entries, so the variables a pattern can name are the process's own.
 pub struct ProcessEnv(Vec<(String, String)>);
 
 impl ProcessEnv {

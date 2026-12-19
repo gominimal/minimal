@@ -10190,7 +10190,7 @@ fn a_task_launch_mounts_its_tasks_own_attachment_table() {
         refused.to_string(),
         "refused task 'peek': its `attachments.file` entry `/etc/hosts` is not under `~/`, and \
          the entry in the box's minimal.toml does not match what was approved when the box was \
-         created; start a new run from the host with `min task run peek`"
+         created; start a new run of the task from the host"
     );
 }
 

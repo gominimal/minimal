@@ -347,18 +347,28 @@ const HOST_ENTRY_IN_A_VM: &str = "This task's box would run in a VM, which mount
      machine outside ~/, so an approval would not let it start there. Drop the entry to run the task \
      in a VM.";
 
+/// `command`, the run the person typed (`min task run` or `min box run`), as
+/// the same run on the native daemon.
+fn on_native_daemon(command: &str) -> String {
+    command.strip_prefix("min ").map_or_else(
+        || command.to_owned(),
+        |verb| format!("min --provider local {verb}"),
+    )
+}
+
 /// `error`, with [`HOST_ENTRY_IN_A_VM`] after it when `in_vm`. On Linux it
-/// also names the other choice for task `task_name`: the native daemon,
-/// which can mount the path once the policy allows it. On macOS every box
-/// runs in a VM.
-fn under_vm(in_vm: bool, task_name: &str, error: anyhow::Error) -> anyhow::Error {
+/// also names the other choice for task `task_name`: `command`, the run the
+/// person typed, on the native daemon, which can mount the path once the
+/// policy allows it. On macOS every box runs in a VM.
+fn under_vm(in_vm: bool, command: &str, task_name: &str, error: anyhow::Error) -> anyhow::Error {
     if !in_vm {
         error
     } else if cfg!(target_os = "linux") {
         anyhow::anyhow!(
             "{error:#}\n{HOST_ENTRY_IN_A_VM} To keep the entry, run the task on the native daemon, \
              which can mount the path once your policy allows it: \
-             `min --provider local task run {task}`.",
+             `{run} {task}`.",
+            run = on_native_daemon(command),
             task = crate::human_errors::printable(task_name),
         )
     } else {
@@ -1252,30 +1262,38 @@ fn held_attachments(
     held
 }
 
-/// Refuses a run that carries `held`, its task's attachment entries outside
-/// `~/`, while the version-skew override is set (`skew_override`,
+/// Refuses a run whose task declares in `attachment` an entry outside `~/`,
+/// while the version-skew override is set (`skew_override`,
 /// [`minimal_client::SKEW_OVERRIDE_VAR`]). The override sends the create no
 /// version assertion, so a daemon of another build accepts it, and one that
 /// predates the approval drops it and refuses the entry only at the launch,
-/// after the box exists. Refused here, no box is created.
+/// after the box exists. Refused here, no box is created. The policy's
+/// decision changes nothing, so the run checks this before it judges the
+/// entries, and the person is asked nothing about a run that cannot go on.
 ///
 /// # Errors
 ///
-/// A [`TaskAttachmentsRefused`] naming the first entry and the variable.
+/// A [`TaskAttachmentsRefused`] naming the first entry and the variable, or
+/// [`host_attachment_entries`]'s for an entry that is neither under `~/` nor
+/// an absolute path.
 fn refuse_host_entries_under_skew(
     task_name: &str,
-    held: &[boxes::HostTaskAttachment],
+    attachment: &mfile::EnvAttachments,
     skew_override: bool,
 ) -> Result<(), anyhow::Error> {
-    match held.first() {
-        Some(entry) if skew_override => Err(attachments_refused(anyhow::anyhow!(
+    if !skew_override {
+        return Ok(());
+    }
+    let outside = host_attachment_entries(task_name, attachment).map_err(attachments_refused)?;
+    match outside.dir.keys().chain(outside.file.keys()).next() {
+        Some(path) => Err(attachments_refused(anyhow::anyhow!(
             "task '{task_name}' declares the attachment `{path}`, which is not under `~/`, \
              and {var} is set. Under that override this run cannot tell whether the daemon \
              reads the approval, so it is not run. Unset {var} to run it.",
-            path = entry.path.escape_debug(),
+            path = path.escape_debug(),
             var = minimal_client::SKEW_OVERRIDE_VAR,
         ))),
-        _ => Ok(()),
+        None => Ok(()),
     }
 }
 
@@ -1293,6 +1311,7 @@ pub(crate) fn gate_task_attachments(
     global: &GlobalArgs,
     declared: &mfile::Task,
     task_name: &str,
+    command: &'static str,
     project: &camino::Utf8Path,
     user_policy: boxes::core::policy::UserPolicy,
     policy_path: &std::path::Path,
@@ -1310,6 +1329,7 @@ pub(crate) fn gate_task_attachments(
         global,
         declared,
         task_name,
+        command,
         project,
         user_policy,
         policy_path,
@@ -1321,11 +1341,16 @@ pub(crate) fn gate_task_attachments(
 /// or not, so there the person is asked nothing and offered no rule: the run
 /// goes on only when the policy ignores every such entry, and is refused
 /// otherwise, saying why an approval would not help.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments of gate_task_attachments, and whether the box would run in a VM"
+)]
 fn gate_host_entries(
     in_vm: bool,
     global: &GlobalArgs,
     declared: &mfile::Task,
     task_name: &str,
+    command: &'static str,
     project: &camino::Utf8Path,
     user_policy: boxes::core::policy::UserPolicy,
     policy_path: &std::path::Path,
@@ -1338,7 +1363,8 @@ fn gate_host_entries(
 > {
     use mfile::task_attachment_policy as judge;
 
-    let refused = |error: anyhow::Error| attachments_refused(under_vm(in_vm, task_name, error));
+    let refused =
+        |error: anyhow::Error| attachments_refused(under_vm(in_vm, command, task_name, error));
 
     let outside =
         host_attachment_entries(task_name, &declared.attachment).map_err(attachments_refused)?;
@@ -2038,6 +2064,13 @@ pub(crate) async fn run_entry_with(
     let command = run_command(args.command, &args.entry, &declared, &args.args)?;
     join_run_command_env(args.command, &args.entry, &command, &mut task_env)?;
 
+    // Refused before the entries are judged: under the override no answer
+    // lets the run go on, so nothing is asked.
+    refuse_host_entries_under_skew(
+        &args.entry,
+        &declared.attachment,
+        minimal_client::skew_override_set(),
+    )?;
     // Judged before the create, as the variables are: an entry the policy
     // denies, or does not decide where no one can be asked, fails with no
     // box built.
@@ -2045,14 +2078,10 @@ pub(crate) async fn run_entry_with(
         global,
         &declared,
         &args.entry,
+        args.command,
         &utf8_path,
         amended_policy,
         &policy_path,
-    )?;
-    refuse_host_entries_under_skew(
-        &args.entry,
-        &host_task_attachments,
-        minimal_client::skew_override_set(),
     )?;
 
     // The box is created as every box the command line starts is created.
@@ -3253,6 +3282,7 @@ mod tests {
             &global,
             &declared,
             "cache",
+            "min task run",
             &project,
             user_policy.clone(),
             &policy_path,
@@ -3343,6 +3373,7 @@ mod tests {
             &global,
             &declared,
             "cache",
+            "min task run",
             &project,
             user_policy,
             &policy_path,
@@ -3484,6 +3515,7 @@ mod tests {
             &global,
             &declared,
             "cache",
+            "min task run",
             &project,
             policy,
             &policy_path,
@@ -3527,6 +3559,7 @@ mod tests {
                 &global,
                 &declared,
                 "cache",
+                "min task run",
                 &project,
                 policy(rules),
                 &policy_path,
@@ -3561,6 +3594,25 @@ mod tests {
                 "{in_vm}"
             );
         }
+        // The other choice is the run the person typed, on the native daemon.
+        if cfg!(target_os = "linux") {
+            let typed = gate_host_entries(
+                true,
+                &global,
+                &declared,
+                "cache",
+                "min box run",
+                &project,
+                policy(""),
+                &policy_path,
+            )
+            .expect_err("a VM mounts no such entry")
+            .to_string();
+            assert!(
+                typed.contains("`min --provider local box run cache`"),
+                "{typed}"
+            );
+        }
         let (held, _) = gate(true, &format!("[patches]\nignore = [{dir:?}]\n"))
             .expect("an ignored entry is not mounted, so it does not refuse the run");
         assert_eq!(
@@ -3583,6 +3635,7 @@ mod tests {
                 &global,
                 &declared,
                 "cache",
+                "min task run",
                 &project,
                 policy(""),
                 &policy_path,
@@ -3603,17 +3656,21 @@ mod tests {
         }
     }
 
-    /// Under the version-skew override a run that carries an entry outside
-    /// `~/` is refused before the create, with exit 3, naming the entry and
-    /// the variable. Without the override, or with no such entry, it goes on.
+    /// Under the version-skew override a run whose task declares an entry
+    /// outside `~/` is refused before the entries are judged, with exit 3,
+    /// naming the entry and the variable. Without the override, or with no
+    /// such entry, it goes on.
     #[test]
     fn a_host_entry_under_the_skew_override_is_refused_before_the_create() {
-        let held = [boxes::HostTaskAttachment {
-            path: "/work/build-cache".to_string(),
-            file: false,
-            decision: boxes::HostTaskAttachmentDecision::ReadWrite,
-        }];
-        let refused = refuse_host_entries_under_skew("cache", &held, true)
+        let entries = |dirs: &[&str]| mfile::EnvAttachments {
+            dir: dirs
+                .iter()
+                .map(|dir| ((*dir).to_string(), mfile::AttachmentSetting::ReadWrite))
+                .collect(),
+            ..Default::default()
+        };
+        let declared = entries(&["~/.cache", "/work/build-cache"]);
+        let refused = refuse_host_entries_under_skew("cache", &declared, true)
             .expect_err("the override cannot tell whether the daemon reads the approval");
         assert!(
             refused.downcast_ref::<TaskAttachmentsRefused>().is_some(),
@@ -3626,8 +3683,9 @@ mod tests {
                 && text.ends_with("No box was created."),
             "{text}"
         );
-        assert!(refuse_host_entries_under_skew("cache", &held, false).is_ok());
-        assert!(refuse_host_entries_under_skew("cache", &[], true).is_ok());
+        assert!(refuse_host_entries_under_skew("cache", &declared, false).is_ok());
+        assert!(refuse_host_entries_under_skew("cache", &entries(&["~/.cache"]), true).is_ok());
+        assert!(refuse_host_entries_under_skew("cache", &entries(&[]), true).is_ok());
     }
 
     /// The prompt asks about a path with the setting of the entry that names it, as declared or
@@ -3895,6 +3953,7 @@ mod tests {
             &global,
             &declared,
             "p",
+            "min task run",
             &project,
             policy.clone(),
             &policy_path,
@@ -3909,6 +3968,7 @@ mod tests {
             &global,
             &declared,
             "rel",
+            "min task run",
             &project,
             policy,
             &policy_path,
