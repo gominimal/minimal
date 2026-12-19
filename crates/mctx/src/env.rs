@@ -3791,12 +3791,14 @@ mod tests {
     /// host socket is missing. It exits without reading the request.
     const SOCAT_CONNECT_FAILS: &str = "#!/bin/sh\necho 'socat[1] E connect(5, AF=1 \"/run/minenv_sock\", 18): No such file or directory' >&2\nexit 1\n";
 
-    /// Runs `min task run build` through the helper with `stand_in` as
-    /// socat and stdin from /dev/null, and returns its exit code, stdout and
-    /// stderr, or `None` when there is no bash to run it with.
+    /// Runs `min task run build` with `args` through the helper with
+    /// `stand_in` as socat and stdin from /dev/null, and returns its exit
+    /// code, stdout and stderr, or `None` when there is no bash to run it
+    /// with.
     fn run_helper_with_socat(
         dir: &std::path::Path,
         stand_in: &str,
+        args: &[&str],
     ) -> Option<(Option<i32>, String, String)> {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -3815,6 +3817,7 @@ mod tests {
         let out = std::process::Command::new("bash")
             .arg(&helper)
             .args(["task", "run", "build"])
+            .args(args)
             .env("PATH", &path)
             .stdin(std::process::Stdio::null())
             .output()
@@ -3846,7 +3849,7 @@ mod tests {
                 "",
             ),
         ] {
-            let Some((code, stdout, stderr)) = run_helper_with_socat(tmp.path(), stand_in) else {
+            let Some((code, stdout, stderr)) = run_helper_with_socat(tmp.path(), stand_in, &[]) else {
                 eprintln!("no bash to run the min helper with — skipping");
                 return;
             };
@@ -3860,16 +3863,18 @@ mod tests {
         }
     }
 
-    /// The request write races socat's exit when the connection fails: the
-    /// write lands in the pipe before socat exits, or finds no reader. Each
-    /// of many runs reports the closed connection and exits 125, and none
-    /// dies from SIGPIPE.
+    /// A request write that finds socat gone reports the closed connection
+    /// and exits 125 on every run, and never dies from SIGPIPE. The request
+    /// carries an argument larger than a pipe buffer (64 KiB on Linux), so
+    /// the write blocks until the stand-in exits without reading and then
+    /// fails, whichever process the scheduler runs first.
     #[test]
     fn min_helper_run_reports_a_failed_connection_on_every_run() {
         let tmp = tempdir().unwrap();
+        let large = "x".repeat(100_000);
         for run in 0..200 {
             let Some((code, stdout, stderr)) =
-                run_helper_with_socat(tmp.path(), SOCAT_CONNECT_FAILS)
+                run_helper_with_socat(tmp.path(), SOCAT_CONNECT_FAILS, &[&large])
             else {
                 eprintln!("no bash to run the min helper with — skipping");
                 return;
