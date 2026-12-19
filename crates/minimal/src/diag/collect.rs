@@ -21,7 +21,8 @@ pub struct DiagPaths {
     /// `<state>/minimal` (or the `--minimal-dir` override).
     pub state: PathBuf,
     pub cache: PathBuf,
-    /// Where `min mesh join` writes its enrolment file.
+    /// The mesh enrolment file. min writes none, so the bundle reads one only when an older install
+    /// left it.
     pub mesh_enrolment: PathBuf,
     /// The invoking directory (disk-full there breaks the bundle write).
     pub cwd: PathBuf,

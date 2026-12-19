@@ -2514,7 +2514,6 @@ fn wire_messages() -> Vec<(&'static str, &'static str, Reencode)> {
         GetSessionRuntimeFacts,
         GetSessionHooks,
         DynamicPortMap,
-        GetMeshStatus,
     ];
     messages.extend([
         (
@@ -2688,7 +2687,6 @@ fn request_names_are_unique_and_unchanged() {
             "minimald-v1-GetSessionHooks",
             "minimald-v1-SessionDelta",
             "minimald-v1-GetSessionScreen",
-            "minimald-v1-GetMeshStatus",
             "minimald-v1-WorkspaceFilesTarZst",
             "minimald-v1-WorkspaceAttachmentsTarZst",
             "minimald-v1-WorkspaceHookScriptsTarZst",

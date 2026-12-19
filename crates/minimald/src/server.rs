@@ -886,13 +886,6 @@ impl ServerStateHandle {
     pub async fn daemon_id(&self) -> String {
         self.0.lock().await.daemon_id.clone()
     }
-
-    /// Answers the `GetMeshStatus` RPC. The daemon runs no mesh between hosts, so the answer
-    /// is always `configured = false`. `min mesh status` sends this request, so it stays.
-    #[allow(clippy::unused_async)]
-    pub async fn mesh_status(&self) -> minimald_rpc::MeshStatus {
-        minimald_rpc::MeshStatus::unconfigured()
-    }
 }
 
 /// A transport that accepts byte-stream connections for the SSH server: a [`UnixListener`] for the
