@@ -168,44 +168,28 @@ pub(crate) struct CheckOpts {
 }
 
 impl CheckOpts {
-    /// Every bare word is an object-name filter, and with no kind flag every kind is checked.
+    /// Reads the arguments of `min check` with [`mctx::CheckArgs::parse`], the parser every kind
+    /// of box uses.
     ///
-    /// A token that starts with a dash and is not a known flag is an error. As a filter it would
-    /// match no object, so the run would check nothing and report success.
+    /// # Errors
+    ///
+    /// Returns the refusal of [`mctx::CheckArgs::parse`].
     pub fn from_args(args: &str) -> Result<Self, String> {
-        let (mut packages, mut stacks, mut fix) = (false, false, false);
-        let mut filter_names = Vec::new();
+        mctx::CheckArgs::parse(args).map(Self::from)
+    }
+}
 
-        for token in args.split_whitespace() {
-            match token {
-                "--packages" => packages = true,
-                "--stacks" => stacks = true,
-                "--fix" => fix = true,
-                // Any leading dash, not just `--`: no real package or stack directory is named
-                // that way.
-                flag if flag.starts_with('-') => {
-                    return Err(format!(
-                        "unknown flag `{flag}` \
-                         (expected --packages, --profiles, --stacks, or --fix)"
-                    ));
-                }
-                name => filter_names.push(name.to_string()),
-            }
-        }
-
-        if !packages && !stacks {
-            (packages, stacks) = (true, true);
-        }
-
-        Ok(Self {
-            packages,
-            stacks,
-            fix,
-            filter_names,
+impl From<mctx::CheckArgs> for CheckOpts {
+    fn from(args: mctx::CheckArgs) -> Self {
+        Self {
+            packages: args.packages,
+            stacks: args.stacks,
+            fix: args.fix,
+            filter_names: args.names,
             // No flag exposes this yet; checkers are skipped by name only from
             // `mip check --skip`.
             skip_checkers: vec![],
-        })
+        }
     }
 }
 
@@ -797,7 +781,7 @@ mod tests {
             let err = CheckOpts::from_args(args)
                 .expect_err("an unrecognized flag must not parse as a filter");
             assert!(
-                err.contains("unknown flag"),
+                err.contains("has no flag"),
                 "expected an unknown-flag error for {args:?}, got {err:?}",
             );
         }

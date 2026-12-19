@@ -4784,7 +4784,7 @@ mod end_to_end {
             String::from_utf8_lossy(&out.stdout),
         );
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("unknown flag `--packags`"),
+            String::from_utf8_lossy(&out.stderr).contains("min check has no flag '--packags'"),
             "the bad flag should be named on stderr, got {:?}",
             String::from_utf8_lossy(&out.stderr),
         );
@@ -5479,7 +5479,7 @@ fn client_stderr_lines_do_not_name_the_daemon() {
         super::git::NO_REPOSITORY_NOTICE.to_owned(),
         super::run::start_failed_notice("build", &"the session is gone"),
         super::run::start_failed_notice("check", &"the session is gone"),
-        super::run::check_args_notice(&"unknown flag `--nope`"),
+        super::run::check_args_notice(&mctx::CheckArgs::parse("--nope").unwrap_err()),
         String::from_utf8(SHUTDOWN_NOTICE.to_vec()).unwrap(),
         String::from_utf8(super::bridge::DESTROYED_NOTICE.to_vec()).unwrap(),
     ];
