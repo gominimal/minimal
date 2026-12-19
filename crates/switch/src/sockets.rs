@@ -179,6 +179,48 @@ pub fn udp_loopback_port_holder(port: u16) -> Option<(u32, String)> {
     Some((pid, exe))
 }
 
+/// Whether a socket bound to `local` refuses a bind of `127.0.0.1` at the same port: it is bound
+/// to loopback or to the wildcard, in IPv4 or IPv6.
+fn holds_loopback(local: SocketAddr) -> bool {
+    match local.ip() {
+        IpAddr::V4(ip) => ip == Ipv4Addr::LOCALHOST || ip.is_unspecified(),
+        IpAddr::V6(ip) => {
+            ip.is_unspecified()
+                || ip == Ipv6Addr::LOCALHOST
+                || ip.to_ipv4_mapped() == Some(Ipv4Addr::LOCALHOST)
+        }
+    }
+}
+
+/// The pid of the first process under `proc_root`, in directory order, that holds a TCP socket
+/// listening at `port` on loopback or the wildcard, read from `<proc_root>/net/tcp`, `tcp6` and
+/// `<proc_root>/<pid>/fd`. A table that cannot be read is skipped. `None` when no such socket is
+/// in the tables, `proc_root` cannot be read, or no visible process holds the socket, as for
+/// another user's process.
+#[must_use]
+pub fn tcp_loopback_listener_holder(proc_root: &Path, port: u16) -> Option<u32> {
+    let mut inodes = Vec::new();
+    for (table, v6) in [("net/tcp", false), ("net/tcp6", true)] {
+        let Ok(text) = std::fs::read_to_string(proc_root.join(table)) else {
+            continue;
+        };
+        inodes.extend(
+            rows(&text, v6)
+                .filter(|row| {
+                    row.is_listening() && row.local.port() == port && holds_loopback(row.local)
+                })
+                .map(|row| row.inode),
+        );
+    }
+    if inodes.is_empty() {
+        return None;
+    }
+    pids(proc_root).ok()?.find(|pid| {
+        socket_inodes(&proc_root.join(pid.to_string()).join("fd"))
+            .is_ok_and(|held| held.iter().any(|inode| inodes.contains(inode)))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +290,43 @@ mod tests {
                 .unwrap()
                 .display()
                 .to_string()
+        );
+    }
+
+    #[test]
+    fn sockets_loopback_addresses_are_the_ones_that_hold_the_port() {
+        for held in [
+            "127.0.0.1:80",
+            "0.0.0.0:80",
+            "[::]:80",
+            "[::1]:80",
+            "[::ffff:127.0.0.1]:80",
+        ] {
+            assert!(holds_loopback(held.parse().unwrap()), "{held}");
+        }
+        for free in [
+            "127.0.0.2:80",
+            "10.0.0.1:80",
+            "[::ffff:10.0.0.1]:80",
+            "[fe80::1]:80",
+        ] {
+            assert!(!holds_loopback(free.parse().unwrap()), "{free}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sockets_tcp_listener_holder_is_this_process() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(
+            tcp_loopback_listener_holder(Path::new("/proc"), port),
+            Some(std::process::id())
+        );
+        assert_eq!(
+            tcp_loopback_listener_holder(Path::new("/nonexistent/proc"), port),
+            None,
+            "a procfs that cannot be read names no holder"
         );
     }
 }

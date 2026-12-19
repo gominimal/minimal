@@ -2795,73 +2795,23 @@ fn port_holder(port: u16) -> Option<(u32, String)> {
 #[cfg(target_os = "linux")]
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 fn port_holder_with(proc: &std::path::Path, port: u16) -> Option<(u32, String)> {
-    // The listening sockets on the port, on loopback or the wildcard — the
-    // addresses whose holder refuses a bind of 127.0.0.1:<port>.
-    const HOLDING_ADDRS: &[&str] = &[
-        "0100007F",
-        "00000000",
-        "00000000000000000000000000000000",
-        "00000000000000000000000001000000",
-        "0000000000000000FFFF00000100007F",
-    ];
-    let mut sockets = Vec::new();
-    for table in ["net/tcp", "net/tcp6"] {
-        let Ok(text) = std::fs::read_to_string(proc.join(table)) else {
-            continue;
-        };
-        for line in text.lines().skip(1) {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            // local_address is field 1, st field 3 (0A = LISTEN), inode 9.
-            if fields.len() < 10 || fields[3] != "0A" {
-                continue;
-            }
-            let Some((addr, hex_port)) = fields[1].rsplit_once(':') else {
-                continue;
-            };
-            if u16::from_str_radix(hex_port, 16).ok() == Some(port) && HOLDING_ADDRS.contains(&addr)
-            {
-                sockets.push(format!("socket:[{}]", fields[9]));
-            }
-        }
-    }
-    if sockets.is_empty() {
-        return None;
-    }
-    for entry in std::fs::read_dir(proc).ok()?.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
-            continue;
-        };
-        for fd in fds.flatten() {
-            let Ok(target) = std::fs::read_link(fd.path()) else {
-                continue;
-            };
-            if sockets.iter().any(|s| target.as_os_str() == s.as_str()) {
-                let exe = std::fs::read_link(entry.path().join("exe"))
-                    .ok()
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .or_else(|| {
-                        std::fs::read_to_string(entry.path().join("comm"))
-                            .ok()
-                            .map(|c| c.trim().to_string())
-                    });
-                return Some((
-                    pid,
-                    match exe {
-                        Some(exe) => format!("pid {pid} ({exe})"),
-                        None => format!("pid {pid}"),
-                    },
-                ));
-            }
-        }
-    }
-    None
+    let pid = switch::sockets::tcp_loopback_listener_holder(proc, port)?;
+    let dir = proc.join(pid.to_string());
+    let exe = std::fs::read_link(dir.join("exe"))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .or_else(|| {
+            std::fs::read_to_string(dir.join("comm"))
+                .ok()
+                .map(|c| c.trim().to_string())
+        });
+    Some((
+        pid,
+        match exe {
+            Some(exe) => format!("pid {pid} ({exe})"),
+            None => format!("pid {pid}"),
+        },
+    ))
 }
 
 /// Who listens on `port` on this host (see the Linux twin): macOS has no
@@ -4537,10 +4487,14 @@ mod tests {
         let holder = super::port_holder(port);
         let _ = child.kill();
         let _ = child.wait();
+        let (holder_pid, text) = holder.expect("the child's listener has a visible holder");
         assert_eq!(
-            holder.map(|(pid, _)| pid),
-            Some(pid),
+            holder_pid, pid,
             "the holder is the child that listens on 127.0.0.1:{port}"
+        );
+        assert!(
+            text.starts_with(&format!("pid {pid} (")) && text.ends_with(')'),
+            "the holder reads `pid <pid> (<exe>)`: {text}"
         );
     }
 
