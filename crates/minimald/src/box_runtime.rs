@@ -2711,6 +2711,34 @@ where
     .boxed()
 }
 
+/// The steps an in-box `min check` sends for the updates of a session box's check run: the lines
+/// of each checked object, then the end that the run's outcome gives.
+pub(crate) fn check_steps(
+    updates: mpsc::Receiver<crate::box_ops::CheckUpdate>,
+) -> crate::env::SideOpSteps {
+    use crate::box_ops::{CheckOutcome, CheckUpdate};
+    use crate::env::{SideOpEnd, SideOpStep};
+
+    side_op_steps(
+        updates,
+        |update: CheckUpdate, outcome: &mut Option<CheckOutcome>| {
+            let lines = update.render();
+            if let CheckUpdate::Finished(o) = update {
+                *outcome = Some(o);
+            }
+            (!lines.is_empty()).then_some(SideOpStep::Lines(lines))
+        },
+        |outcome| {
+            let (status, message) = CheckOutcome::summarize(Some(&outcome));
+            SideOpEnd {
+                ok: status == 0,
+                message,
+                mode: None,
+            }
+        },
+    )
+}
+
 /// The in-box helper's channel keeps the box's weak handle, so the channel does not keep a stopped
 /// box's actor alive.
 impl crate::env::BoxHost for crate::box_actor::WeakBoxHandle {
@@ -2750,31 +2778,13 @@ impl crate::env::BoxHost for crate::box_actor::WeakBoxHandle {
         &self,
         args: String,
     ) -> crate::env::HostFuture<'_, Result<crate::env::SideOpSteps, String>> {
-        use crate::box_ops::{CheckOpts, CheckOutcome, CheckUpdate};
-        use crate::env::{SideOpEnd, SideOpStep};
+        use crate::box_ops::CheckOpts;
 
         Box::pin(async move {
             let handle = running_box(self).map_err(|e| e.to_string())?;
             let opts = CheckOpts::from_args(&args)?;
             let updates = handle.start_check(opts).await.map_err(|e| e.to_string())?;
-            Ok(side_op_steps(
-                updates,
-                |update: CheckUpdate, outcome: &mut Option<CheckOutcome>| {
-                    let lines = update.render();
-                    if let CheckUpdate::Finished(o) = update {
-                        *outcome = Some(o);
-                    }
-                    (!lines.is_empty()).then_some(SideOpStep::Lines(lines))
-                },
-                |outcome| {
-                    let (status, message) = CheckOutcome::summarize(Some(&outcome));
-                    SideOpEnd {
-                        ok: status == 0,
-                        message,
-                        mode: None,
-                    }
-                },
-            ))
+            Ok(check_steps(updates))
         })
     }
 
