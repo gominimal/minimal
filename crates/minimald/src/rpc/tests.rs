@@ -4286,19 +4286,6 @@ async fn shutdown_with_force_tears_down_live_boxes() {
     );
 }
 
-#[tokio::test]
-async fn mesh_status_stays_unconfigured() {
-    let server = TestServer::new().await;
-    let mut client = server.connect().await;
-
-    let resp = client.call::<minimald_rpc::GetMeshStatus>(&()).await;
-
-    assert!(!resp.configured);
-    assert!(resp.own_public_key.is_none());
-    assert!(resp.advertised_subnets.is_empty());
-    assert!(resp.peers.is_empty());
-}
-
 #[test]
 fn answerer_control_admits_root_only_the_handover_verbs() {
     let own = 1000;

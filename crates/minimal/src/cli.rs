@@ -732,11 +732,10 @@ pub enum Command {
     /// min mesh join records the other computer's address and prints the
     /// steps to swap public keys by hand. Over the mesh, this computer
     /// reaches the task boxes there that have their own IP address. min
-    /// mesh status shows this computer's public key, subnets and peers.
-    /// min mesh leave removes the record that min mesh join wrote.
+    /// mesh leave removes the record that min mesh join wrote.
     #[cfg(feature = "remote-access")]
     #[command(
-        after_long_help = "Examples:\n  min mesh join mesh.example.com:51820\n  min mesh status\n  min mesh leave"
+        after_long_help = "Examples:\n  min mesh join mesh.example.com:51820\n  min mesh leave"
     )]
     Mesh(MeshArgs),
     /// Proxy stdio to a daemon UDS socket (used as an SSH ProxyCommand).
@@ -2354,12 +2353,6 @@ pub enum MeshCommand {
     /// min mesh leave removes the record on this computer only. Remove
     /// this computer's peer entry on the other computer too.
     Leave,
-    /// Show this computer's mesh public key, subnets and peers
-    ///
-    /// min mesh status asks the daemon for its WireGuard public key, the
-    /// subnets it shares with the mesh and the last handshake with each
-    /// peer. With no mesh set up, it says so.
-    Status,
 }
 
 #[cfg(feature = "remote-access")]

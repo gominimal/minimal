@@ -92,7 +92,6 @@ daemon_requests! {
     GetSessionHooks = "GetSessionHooks", served: true;
     SessionDelta = "SessionDelta", served: true;
     GetSessionScreen = "GetSessionScreen", served: true;
-    GetMeshStatus = "GetMeshStatus", served: true;
     WorkspaceFilesTarZst = "WorkspaceFilesTarZst", served: true;
     WorkspaceAttachmentsTarZst = "WorkspaceAttachmentsTarZst", served: true;
     WorkspaceHookScriptsTarZst = "WorkspaceHookScriptsTarZst", served: true;
@@ -4386,96 +4385,6 @@ impl OneshotSshRpc for DynamicPortMap {
     const NAME: &'static str = DaemonRequest::DynamicPortMap.name();
     type Request<'a> = DynamicPortMapRequest;
     type Response = Errorable<DynamicPortMapResponse>;
-}
-
-/// One peer's entry in a [`MeshStatus`].
-#[non_exhaustive]
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MeshPeerStatus {
-    /// The peer's configured name.
-    pub name: String,
-    /// The peer's WireGuard public key, base64-encoded.
-    pub public_key: String,
-    /// The peer's UDP endpoint (`host:port`), if known.
-    pub endpoint: Option<String>,
-    /// Seconds since the last completed handshake with this peer, or `None` if
-    /// no handshake has completed.
-    pub last_handshake_secs: Option<u64>,
-}
-
-impl MeshPeerStatus {
-    /// Builds a peer status entry. The struct is `#[non_exhaustive]`, so the
-    /// daemon (a different crate) constructs it through this constructor.
-    #[must_use]
-    pub fn new(
-        name: String,
-        public_key: String,
-        endpoint: Option<String>,
-        last_handshake_secs: Option<u64>,
-    ) -> Self {
-        Self {
-            name,
-            public_key,
-            endpoint,
-            last_handshake_secs,
-        }
-    }
-}
-
-/// The current WireGuard mesh state, as returned by [`GetMeshStatus`].
-#[non_exhaustive]
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MeshStatus {
-    /// Whether a WireGuard mesh is configured and running. The daemon runs no
-    /// mesh, so it always answers `false`.
-    pub configured: bool,
-    /// This node's WireGuard public key, base64-encoded; `None` when not
-    /// configured.
-    pub own_public_key: Option<String>,
-    /// The subnets this node advertises to the mesh (subnet-router model),
-    /// rendered as CIDR strings.
-    pub advertised_subnets: Vec<String>,
-    /// The configured peers and their last-handshake state.
-    pub peers: Vec<MeshPeerStatus>,
-}
-
-impl MeshStatus {
-    /// Builds a configured mesh status. The struct is `#[non_exhaustive]`, so
-    /// the daemon constructs it through this constructor.
-    #[must_use]
-    pub fn new(
-        own_public_key: String,
-        advertised_subnets: Vec<String>,
-        peers: Vec<MeshPeerStatus>,
-    ) -> Self {
-        Self {
-            configured: true,
-            own_public_key: Some(own_public_key),
-            advertised_subnets,
-            peers,
-        }
-    }
-
-    /// The status reported when no mesh is configured. The daemon runs no
-    /// mesh, so it always answers with this status.
-    #[must_use]
-    pub fn unconfigured() -> Self {
-        Self {
-            configured: false,
-            own_public_key: None,
-            advertised_subnets: Vec::new(),
-            peers: Vec::new(),
-        }
-    }
-}
-
-/// An RPC to read the current WireGuard mesh status.
-pub struct GetMeshStatus;
-
-impl OneshotSshRpc for GetMeshStatus {
-    const NAME: &'static str = DaemonRequest::GetMeshStatus.name();
-    type Request<'a> = ();
-    type Response = MeshStatus;
 }
 
 /// Streaming RPC subsystem for the daemon's part of a `min bug` diagnostic bundle.

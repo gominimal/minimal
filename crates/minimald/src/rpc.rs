@@ -4,12 +4,11 @@ use minimald_rpc::{
     AbortSession, AbortSessionResponse, BoxControlReply, BoxControlRequest, CleanCacheRequest,
     CleanCacheUpdate, CreateSession, CreateSessionReply, DaemonRequest, DestroySession,
     DestroySessionResponse, Errorable, FinalizeSession, GetEffectiveSessionPolicy,
-    GetEffectiveSessionPolicyRequest, GetMeshStatus, GetSessionPolicy, GetSessionPolicyRequest,
-    GetSessionRecord, GetSessionRecordRequest, GetSessionRecordResponse, GetSessionScreen,
-    GetVersion, GetVersionResponse, ListSessions, ListSessionsEntry, ListSessionsResponse,
-    OneshotSshRpc, RenameSession, RenameSessionResponse, ResourcePool, SessionDelta,
-    SessionDeltaRequest, SessionDeltaResponse, Shutdown, ShutdownRequest, ShutdownResponse,
-    SubmitVerdict,
+    GetEffectiveSessionPolicyRequest, GetSessionPolicy, GetSessionPolicyRequest, GetSessionRecord,
+    GetSessionRecordRequest, GetSessionRecordResponse, GetSessionScreen, GetVersion,
+    GetVersionResponse, ListSessions, ListSessionsEntry, ListSessionsResponse, OneshotSshRpc,
+    RenameSession, RenameSessionResponse, ResourcePool, SessionDelta, SessionDeltaRequest,
+    SessionDeltaResponse, Shutdown, ShutdownRequest, ShutdownResponse, SubmitVerdict,
 };
 use russh::{
     Channel as RuChannel, ChannelId,
@@ -2357,15 +2356,6 @@ async fn serve_get_session_screen(
         .await
 }
 
-async fn serve_get_mesh_status(
-    s: ServerStateHandle,
-    c: RuChannel<Msg>,
-) -> Result<(), ConnectionError> {
-    GetMeshStatus
-        .handle_channel(c, async |_req| Ok(s.mesh_status().await))
-        .await
-}
-
 /// Serves [`CLEAN_CACHE_SUBSYSTEM`]: runs a cache clean and streams its progress as
 /// newline-delimited [`CleanCacheUpdate`]s.
 ///
@@ -3495,7 +3485,6 @@ pub async fn handle_ssh_rpc(
         DaemonRequest::GetSessionHooks => serve!(serve_get_session_hooks(s, channel)),
         DaemonRequest::SessionDelta => serve!(serve_session_delta(s, channel)),
         DaemonRequest::GetSessionScreen => serve!(serve_get_session_screen(s, channel)),
-        DaemonRequest::GetMeshStatus => serve!(serve_get_mesh_status(s, channel)),
         DaemonRequest::WorkspaceFilesTarZst => {
             serve!(serve_stream_workspace_files(s, config, channel))
         }

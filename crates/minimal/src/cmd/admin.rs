@@ -346,51 +346,6 @@ pub fn mesh_enrolment_path(global: &GlobalArgs) -> PathBuf {
 }
 
 #[cfg(feature = "remote-access")]
-pub async fn cmd_mesh_status(global: &GlobalArgs) -> Result<(), anyhow::Error> {
-    ensure_daemon(global)?;
-
-    let mut client = connect_daemon(global).await?;
-
-    use minimald_rpc::GetMeshStatus;
-    let resp = client
-        .oneshot_rpc::<GetMeshStatus>(())
-        .await
-        .context("GetMeshStatus RPC failed")?;
-
-    if !resp.configured {
-        println!("No WireGuard mesh is configured on this minimald.");
-        return Ok(());
-    }
-
-    println!(
-        "public key:  {}",
-        resp.own_public_key.as_deref().unwrap_or("-")
-    );
-    if resp.advertised_subnets.is_empty() {
-        println!("advertised:  (none)");
-    } else {
-        println!("advertised:  {}", resp.advertised_subnets.join(", "));
-    }
-
-    if resp.peers.is_empty() {
-        println!("peers:       (none)");
-        return Ok(());
-    }
-
-    println!("peers:");
-    println!("  {:<20}  {:<46}  LAST HANDSHAKE", "NAME", "PUBLIC KEY");
-    for p in &resp.peers {
-        let handshake = match p.last_handshake_secs {
-            Some(secs) => format!("{secs}s ago"),
-            None => "never".to_string(),
-        };
-        println!("  {:<20}  {:<46}  {handshake}", p.name, p.public_key);
-    }
-
-    Ok(())
-}
-
-#[cfg(feature = "remote-access")]
 pub fn cmd_mesh_join(global: &GlobalArgs, args: MeshJoinArgs) -> Result<(), anyhow::Error> {
     // Checked here so that a typo never puts a bad enrolment on disk for a later reader.
     let Some((host, port)) = args.address.rsplit_once(':') else {
@@ -415,9 +370,8 @@ pub fn cmd_mesh_join(global: &GlobalArgs, args: MeshJoinArgs) -> Result<(), anyh
     );
     println!();
     println!("v1 uses manual key exchange. To complete the join:");
-    println!("  1. Run `min mesh status` on the remote host to read its public key.");
-    println!("  2. Add this machine's WireGuard public key to the remote minimald's peers.");
-    println!("  3. Add the remote's public key and endpoint to this machine's mesh config.");
+    println!("  1. Add this machine's WireGuard public key to the remote minimald's peers.");
+    println!("  2. Add the remote's public key and endpoint to this machine's mesh config.");
     Ok(())
 }
 
