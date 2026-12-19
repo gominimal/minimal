@@ -2713,8 +2713,9 @@ impl MirrorLedger {
         }
     }
 
-    /// Notes a forward from `port` at `listener` that dials `node` at `inside`, before the switch
-    /// is asked for it. [`Self::note_bind`] is the case where `inside` is `port`. Returns whether
+    /// Notes a forward from `port` at `listener` that dials `node` at `inside`. A caller notes it
+    /// either before the switch is asked for it or after the switch accepts it.
+    /// [`Self::note_bind`] is the case where `inside` is `port`. Returns whether
     /// the note is new, and is refused with [`MirrorLedgerRefused`] when the gate stopped, a
     /// forward to another address or inside port holds the listener, or the ledger is full.
     pub(crate) fn note_forward(
