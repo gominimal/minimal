@@ -55,6 +55,7 @@
 //! | the daemon's resource limits | inherited by the fork | kept (the launcher's default) |
 //! | `classifier_leaf` | the tree bound at `/sys/fs/cgroup`, the leaf joined in the pre-exec closure, the cgroup namespace unshared onto it, the bind covered by a read-only cgroup2 view (or a recorded tmpfs fallback), `MINIMAL_CLASSIFIER_COVER` set | the box born in the leaf (`LaunchSpec::with_cgroup`, the leaf opened here), so its cgroup namespace's root is the leaf; [`MountKind::Cgroup`], the read-only cgroup2 view of it, at `/sys/fs/cgroup`; `MINIMAL_CLASSIFIER_COVER=cgroup2`. The tree is never bound in, and there is no fallback: a kernel that refuses the view fails the launch |
 //! | `force_cover_fallback` (a test knob) | the tmpfs fallback, forced | refused ([`Refusal::ForcedCoverFallback`]) |
+//! | `cpu_weight` (applied only under systemd, without a leaf) | a cgroup scope with a CPU weight | refused where it would apply ([`Refusal::CpuWeight`]); ignored where `new_container` ignores it |
 //! | `MINIMAL_INTERNAL_CS_BUILD=1` | the host's `/proc` bound in, `MountFallback` for every bind | refused ([`Refusal::ConfidentialSpaceBuild`]) |
 //! | `read_only_host_paths`, `read_only_files` (a build box's fetch) | each host path that exists bound read-only at the same path, each file at the path given | refused ([`Refusal::HostBind`]) |
 //! | network `host_ip` | the daemon's network namespace, the confined-families seal | the same: [`Network::Host`], and the same seal |
@@ -167,6 +168,13 @@ pub enum Refusal {
          tmpfs fallback, which the launcher does not have"
     )]
     ForcedCoverFallback,
+    /// The box would get a CPU weight of its own (`Config::cpu_weight`, under
+    /// systemd, without a leaf).
+    #[error(
+        "the box launcher cannot launch this box yet: it has a CPU weight, which the \
+         launcher does not set"
+    )]
+    CpuWeight,
     /// `MINIMAL_INTERNAL_CS_BUILD=1`: the host's `/proc` bound in, and every
     /// bind's flags relaxed.
     #[error(
@@ -524,6 +532,8 @@ struct Host {
     ids: Result<&'static DaemonIds, &'static Unread>,
     /// Whether `MINIMAL_INTERNAL_CS_BUILD` is `1`.
     cs_build: bool,
+    /// Whether the host was booted with systemd (a CPU weight applies).
+    systemd: bool,
     /// Whether the host can make network namespaces.
     netns: bool,
 }
@@ -533,6 +543,7 @@ impl Host {
         Self {
             ids: boxlaunch::daemon_ids(),
             cs_build: std::env::var("MINIMAL_INTERNAL_CS_BUILD").as_deref() == Ok("1"),
+            systemd: crate::booted_with_systemd(),
             netns: crate::network_namespaces_available(),
         }
     }
@@ -1171,6 +1182,12 @@ impl<C: Channel> Sandbox<C> {
             .or_else(|| config.read_only_files.first().map(|(host, _)| host))
         {
             return Err(Refusal::HostBind(path.display().to_string()).into());
+        }
+        // `new_container` gives a weight only under systemd and only to a
+        // box without a leaf (`hakoniwa_cpu_weight`), and ignores it, without
+        // a word, everywhere else; so does this.
+        if host.systemd && config.hakoniwa_cpu_weight().is_some() {
+            return Err(Refusal::CpuWeight.into());
         }
         if config.network.is_some() && wiring == Wiring::Unheld {
             return Err(Refusal::NetworkProvider.into());
@@ -2018,6 +2035,7 @@ mod tests {
     const HOST: Host = Host {
         ids: Ok(&ORDINARY),
         cs_build: false,
+        systemd: false,
         netns: true,
     };
 
@@ -2529,6 +2547,28 @@ mod tests {
             refusal(translate(&sandbox, &NetPlan::host())),
             Refusal::ForcedCoverFallback
         );
+    }
+
+    #[test]
+    fn a_cpu_weight_is_refused_where_new_container_would_apply_it() {
+        let (_tmp, sandbox) = make_sandbox(Config::new("plan-weight").with_cpu_weight(160), |_| {});
+        let systemd = Host {
+            systemd: true,
+            ..HOST
+        };
+        let result = sandbox.translate(
+            &NetPlan::none(),
+            Wiring::Unheld,
+            "probe",
+            vec![],
+            vec![],
+            None,
+            &systemd,
+        );
+        assert_eq!(refusal(result), Refusal::CpuWeight);
+        // Without systemd `new_container` applies no weight, and neither does
+        // the launch.
+        assert!(translate(&sandbox, &NetPlan::none()).is_ok());
     }
 
     #[test]
