@@ -1,7 +1,11 @@
-//! The table of box egress proxy attachments, one per box, held on the host outside the VM.
-//! [`crate::box_registry`] is its only writer. Nothing inside the VM can write the table or choose
-//! a box id. Each issue and withdrawal logs one info line.
-
+//! The lookup from a box's switch address to its box id, held on the host outside the VM.
+//! [`crate::box_registry`] is its only writer. Nothing inside the VM can write it or choose a box
+//! id. Each issue and withdrawal logs one info line.
+//!
+//! The proxy's table of boxes is `bep::boxes::Boxes`, keyed by box id. This lookup is kept apart
+//! from it because the proxy runs as its own program and never sees the switch: a delivered
+//! connection reaches it with the box id in its header, and this host writes that id from the
+//! connection's source address. The box's other facts are on its row in the registry.
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -26,23 +30,16 @@ pub fn mint_record_box_id() -> minimald_rpc::BoxId {
     minimald_rpc::BoxId::mint()
 }
 
-/// The host-assigned facts the proxy attributes a delivered connection by. Nothing in it comes from
-/// the VM.
+/// The host-assigned facts a delivered connection is attributed by: the box's id and its
+/// addresses. Nothing in it comes from the VM.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Attachment {
-    name: String,
     box_id: BoxId,
     switch_addr: Ipv4Addr,
     loopback_addr: Ipv4Addr,
-    credentialed_upstream: bool,
 }
 
 impl Attachment {
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
     #[must_use]
     pub fn box_id(&self) -> BoxId {
         self.box_id
@@ -56,12 +53,6 @@ impl Attachment {
     #[must_use]
     pub fn loopback_addr(&self) -> Ipv4Addr {
         self.loopback_addr
-    }
-
-    /// Whether the box declared a credentialed upstream, the lane that lets it reach the proxy.
-    #[must_use]
-    pub fn declares_credentialed_upstream(&self) -> bool {
-        self.credentialed_upstream
     }
 }
 
@@ -91,18 +82,14 @@ impl Attachments {
     /// box's first connection. Issuing for an address that already holds one replaces it.
     pub fn issue(
         &self,
-        name: &str,
         box_id: BoxId,
         switch_addr: Ipv4Addr,
         loopback_addr: Ipv4Addr,
-        credentialed_upstream: bool,
     ) -> Arc<Attachment> {
         let attachment = Arc::new(Attachment {
-            name: name.to_string(),
             box_id,
             switch_addr,
             loopback_addr,
-            credentialed_upstream,
         });
         self.rows
             .write()
@@ -111,7 +98,6 @@ impl Attachments {
         tracing::info!(
             box_id = %BoxIdText(&attachment.box_id),
             switch_addr = %attachment.switch_addr,
-            credentialed_upstream = attachment.credentialed_upstream,
             "issued a box egress proxy attachment, ahead of the box's first connection"
         );
         attachment
@@ -155,16 +141,6 @@ impl Attachments {
             .values()
             .cloned()
             .collect()
-    }
-
-    /// Covers live attachments only: a withdrawn attachment's id leaves the set.
-    #[must_use]
-    pub fn holds_id(&self, id: BoxId) -> bool {
-        self.rows
-            .read()
-            .expect("the attachment lock is never held across a panic, so it cannot be poisoned")
-            .values()
-            .any(|attachment| attachment.box_id == id)
     }
 }
 
@@ -229,7 +205,6 @@ mod tests {
 
     #[test]
     fn box_id_is_unique_per_creation() {
-        let name = "web";
         let switch = Ipv4Addr::new(100, 64, 0, 9);
         let loopback = Ipv4Addr::LOCALHOST;
 
@@ -248,29 +223,27 @@ mod tests {
         assert_ne!(mint_box_id(), mint_box_id(), "two creations name two boxes");
 
         let attachments = Attachments::new();
-        let first = attachments.issue(name, mint_box_id(), switch, loopback, false);
-        assert!(
-            attachments.holds_id(first.box_id()),
-            "the table holds the id its own attachment carries"
+        let first = attachments.issue(mint_box_id(), switch, loopback);
+        assert_eq!(
+            attachments.by_source(switch.octets()).map(|a| a.box_id()),
+            Some(first.box_id()),
+            "the address resolves to the id its own attachment carries"
         );
         attachments.withdraw(switch, Instant::now());
         assert!(
-            !attachments.holds_id(first.box_id()),
-            "the ended box's id went with it: the table no longer holds it"
+            attachments.by_source(switch.octets()).is_none(),
+            "the ended box's id went with it: the address resolves to nothing"
         );
-        let second = attachments.issue(name, mint_box_id(), switch, loopback, false);
+        let second = attachments.issue(mint_box_id(), switch, loopback);
         assert_ne!(
             first.box_id(),
             second.box_id(),
             "a box recreated on its own facts carries a new id"
         );
-        assert!(
-            !attachments.holds_id(first.box_id()) && attachments.holds_id(second.box_id()),
-            "the table holds the recreated box's id, and it alone"
-        );
-        assert!(
-            !attachments.holds_id([0u8; 16]),
-            "no attachment holds the all-zero non-id"
+        assert_eq!(
+            attachments.by_source(switch.octets()).map(|a| a.box_id()),
+            Some(second.box_id()),
+            "the address resolves to the recreated box's id, and it alone"
         );
     }
 
@@ -283,19 +256,12 @@ mod tests {
         );
 
         let web = attachments.issue(
-            "web",
             mint_box_id(),
             Ipv4Addr::new(100, 64, 0, 9),
             Ipv4Addr::LOCALHOST,
-            false,
         );
-        assert_eq!(web.name(), "web");
         assert_eq!(web.switch_addr(), Ipv4Addr::new(100, 64, 0, 9));
         assert_eq!(web.loopback_addr(), Ipv4Addr::LOCALHOST);
-        assert!(
-            !web.declares_credentialed_upstream(),
-            "a box that declared nothing carries no lane"
-        );
         assert_eq!(
             attachments.by_source([100, 64, 0, 9]).as_deref(),
             Some(web.as_ref()),
@@ -311,21 +277,15 @@ mod tests {
         );
 
         attachments.issue(
-            "db",
             mint_box_id(),
             Ipv4Addr::new(100, 64, 0, 10),
             Ipv4Addr::LOCALHOST,
-            true,
         );
         assert_eq!(attachments.rows().len(), 2);
         let db = attachments
             .by_source([100, 64, 0, 10])
             .expect("the second box's attachment is held");
         assert_ne!(web.box_id(), db.box_id(), "each box is named by its own id");
-        assert!(
-            db.declares_credentialed_upstream(),
-            "the lane is the row's own fact, held per box"
-        );
 
         assert_eq!(
             attachments
@@ -359,11 +319,9 @@ mod tests {
         tracing::callsite::rebuild_interest_cache();
         let attachments = Attachments::new();
         let web = attachments.issue(
-            "web",
             mint_box_id(),
             Ipv4Addr::new(100, 64, 0, 9),
             Ipv4Addr::LOCALHOST,
-            true,
         );
 
         let issued = "issued a box egress proxy attachment";
@@ -380,10 +338,6 @@ mod tests {
         assert!(
             logged.contains("switch_addr=100.64.0.9"),
             "the issue line names the address, got: {logged}"
-        );
-        assert!(
-            logged.contains("credentialed_upstream=true"),
-            "the issue line names the lane, got: {logged}"
         );
         assert!(
             !logged.contains("since_box_end"),
