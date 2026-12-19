@@ -243,11 +243,13 @@
 #                                    own state, one `min ls` listing both,
 #                                    box names resolving to their VM, both
 #                                    routing at once, stop one leaves the other
-#   github_only_allowlist            NET-066/067/072/073/136 + NET-068's e2e
-#                                    half: a hostname-only allowlist runs a
-#                                    real toolchain against github.com and
+#   github_only_allowlist            NET-066/067/072/073/136/141 + NET-068's
+#                                    e2e half: a hostname-only allowlist runs
+#                                    a real toolchain against github.com and
 #                                    friends, reaches nothing at all beyond
-#                                    them, refuses and logs an answer into
+#                                    them, gets no DNS answer over TCP on a
+#                                    VM host even where its subnets admit
+#                                    the resolver, refuses and logs an answer into
 #                                    a denied range, answers AAAA/HTTPS/SVCB
 #                                    empty, and lets boxes reach each other by
 #                                    name under both boxes' rules
@@ -11674,6 +11676,7 @@ proof_github_only_allowlist() {
   GOA_P1_NAME="e2e-goa-peer1"     # box-zone peer one
   GOA_P2_NAME="e2e-goa-peer2"     # box-zone peer two
   GOA_Z_NAME="e2e-goa-nofabric"   # the source-half box: allowed no plane entry
+  GOA_R_NAME="e2e-goa-resolver"   # the resolver-reach box: every subnet, one DNS host
   GOA_P1_PORT=18091               # P1's published responder
   GOA_P2_PORT=18092               # P2's published responder (the reverse leg)
   GOA_CLOSED_PORT=18093           # published by nothing: the conjunction's target half
@@ -11913,6 +11916,57 @@ def main():
 
 main()
 GOA_PROBE_EOF
+  # The in-box TCP DNS probe (NET-141's TCP leg): one query, framed as DNS
+  # over TCP carries it, to the box's own resolver's port 53. It prints
+  # NOANSWER and the exception's kind when the connect fails, or CONNECTED
+  # and what followed when the connect succeeds, and the elapsed
+  # milliseconds. Only a connect that times out shows the SYN was dropped.
+  # stdlib only, at column zero for the reason the UDP probe's heredoc gives.
+  cat > "$GOA_T_SEED_DIR/e2e-dns-tcp-probe.py" <<'GOA_TCP_PROBE_EOF'
+"""One DNS question over TCP to the box's own resolver, port 53."""
+import socket
+import struct
+import sys
+import time
+
+
+def resolver():
+    with open("/etc/resolv.conf") as handle:
+        for line in handle:
+            parts = line.split()
+            if parts and parts[0] == "nameserver":
+                return parts[1]
+    raise SystemExit("no nameserver in /etc/resolv.conf")
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit(f"usage: {sys.argv[0]} NAME")
+    labels = b"".join(
+        bytes([len(label)]) + label.encode() for label in sys.argv[1].rstrip(".").split(".")
+    )
+    query = struct.pack("!HHHHHH", 0x4E48, 0x0100, 1, 0, 0, 0) + labels + b"\x00"
+    query += struct.pack("!HH", 1, 1)
+    start = time.monotonic()
+    try:
+        sock = socket.create_connection((resolver(), 53), timeout=8)
+    except socket.timeout:
+        outcome = "NOANSWER timeout"
+    except OSError as error:
+        outcome = f"NOANSWER {type(error).__name__}"
+    else:
+        with sock:
+            sock.settimeout(8)
+            try:
+                sock.sendall(struct.pack("!H", len(query)) + query)
+                outcome = f"CONNECTED answered bytes={len(sock.recv(2))}"
+            except OSError as error:
+                outcome = f"CONNECTED {type(error).__name__}"
+    print(f"{outcome} ms={int((time.monotonic() - start) * 1000)}")
+
+
+main()
+GOA_TCP_PROBE_EOF
   GOA_SEED_DIR="$(hook_mktemp /tmp/mnlgoa.XXXXXX)"
   hook_seed_preamble > "$GOA_SEED_DIR/minimal.toml"
   mkdir "$GOA_SEED_DIR/.git"
@@ -11967,9 +12021,9 @@ GOA_PROBE_EOF
   fi
   # And the probe must have ridden the project upload into the workspace, so
   # a missing file cannot masquerade as a refused lookup later.
-  if ! mnl session exec "$goa_t_sid" 'test -f /workbench/e2e-dns-probe.py' \
+  if ! mnl session exec "$goa_t_sid" 'test -f /workbench/e2e-dns-probe.py && test -f /workbench/e2e-dns-tcp-probe.py' \
      >"$WORK/goa-probegate.err" 2>&1; then
-    echo "::error::the DNS probe did not ride the project upload into the session workspace"
+    echo "::error::the DNS probes did not ride the project upload into the session workspace"
     echo "  (exec: $(head -n1 "$WORK/goa-probegate.err" 2>/dev/null || true))"
     fail
   fi
@@ -12138,6 +12192,59 @@ $(cat "$WORK/goa-$label-1.err" "$WORK/goa-$label-2.err" 2>/dev/null || true)"
     fail
   fi
   echo "nothing else OK: example.org reached no HTTP response ($goa_x_way), and the window holds no admission for it — so the only reach the fetches above used was the gate's"
+
+  # ---- NET-141 over TCP: the box's resolver answers no TCP query ------------
+  # A box sends a query over TCP only after a truncated UDP answer. For a box
+  # that declares egress.allow_dns_hosts, minvmd's host-side gate drops every
+  # TCP segment to its resolver's port 53, so a query for a declared name sent
+  # over TCP gets no answer: the connect runs out its window with no reset. A
+  # fast failure would be a reject or an answer, not the drop. The leg runs
+  # from a box of its own that declares github.com and allows every subnet:
+  # the switch's own addresses open the resolver's port to a box's rules, and
+  # 0.0.0.0/0 admits it, so the box's rules do not drop the connect, and only
+  # the host-side rule can explain the missing answer. It starts off the
+  # toolchain seed, so the probe rides its project upload as the UDP probe
+  # did, with the same one-variable approval, and it asks github.com, a name
+  # the box declares, so the only thing it can be refused for is the
+  # transport. None of it needs the public internet. The rule is minvmd's, so
+  # a target without a VM has nothing to prove here.
+  if [ -n "$E2E_VM" ]; then
+    printf '[vars]\nallow = ["NPM_CONFIG_CACHE"]\n' > "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+    goa_r_sid="$(cd "$GOA_T_SEED_DIR" && mnl session activate . --no-prompt \
+      --name "$GOA_R_NAME" --network own_ip \
+      --allow-subnets 0.0.0.0/0 --allow-dns-hosts github.com \
+      2>"$WORK/goa-activate-r.err")" || {
+      rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+      echo "::error::'min session activate' for the resolver-reach box failed"
+      echo "--- stderr ---"; cat "$WORK/goa-activate-r.err" 2>/dev/null || true
+      fail
+    }
+    goa_r_sid="$(printf '%s\n' "$goa_r_sid" | tail -n1 | tr -d '\r')"
+    rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+    echo "resolver-reach box: $goa_r_sid ($GOA_R_NAME)"
+    goa_tcp_out="$(mnl session exec "$goa_r_sid" \
+      "/usr/bin/timeout 30 python3 /workbench/e2e-dns-tcp-probe.py github.com" \
+      2>"$WORK/goa-tcp53.err" | tr -d '\r' | tail -n1)" || true
+    echo "NET-141: TCP query for github.com to the resolver-reach box's resolver -> ${goa_tcp_out:-<none>}"
+    goa_tcp_ms="$(printf '%s' "$goa_tcp_out" | sed -n 's/.* ms=\([0-9]*\)$/\1/p')"
+    case "$goa_tcp_out" in
+      NOANSWER\ timeout\ *) ;;
+      *)
+        echo "::error::NET-141: the resolver-reach box's TCP query to its resolver's port 53 connected, or was rejected or reset: the connect did not time out, so the SYN was not silently dropped (got '${goa_tcp_out:-none}')"
+        cat "$WORK/goa-tcp53.err" 2>/dev/null || true
+        fail
+        ;;
+    esac
+    if [ -z "$goa_tcp_ms" ] || [ "$goa_tcp_ms" -lt 5000 ]; then
+      echo "::error::NET-141: the resolver-reach box's TCP query to its resolver's port 53 failed in ${goa_tcp_ms:-unknown} ms, not after the probe's window: a fast failure is a reject, not the drop"
+      cat "$WORK/goa-tcp53.err" 2>/dev/null || true
+      fail
+    fi
+    mnl session destroy --force "$goa_r_sid" >/dev/null 2>&1 || true
+    echo "NET-141 OK: the resolver-reach box's TCP query to its resolver got no answer, though its rules admit the resolver's port"
+  else
+    echo "NET-141 TCP leg SKIPPED (no VM: the rule that drops TCP to the resolver is minvmd's)"
+  fi
 
   # ---- NET-136: AAAA, HTTPS and SVCB lookups get empty answers -------------
   # The A control first, from the same box, the same name and the same

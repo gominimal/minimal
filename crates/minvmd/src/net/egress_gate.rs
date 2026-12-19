@@ -502,6 +502,18 @@ const INBOUND_FLOW_CAP_RULE: &str = "egress-inbound-flow-cap";
 /// this names is the name the carve-out may not carry out.
 const DENY_ALL_DNS_RULE: &str = "egress-deny-all-dns-query";
 
+/// The rule name for a frame to the resolver the host drops rather than
+/// write on to the switch (NET-141, decided host-side for own-address rows)
+/// from a row that declared `egress.allow_dns_hosts`: a UDP query with a
+/// question outside class IN, or naming anything the list does not match
+/// other than a box-zone A lookup, or anything that is not a readable
+/// standard query ([`dns_pins::unmatched_question`]), and every TCP segment
+/// to the resolver's port ([`dns_pins::resolver_refusal`]). A deny-all
+/// row's TCP segment to the resolver's port is dropped there too, under
+/// [`DENY_ALL_DNS_RULE`]. The verdict admitted these frames; the gate drops
+/// them after it.
+const UNMATCHED_NAME_DNS_RULE: &str = "egress-unmatched-dns-name";
+
 /// The port the resolver carve-out is keyed to at the gateway (NET-079):
 /// DNS, over UDP or TCP (a query falls back to TCP on truncation, so the
 /// carve-out is by address and port, not protocol). The switch's
@@ -5209,6 +5221,19 @@ async fn relay_frames_to_switch(
             limiter.warn_deny_all_query(&refusal);
             continue;
         }
+        // NET-141 for a row that restricts names, decided here for
+        // own-address rows: a UDP query to the resolver from a row that
+        // declared allow_dns_hosts that names anything the list does not
+        // match (or is not a whole, readable standard query), and any TCP
+        // segment to the resolver's port from that row or a deny-all row, is
+        // dropped by not being written on, silently toward the guest.
+        if let Some(l4) = &l4
+            && let Some(refusal) =
+                dns_pins::resolver_refusal(table, l4, dns.as_ref().map(|(_, datagram)| *datagram))
+        {
+            limiter.warn_resolver_drop(&refusal);
+            continue;
+        }
         // One combined write keeps the length prefix and the frame together
         // even if the switch closes between two writes — and the queue keeps
         // this leg reading when the switch stops reading: a frame the queue
@@ -7287,6 +7312,68 @@ impl DropLimiter {
                     rule_matched = DENY_ALL_DNS_RULE,
                     "dropped deny-all boxes' DNS queries for more distinct boxes and names \
                      than the gate keeps a window for; one line per rule covers the rest",
+                );
+                true
+            }
+        }
+    }
+
+    /// Emits the warning for one frame to the resolver the gate's narrowing
+    /// dropped ([`dns_pins::resolver_refusal`]): a UDP query from a box that
+    /// declared `allow_dns_hosts`, naming the first question that failed (or
+    /// a placeholder in angle brackets) and its type, or a TCP segment. The
+    /// same rate limit as a deny-all box's query line, keyed by the box, the
+    /// rule and the name, the TCP segments of one box under one key. A
+    /// deny-all box's TCP segment is said under [`DENY_ALL_DNS_RULE`], every
+    /// other drop under [`UNMATCHED_NAME_DNS_RULE`]. Returns whether a line
+    /// was written.
+    pub(crate) fn warn_resolver_drop(&self, refusal: &dns_pins::ResolverRefusal) -> bool {
+        let src = refusal.record.switch_addr().octets();
+        let rule = if refusal.question.is_none() && refusal.record.is_deny_all() {
+            DENY_ALL_DNS_RULE
+        } else {
+            UNMATCHED_NAME_DNS_RULE
+        };
+        let key = refusal
+            .question
+            .as_ref()
+            .map_or("<tcp>", |(name, _)| name.as_str());
+        match self.should_warn_refusal_at(src, key, rule, Instant::now()) {
+            WarnDecision::Silent => false,
+            WarnDecision::Named => {
+                match &refusal.question {
+                    Some((name, query_type)) => {
+                        let query_type = query_type
+                            .map_or_else(|| "none".to_string(), |rtype| rtype.to_string());
+                        tracing::warn!(
+                            source = %Ipv4Addr::from(src),
+                            namespace = refusal.record.name(),
+                            name = name.as_str(),
+                            query_type,
+                            rule_matched = rule,
+                            "dropped a box's DNS query at the host-side egress gate: it is not a \
+                             plain question for a name the box's allow_dns_hosts declares or for \
+                             a box-zone name",
+                        );
+                    }
+                    None => {
+                        tracing::warn!(
+                            source = %Ipv4Addr::from(src),
+                            namespace = refusal.record.name(),
+                            rule_matched = rule,
+                            "dropped a TCP segment to the box's DNS resolver at the host-side \
+                             egress gate: a box whose egress restricts names is not served DNS \
+                             over TCP",
+                        );
+                    }
+                }
+                true
+            }
+            WarnDecision::Overflow => {
+                tracing::warn!(
+                    rule_matched = rule,
+                    "dropped boxes' frames to their DNS resolver for more distinct boxes and \
+                     names than the gate keeps a window for; one line per rule covers the rest",
                 );
                 true
             }
@@ -19990,8 +20077,8 @@ mod tests {
     /// name; zone A lookups (`host.min.internal` among them) pass byte for
     /// byte; a zone name asked for any other type, a multi-question query
     /// with a zone A in front, an unparseable datagram, and TCP to the
-    /// resolver are all dropped; and an allow-list row's queries are left
-    /// as they were.
+    /// resolver are all dropped; and an allow-list row's declared name passes
+    /// whatever its type.
     #[tokio::test]
     async fn deny_all_row_query_outside_zone_dropped_host_side() {
         use hickory_proto::rr::RecordType;
@@ -20115,16 +20202,223 @@ mod tests {
             "each dropped name says so: {logged}"
         );
 
-        // A row that is not deny-all is untouched: the allow-list box's
-        // lookup of its declared name, and of a name it did not declare,
-        // both reach the switch as they always have.
-        for (port, name) in [(40006, "example.com."), (40007, "other.example.")] {
-            let query = query_from(lister, port, &dns_query_of(&[(qname(name), RecordType::A)]));
+        // A row that is not deny-all is decided by its own list: the
+        // allow-list box's lookups of its declared name reach the switch
+        // whatever their type
+        // (`allow_list_row_unmatched_name_never_reaches_the_switch` covers
+        // the names it did not declare).
+        for (port, rtype) in [(40006, RecordType::A), (40007, RecordType::TXT)] {
+            let query = query_from(
+                lister,
+                port,
+                &dns_query_of(&[(qname("example.com."), rtype)]),
+            );
             send_frame(&mut h.guest, &query).await;
             assert_eq!(
                 expect_frame(&mut h.switch).await,
                 query,
-                "an allow-list row's lookup of {name} is forwarded"
+                "an allow-list row's {rtype} lookup of its declared name is forwarded"
+            );
+        }
+    }
+
+    /// NET-141, decided host-side for an own-address row that declares DNS
+    /// hosts: a query for a name the list does not match is dropped at the
+    /// relay, never written on to the switch and with nothing written back
+    /// toward the guest, with one rate-limited line naming the box and the
+    /// name under the unmatched-name rule. The declared name and zone A
+    /// lookups pass byte for byte, and a box with unrestricted egress
+    /// resolves any name.
+    #[tokio::test]
+    async fn allow_list_row_unmatched_name_never_reaches_the_switch() {
+        use hickory_proto::rr::RecordType;
+
+        use super::UNMATCHED_NAME_DNS_RULE;
+        use crate::net::dns_pins::tests::{dns_query_of, qname, udp_payload_frame};
+
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(
+            BoxRegistration::new("weather", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: Some(vec![sessions::IpProto::Tcp]),
+                    allow_subnets: Some(Vec::new()),
+                    allow_dns_hosts: Some(vec!["example.com".to_string()]),
+                    deny_subnets: None,
+                }),
+        );
+        let unrestricted = [100, 64, 0, 10];
+        registry.register(
+            BoxRegistration::new(
+                "unrestricted",
+                Ipv4Addr::from(unrestricted),
+                Ipv4Addr::LOCALHOST,
+            )
+            .with_egress_policy(EgressPolicy {
+                allow_protocols: None,
+                allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+                allow_dns_hosts: None,
+                deny_subnets: None,
+            }),
+        );
+        let mut h = gate_over(registry).await;
+        let query = |lease: [u8; 4], port: u16, questions: &[(&str, RecordType)]| {
+            let questions: Vec<_> = questions
+                .iter()
+                .map(|(name, kind)| (qname(name), *kind))
+                .collect();
+            udp_payload_frame(
+                Ipv4Addr::from(lease),
+                port,
+                SUBNET.dns_server(),
+                53,
+                &dns_query_of(&questions),
+            )
+        };
+        // The marker every drop below is proved against: the declared name.
+        let marker = query(LEASE, 40100, &[("example.com.", RecordType::A)]);
+
+        // The same unmatched name twice, and one behind the declared name:
+        // all dropped, one line per name.
+        let unmatched = query(LEASE, 40000, &[("example.org.", RecordType::A)]);
+        send_frame(&mut h.guest, &unmatched).await;
+        send_frame(&mut h.guest, &unmatched).await;
+        let behind = query(
+            LEASE,
+            40001,
+            &[
+                ("example.com.", RecordType::A),
+                ("leak.example.net.", RecordType::A),
+            ],
+        );
+        send_frame(&mut h.guest, &behind).await;
+        send_frame(&mut h.guest, &marker).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            marker,
+            "no unmatched lookup reached the switch; the declared name did"
+        );
+        expect_silence(&mut h.switch).await;
+        wait_for_log(&h.log, "name=\"leak.example.net\"").await;
+        let logged = h.log.contents();
+        assert!(
+            logged.contains("source=100.64.0.9")
+                && logged.contains("namespace=\"weather\"")
+                && logged.contains("name=\"example.org\""),
+            "the drop line names the box and the name: {logged}"
+        );
+        assert_eq!(
+            logged
+                .matches(&format!("rule_matched=\"{UNMATCHED_NAME_DNS_RULE}\""))
+                .count(),
+            2,
+            "one line per name, not one per drop: {logged}"
+        );
+        // Nothing was written back toward the guest: the drop is silent.
+        expect_silence(&mut h.guest).await;
+
+        // Zone A lookups pass byte for byte, and the unrestricted box's
+        // lookup of any name is forwarded.
+        for (lease, port, name) in [
+            (LEASE, 40002, "host.min.internal."),
+            (LEASE, 40003, "web.min.internal."),
+            (unrestricted, 40004, "example.org."),
+        ] {
+            let frame = query(lease, port, &[(name, RecordType::A)]);
+            send_frame(&mut h.guest, &frame).await;
+            assert_eq!(
+                expect_frame(&mut h.switch).await,
+                frame,
+                "the A lookup of {name} reaches the switch"
+            );
+        }
+    }
+
+    /// NET-141 over TCP, through the relay: an opening and a data segment to
+    /// the resolver's port from a row that declares DNS hosts, whose subnets
+    /// cover the gateway, never reach the switch, and the line names the box
+    /// under the unmatched-name rule. Nothing is written back toward the
+    /// guest. The same row's TCP to another address at port 53 passes, and so
+    /// does TCP to the resolver from a row with unrestricted egress.
+    #[tokio::test]
+    async fn allow_list_rows_tcp_to_the_resolver_never_reaches_the_switch() {
+        use hickory_proto::rr::RecordType;
+
+        use super::UNMATCHED_NAME_DNS_RULE;
+        use crate::net::dns_pins::tests::{dns_query_of, qname, tcp_frame, udp_payload_frame};
+
+        const SYN: u8 = 0x02;
+        const PSH_ACK: u8 = 0x18;
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(
+            BoxRegistration::new("weather", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: None,
+                    allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+                    allow_dns_hosts: Some(vec!["example.com".to_string()]),
+                    deny_subnets: None,
+                }),
+        );
+        let unrestricted = [100, 64, 0, 10];
+        registry.register(
+            BoxRegistration::new(
+                "unrestricted",
+                Ipv4Addr::from(unrestricted),
+                Ipv4Addr::LOCALHOST,
+            )
+            .with_egress_policy(EgressPolicy {
+                allow_protocols: None,
+                allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+                allow_dns_hosts: None,
+                deny_subnets: None,
+            }),
+        );
+        let mut h = gate_over(registry).await;
+        let resolver = SUBNET.dns_server();
+        let segment = |lease: [u8; 4], dst: Ipv4Addr, flags: u8| {
+            tcp_frame(Ipv4Addr::from(lease), 41000, dst, 53, flags)
+        };
+        let marker = udp_payload_frame(
+            Ipv4Addr::from(LEASE),
+            40100,
+            resolver,
+            53,
+            &dns_query_of(&[(qname("example.com."), RecordType::A)]),
+        );
+
+        for flags in [SYN, PSH_ACK] {
+            send_frame(&mut h.guest, &segment(LEASE, resolver, flags)).await;
+        }
+        send_frame(&mut h.guest, &marker).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            marker,
+            "no TCP segment to the resolver reached the switch; the marker did"
+        );
+        expect_silence(&mut h.switch).await;
+        wait_for_log(&h.log, UNMATCHED_NAME_DNS_RULE).await;
+        let logged = h.log.contents();
+        let line = logged
+            .lines()
+            .find(|line| line.contains(UNMATCHED_NAME_DNS_RULE))
+            .expect("the drop's line was written");
+        assert!(
+            line.contains("source=100.64.0.9")
+                && line.contains("namespace=\"weather\"")
+                && line.contains("TCP segment"),
+            "the line names the box and says what was dropped: {line}"
+        );
+        expect_silence(&mut h.guest).await;
+
+        for frame in [
+            segment(LEASE, Ipv4Addr::new(203, 0, 113, 53), SYN),
+            segment(unrestricted, resolver, SYN),
+            segment(unrestricted, resolver, PSH_ACK),
+        ] {
+            send_frame(&mut h.guest, &frame).await;
+            assert_eq!(
+                expect_frame(&mut h.switch).await,
+                frame,
+                "the segment reaches the switch"
             );
         }
     }

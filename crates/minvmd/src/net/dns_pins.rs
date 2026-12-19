@@ -72,6 +72,21 @@
 //! queries REFUSED first, as the precision copy honest clients meet; this
 //! is the deciding copy, outside the VM.
 //!
+//! ## An allow-list box's queries (NET-141)
+//!
+//! The frame rules pass every UDP query to the resolver from a row that
+//! declared `egress.allow_dns_hosts`, whatever it names, and pass TCP to the
+//! resolver's port when the row's `allow_subnets` cover it. The gate narrows
+//! that host-side after the frame's verdict ([`resolver_refusal`]): such a
+//! UDP query passes only when it is a standard query whose every question
+//! is in class IN and names a declared name, matched as the pins match it
+//! ([`normalized`]), or is an A lookup of a box-zone name, the zone rule a
+//! deny-all row gets. Every TCP segment to the resolver's port from such a
+//! row, or from a deny-all row, is dropped. Anything dropped is dropped
+//! before the switch, silently toward the guest and with a rate-limited
+//! line naming the box and the name. The in-VM gate refuses the same names
+//! first, as the precision copy.
+//!
 //! ## The node plane's own lookups (NET-130, NET-085)
 //!
 //! The node-plane baseline set names the registry and the cache by host
@@ -120,7 +135,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Message, MessageType, OpCode};
-use hickory_proto::rr::{Name, RData, RecordType};
+use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
+use hickory_proto::serialize::binary::BinEncodable;
 use sessions::core::egress::{
     self, DNS_ADMISSION_WINDOW, DNS_FLOW_IDLE_CAP, DNS_MAX_ADDRESSES_PER_NAME,
     DNS_MAX_FLOWS_PER_BOX, DNS_OUTSTANDING_QUERY_CAP, DNS_QUERY_EXPIRY, InfrastructureDenySet,
@@ -553,6 +569,15 @@ fn normalized(name: &str) -> String {
     lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
 }
 
+/// A name read from a DNS message in the form declared names are matched
+/// in: its ASCII spelling, which keeps an internationalized label in the
+/// `xn--` form a declared name is written in, then [`normalized`]. The
+/// library's printed form shows such a label in Unicode, which no declared
+/// name equals.
+fn question_name(name: &Name) -> String {
+    normalized(&name.to_ascii())
+}
+
 impl BoxPins {
     /// Builds one box's admission state from its row and the switch's
     /// address plan — the names the row declared, the infrastructure set the
@@ -640,7 +665,7 @@ impl BoxPins {
         let key = QueryKey {
             txid: message.metadata.id,
             src_port: pkt.src.port(),
-            name: normalized(&question.name().to_lowercase().to_string()),
+            name: question_name(question.name()),
         };
         let mut outstanding = self
             .outstanding
@@ -722,7 +747,7 @@ impl BoxPins {
         let Some(question) = message.queries.first() else {
             return;
         };
-        let asked = normalized(&question.name().to_lowercase().to_string());
+        let asked = question_name(question.name());
         if !self.names.contains(&asked) {
             return;
         }
@@ -762,11 +787,11 @@ impl BoxPins {
             .answers
             .iter()
             .filter_map(|record| {
-                let owner = normalized(&record.name.to_lowercase().to_string());
+                let owner = question_name(&record.name);
                 match &record.data {
                     RData::A(address) if chain.contains(&owner) => Some(address.0.octets()),
                     RData::CNAME(cname) if chain.contains(&owner) => {
-                        chain.insert(normalized(&cname.0.to_lowercase().to_string()));
+                        chain.insert(question_name(&cname.0));
                         None
                     }
                     _ => None,
@@ -1568,7 +1593,9 @@ pub(crate) struct DenyAllRefusal {
 /// forwarded to the host's upstream resolvers and must be dropped here.
 /// The labels below the apex may carry any case. Comparing raw label bytes
 /// also keeps a label that carries an escaped dot (`evil\.min` under
-/// `internal`) from passing the way a string-suffix match would.
+/// `internal`) from passing the way a string-suffix match would. The
+/// narrowing of an allow-list row's queries reads it too
+/// ([`unmatched_question`]).
 fn is_zone_name(name: &Name) -> bool {
     let mut labels = name.iter();
     sessions::core::zone_answer::ZONE_APEX
@@ -1636,12 +1663,128 @@ pub(crate) fn deny_all_refusal(
         .queries
         .iter()
         .find(|question| !(question.query_type() == RecordType::A && is_zone_name(question.name())))
-        .map(|question| {
-            refused(
-                &normalized(&question.name().to_lowercase().to_string()),
-                Some(question.query_type()),
-            )
-        })
+        .map(|question| refused(&question_name(question.name()), Some(question.query_type())))
+}
+
+/// The length of a DNS header: where the first question starts.
+const DNS_HEADER: usize = 12;
+
+/// The host-side narrowing of a UDP datagram to the resolver from a row that
+/// declared `egress.allow_dns_hosts` (NET-141): the first question that does
+/// not pass, normalized as names are matched here, with its type; or a
+/// placeholder in angle brackets, with no type, for a `payload` that is not
+/// a readable standard query with a question. `None` when the datagram
+/// passes. `declared` is the row's `allow_dns_hosts` as declared.
+///
+/// A datagram passes when it parses as a standard query with at least one
+/// question, and every question:
+///
+/// * is written on the wire as plain labels, exactly as the library read
+///   it, with no compression pointer, so the switch's resolver cannot read
+///   another name in the same bytes;
+/// * is in class IN;
+/// * names a declared name, of any type, compared as the pins compare it
+///   (in ASCII form, case-insensitive, the root dot ignored), or is an A
+///   lookup of a box-zone name ([`is_zone_name`]): the zone rule a deny-all
+///   row gets, since the switch's resolver forwards every other zone
+///   question upstream.
+///
+/// Every question is read, so a passing name in front carries no other name
+/// past the check. `payload` is `None` when the frame carries no whole
+/// datagram to read (a first fragment with more to follow): that drops.
+pub(crate) fn unmatched_question(
+    declared: &[String],
+    payload: Option<&[u8]>,
+) -> Option<(String, Option<RecordType>)> {
+    let placeholder = |name: &str| Some((name.to_string(), None));
+    let Some(payload) = payload else {
+        return placeholder("<not a whole datagram>");
+    };
+    let Ok(message) = Message::from_vec(payload) else {
+        return placeholder("<unparseable>");
+    };
+    if message.metadata.message_type != MessageType::Query
+        || message.metadata.op_code != OpCode::Query
+    {
+        return placeholder("<not a standard query>");
+    }
+    if message.queries.is_empty() {
+        return placeholder("<no question>");
+    }
+    let mut at = DNS_HEADER;
+    for question in &message.queries {
+        let name = question_name(question.name());
+        let wire = question.to_bytes().ok();
+        let plain = wire
+            .as_ref()
+            .is_some_and(|wire| payload.get(at..at + wire.len()) == Some(wire.as_slice()));
+        let passes = plain
+            && question.query_class() == DNSClass::IN
+            && (declared.iter().any(|host| normalized(host) == name)
+                || (question.query_type() == RecordType::A && is_zone_name(question.name())));
+        if !passes {
+            return Some((name, Some(question.query_type())));
+        }
+        at += wire.map_or(0, |wire| wire.len());
+    }
+    None
+}
+
+/// One frame to the resolver from a row that restricts names, which the
+/// host-side gate drops rather than write on to the switch
+/// ([`resolver_refusal`]): the row it came from and what the warn line
+/// names.
+pub(crate) struct ResolverRefusal {
+    /// The row the frame's source resolved to: deny-all, or one that
+    /// declared `egress.allow_dns_hosts`.
+    pub(crate) record: Arc<BoxRecord>,
+    /// For a UDP datagram, the first question that failed the check and its
+    /// type, or a placeholder in angle brackets
+    /// ([`unmatched_question`]). `None` for a TCP segment.
+    pub(crate) question: Option<(String, Option<RecordType>)>,
+}
+
+/// The host-side narrowing of what a row that restricts names may send its
+/// resolver (NET-141, decided outside the VM for own-address rows), applied
+/// to a frame the verdict admitted: `Some` is the drop and what its warn
+/// line names. It only ever drops, so it never passes a frame the verdict
+/// refused.
+///
+/// Only a TCP or UDP frame to the resolver's port at the gateway is read,
+/// and only when the row at its source is deny-all or declared
+/// `egress.allow_dns_hosts`:
+///
+/// * A TCP segment is dropped, whatever it carries. A box sends a query
+///   over TCP only after a truncated UDP answer, and for such a row that
+///   lookup is not served.
+/// * A UDP datagram from a row that declared `allow_dns_hosts` is dropped
+///   unless [`unmatched_question`] passes it. `datagram` is the frame's
+///   whole datagram, `None` when it carries none. A deny-all row's UDP
+///   queries are [`deny_all_refusal`]'s.
+///
+/// A row with neither, the node's row among them, which every host-address
+/// box's frames ride, is not read: a box with unrestricted egress resolves
+/// every name. Silent toward the guest by construction, as
+/// [`deny_all_refusal`] is.
+pub(crate) fn resolver_refusal(
+    table: &BoxTable,
+    pkt: &L4Packet,
+    datagram: Option<&[u8]>,
+) -> Option<ResolverRefusal> {
+    if pkt.dst != SocketAddrV4::new(Ipv4Addr::from(table.gateway()), DNS_PORT) {
+        return None;
+    }
+    let record = table.by_source(pkt.src.ip().octets())?;
+    let deny_all = record.is_deny_all();
+    if !deny_all && record.allow_dns_hosts().is_empty() {
+        return None;
+    }
+    let question = match pkt.proto {
+        IPPROTO_TCP => None,
+        IPPROTO_UDP if !deny_all => Some(unmatched_question(record.allow_dns_hosts(), datagram)?),
+        _ => return None,
+    };
+    Some(ResolverRefusal { record, question })
 }
 
 #[cfg(test)]
@@ -1667,7 +1810,10 @@ pub(crate) mod tests {
     };
     use switch::SwitchSubnet;
 
-    use super::{DnsPins, IPPROTO_TCP, TCP_FIN, deny_all_refusal, udp_datagram};
+    use super::{
+        DnsPins, IPPROTO_TCP, TCP_FIN, deny_all_refusal, normalized, resolver_refusal,
+        udp_datagram, unmatched_question,
+    };
     use crate::box_registry::{BoxRegistration, BoxRegistry, BoxTable};
     use crate::net::baseline::{DAEMON_CACHE_ENDPOINT, NodePlaneBaseline};
     use crate::net::egress_gate::DropLimiter;
@@ -3893,6 +4039,330 @@ pub(crate) mod tests {
                     None,
                     "{row} is not decided by the deny-all gate"
                 );
+            }
+        }
+    }
+
+    /// NET-141's narrowing of an allow-list row's queries, read alone: what
+    /// passes is a standard query whose every question is in class IN and
+    /// names a declared name (of any type, in any case, the root dot
+    /// ignored) or is an A lookup of a box-zone name. Anything else names
+    /// the first question that failed, or a placeholder for a datagram with
+    /// no question to name.
+    #[test]
+    fn an_allow_list_query_passes_only_declared_and_zone_names() {
+        let declared = ["Example.com.".to_string(), "api.github.com".to_string()];
+        let decide = |payload: &[u8]| unmatched_question(&declared, Some(payload));
+        let cased = |name: &str| Name::from_ascii(name).expect("query name parses");
+
+        for (name, kind) in [
+            ("example.com.", RecordType::A),
+            ("EXAMPLE.COM", RecordType::AAAA),
+            ("Api.GitHub.com.", RecordType::HTTPS),
+            ("web.min.internal.", RecordType::A),
+            ("Host.min.internal.", RecordType::A),
+        ] {
+            assert_eq!(
+                decide(&dns_query_of(&[(cased(name), kind)])),
+                None,
+                "a {kind} lookup of {name} passes"
+            );
+        }
+        for name in [
+            "example.org.",
+            "www.example.com.",
+            "x.MIN.INTERNAL.",
+            "min.internal.",
+            "web.min.internal.example.com.",
+        ] {
+            assert_eq!(
+                decide(&dns_query_of(&[(cased(name), RecordType::A)])),
+                Some((normalized(name), Some(RecordType::A))),
+                "a lookup of {name} is dropped, naming it"
+            );
+        }
+        // The switch's resolver answers a zone name locally for A alone and
+        // forwards every other type upstream.
+        for (name, kind) in [
+            ("web.min.internal.", RecordType::TXT),
+            ("host.min.internal.", RecordType::AAAA),
+        ] {
+            assert_eq!(
+                decide(&dns_query_of(&[(qname(name), kind)])),
+                Some((normalized(name), Some(kind))),
+                "a {kind} lookup of the zone name {name} is dropped"
+            );
+        }
+        let escaped = Name::from_labels(vec![b"evil.min" as &[u8], b"internal"])
+            .expect("a label may carry a dot");
+        assert!(
+            decide(&dns_query_of(&[(escaped, RecordType::A)])).is_some(),
+            "a label holding an escaped dot is not a zone name"
+        );
+        assert_eq!(
+            decide(&dns_query_of(&[
+                (qname("example.com."), RecordType::A),
+                (qname("leak.example.net."), RecordType::A),
+            ])),
+            Some(("leak.example.net".to_string(), Some(RecordType::A))),
+            "an unmatched name behind a declared one is dropped, naming it"
+        );
+        // A second question an encoder writes as a pointer to the first is
+        // not read as plain labels, whatever name it points at.
+        let pointed = dns_query_of(&[
+            (qname("example.com."), RecordType::A),
+            (qname("example.com."), RecordType::AAAA),
+        ]);
+        assert_eq!(pointed[12 + 13 + 4], 0xc0, "the second name is a pointer");
+        assert_eq!(
+            decide(&pointed),
+            Some(("example.com".to_string(), Some(RecordType::AAAA))),
+            "a question written as a pointer is dropped"
+        );
+
+        for name in ["web.min.internal.", "example.com."] {
+            let mut class_chaos = dns_query_of(&[(qname(name), RecordType::A)]);
+            let at = class_chaos.len() - 1;
+            class_chaos[at] = 3;
+            assert_eq!(
+                decide(&class_chaos),
+                Some((normalized(name), Some(RecordType::A))),
+                "a lookup of {name} in another class is dropped"
+            );
+        }
+
+        for (payload, placeholder) in [
+            (vec![0xde, 0xad, 0xbe, 0xef, 0x00], "<unparseable>"),
+            (
+                dns_response("example.com", &[Ipv4Addr::new(93, 184, 216, 34)]),
+                "<not a standard query>",
+            ),
+            (dns_query_of(&[]), "<no question>"),
+        ] {
+            assert_eq!(
+                decide(&payload),
+                Some((placeholder.to_string(), None)),
+                "{placeholder} is dropped"
+            );
+        }
+        assert_eq!(
+            unmatched_question(&declared, None),
+            Some(("<not a whole datagram>".to_string(), None)),
+            "no whole datagram is dropped"
+        );
+    }
+
+    /// A query for a declared name that carries an EDNS OPT record with a
+    /// cookie option, as `dig` sends it, passes: the additional section is
+    /// not a question, and the questions in front of it are plain labels.
+    #[test]
+    fn a_declared_name_query_with_an_edns_cookie_passes() {
+        let declared = ["example.com".to_string()];
+        let mut query = vec![
+            0x52, 0x2a, // id
+            0x01, 0x20, // RD and AD set, as dig sends
+            0x00, 0x01, // one question
+            0x00, 0x00, 0x00, 0x00, // no answer or authority
+            0x00, 0x01, // one additional record: the OPT
+        ];
+        query.extend_from_slice(b"\x07example\x03com\x00");
+        query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // type A, class IN
+        query.extend_from_slice(&[
+            0x00, // the root name
+            0x00, 0x29, // type OPT
+            0x04, 0xd0, // UDP payload size 1232
+            0x00, 0x00, 0x00, 0x00, // extended rcode, version, flags
+            0x00, 0x0c, // rdata length
+            0x00, 0x0a, 0x00, 0x08, // option COOKIE, eight bytes
+            0x1f, 0x2e, 0x3d, 0x4c, 0x5b, 0x6a, 0x79, 0x88, // client cookie
+        ]);
+        let message = Message::from_vec(&query).expect("the query parses");
+        assert!(
+            message.edns.is_some(),
+            "the library reads the OPT record as EDNS"
+        );
+        assert_eq!(
+            unmatched_question(&declared, Some(&query)),
+            None,
+            "a declared name with an EDNS cookie passes"
+        );
+    }
+
+    /// A name is read in its ASCII form, an internationalized label kept as
+    /// `xn--`, the only form a declared name is accepted in. The library
+    /// prints such a label in Unicode, which no declared name equals. The
+    /// narrowing, the pins and the deny-all line all read the name this way.
+    #[test]
+    fn a_declared_punycode_name_matches_a_question_for_it() {
+        let declared = ["xn--bcher-kva.example".to_string()];
+        let query = dns_query_of(&[(qname("xn--bcher-kva.example."), RecordType::A)]);
+        assert_eq!(
+            unmatched_question(&declared, Some(&query)),
+            None,
+            "a lookup of the declared punycode name passes"
+        );
+        let upper = dns_query_of(&[(
+            Name::from_ascii("XN--BCHER-KVA.Example.").expect("query name parses"),
+            RecordType::A,
+        )]);
+        assert_eq!(
+            unmatched_question(&declared, Some(&upper)),
+            None,
+            "the punycode name matches in any case"
+        );
+
+        let (log, _guard) = crate::net::egress_gate::test_support::capture_log();
+        let registry = BoxRegistry::new(SUBNET);
+        dns_box(&registry, "weather", LEASE, declared.to_vec(), Vec::new());
+        let sealed = [100, 64, 0, 10];
+        deny_all_box(&registry, "sealed", sealed);
+        let table = registry.table();
+        let record = table.by_source(LEASE).expect("the box's row is held");
+        let pins = DnsPins::new(SUBNET);
+        let limiter = DropLimiter::new();
+        let now = Instant::now();
+        let answer = Ipv4Addr::new(93, 184, 216, 34);
+        resolve(
+            &pins,
+            &table,
+            LEASE,
+            "xn--bcher-kva.example",
+            &[answer],
+            &limiter,
+            now,
+        );
+        assert!(
+            pins.admits_frame(&record, answer.octets(), None, now),
+            "the answer to the declared punycode name pins"
+        );
+        assert!(
+            log.contents().contains("name=\"xn--bcher-kva.example\""),
+            "the pin's line names the punycode form, got: {}",
+            log.contents()
+        );
+        assert_eq!(
+            deny_all_decision(&table, sealed, &query),
+            Some(("xn--bcher-kva.example".to_string(), Some(RecordType::A))),
+            "the deny-all line names the punycode form"
+        );
+    }
+
+    /// What the host-side narrowing decides for `frame` from a box: `Some`
+    /// for a drop, holding the question its line names (`None` for a TCP
+    /// segment), and `None` for a pass. A UDP frame's datagram is read as the
+    /// relay reads it.
+    fn resolver_decision(
+        table: &BoxTable,
+        frame: &[u8],
+    ) -> Option<Option<(String, Option<RecordType>)>> {
+        let pkt = l4_of(frame);
+        let datagram = udp_datagram(frame).map(|(_, datagram)| datagram);
+        resolver_refusal(table, &pkt, datagram).map(|refusal| refusal.question)
+    }
+
+    /// NET-141 for the rows that restrict names, decided host-side for
+    /// own-address rows: an allow-list row's UDP query to the resolver
+    /// passes only for a declared name, and is dropped for an undeclared one
+    /// or when no whole datagram can be read; TCP to the resolver's port is
+    /// dropped for an allow-list row and a deny-all row. Port 53 at another
+    /// address is left to the row's rules, a deny-all row's UDP queries are
+    /// the deny-all gate's, and rows that do not restrict names, the node
+    /// namespace among them, are not read.
+    #[test]
+    fn resolver_refusal_reads_only_rows_that_restrict_names() {
+        const SYN: u8 = 0x02;
+        let registry = BoxRegistry::new(SUBNET);
+        dns_box(
+            &registry,
+            "weather",
+            LEASE,
+            vec!["example.com".to_string()],
+            Vec::new(),
+        );
+        let sealed = [100, 64, 0, 10];
+        deny_all_box(&registry, "sealed", sealed);
+        let open = [100, 64, 0, 11];
+        registry.register(BoxRegistration::new(
+            "open",
+            Ipv4Addr::from(open),
+            Ipv4Addr::LOCALHOST,
+        ));
+        let closed_names = [100, 64, 0, 12];
+        registry.register(
+            BoxRegistration::new(
+                "closed-names",
+                Ipv4Addr::from(closed_names),
+                Ipv4Addr::LOCALHOST,
+            )
+            .with_egress_policy(EgressPolicy {
+                allow_protocols: None,
+                allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+                allow_dns_hosts: Some(Vec::new()),
+                deny_subnets: None,
+            }),
+        );
+        let node = registry.register_node_namespace(7655);
+        let table = registry.table();
+        let resolver = SUBNET.dns_server();
+        let elsewhere = Ipv4Addr::new(203, 0, 113, 53);
+        let udp = |lease: [u8; 4], dst: Ipv4Addr, name: &str| {
+            udp_payload_frame(
+                Ipv4Addr::from(lease),
+                40000,
+                dst,
+                53,
+                &dns_query_of(&[(qname(name), RecordType::A)]),
+            )
+        };
+        let tcp =
+            |lease: [u8; 4], dst: Ipv4Addr| tcp_frame(Ipv4Addr::from(lease), 41000, dst, 53, SYN);
+
+        assert_eq!(
+            resolver_decision(&table, &udp(LEASE, resolver, "example.com.")),
+            None,
+            "an allow-list row's query for its declared name passes"
+        );
+        assert_eq!(
+            resolver_decision(&table, &udp(LEASE, resolver, "example.org.")),
+            Some(Some(("example.org".to_string(), Some(RecordType::A)))),
+            "an allow-list row's query for an undeclared name is dropped"
+        );
+        let whole = udp(LEASE, resolver, "example.com.");
+        assert_eq!(
+            resolver_refusal(&table, &l4_of(&whole), None).map(|refusal| refusal.question),
+            Some(Some(("<not a whole datagram>".to_string(), None))),
+            "an allow-list row's frame with no whole datagram is dropped"
+        );
+        assert_eq!(
+            resolver_decision(&table, &tcp(LEASE, resolver)),
+            Some(None),
+            "an allow-list row's TCP to the resolver is dropped"
+        );
+        assert_eq!(
+            resolver_decision(&table, &tcp(sealed, resolver)),
+            Some(None),
+            "a deny-all row's TCP to the resolver is dropped"
+        );
+        assert_eq!(
+            resolver_decision(&table, &udp(sealed, resolver, "example.org.")),
+            None,
+            "a deny-all row's UDP queries are the deny-all gate's"
+        );
+        for frame in [udp(LEASE, elsewhere, "example.org."), tcp(LEASE, elsewhere)] {
+            assert_eq!(
+                resolver_decision(&table, &frame),
+                None,
+                "port 53 at another address is left to the row's rules"
+            );
+        }
+        for (lease, row) in [
+            (open, "a row with no egress declaration"),
+            (closed_names, "a row with closed names but open subnets"),
+            (node.switch_addr().octets(), "the node namespace"),
+            ([100, 64, 0, 13], "an unregistered source"),
+        ] {
+            for frame in [udp(lease, resolver, "example.org."), tcp(lease, resolver)] {
+                assert_eq!(resolver_decision(&table, &frame), None, "{row} is not read");
             }
         }
     }
