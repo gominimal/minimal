@@ -1,27 +1,20 @@
 //! AF_VSOCK streams and listeners for the in-VM daemon, every descriptor
 //! close-on-exec from the call that creates it (inbox#1341).
 //!
-//! tokio-vsock before 0.7.3 creates the socket for `VsockStream::connect`
-//! without `SOCK_CLOEXEC` and then passes `O_CLOEXEC` to `fcntl(F_SETFL)`,
-//! which ignores it: `F_SETFL` sets file status flags, and close-on-exec is a
+//! tokio-vsock 0.7's `VsockStream::connect` creates its socket without
+//! `SOCK_CLOEXEC` and then passes `O_CLOEXEC` to `fcntl(F_SETFL)`, which
+//! ignores it: `F_SETFL` sets file status flags, and close-on-exec is a
 //! descriptor flag (`F_SETFD`). Every stream it connects therefore stays open
 //! across `execve`, and every process the daemon starts afterwards holds a
 //! copy — the host switch's shuttle connections among them. Its listener's
-//! accept, in vsock before 0.5.5, sets the flag in a second call after
-//! `accept(2)`, so a fork on another thread between the two calls takes the
-//! accepted stream with it. tokio-vsock 0.7.3 and vsock 0.5.5 fix both
-//! upstream.
+//! accept sets the flag in a second call after `accept(2)`, so a fork on
+//! another thread between the two calls takes the accepted stream with it.
 //!
 //! This module makes each socket with the flag in the call that creates it —
 //! `socket(2)` with `SOCK_CLOEXEC`, `accept4(2)` with `SOCK_CLOEXEC` — and
 //! hands back tokio-vsock's own [`VsockStream`], so the callers keep the type
-//! they read and write through. It does not depend on which version the lock
-//! resolves, and its tests check the flag on each socket. It can give way to
-//! the upstream calls once the workspace `Cargo.toml` requires tokio-vsock
-//! `0.7.3` and vsock `0.5.5`: the lock resolves those already, but the
-//! requirements `0.7` and `0.5` still admit the releases without the fix.
-//! `crates/minimald/clippy.toml` refuses the two tokio-vsock calls this
-//! replaces.
+//! they read and write through. `crates/minimald/clippy.toml` refuses the two
+//! tokio-vsock calls this replaces.
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
@@ -44,9 +37,6 @@ pub use tokio_vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockAddr, VsockStream};
 /// not be registered with the runtime.
 pub async fn connect(addr: VsockAddr) -> io::Result<VsockStream> {
     let fd = stream_socket()?;
-    // tokio-vsock's `VsockAddr` is the address type of the nix version the
-    // vsock crate links, which need not be the version this crate calls.
-    let addr = nix::sys::socket::VsockAddr::new(addr.cid(), addr.port());
     match nix_connect(fd.as_raw_fd(), &addr) {
         Ok(()) => {}
         Err(nix::errno::Errno::EINPROGRESS) => {
@@ -235,9 +225,7 @@ mod tests {
             cloexec(listener.as_raw_fd()),
             "the listener must be close-on-exec"
         );
-        let port = match nix::sys::socket::getsockname::<nix::sys::socket::VsockAddr>(
-            listener.as_raw_fd(),
-        ) {
+        let port = match nix::sys::socket::getsockname::<VsockAddr>(listener.as_raw_fd()) {
             Ok(addr) => addr.port(),
             Err(error) => panic!("reading the listener's port: {error}"),
         };

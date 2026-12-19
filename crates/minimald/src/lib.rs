@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 mod audit;
 pub mod channel_progress;
+#[cfg(target_os = "linux")]
+pub mod cloexec_vsock;
 pub mod connection;
 mod diag;
 pub mod env;
