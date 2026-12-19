@@ -54,7 +54,9 @@ impl DaemonLogger {
         W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
     {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            EnvFilter::new("info").add_directive("topiary=off".parse().unwrap())
+            EnvFilter::new("info")
+                .add_directive("topiary=off".parse().unwrap())
+                .add_directive("libcgroups=off".parse().unwrap())
         });
         // Applied per layer. On the whole registry it would also gate the OTel layers, so
         // `RUST_LOG=warn` would silence the export and the spool of every info-level span. The
