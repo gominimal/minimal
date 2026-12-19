@@ -538,8 +538,19 @@ fn post_switch_forwarder(
     verb: &str,
     body: &str,
 ) -> std::io::Result<(u16, String)> {
+    let switch = std::os::unix::net::UnixStream::connect(switch_sock)?;
+    exchange_switch_forwarder(switch, verb, body)
+}
+
+/// The exchange half of [`post_switch_forwarder`], on a connection that is already open. An error
+/// here can come after the switch read the request, so the switch may still act on it.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+fn exchange_switch_forwarder(
+    mut switch: std::os::unix::net::UnixStream,
+    verb: &str,
+    body: &str,
+) -> std::io::Result<(u16, String)> {
     use std::io::{Read as _, Write as _};
-    let mut switch = std::os::unix::net::UnixStream::connect(switch_sock)?;
     switch.set_read_timeout(Some(MIRROR_SWITCH_TIMEOUT))?;
     switch.set_write_timeout(Some(MIRROR_SWITCH_TIMEOUT))?;
     let request = format!(
@@ -2902,10 +2913,20 @@ pub(crate) fn proxy_reclaim_check(
 /// Asks the switch at `switch_sock` to listen on `127.0.0.1:<preferred>` and forward to the guest
 /// proxy at `node`'s `<substitute>` port.
 ///
-/// The forward is noted in the egress gate's publish ledger first, so the gate tracks the
-/// connections it carries. A gate that is not running, or a ledger that refuses the note, publishes
-/// nothing. The switch's `proxy already running` answer counts as success only when the ledger
-/// already held this same forward. A note this attempt made is forgotten when the expose fails.
+/// The forward is noted in the egress gate's publish ledger before the expose, so the gate tracks
+/// the forward's connections from the first one. A gate that is not running, or a ledger that
+/// refuses the note, publishes nothing. The switch's `proxy already running` answer counts as
+/// success only when the ledger already held this same forward. A note this attempt made is
+/// forgotten before the attempt returns when the switch refuses the expose, or when the switch
+/// socket does not accept the connection, because then the switch never saw the request.
+///
+/// An expose that was sent and went unanswered may still bind the listener later. An attempt that
+/// made the note then asks the switch to close the listener, and the note goes only when the switch
+/// answers that it closed one. Any other answer leaves the note, because the expose may still be in
+/// flight. The next attempt finds the note already held, so its expose either binds the listener or
+/// takes the switch's `proxy already running` answer as this forward. An attempt that found the
+/// forward already noted leaves the switch and the ledger alone, because that listener may be a
+/// live forward from an earlier publish.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 pub(crate) fn proxy_reclaim_publisher(
     switch_sock: std::path::PathBuf,
@@ -2923,19 +2944,53 @@ pub(crate) fn proxy_reclaim_publisher(
         let body = format!(
             r#"{{"local":"{listener}:{preferred}","remote":"{node}:{substitute}","protocol":"tcp"}}"#
         );
-        let result = match post_switch_forwarder(&switch_sock, "expose", &body) {
-            Ok((status, _)) if (200..300).contains(&status) => Ok(()),
-            Ok((500, answer)) if answer.trim() == SWITCH_ALREADY_BOUND && !noted => Ok(()),
-            Ok((status, answer)) => Err(format!(
-                "the switch answered the expose with HTTP {status}: {:?}",
-                answer.trim()
-            )),
-            Err(error) => Err(format!("the expose went unanswered: {error}")),
+        let switch = match std::os::unix::net::UnixStream::connect(&switch_sock) {
+            Ok(switch) => switch,
+            Err(error) => {
+                if noted {
+                    ledger.forget_bind(listener, preferred, node);
+                }
+                return Err(format!("the switch did not take the expose: {error}"));
+            }
         };
-        if noted && result.is_err() {
+        let (result, forget) = match exchange_switch_forwarder(switch, "expose", &body) {
+            Ok((status, _)) if (200..300).contains(&status) => (Ok(()), false),
+            Ok((500, answer)) if answer.trim() == SWITCH_ALREADY_BOUND && !noted => (Ok(()), false),
+            Ok((status, answer)) => (
+                Err(format!(
+                    "the switch answered the expose with HTTP {status}: {:?}",
+                    answer.trim()
+                )),
+                noted,
+            ),
+            Err(error) => (
+                Err(format!("the expose went unanswered: {error}")),
+                noted && proxy_reclaim_retract(&switch_sock, listener, preferred),
+            ),
+        };
+        if forget {
             ledger.forget_bind(listener, preferred, node);
         }
         result
+    }
+}
+
+/// Asks the switch at `switch_sock` to close the listener at `listener:port` after an expose went
+/// unanswered. Returns whether the switch answered that it closed a listener there, which is when
+/// the ledger's note for it can go. A `proxy not found` answer does not count, because the
+/// unanswered expose may not have reached the switch's handler yet. Neither does a failure or a
+/// retraction that also goes unanswered, so the note stays and the gate keeps tracking whatever the
+/// switch may serve.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+fn proxy_reclaim_retract(
+    switch_sock: &std::path::Path,
+    listener: std::net::Ipv4Addr,
+    port: u16,
+) -> bool {
+    let body = format!(r#"{{"local":"{listener}:{port}","protocol":"tcp"}}"#);
+    match post_switch_forwarder(switch_sock, "unexpose", &body) {
+        Ok((status, _)) => (200..300).contains(&status),
+        Err(_) => false,
     }
 }
 
