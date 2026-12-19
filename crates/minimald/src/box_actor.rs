@@ -666,14 +666,6 @@ enum BoxMessage {
     HoldUntil(oneshot::Sender<()>, oneshot::Receiver<()>),
 }
 
-<<<<<<< HEAD
-/// Manages one session, from the moment its record is allocated: the create
-/// flow (compose → `Draft` → verdict → `Active`) runs as the
-/// [`BoxInner`] state machine, and the actor owns its record's writes
-/// and deletion, its PTask hostname, its held composition, and its host.
-///
-/// Follows the actor pattern.
-=======
 /// How a stop of the box ended, as its caller is answered.
 type StopResult = Result<boxes::core::record::StopEnding, std::io::Error>;
 
@@ -707,9 +699,12 @@ impl EndingReply {
     }
 }
 
-/// Manages one box from the moment its record is allocated. It owns its record's writes and
-/// deletion, its PTask hostname, its held composition, and its host.
->>>>>>> 7a4506f (fix(minimald): answer a stop once the manager is told its actor is gone (#4546))
+/// Manages one session, from the moment its record is allocated: the create
+/// flow (compose → `Draft` → verdict → `Active`) runs as the
+/// [`BoxInner`] state machine, and the actor owns its record's writes
+/// and deletion, its PTask hostname, its held composition, and its host.
+///
+/// Follows the actor pattern.
 #[derive(Debug)]
 pub struct BoxActor {
     receiver: crate::traced::Receiver<BoxMessage>,
@@ -3037,13 +3032,8 @@ impl BoxActor {
                 if stopped.is_err() && kept_exit && self.unrecorded_exit.is_none() {
                     // The stop wrote the kept timeout ending (BOX-037). The
                     // box is `exited`, and the manager answers from its
-<<<<<<< HEAD
                     // record. No actor hosts an ended box (#2393).
-                    let _ = reply.send(stopped);
-=======
-                    // record. No actor hosts an ended box.
                     self.ending_reply = Some(EndingReply::Stop(reply, stopped));
->>>>>>> 7a4506f (fix(minimald): answer a stop once the manager is told its actor is gone (#4546))
                     return ControlFlow::Break(Teardown::SelfInitiated);
                 }
                 if stopped.is_err() {

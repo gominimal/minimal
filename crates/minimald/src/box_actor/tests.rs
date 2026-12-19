@@ -20491,14 +20491,6 @@ async fn restart_refuses_box_not_until_stopped_keeps_state() {
     );
 }
 
-<<<<<<< HEAD
-/// BOX-160, BOX-176: a restart meets the admission check a create of its
-/// stored spec meets, as a resume does. An until_stopped box whose stored
-/// spec its root excludes is refused with exit 3, and the record stays as
-/// it was, byte for byte. A project type that does not name the built-in
-/// type it extends is refused as the create refuses it. The control: the
-/// spec the create accepted restarts once it is stored again.
-=======
 /// A refused restart of a stopped box ends its actor, and the answer comes once the manager has
 /// evicted it: a restart sent right after the answer reaches a fresh actor and is refused again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -20515,7 +20507,7 @@ async fn refused_restart_of_a_stopped_box_answers_after_the_eviction() {
     )
     .await;
     stop_through_daemon(&server, id).await;
-    let manager = server.state.box_manager().await;
+    let manager = server.state.sessions_manager().await;
     let before = manager.running_count().await;
 
     for _ in 0..2 {
@@ -20546,7 +20538,7 @@ async fn refused_detached_resume_of_a_stopped_box_answers_after_the_eviction() {
     )
     .await;
     stop_through_daemon(&server, id).await;
-    let manager = server.state.box_manager().await;
+    let manager = server.state.sessions_manager().await;
     let before = manager.running_count().await;
 
     // Asked of the manager with no connection in between, as the restart above is: a reply that
@@ -20567,7 +20559,12 @@ async fn refused_detached_resume_of_a_stopped_box_answers_after_the_eviction() {
     }
 }
 
->>>>>>> 7a4506f (fix(minimald): answer a stop once the manager is told its actor is gone (#4546))
+/// BOX-160, BOX-176: a restart meets the admission check a create of its
+/// stored spec meets, as a resume does. An until_stopped box whose stored
+/// spec its root excludes is refused with exit 3, and the record stays as
+/// it was, byte for byte. A project type that does not name the built-in
+/// type it extends is refused as the create refuses it. The control: the
+/// spec the create accepted restarts once it is stored again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_refuses_stored_spec_its_root_excludes_keeps_state() {
     use boxes::core::record::RecordState;
