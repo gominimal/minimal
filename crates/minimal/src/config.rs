@@ -522,6 +522,25 @@ pub fn user_policy_path(global: &GlobalArgs) -> PathBuf {
     resolve_minimal_config_dir(global).join("user_policy.toml")
 }
 
+/// Absolute path to `user_policy.cedar` under the resolved config dir.
+pub fn cedar_user_policy_path(global: &GlobalArgs) -> PathBuf {
+    resolve_minimal_config_dir(global).join(user_policy::FILE_NAME)
+}
+
+/// Read and check `user_policy.cedar` under the resolved config dir. A missing file is an empty
+/// policy.
+///
+/// # Errors
+///
+/// A [`user_policy::LoadError`] when the file cannot be read, does not parse, does not match the
+/// schema, or holds an unknown `@effect` value. Each one ends a command that starts a box with
+/// exit 3.
+pub fn load_cedar_user_policy(
+    global: &GlobalArgs,
+) -> Result<user_policy::UserPolicy, user_policy::LoadError> {
+    user_policy::load(&cedar_user_policy_path(global))
+}
+
 /// The organization-level client configuration, written by an administrator.
 pub use boxes::client::config::ORGANIZATION_CONFIG_PATH;
 
@@ -672,6 +691,51 @@ mod tests {
         assert!(
             err.downcast_ref::<TrustedCasConfigInvalid>().is_some(),
             "{err:#}"
+        );
+    }
+
+    #[test]
+    fn upol_policy_read_from_config_dir() {
+        let global = GlobalArgs::default();
+        assert_eq!(
+            cedar_user_policy_path(&global),
+            resolve_minimal_config_dir(&global).join("user_policy.cedar")
+        );
+        assert_eq!(
+            resolve_minimal_config_dir(&global).file_name(),
+            Some(std::ffi::OsStr::new("minimal"))
+        );
+    }
+
+    #[test]
+    fn upol_policy_follows_config_dir_flag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let global = GlobalArgs {
+            config_dir: Some(dir.path().to_path_buf()),
+            ..GlobalArgs::default()
+        };
+        let path = dir.path().join("minimal").join("user_policy.cedar");
+        assert_eq!(cedar_user_policy_path(&global), path);
+
+        let empty = load_cedar_user_policy(&global).expect("a missing file is an empty policy");
+        assert_eq!(empty.policies().policies().count(), 0);
+
+        std::fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
+        std::fs::write(
+            &path,
+            "permit(principal, action == Action::\"readHostVariable\", resource);\n",
+        )
+        .expect("write the policy");
+        let policy = load_cedar_user_policy(&global).expect("the policy loads");
+        assert_eq!(policy.path(), path);
+        assert_eq!(policy.policies().policies().count(), 1);
+
+        std::fs::write(&path, "permit(principal, action, resource)\n").expect("write the policy");
+        let error = load_cedar_user_policy(&global).expect_err("the policy does not parse");
+        assert_eq!(error.path(), path);
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "{error}"
         );
     }
 
