@@ -1962,8 +1962,8 @@ fn cloexec_walk_refusal_hint(err: &std::io::Error) -> Option<&'static str> {
     }
     Some(
         "the daemon's hard open-file limit is above 1048576. On this host, a box starts only \
-         when that limit is at most 1048576. Stop the daemon with `min host stop <host>`, \
-         which stops each running box first. `min host list` names the host. Then lower both \
+         when that limit is at most 1048576. Stop the daemon with `min stop --force`, \
+         which stops it when sessions are running too. Then lower both \
          limits in the shell you run min from: ulimit -Sn 1048576 && ulimit -Hn 1048576. The \
          next min command starts the daemon with them. A daemon that a service unit starts \
          takes LimitNOFILE=1048576 in that unit instead.",
@@ -8493,7 +8493,7 @@ mod inherited_fd_tests {
             .expect("the walk's refusal is explained");
         for names in [
             "hard open-file limit is above 1048576",
-            "`min host stop <host>`",
+            "`min stop --force`",
             "LimitNOFILE=1048576",
             // The soft limit first: a shell refuses a hard limit below the
             // soft limit in force, and leaves both unchanged.
@@ -8504,7 +8504,7 @@ mod inherited_fd_tests {
         // A lower limit in a shell does not reach a daemon that already
         // runs, so the stop comes before the limits.
         assert!(
-            hint.find("min host stop") < hint.find("ulimit"),
+            hint.find("min stop") < hint.find("ulimit"),
             "the hint stops the daemon before it lowers the limits: {hint}"
         );
         // The person needs the limit and the remedy, one fact per sentence,

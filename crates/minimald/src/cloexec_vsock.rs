@@ -18,10 +18,8 @@
 //! they read and write through. It does not depend on which version the lock
 //! resolves, and its tests check the flag on each socket. It can give way to
 //! the upstream calls once the workspace `Cargo.toml` requires tokio-vsock
-//! `0.7.3` and vsock `0.5.5`: the lock resolves those already, but the
-//! requirements `0.7` and `0.5` still admit the releases without the fix.
-//! `crates/minimald/clippy.toml` refuses the two tokio-vsock calls this
-//! replaces.
+//! `0.7.3` and vsock `0.5.5`. The workspace `clippy.toml` refuses the two
+//! tokio-vsock calls this replaces.
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
