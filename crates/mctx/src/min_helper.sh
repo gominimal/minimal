@@ -259,9 +259,12 @@ __min_rpc() {
     # follow the request on the connection, up to its EOF. A terminal stays
     # with this shell. `-t` keeps socat reading the host's answer after
     # the stdin ends. The host reads and drops what the task leaves
-    # unread until this side closes, so a write here never fails.
+    # unread until this side closes. The request write still fails when
+    # socat has already exited, as it does when the connection fails, so
+    # SIGPIPE is ignored around it and a failed write ends the run as a
+    # closed connection.
     local forward=0 sock_out sock_in="" sock_pid="" stdin_fd="" feeder=""
-    local sock_status=0
+    local sock_status=0 write_failed=0
     if [[ "$method" == "run" && ! -t 0 ]]; then
         forward=1
         request+=$'\x1e'stdin
@@ -270,7 +273,12 @@ __min_rpc() {
         __min_arm_signals
         exec {sock_out}<&"${__MIN_SOCK[0]}" {sock_in}>&"${__MIN_SOCK[1]}" {stdin_fd}<&0
         eval "exec ${__MIN_SOCK[0]}<&- ${__MIN_SOCK[1]}>&-"
-        printf '%s\n' "$request" >&"$sock_in"
+        trap '' PIPE
+        printf '%s\n' "$request" 2>/dev/null >&"$sock_in" || write_failed=1
+        trap - PIPE
+        if (( write_failed )); then
+            kill -TERM "$sock_pid" 2>/dev/null
+        fi
     elif [[ "$method" == "run" ]]; then
         # A `run` reports its own broken stream below, so socat's warning
         # about a signal that ended it is noise. socat is the process
@@ -396,7 +404,7 @@ __min_rpc() {
             wait "$sock_pid" 2>/dev/null
             sock_status=$?
         fi
-        if (( sock_status == 130 || sock_status == 143 )); then
+        if (( write_failed == 0 && (sock_status == 130 || sock_status == 143) )); then
             return "$sock_status"
         fi
         if [[ "$error" != "true" ]]; then
