@@ -68,27 +68,45 @@ pub fn stripped_url(url: &str) -> Option<String> {
 }
 
 /// `text` with each URL in it stripped as [`stripped_url`] strips one. A URL runs from its
-/// scheme to the next space, quote, bracket or parenthesis. One that does not parse is replaced
-/// whole, so no credential in it stays. reqwest's errors end with the request's URL, query
-/// included, so an error's text passes through this before it is logged or shown.
+/// scheme to the next whitespace, `"`, `<` or `>`, which a URL never holds unencoded.
+/// Parentheses and quotes are valid inside a URL, so one that follows an opening parenthesis, an
+/// apostrophe or a backtick ends instead at the last closing parenthesis, apostrophe or backtick
+/// before that point. One that does not parse is replaced whole, so no credential in it stays.
+/// reqwest's errors end with the request's URL, query included, so an error's text passes
+/// through this before it is logged or shown.
 pub fn strip_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find("://") {
-        let start = rest[..at]
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-            .map_or(0, |i| i + 1);
-        let end = rest[at..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')'))
-            .map_or(rest.len(), |i| at + i);
-        out.push_str(&rest[..start]);
+        let (start, opener) = match rest[..at]
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+        {
+            Some((i, c)) => (i + c.len_utf8(), Some(c)),
+            None => (0, None),
+        };
         if start == at {
-            out.push_str(&rest[start..end]);
-        } else {
-            match stripped_url(&rest[start..end]) {
-                Some(url) => out.push_str(&url),
-                None => out.push_str("<url>"),
-            }
+            // No scheme, so no URL.
+            out.push_str(&rest[..at + 3]);
+            rest = &rest[at + 3..];
+            continue;
+        }
+        let token = rest[at..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
+            .map_or(rest.len(), |i| at + i);
+        let closer = match opener {
+            Some('(') => Some(')'),
+            Some(quote @ ('\'' | '`')) => Some(quote),
+            _ => None,
+        };
+        let end = closer
+            .and_then(|closer| rest[at..token].rfind(closer))
+            .map_or(token, |i| at + i);
+        out.push_str(&rest[..start]);
+        match stripped_url(&rest[start..end]) {
+            Some(url) => out.push_str(&url),
+            None => out.push_str("<url>"),
         }
         rest = &rest[end..];
     }
@@ -348,11 +366,15 @@ fn gcs_failure(e: google_cloud_storage::Error, bound: std::time::Duration) -> an
 }
 
 /// Names the host a web download could not connect to. The URL on the error is the request's
-/// last, so after a redirect it names the redirect target.
+/// last, so after a redirect it names the redirect target. The error keeps no URL: its text
+/// would quote the whole URL, a signed query or a password included, and a URL can hold
+/// characters that end [`strip_urls`]'s reading of it early.
 fn connect_failure(e: reqwest::Error, bound: std::time::Duration) -> anyhow::Error {
-    match connect_context(&e, bound) {
-        Some(context) => anyhow::Error::from(e).context(context),
-        None => anyhow::Error::from(e),
+    let context = connect_context(&e, bound);
+    let e = anyhow::Error::from(e.without_url());
+    match context {
+        Some(context) => e.context(context),
+        None => e,
     }
 }
 
@@ -787,7 +809,8 @@ where
                 Some(wait) => {
                     // The error can quote the request's URL, a signed query included.
                     let why = strip_urls(&format!("{e:#}"));
-                    tracing::warn!(attempt, "a fetch failed, trying again in {wait:?}: {why}");
+                    let secs = wait.as_secs_f64();
+                    tracing::warn!(attempt, "a fetch failed, trying again in {secs:.1}s: {why}");
                     tokio::time::sleep(wait).await;
                 }
                 None => return (Err(e), attempt),
@@ -954,6 +977,31 @@ mod tests {
         );
         assert_eq!(strip_urls("no scheme ://here"), "no scheme ://here");
         assert_eq!(strip_urls("bad http://user:pw@[::1 end"), "bad <url> end");
+        // Parentheses and quotes inside a URL, as the url crate leaves them unencoded.
+        assert_eq!(
+            strip_urls(
+                "error sending request for url \
+                 (https://host.example/a(b).tar.gz?X-Goog-Signature=s1g): refused"
+            ),
+            "error sending request for url (https://host.example/a(b).tar.gz): refused"
+        );
+        assert_eq!(
+            strip_urls("for url (https://u:p)w@host.example/x?t=1)"),
+            "for url (https://host.example/x)"
+        );
+        assert_eq!(
+            strip_urls("fetching 'https://host.example/it's?token=t0k' failed"),
+            "fetching 'https://host.example/it's' failed"
+        );
+        assert_eq!(
+            strip_urls("see https://host.example/a)b?token=t0k, then"),
+            "see https://host.example/a)b then"
+        );
+        // A character of more than one byte just before the scheme.
+        assert_eq!(
+            strip_urls("\u{a0}https://u:p@example.org/a?t=1 \u{2192}https://example.org/b#f"),
+            "\u{a0}https://example.org/a \u{2192}https://example.org/b"
+        );
         assert_eq!(
             stripped_url("http://u:p@example.org/x?y=1").as_deref(),
             Some("http://example.org/x")
@@ -1995,13 +2043,18 @@ mod span_tests {
         let _guard =
             tracing::dispatcher::set_default(&tracing::Dispatch::new(Fields(seen.clone())));
 
-        storage
+        let e = storage
             .download_web_with_verification_and_caching(&url, &sha, &OpTracker::new_root())
             .await
             .expect_err("every attempt answers 503");
         assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // The error itself quotes no part of the URL, which a path or a password holding a
+        // parenthesis could carry past `strip_urls`.
+        let returned = format!("{e:#}");
+        assert!(returned.contains("503"), "{returned}");
+        assert!(!returned.contains("pkg.tar.gz"), "{returned}");
         let seen = seen.lock().unwrap().join("\n");
-        let warning = "event.message=a fetch failed, trying again in 0ns: ";
+        let warning = "event.message=a fetch failed, trying again in 0.0s: ";
         assert!(seen.contains(warning), "{warning} in {seen}");
         assert!(seen.contains("503"), "the 503 in {seen}");
         for secret in [
