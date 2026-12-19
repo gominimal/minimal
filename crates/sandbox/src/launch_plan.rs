@@ -624,6 +624,15 @@ impl PlannedBox {
         self
     }
 
+    /// The same box, whose classifier leaf holds no process but its own:
+    /// ending the box ends every process in the leaf at once
+    /// (`LaunchSpec::with_shared_cgroup`).
+    #[must_use]
+    pub fn owning_its_leaf(mut self) -> Self {
+        self.spec = self.spec.with_shared_cgroup(false);
+        self
+    }
+
     /// The same box, with its program run under an init
     /// (`LaunchSpec::with_init`), as the hakoniwa path's
     /// [`crate::Container::run_program_under_init`] runs it. The init
@@ -1071,10 +1080,16 @@ impl<C: Channel> Sandbox<C> {
             spec = spec.with_slot_lock(lock).map_err(planning)?;
         }
         // Every process of the box is born in its classifier leaf,
-        // the supervisor first, so none of them is ever outside it.
+        // the supervisor first, so none of them is ever outside it. The
+        // leaf is another box's too until the caller says otherwise
+        // ([`PlannedBox::owning_its_leaf`]): a task's box is born in the
+        // leaf of the box that started it.
         if let Some(leaf) = &translation.leaf {
             let opened = open_cgroup(leaf)?;
-            spec = spec.with_cgroup(opened.as_fd()).map_err(planning)?;
+            spec = spec
+                .with_cgroup(opened.as_fd())
+                .map_err(planning)?
+                .with_shared_cgroup(true);
         }
 
         let tap_moved_in = translation.network == BoxNetwork::MovedIn;

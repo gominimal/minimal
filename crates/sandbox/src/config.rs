@@ -1494,17 +1494,28 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_devpts_remount_has_the_options_the_launch_kernel_plans() {
-        let number = |text: &str| u32::from_str_radix(text, 8).expect("an octal number");
-        let mut ours: Vec<(&str, u32)> = BOX_DEVPTS_REMOUNT_DATA
+        // The kernel reads the two modes as octal and `max` by its prefix,
+        // so only the modes are compared as numbers.
+        let number = |name: &str, text: &str| {
+            if name == "max" {
+                text.to_owned()
+            } else {
+                format!(
+                    "{:o}",
+                    u32::from_str_radix(text, 8).expect("an octal number")
+                )
+            }
+        };
+        let mut ours: Vec<(&str, String)> = BOX_DEVPTS_REMOUNT_DATA
             .to_str()
             .expect("ASCII options")
             .split(',')
             .map(|option| option.split_once('=').expect("an option with a value"))
-            .map(|(name, value)| (name, number(value)))
+            .map(|(name, value)| (name, number(name, value)))
             .collect();
-        let mut planned: Vec<(&str, u32)> = boxplan::mounts::DEVICE_PTS_OPTIONS
+        let mut planned: Vec<(&str, String)> = boxplan::mounts::DEVICE_PTS_OPTIONS
             .iter()
-            .map(|(name, value)| (*name, number(value)))
+            .map(|(name, value)| (*name, number(name, value)))
             .collect();
         ours.sort_unstable();
         planned.sort_unstable();

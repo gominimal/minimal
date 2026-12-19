@@ -383,7 +383,13 @@ where
     // Every other box's provider is attached here, after the program runs:
     // a none or host-address box's wires nothing. An own-address box that
     // handed no tap is not attached at all.
-    if !own_address && let Some(plan_owner) = live.planned.take() {
+    // A launch that failed has no namespace to wire, and its failure is the
+    // result.
+    let launched = !matches!(reading, Launch::Failed { .. } | Launch::Broken { .. });
+    if !own_address
+        && launched
+        && let Some(plan_owner) = live.planned.take()
+    {
         match plan_owner
             .attach(Spawned::new(netns_pid(&live.launching)))
             .await
