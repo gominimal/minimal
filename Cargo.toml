@@ -221,6 +221,8 @@ tempfile = "3.27"
 tokio = { version = "1.53", features = ["full"] }
 tokio-stream = "0.1"
 tokio-vsock = "0.7"
+# tokio-vsock builds its stream and listener types from this crate's.
+vsock = "0.5"
 tokio-util = "0.7"
 toml = "1.1"
 toml_edit = "0.25"

@@ -621,7 +621,7 @@ impl Injection {
                 // nothing else the daemon holds (inbox#1341): it joins the
                 // box's namespaces, so a descriptor it carried would be inside
                 // the box with it.
-                sandbox::mark_fds_cloexec_from(PIDFD_FD + 1)
+                sandbox2::mark_fds_cloexec_from(PIDFD_FD + 1)
             });
         }
 
@@ -879,7 +879,7 @@ pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
             // reports a failed exec.
             // SAFETY: `mark_fds_cloexec_from` is async-signal-safe and marks
             // only this forked child's own descriptors.
-            sandbox::mark_fds_cloexec_from(sandbox::FIRST_UNHANDED_FD)
+            sandbox2::mark_fds_cloexec_from(sandbox2::FIRST_UNHANDED_FD)
         });
     }
 
