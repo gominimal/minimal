@@ -76,16 +76,19 @@ The min helper inside a box. Box lifecycle
 commands (start, stop, rm) run on the host.
 
 Packages:
-  add [--box|--build|--runtime] <pkg>...
-        Install packages and record them in minimal.toml
+  add --box <pkg>...       Install packages and record them for this box
+  add --build <pkg>...     Install packages and record them as build packages
+  add --runtime <pkg>...   Install packages and record them as runtime packages
   package search <query>   Find packages in the registry
-  package build <pkg>...   Build packages from their specs
+  package build [--rebuild] [--verbose] <pkg>...
+        Build packages from their specs
   package patched-build <pkg>
         Rebuild one package against cached dependencies
 
 Project:
   task run <task> [args]   Run a task from minimal.toml
-  check [--fix]            Check the packages and stacks
+  check [--fix] [--packages] [--stacks] [<name>...]
+        Check the packages and stacks
   materialize -o <path> [--arch <arch>] <output>
         Write a declared output under /workbench or /home
 
@@ -103,7 +106,7 @@ Usage: min package <command> [args]
 Find, install and build packages. min pkg is the same command.
 
 Commands:
-  add [--box|--build|--runtime] <pkg>...
+  add [--box|--build|--runtime|--task] <pkg>...
         Install packages and record them in minimal.toml
   search <query>           Find packages in the registry
   build [--rebuild] [--verbose] <pkg>...
@@ -119,7 +122,7 @@ EOF
             ;;
         add)
             cat <<'EOF'
-Usage: min add [--box|--build|--runtime] <pkg>...
+Usage: min add [--box|--build|--runtime|--task] <pkg>...
 
 Install packages into this box and record them in the box's
 minimal.toml. The flag picks where the record goes. With no flag,
@@ -130,6 +133,8 @@ Flags:
                [defaults.session]
   --build      Record the packages in stack.build_packages
   --runtime    Record the packages in stack.runtime_packages
+  --task       Record the packages on the task that this box runs.
+               Only the box of a running task accepts it.
   -h, --help   Print this help
 
 --session is the 0.8 name of --box. Before release 0.9.0 it prints
@@ -202,15 +207,18 @@ EOF
             cat <<'EOF'
 Usage: min task run <task> [args]
 
-Run a task from minimal.toml in a new box and pass it the arguments.
-min run is the same command. The command exits with the task's exit
-code. When stdin is a pipe or a file, the task reads it.
+Run a task from minimal.toml in a new sandbox and pass it the
+arguments. min run is the same command.
 
-The task gets only the variables that it declares with
-{ inherit = true }. A task with inherit_cwd = true starts in the
-current directory when that directory is under /workbench. Any
-other task starts in /workbench. An interactive task cannot run
-from inside a box. Run it on the host.
+A task gets the values of the variables that it declares with
+{ inherit = true } from this shell. The task reads stdin when stdin
+is a pipe or a file. The command exits with the task's exit code.
+An interactive task cannot run from inside a box. Run it on the
+host.
+
+A task with inherit_cwd = true starts in the current directory.
+When the task cannot use that directory, it starts in the box's
+working directory.
 
 Flags:
   -h, --help   Print this help, when it comes before <task>. After
@@ -303,7 +311,7 @@ EOF
 }
 
 # Holds back a SIGINT, SIGTERM or SIGHUP while a `run` starts a process
-# whose pid it has not recorded yet (#4284): the signal is kept in
+# whose pid it has not recorded yet: the signal is kept in
 # `__min_pending`, a local of the `__min_rpc` that calls this, and
 # `__min_arm_signals` acts on it once the pid is known. Ending the command
 # there would leave that process, and the connection, behind.
@@ -313,7 +321,7 @@ __min_defer_signals() {
     trap '__min_pending=129' HUP
 }
 
-# Lets a SIGINT, SIGTERM or SIGHUP end the `run` (#4284), and ends it now
+# Lets a SIGINT, SIGTERM or SIGHUP end the `run`, and ends it now
 # for a signal `__min_defer_signals` held back.
 __min_arm_signals() {
     trap '__min_run_interrupted 130' INT
@@ -324,7 +332,7 @@ __min_arm_signals() {
     fi
 }
 
-# Ends an interrupted `run` (#4284): stops the stdin copy and socat, so
+# Ends an interrupted `run`: stops the stdin copy and socat, so
 # the connection to the daemon closes and the daemon stops the task, then
 # exits with `$1`, 128 + the signal. Reads the locals of the `__min_rpc`
 # that set the trap.
@@ -368,7 +376,7 @@ __min_rpc() {
     fi
     local request="${prefix}${method}%${data}"
 
-    # #4284: a SIGINT, SIGTERM or SIGHUP sent to this command alone, as
+    # A SIGINT, SIGTERM or SIGHUP sent to this command alone, as
     # `kill` or a supervisor sends it, leaves socat running and the
     # connection open, so the daemon would let the task run on. End socat
     # and the stdin copy, which closes the connection, and the daemon then
@@ -683,8 +691,12 @@ min_add() {
             ;;
         --build)     prefix="add-build"     ;;
         --runtime)   prefix="add-runtime"   ;;
+        --task)
+            echo "error: min add --task records packages on a running task, and this box runs no task. Use --box, --build or --runtime." >&2
+            return 1
+            ;;
         *)
-            echo "error: unknown flag '$flag'. Expected --box, --build or --runtime." >&2
+            echo "error: unknown flag '$flag'. Expected --box, --build, --runtime or --task." >&2
             return 1
             ;;
     esac
@@ -696,6 +708,10 @@ min_run() {
     if __min_is_help_flag "$1"; then
         __min_usage run
         return 0
+    fi
+    if [[ $# -eq 0 ]]; then
+        __min_usage run >&2
+        return 1
     fi
     __min_rpc "run" "$(__min_run_request "$@")"
 }
