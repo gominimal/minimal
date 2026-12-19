@@ -846,9 +846,8 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     //
     // The proxy's attachment table has one attachment per box, held for the VM's life. The registry
     // is its one writer: it issues an attachment before it publishes a box row and withdraws it on
-    // retirement. The stand-in acceptor below gets the same table, so a delivered connection is
-    // attributed only to a live box with an attachment. It is filled for every boot, whatever
-    // binds at the proxy's socket.
+    // retirement. A delivered connection is attributed only to a live box with an attachment. It
+    // is filled for every boot, whatever binds at the proxy's socket.
     let proxy_attachments = crate::bep_attach::Attachments::new();
     // The operator's deny-all opt-out, read once here as the VMM child reads it: the registry
     // compiles a client box with no `egress` section by it.
@@ -1048,9 +1047,8 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
                 .context("removing stale egress gate socket")?;
             // One token per boot, minted like the marker nonce above: the proof a delivered
             // connection belongs to this boot, written ahead of every delivery's header. The peer
-            // receives it in-process. The stand-in acceptor, a test/e2e surface, gets it over its
-            // start-up channel, so a same-uid host process that finds the socket's path cannot
-            // hold the token.
+            // receives it in-process and the proxy on its standard input, so a same-uid host
+            // process that finds the socket's path cannot hold the token.
             let token: [u8; switch::bep_host::TOKEN_LEN] = {
                 let mut buf = [0u8; switch::bep_host::TOKEN_LEN];
                 std::fs::File::open("/dev/urandom")
@@ -1062,47 +1060,12 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
             // delivered flow dials. When nothing listens there, nothing binds the pool either
             // (`bep_box_source` below), so a box's connection to the proxy's address is reset.
             let proxy_sock = switch_sock.with_file_name(paths::BEP_LISTENER_FILE);
-            // MINVMD_BEP_STUB is the e2e lane's flag: it puts a stand-in acceptor at the path so
-            // the lane can read what a delivery presents. The bind decides, through the handle it
-            // leaves, whether the pool is partitioned by the table's box rows. The handle is
-            // underscore-bound because its serving thread owns the socket for the daemon's life.
-            let stub_enabled = std::env::var_os("MINVMD_BEP_STUB").is_some();
-            let _bep_stub = if stub_enabled {
-                let (start_tx, start_rx) = std::sync::mpsc::channel();
-                match crate::net::bep_stub::spawn(proxy_sock.clone(), start_rx) {
-                    Ok(stub) => {
-                        let _ = start_tx.send(crate::net::bep_stub::StubStart {
-                            token,
-                            daemon_pid: std::process::id(),
-                            attachments: proxy_attachments.clone(),
-                        });
-                        tracing::info!(
-                            sock = %proxy_sock.display(),
-                            "box egress proxy stand-in acceptor up (test/e2e surface)"
-                        );
-                        Some(stub)
-                    }
-                    Err(error) => {
-                        // Fail the boot: a boot under the flag exists to be probed through
-                        // the stand-in, and without one the lane waits on a socket that never
-                        // comes. The bind happens on the calling thread so its failure surfaces
-                        // here.
-                        return Err(error)
-                            .context("binding the box egress proxy stand-in acceptor");
-                    }
-                }
-            } else {
-                None
-            };
-            // A production boot starts `bep serve` on the socket the wire names, with this boot's
-            // token on its standard input, so the token reaches no file and no argv. The stand-in
-            // replaces it under its flag. `bep` keeps its keys in the macOS Keychain, or on Linux
-            // in the TPM or Secret Service, so both hosts start it. Best-effort: a boot without
-            // the proxy, or with one that refuses to start, runs boxes without a credentialed
-            // lane.
-            if !stub_enabled {
-                _bep_proxy = start_bep_proxy(&proxy_sock, &token, &boxes);
-            }
+            // A boot starts `bep serve` on the socket the wire names, with this boot's token on its
+            // standard input, so the token reaches no file and no argv. `bep` keeps its keys in the
+            // macOS Keychain, or on Linux in the TPM or Secret Service, so both hosts start it.
+            // Best-effort: a boot without the proxy, or with one that refuses to start, runs boxes
+            // without a credentialed lane.
+            _bep_proxy = start_bep_proxy(&proxy_sock, &token, &boxes);
             // The wire the peer carries: the acceptor's socket, this boot's token, and the
             // per-source cap that is each registered box's share of the pool. The cap resolves
             // from the env override, then `config.toml`, then the default.
@@ -1114,16 +1077,8 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
             );
             let wire =
                 switch::bep_host::BepWire::new(proxy_sock, token).with_per_source_cap(per_box_cap);
-            // The stand-in binds before it returns, so it listens for the
-            // boot's life. The proxy listens only once its watcher sees its
-            // socket, and stops with its exit.
-            let proxy_listening = if _bep_stub.is_some() {
-                Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                    true,
-                )))
-            } else {
-                _bep_proxy.as_ref().map(BepProxy::listening)
-            };
+            // The proxy listens only once its watcher sees its socket, and stops with its exit.
+            let proxy_listening = _bep_proxy.as_ref().map(BepProxy::listening);
             // The guest door answers the in-VM daemon's proxy-listening
             // read from the same flag the delivery wiring reads.
             if let Some(listening) = &proxy_listening {
@@ -1158,12 +1113,10 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
                     );
                     Some(gvproxy)
                 }
-                // An own-IP VM cannot work without the switch, and neither can a boot under the
-                // stand-in's flag: the stand-in is bound before the switch is spawned, so a
-                // degraded boot would look healthy to a lane waiting on its socket. Fail here
-                // where the cause is. Any other boot tolerates a switch that will not come up and
-                // runs without guest egress.
-                Err(error) if crate::cmd::own_ip_requested() || stub_enabled => {
+                // An own-IP VM cannot work without the switch. Fail here where the cause is. Any
+                // other boot tolerates a switch that will not come up and runs without guest
+                // egress.
+                Err(error) if crate::cmd::own_ip_requested() => {
                     return Err(error).context("spawning host gvproxy switch");
                 }
                 Err(error) => {
@@ -5039,6 +4992,81 @@ mod tests {
                 && std::os::unix::net::UnixStream::connect(&door).is_ok(),
             "both doors are live sockets once the startup binds them"
         );
+    }
+
+    #[test]
+    fn daemon_ignores_the_stand_in_variable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const STAND_IN_VAR: &str = "MINVMD_BEP_STUB";
+        let source = include_str!("run.rs");
+        let production = source
+            .split_once("#[cfg(test)]\nmod tests {")
+            .map_or(source, |(production, _)| production);
+        assert!(
+            !production.contains(STAND_IN_VAR),
+            "the daemon's boot reads no stand-in variable"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seen = dir.path().join("seen");
+        let bin = dir.path().join("bep");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" > '{seen}'\n\
+                 exec sleep 30\n",
+                seen = seen.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let listener = dir.path().join("gvproxy-bep.sock");
+        let token = [7u8; switch::bep_host::TOKEN_LEN];
+        let boxes = crate::box_registry::BoxRegistry::new(switch::DEFAULT_SUBNET);
+
+        let previous = (
+            std::env::var_os(STAND_IN_VAR),
+            std::env::var_os(super::BEP_BIN_ENV),
+        );
+        // SAFETY: no other test in this crate reads or writes these two variables.
+        unsafe {
+            std::env::set_var(STAND_IN_VAR, "1");
+            std::env::set_var(super::BEP_BIN_ENV, &bin);
+        }
+        let proxy = super::start_bep_proxy(&listener, &token, &boxes);
+        // SAFETY: as above.
+        unsafe {
+            for (name, value) in [(STAND_IN_VAR, previous.0), (super::BEP_BIN_ENV, previous.1)] {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+
+        let proxy = proxy.expect("the real proxy starts with the variable set");
+        assert_ne!(proxy.pid(), 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::fs::read_to_string(&seen).is_ok_and(|args| args.ends_with('\n')) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the real proxy never ran"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            std::fs::read_to_string(&seen)
+                .unwrap()
+                .starts_with(&format!("serve --listener {}", listener.display())),
+            "the real proxy is started on the boot's socket"
+        );
+        assert!(
+            std::os::unix::net::UnixStream::connect(&listener).is_err(),
+            "no stand-in listens on the proxy's socket"
+        );
+        drop(proxy);
     }
 
     #[test]
