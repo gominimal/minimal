@@ -13963,6 +13963,70 @@ async fn stop_ends_the_recorded_task_containers() {
     entrypoint.await.unwrap().unwrap();
 }
 
+/// A stop signals the shim of an in-box task run and no other process. The shim ends its own
+/// command. Every other process of the box is left for the stop's next step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_signals_only_the_shim_of_an_in_box_task_run() {
+    let box_id = BoxId::mint();
+    let dir = tempfile::tempdir().unwrap();
+    let (trapped, termed) = (dir.path().join("trapped"), dir.path().join("termed"));
+    let checked = dir.path().join("checked");
+    // The stand-in shim exits 0 at TERM. Its child stands in for another
+    // process of the box: it notes a TERM in a file, and runs on until the
+    // test has checked it. The counts bound both loops when the test fails.
+    let child = spawn_stand_in_box(&format!(
+        "(trap ': > \"{termed}\"' TERM; \
+         echo \"$(exec sh -c 'echo $PPID')\" > \"{trapped}.new\"; \
+         mv \"{trapped}.new\" \"{trapped}\"; i=0; \
+         while [ ! -e \"{checked}\" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done) & \
+         trap 'exit 0' TERM; i=0; \
+         while [ ! -e \"{trapped}\" ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i+1)); done",
+        termed = termed.display(),
+        trapped = trapped.display(),
+        checked = checked.display(),
+    ));
+    let cleanup = KillOnDrop::pin(&child);
+    let _record = crate::box_runtime::record_task_shim(
+        crate::box_runtime::untracked_task_run(box_id),
+        child.id(),
+    )
+    .unwrap();
+    let entrypoint = stand_in_entrypoint(child);
+
+    let started = std::time::Instant::now();
+    let _stop = super::stop_task_containers(
+        box_id,
+        &entrypoint,
+        false,
+        Duration::from_secs(5),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the shim ends within the stop's grace period"
+    );
+    // The drop on a timeout kills the shim, so its blocking waiter ends.
+    let exit = tokio::time::timeout(Duration::from_secs(10), entrypoint).await;
+    drop(cleanup);
+    let exit = exit.expect("the stop ends the shim").unwrap().unwrap();
+    assert_eq!(exit.code, 0, "the shim got the stop's SIGTERM");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let other: libc::pid_t = std::fs::read_to_string(&trapped)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 delivers nothing.
+    let runs = unsafe { libc::kill(other, 0) } == 0;
+    std::fs::write(&checked, "").unwrap();
+    assert!(runs, "the other process outlives the shim");
+    assert!(
+        !termed.exists(),
+        "the stop signalled a process other than the shim"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_forces_the_recorded_task_containers() {
     let box_id = BoxId::mint();
@@ -17928,9 +17992,9 @@ async fn until_complete_timeout_task_run_exits_124() {
     );
 }
 
-/// A stand-in task container recorded beside box `id`, as a task run
-/// records one, whose TERM trap appends `task` to `order` and exits 0.
-/// Returns the record, which must be held, and the stand-in's host loop.
+/// A stand-in for the shim of a task that runs as a process of box `id`, recorded as a task run
+/// records one. Its TERM trap appends `task` to `order` and exits 0. Returns the record, which must
+/// be held, and the stand-in's host loop.
 fn recorded_stand_in_task(
     id: BoxId,
     order: &std::path::Path,
@@ -17942,7 +18006,7 @@ fn recorded_stand_in_task(
         "trap 'echo task >> {}; exit 0' TERM",
         order.display()
     ));
-    let record = crate::box_runtime::record_task_container(
+    let record = crate::box_runtime::record_task_shim(
         crate::box_runtime::untracked_task_run(id),
         child.id(),
     )
@@ -19456,25 +19520,4 @@ fn a_scaffold_over_a_link_out_of_the_workspace_is_refused() {
     );
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "# outside\n");
     assert_eq!(std::fs::read_link(&link).unwrap(), outside);
-}
-
-#[test]
-fn a_daemon_side_task_runs_in_the_box_leaf() {
-    use sandbox::config::Verdict;
-
-    let tree = tempfile::tempdir().unwrap();
-    let root = tree.path();
-    assert_eq!(super::setup::box_task_leaf(root, "sealed"), None);
-
-    let deny_dir = sandbox::classifier::box_leaf(root, "sealed", Verdict::Deny);
-    std::fs::create_dir_all(&deny_dir).unwrap();
-    let allow_dir = sandbox::classifier::box_leaf(root, "open", Verdict::Allow);
-    std::fs::create_dir_all(&allow_dir).unwrap();
-
-    let sealed = super::setup::box_task_leaf(root, "sealed").expect("the deny-all box's leaf");
-    assert_eq!(sealed.dir(), deny_dir);
-    assert!(sealed.is_deny());
-    let open = super::setup::box_task_leaf(root, "open").expect("the allowed box's leaf");
-    assert_eq!(open.dir(), allow_dir);
-    assert!(!open.is_deny());
 }
