@@ -80,11 +80,14 @@ impl Attachments {
 
     /// Callers issue this before the box's row is visible, so the attachment exists before the
     /// box's first connection. Issuing for an address that already holds one replaces it.
+    /// `credentialed_upstream` is the row's lane, which the issue line names and the attachment
+    /// does not keep.
     pub fn issue(
         &self,
         box_id: BoxId,
         switch_addr: Ipv4Addr,
         loopback_addr: Ipv4Addr,
+        credentialed_upstream: bool,
     ) -> Arc<Attachment> {
         let attachment = Arc::new(Attachment {
             box_id,
@@ -98,6 +101,7 @@ impl Attachments {
         tracing::info!(
             box_id = %BoxIdText(&attachment.box_id),
             switch_addr = %attachment.switch_addr,
+            credentialed_upstream,
             "issued a box egress proxy attachment, ahead of the box's first connection"
         );
         attachment
@@ -223,7 +227,7 @@ mod tests {
         assert_ne!(mint_box_id(), mint_box_id(), "two creations name two boxes");
 
         let attachments = Attachments::new();
-        let first = attachments.issue(mint_box_id(), switch, loopback);
+        let first = attachments.issue(mint_box_id(), switch, loopback, false);
         assert_eq!(
             attachments.by_source(switch.octets()).map(|a| a.box_id()),
             Some(first.box_id()),
@@ -234,7 +238,7 @@ mod tests {
             attachments.by_source(switch.octets()).is_none(),
             "the ended box's id went with it: the address resolves to nothing"
         );
-        let second = attachments.issue(mint_box_id(), switch, loopback);
+        let second = attachments.issue(mint_box_id(), switch, loopback, false);
         assert_ne!(
             first.box_id(),
             second.box_id(),
@@ -259,6 +263,7 @@ mod tests {
             mint_box_id(),
             Ipv4Addr::new(100, 64, 0, 9),
             Ipv4Addr::LOCALHOST,
+            false,
         );
         assert_eq!(web.switch_addr(), Ipv4Addr::new(100, 64, 0, 9));
         assert_eq!(web.loopback_addr(), Ipv4Addr::LOCALHOST);
@@ -280,6 +285,7 @@ mod tests {
             mint_box_id(),
             Ipv4Addr::new(100, 64, 0, 10),
             Ipv4Addr::LOCALHOST,
+            true,
         );
         assert_eq!(attachments.rows().len(), 2);
         let db = attachments
@@ -322,6 +328,7 @@ mod tests {
             mint_box_id(),
             Ipv4Addr::new(100, 64, 0, 9),
             Ipv4Addr::LOCALHOST,
+            true,
         );
 
         let issued = "issued a box egress proxy attachment";
@@ -338,6 +345,10 @@ mod tests {
         assert!(
             logged.contains("switch_addr=100.64.0.9"),
             "the issue line names the address, got: {logged}"
+        );
+        assert!(
+            logged.contains("credentialed_upstream=true"),
+            "the issue line names the lane, got: {logged}"
         );
         assert!(
             !logged.contains("since_box_end"),

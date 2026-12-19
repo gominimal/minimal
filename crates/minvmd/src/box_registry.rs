@@ -4363,7 +4363,12 @@ impl BoxRegistry {
         if let Some(attachments) = &self.attachments
             && record.switch_addr != self.subnet.daemon_ip()
         {
-            attachments.issue(record.box_id(), record.switch_addr, record.loopback_addr);
+            attachments.issue(
+                record.box_id(),
+                record.switch_addr,
+                record.loopback_addr,
+                record.declares_credentialed_upstream(),
+            );
         }
         rows.insert(record.switch_addr.octets(), Arc::clone(&record));
         for task in &task_rows {
