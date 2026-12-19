@@ -124,7 +124,7 @@ pub(crate) fn chosen_box_launcher() -> BoxLauncherChoice {
 
 /// A refusal of the sandbox's plan, which names its feature itself, with
 /// the word that the switch is on and what launches the box. An attachment
-/// the hakoniwa path's box fails on too gets no such word.
+/// the hakoniwa path's box fails on too gets the first and not the second.
 fn sandbox_refusal(refusal: &sandbox::Refusal) -> String {
     if matches!(refusal, sandbox::Refusal::AttachmentRefused { .. }) {
         return format!("{BOX_LAUNCHER_ENV}=boxlaunch is set: {refusal}");
@@ -540,7 +540,17 @@ pub(super) async fn launch(
     let (streams, master, tty_path, late_notice_fd, pipes) = match terminal {
         Some(pty) => {
             let tty_path = pty.slave_path().to_path_buf();
-            let late_notice_fd = late_notice.then(|| pty.dup_slave_fd().ok()).flatten();
+            // Without the duplicate the box starts and its late notice is
+            // not written.
+            let late_notice_fd = late_notice
+                .then(|| {
+                    pty.dup_slave_fd()
+                        .inspect_err(|error| {
+                            tracing::debug!(%error, "duplicating the terminal for a late notice");
+                        })
+                        .ok()
+                })
+                .flatten();
             let (master, slave) = pty.into_fds();
             (
                 sandbox::BoxStreams::GivenTerminal(slave),
@@ -582,6 +592,8 @@ pub(super) async fn launch(
         .unwrap_or_else(|| program.clone());
     let host_address = network_mode == NetworkMode::HostNet;
     let held = hold_program || hold_shell;
+    // A box's classifier leaf is made for it and holds nothing else.
+    let planned_box = planned_box.owning_its_leaf();
     let planned_box = if host_address || held {
         planned_box.with_held_gate()
     } else {
@@ -859,7 +871,13 @@ pub(crate) async fn start_box(
     // Every other box's provider is attached here, after the program runs:
     // a none or host-address box's wires nothing. An own-address box that
     // handed no tap is not attached at all.
-    if !own_address && let Some(plan_owner) = planned.take() {
+    // A launch that failed has no namespace to wire, and its failure is the
+    // result.
+    let launched = !matches!(reading, Launch::Failed { .. } | Launch::Broken { .. });
+    if !own_address
+        && launched
+        && let Some(plan_owner) = planned.take()
+    {
         match plan_owner
             .attach(sandbox::Spawned::new(netns_pid(&launching)))
             .await

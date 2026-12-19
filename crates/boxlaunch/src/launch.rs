@@ -157,6 +157,15 @@ impl Confinement {
     }
 }
 
+/// Whose a box's cgroup is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leaf {
+    /// The box's alone.
+    Own,
+    /// Other processes are in it too.
+    Shared,
+}
+
 /// What to launch: the program, its arguments and environment, the box user
 /// and group it runs as inside the box, and what confines it.
 #[derive(Debug, Clone)]
@@ -174,6 +183,7 @@ pub struct LaunchSpec {
     autokill: bool,
     held: bool,
     cgroup: Option<Arc<OwnedFd>>,
+    leaf: Leaf,
     hostname: Option<CString>,
     under_init: bool,
     init_report: Option<CString>,
@@ -220,6 +230,7 @@ impl LaunchSpec {
             autokill: false,
             held: false,
             cgroup: None,
+            leaf: Leaf::Own,
             hostname: None,
             under_init: false,
             init_report: None,
@@ -404,6 +415,16 @@ impl LaunchSpec {
         Ok(self)
     }
 
+    /// The same launch, whose cgroup ([`LaunchSpec::with_cgroup`]) holds
+    /// processes that are not the box's when `shared` is set: ending the
+    /// box ([`Launching::end`]) then leaves the leaf alone and ends the box
+    /// by its signals.
+    #[must_use]
+    pub fn with_shared_cgroup(mut self, shared: bool) -> Self {
+        self.leaf = if shared { Leaf::Shared } else { Leaf::Own };
+        self
+    }
+
     /// The same launch, made to go wrong as `fault` says.
     #[cfg(feature = "test-faults")]
     #[must_use]
@@ -540,6 +561,8 @@ pub struct Launching {
     terminal: Option<OwnedFd>,
     /// The box's cgroup, when it was born in one.
     cgroup: Option<Arc<OwnedFd>>,
+    /// Whose that cgroup is.
+    leaf: Leaf,
     course: Course,
     exit: Option<ExitStatus>,
     /// How the first process ended, as the supervisor recorded it: read
@@ -749,6 +772,7 @@ fn start(
         // A command that joined a box is not the box: ending it must never
         // end the leaf it shares.
         cgroup: cgroup.filter(|_| join.is_none()).cloned(),
+        leaf: spec.leaf,
         binds,
         course: Course::Open,
         exit: None,
@@ -1844,9 +1868,11 @@ impl Launching {
         }
     }
 
-    /// Ends the box. One born in a cgroup ([`LaunchSpec::with_cgroup`]) is
-    /// ended through it first: every process in the leaf at once, the
-    /// supervisor among them. Then, and for a box without a cgroup, `SIGKILL`
+    /// Ends the box. One born in a cgroup of its own
+    /// ([`LaunchSpec::with_cgroup`]) is ended through it first: every process
+    /// in the leaf at once, the supervisor among them. Then, and for a box
+    /// without a cgroup or in one it shares
+    /// ([`LaunchSpec::with_shared_cgroup`]), `SIGKILL`
     /// to the supervisor and to the box's first process, which ends its pid
     /// namespace; the supervisor goes first, so that it ends by this signal
     /// and not by seeing the box end. Emits `end` once the signals are sent.
@@ -1882,11 +1908,11 @@ impl Launching {
             // Every process of the box at once, whatever it did to its
             // signals. The signals below still go out: a kernel without
             // `cgroup.kill` has only them, and that is no error.
-            Some(leaf) => match kill_cgroup(leaf.as_fd()) {
+            Some(leaf) if self.leaf == Leaf::Own => match kill_cgroup(leaf.as_fd()) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
                 _ => Ok(()),
             },
-            None => Ok(()),
+            _ => Ok(()),
         };
         let supervisor = kill(self.pidfd.as_fd());
         if let First::Known { pidfd, .. } = &self.first {
