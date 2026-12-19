@@ -19913,7 +19913,7 @@ async fn until_complete_timeout_task_run_exits_124() {
 /// records one, whose TERM trap appends `task` to `order` and exits 0.
 /// Returns the record, which must be held, and the stand-in's host loop.
 fn recorded_stand_in_task(
-    id: BoxId,
+    id: SessionId,
     order: &std::path::Path,
 ) -> (
     crate::box_runtime::TaskContainerRecord,
@@ -19952,7 +19952,7 @@ async fn timeout_ends_tasks_inside_the_box_first() {
     crate::box_actor::timeout_grace_seam::set(id, Duration::from_millis(300));
     let (_record, task) = recorded_stand_in_task(id, &order);
 
-    let manager = server.state.box_manager().await;
+    let manager = server.state.sessions_manager().await;
     manager
         .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
@@ -20041,7 +20041,7 @@ async fn timeout_after_shared_ending_keeps_reason_and_code() {
         .unwrap();
     assert_eq!(exit.code, 0, "the timeout ended the task: {exit:?}");
 
-    let manager = server.state.box_manager().await;
+    let manager = server.state.sessions_manager().await;
     let record = record_once_exited(&manager, id).await;
     assert_eq!(
         record.state().unwrap(),
