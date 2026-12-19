@@ -5838,14 +5838,9 @@ exit $rc
         assert_eq!(sent, "exit:0\n");
     }
 
-<<<<<<< HEAD
-    /// BCLI-010 (T62): a refusal for a project configuration error exits 3,
-    /// a missing package exits 4, and any other refusal exits 125.
-=======
-    /// T62: a refusal for a project configuration error exits 3 (a link a
-    /// box may not follow among them), a missing package exits 4, and any
-    /// other refusal exits 125.
->>>>>>> 5816388 (fix(graph,mctx): load a box's package graph only from links it may follow (#4000))
+    /// BCLI-010 (T62): a refusal for a project configuration error exits 3
+    /// (a link a box may not follow among them), a missing package exits 4,
+    /// and any other refusal exits 125.
     #[test]
     fn refusal_exit_code_gives_a_config_error_exit_3() {
         let config = Error::Config(mctx::ConfigError::InvalidRemoteCacheUrl(String::new()));
