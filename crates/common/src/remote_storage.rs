@@ -190,8 +190,8 @@ impl RemoteStorage {
 
     /// Calls `once` until it succeeds, fails in a way [`source_transient`] rejects, or has failed
     /// after the last of `retry_waits`. Each attempt starts from nothing: a failed one left
-    /// no file in the cache. A failure after more than one attempt is the last attempt's error,
-    /// with the count of attempts.
+    /// no file in the cache. When the last of several attempts failed in a way another may not
+    /// meet, the error is that attempt's, with the count of attempts.
     async fn retrying<Fut>(&self, mut once: impl FnMut() -> Fut) -> Result<PathBuf>
     where
         Fut: std::future::Future<Output = Result<PathBuf>>,
@@ -215,7 +215,9 @@ impl RemoteStorage {
         }))
         .await;
         got.map_err(|last| {
-            if attempts > 1 {
+            // A failure no attempt gets past, such as a hash mismatch after a 503, is returned as
+            // it is, so a caller can still downcast it.
+            if attempts > 1 && source_transient(&last) {
                 anyhow::Error::new(GaveUp { attempts, last })
             } else {
                 last
@@ -475,9 +477,13 @@ fn no_such_name(e: &std::io::Error) -> bool {
 }
 
 /// The errors the storage client's own retry policy retries on a read, `RetryableErrors`, and
-/// the end of [`BoundedStorage`]'s wait, less a connect that [`connect_settled`] says would fail
-/// the same way again.
+/// the end of [`BoundedStorage`]'s wait, less a TLS certificate failure and a connect that
+/// [`connect_settled`] says would fail the same way again.
 fn gcs_transient(e: &google_cloud_storage::Error) -> bool {
+    // As for a web source: a certificate failure recurs until the trust path is fixed.
+    if crate::fetchers::tls_cert_cause(e, None).is_some() {
+        return false;
+    }
     if web_cause(e).is_some_and(|web| web.is_connect() && !web.is_timeout() && connect_settled(web))
     {
         return false;
@@ -494,8 +500,8 @@ fn jittered(wait: std::time::Duration) -> std::time::Duration {
     wait.mul_f64(1.0 + rand::rng().random_range(0.0..0.5))
 }
 
-/// The last error of a download tried more than once. It reads as that error with the count of
-/// attempts after it, and its causes are that error's.
+/// The last error of a download whose attempts all failed in a way another attempt might not. It
+/// reads as that error with the count of attempts after it, and its causes are that error's.
 #[derive(Debug)]
 struct GaveUp {
     attempts: u32,
@@ -1731,6 +1737,50 @@ mod connect_tests {
             );
             assert!(!e.to_string().ends_with("attempts)"), "{status}: {e:#}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_hash_mismatch_after_a_503_keeps_its_type() {
+        let (addr, taken) = scripted_server(vec![
+            reply("503 Service Unavailable", 0, b""),
+            reply("200 OK", 11, b"other bytes"),
+        ])
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = storage_waiting(tmp.path(), NO_WAITS).await;
+
+        let e = storage
+            .download_web_with_verification_and_caching(
+                &format!("http://{addr}/pkg.tar.gz"),
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("the second attempt's bytes do not match");
+
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            matches!(
+                e.downcast_ref::<file_cache::FileCacheError>(),
+                Some(file_cache::FileCacheError::HashMismatch { .. })
+            ),
+            "{e:#}"
+        );
+    }
+
+    /// The storage client turns a failed connect into this error kind (`map_send_error`), and
+    /// its own policy retries that kind. A certificate failure is one, and recurs every attempt.
+    #[test]
+    fn a_gs_certificate_failure_is_not_retried() {
+        let connect = |text: &str| {
+            google_cloud_storage::Error::connect(std::io::Error::other(text.to_string()))
+        };
+        let cert = connect("invalid peer certificate: UnknownIssuer");
+        assert!(cert.is_transient_and_before_rpc());
+        assert!(!source_transient(&anyhow::Error::from(cert)));
+        assert!(source_transient(&anyhow::Error::from(connect(
+            "connection reset by peer"
+        ))));
     }
 
     #[tokio::test]
