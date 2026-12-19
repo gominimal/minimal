@@ -239,7 +239,7 @@ fn session_entry_choices(dir: &camino::Utf8Path) -> EntryChoices {
         .chain(
             candidates
                 .iter()
-                .filter(|entry| crate::is_session_entry(entry)),
+                .filter(|entry| crate::TypeFilter::SESSION.admits_entry(entry)),
         )
         .map(|entry| entry.name.clone())
         .collect();
@@ -248,7 +248,7 @@ fn session_entry_choices(dir: &camino::Utf8Path) -> EntryChoices {
     }
     let picked = match sole {
         Some(_) => 0,
-        None => crate::pick_session_start_entry(&entries, None)
+        None => crate::pick_start_entry(crate::TypeFilter::SESSION, None, &entries, None)
             .ok()
             .and_then(|entry| names.iter().position(|name| *name == entry.name))
             .unwrap_or(0),
