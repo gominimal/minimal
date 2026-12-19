@@ -380,6 +380,16 @@ mod tests {
         status: u16,
         body: &'static str,
     ) -> std::sync::mpsc::Receiver<String> {
+        fake_switch_with(sock, move |_| Some((status, body)))
+    }
+
+    /// A stand-in switch that answers each forwarder request with what `answer` returns for the
+    /// request's text, or closes the connection unanswered when it returns `None`. It hands each
+    /// request's text to the test.
+    fn fake_switch_with(
+        sock: &std::path::Path,
+        answer: impl Fn(&str) -> Option<(u16, &'static str)> + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<String> {
         use std::io::{Read as _, Write as _};
         let listener = std::os::unix::net::UnixListener::bind(sock).expect("bind the fake switch");
         let (tx, rx) = std::sync::mpsc::channel();
@@ -408,12 +418,16 @@ mod tests {
                         }
                     }
                 }
-                let answer = format!(
-                    "HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(answer.as_bytes());
-                let _ = tx.send(String::from_utf8_lossy(&request).into_owned());
+                let request = String::from_utf8_lossy(&request).into_owned();
+                if let Some((status, body)) = answer(&request) {
+                    let answer = format!(
+                        "HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                }
+                drop(stream);
+                let _ = tx.send(request);
             }
         });
         rx
@@ -557,6 +571,89 @@ mod tests {
         }
         drop(watcher);
         drop(resume);
+    }
+
+    /// Runs one publish attempt against a switch that drops the expose unanswered and answers the
+    /// retraction with `unexpose`. Returns the requests the switch saw and the ledger's note for
+    /// the preferred port afterwards.
+    fn publish_with_dropped_expose(
+        unexpose: (u16, &'static str),
+    ) -> (Vec<String>, Option<std::net::Ipv4Addr>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let switch_sock = dir.path().join("switch.sock");
+        let requests = fake_switch_with(&switch_sock, move |request| {
+            request
+                .starts_with("POST /services/forwarder/unexpose ")
+                .then_some(unexpose)
+        });
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let _entered = runtime.enter();
+        let registry = crate::box_registry::BoxRegistry::new(switch::DEFAULT_SUBNET);
+        let ledger = crate::net::egress_gate::TestMirrorLedger::attach(
+            &registry.table(),
+            switch_sock.clone(),
+        );
+        let preferred = 7654;
+        let node = std::net::Ipv4Addr::new(192, 168, 127, 2);
+        let mut publish =
+            crate::cmd::run::proxy_reclaim_publisher(switch_sock, node, registry.table());
+
+        let outcome = publish(preferred, 65264);
+        assert!(outcome.is_err(), "{outcome:?}");
+        let seen: Vec<String> = (0..2)
+            .filter_map(|_| requests.recv_timeout(Duration::from_secs(5)).ok())
+            .chain(requests.try_iter())
+            .collect();
+        (seen, ledger.dials(std::net::Ipv4Addr::LOCALHOST, preferred))
+    }
+
+    fn verbs(requests: &[String]) -> Vec<&str> {
+        requests
+            .iter()
+            .filter_map(|request| request.strip_prefix("POST /services/forwarder/"))
+            .filter_map(|rest| rest.split_once(' ').map(|(verb, _)| verb))
+            .collect()
+    }
+
+    #[test]
+    fn dropped_expose_forgets_the_note_once_the_switch_closes_the_listener() {
+        let (requests, note) = publish_with_dropped_expose((200, ""));
+        assert_eq!(verbs(&requests), vec!["expose", "unexpose"]);
+        assert_eq!(note, None);
+    }
+
+    #[test]
+    fn dropped_expose_keeps_the_note_when_the_switch_finds_no_listener() {
+        let (requests, note) = publish_with_dropped_expose((500, "proxy not found\n"));
+        assert_eq!(verbs(&requests), vec!["expose", "unexpose"]);
+        assert_eq!(note, Some(std::net::Ipv4Addr::new(192, 168, 127, 2)));
+    }
+
+    #[test]
+    fn dropped_expose_keeps_the_note_when_the_retraction_fails() {
+        let (requests, note) = publish_with_dropped_expose((500, "cannot close the listener\n"));
+        assert_eq!(verbs(&requests), vec!["expose", "unexpose"]);
+        assert_eq!(note, Some(std::net::Ipv4Addr::new(192, 168, 127, 2)));
+    }
+
+    #[test]
+    fn unreachable_switch_leaves_no_note() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let switch_sock = dir.path().join("switch.sock");
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let _entered = runtime.enter();
+        let registry = crate::box_registry::BoxRegistry::new(switch::DEFAULT_SUBNET);
+        let ledger = crate::net::egress_gate::TestMirrorLedger::attach(
+            &registry.table(),
+            switch_sock.clone(),
+        );
+        let node = std::net::Ipv4Addr::new(192, 168, 127, 2);
+        let mut publish =
+            crate::cmd::run::proxy_reclaim_publisher(switch_sock, node, registry.table());
+
+        let outcome = publish(7654, 65264);
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert_eq!(ledger.dials(std::net::Ipv4Addr::LOCALHOST, 7654), None);
     }
 
     #[test]
