@@ -2,9 +2,9 @@
 plan e847b5db108686995190e33e0611e61fb2bf05befbd356b97e870ab88ea05355
 
 ==== the crate's files
-whole d67be97bfb75d2ab27fa48c777e57ea6bd1d52138ffc362eef42a03a441b7ed5 Cargo.toml
+whole a9673accec2019d87f3e10e3212b909dea7921d53cca3c1d34766ff4494252f4 Cargo.toml
 whole f4772633706f0cd155d8ad0b9bf92419f6f2be4941412b8aceb02d711281d83b README.md
-whole 268bbbabee2f0e76861a1004342fbbc56a0eb21113e280bf4bb8ff5d68f5b68e axioms/AXIOMS.md
+whole 136d3c7913b5dd838b3c7782949c26efea4a64526fc59ae0f613d59acb366544 axioms/AXIOMS.md
 whole 61fd0f3cb8352025e518561b089458a644e127eaed8342af5e64b4bb700bddfc axioms/proto/launch_proto.c
 whole 208c808edf05356ae611cce5f5205f2f12fcdab46bdfecb5beb66e27ba45bd90 axioms/proto/traces/lifeline-daemon-ends.log
 whole b8f73e0e0734ceb806c7500eab97b4b67f4f3453c4522c311bcc3839f653bce6 axioms/proto/traces/lifeline-exec-fails.log
@@ -10746,7 +10746,7 @@ absent ../fv-cert/build.rs
 absent ../fv-certfile/build.rs
 absent ../fv-recheck/build.rs
 whole acbf974e01dece2a88d664844c8f537f7e05a983e00dc1c0666ce14f4bf79f65 ../../.github/workflows/ci-kani.yml
-whole 42994eafc2b9aa2d5bed4f7b0389e3c4df527e3ab53e92269070fb8941607ef1 ../../scripts/kani.sh
+whole e17fee16bbb87f47345a1da07748304791be26c9a636447f01fca7f1f3ba4783 ../../scripts/kani.sh
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::no_order_of_steps_execs_before_the_full_drop
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::the_planned_drop_reaches_the_exec
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::the_planned_drop_under_an_init_reaches_the_exec
