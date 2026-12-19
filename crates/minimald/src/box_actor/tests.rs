@@ -20782,11 +20782,12 @@ async fn refused_restart_of_a_stopped_box_answers_after_the_eviction() {
 async fn refused_detached_resume_of_a_stopped_box_answers_after_the_eviction() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_session_with_spec(
+    let id = create_task_stored_as(
+        &server,
         &mut client,
         Some("resume-evicted"),
         "/uwu",
-        Some(resume_spec(false)),
+        resume_spec(false),
     )
     .await;
     stop_through_daemon(&server, id).await;
