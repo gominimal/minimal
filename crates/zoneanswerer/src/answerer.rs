@@ -3412,6 +3412,26 @@ mod tests {
         }
     }
 
+    /// The capture behind the process-wide default subscriber, for tests whose logs come from
+    /// threads they do not spawn. The default can be set once per process, and `cargo test` runs
+    /// every test in one process, so each such test shares this one buffer and matches only the
+    /// lines that name its own inputs.
+    fn global_capture() -> CaptureWriter {
+        static CAPTURE: std::sync::OnceLock<CaptureWriter> = std::sync::OnceLock::new();
+        CAPTURE
+            .get_or_init(|| {
+                let buf = CaptureWriter::default();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_writer(buf.clone())
+                    .with_ansi(false)
+                    .finish();
+                tracing::subscriber::set_global_default(subscriber)
+                    .expect("no other code in the test process sets the global subscriber");
+                buf
+            })
+            .clone()
+    }
+
     impl io::Write for CaptureWriter {
         #[expect(
             clippy::unwrap_in_result,
@@ -4496,16 +4516,10 @@ mod tests {
     /// the daemon's later passes can only register, never bind.
     #[test]
     fn a_warned_daemon_announces_its_first_registration() {
-        let buf = CaptureWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .with_ansi(false)
-            .finish();
         // The global default, not a thread-local one: the acquisition loop logs from its own thread.
         // The default `fmt` filter is info, so the registration's info line is captured and the
         // re-registration's debug line is not.
-        tracing::subscriber::set_global_default(subscriber)
-            .expect("the capturing subscriber installs once per test process");
+        let buf = global_capture();
 
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
         let channel = dir.path().join(CHANNEL_SOCK_FILE);
@@ -5106,15 +5120,8 @@ mod tests {
         let (port, channel, listener, channel_listener) = service_sockets(&dir);
 
         // The global default, not a thread-local one: the per-node lines are logged from the
-        // channel's per-connection threads. It installs once per process because nextest runs each
-        // test in its own process.
-        let buf = CaptureWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::set_global_default(subscriber)
-            .expect("the capturing subscriber installs once per test process");
+        // channel's per-connection threads.
+        let buf = global_capture();
         let (stop, handle) = start_service(listener, channel_listener);
 
         let published = connect_and_publish(
