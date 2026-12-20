@@ -5145,11 +5145,10 @@ mod tests {
             [10, 0, 0, 1],
             80,
         );
-        let summary = boxes::core::egress::summarize(&frame);
-        let verdict = boxes::core::egress::verdict(&summary, row.egress());
+        let verdict = crate::net::egress_gate::test_support::gate_decides(&registry, &frame);
         assert!(
-            matches!(verdict, boxes::core::egress::FrameVerdict::Admit),
-            "the compiled policy admits what the declaration allows, got {verdict:?}"
+            verdict.is_ok(),
+            "the gate admits what the declaration allows, got {verdict:?}"
         );
         let outside = crate::net::egress_gate::test_support::ipv4_frame(
             record.switch_addr().octets(),
@@ -5157,13 +5156,9 @@ mod tests {
             [203, 0, 113, 7],
             443,
         );
-        let outside_summary = boxes::core::egress::summarize(&outside);
         assert!(
-            matches!(
-                boxes::core::egress::verdict(&outside_summary, row.egress()),
-                boxes::core::egress::FrameVerdict::Drop(_)
-            ),
-            "the compiled policy drops what the declaration does not allow"
+            crate::net::egress_gate::test_support::gate_decides(&registry, &outside).is_err(),
+            "the gate drops what the declaration does not allow"
         );
     }
 
