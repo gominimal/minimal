@@ -49,7 +49,14 @@ build = [
     "sandbox",
 ]
 # The session plane's library crates.
-session = ["bep", "boxes", "minimal-client", "minimald-rpc", "vmhost"]
+session = [
+    "bep",
+    "boxes",
+    "minimal-client",
+    "minimald-rpc",
+    "vmhost",
+    "zoneanswerer",
+]
 # The build-plane facade the product crates embed.
 facade = ["mctx"]
 # The product surface: the binaries users run.
@@ -83,22 +90,8 @@ verify = ["leaf", "verify"]
 # Edges the tree carries today. Remove the entry when the edge goes.
 
 [[exception]]
-from = "mfile"
-to = "boxes"
-reason = "the [session] and [tasks] tables of minimal.toml are typed in `boxes`; splitting the types out is tracked"
-since = "2026-10-14"
-issue = "unassigned"
-
-[[exception]]
 from = "minimal"
 to = "minvmd"
 reason = "autospawn embeds the VM host daemon; the libkrun feature is the opt-out"
-since = "2026-10-14"
-issue = "unassigned"
-
-[[exception]]
-from = "minzoned"
-to = "minvmd"
-reason = "the box-name answerer reuses minvmd's networking module (see `just zoned-link-check`)"
 since = "2026-10-14"
 issue = "unassigned"

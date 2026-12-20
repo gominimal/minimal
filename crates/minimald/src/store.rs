@@ -1,7 +1,7 @@
 use boxes::{
     BoxId, Record,
     box_name::{DerivedAssignment, DerivedName},
-    store::{BoxKey, BoxObject, DiskBox, DiskBoxKey, DiskLoader, Loader as _},
+    store::{BoxDir, BoxKey, BoxObject, DiskBox, DiskBoxKey, DiskLoader, Loader as _},
 };
 use paths::DaemonAbsPath;
 
@@ -318,6 +318,45 @@ impl StoreHandle {
         let _ = self.sender.send(StoreMessage::Find(record, send)).await;
         recv.await.expect("corresponding store is dead")
     }
+
+    /// The directory of the box `id`, for a reader of its log or events.
+    /// `None` when no record names `id`.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error if the store cannot read the box's record.
+    pub async fn box_dir(&self, id: BoxId) -> Result<Option<BoxDir>, std::io::Error> {
+        match self.find(RecordPredicate::Id(id)).await? {
+            Some(handle) => Ok(Some(handle.object().await?.dir())),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether the box `id` is still retained: a record names it, its
+    /// `record.json` is on disk and no delete of its directory has begun.
+    /// A check that fails for any reason other than a missing record counts
+    /// as retained, so a follower of the box asks again on its next poll.
+    pub async fn is_retained(&self, id: BoxId) -> bool {
+        let handle = match self.find(RecordPredicate::Id(id)).await {
+            Ok(Some(handle)) => handle,
+            Ok(None) => return false,
+            Err(e) => {
+                tracing::debug!(box_id = %id, error = %e, "the retained check could not find the box");
+                return true;
+            }
+        };
+        let object = match handle.object().await {
+            Ok(object) => object,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(e) => {
+                tracing::debug!(box_id = %id, error = %e, "the retained check could not read the box's record");
+                return true;
+            }
+        };
+        crate::traced::spawn_blocking(move || object.is_retained())
+            .await
+            .unwrap_or(true)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -517,6 +556,7 @@ mod tests {
             bound_ports: std::collections::BTreeSet::new(),
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
+            host_task_attachments: Vec::new(),
             infrastructure_cas: Vec::new(),
             host_trusted_cas: Vec::new(),
             box_type: None,
@@ -867,5 +907,105 @@ mod tests {
                 "{path:?} should live under {sessions_root:?}",
             );
         }
+    }
+
+    /// The daemon reads box records and finds box directories only through
+    /// the store. A read made while the store writes the record sees a whole
+    /// record, never a partial one, and the box's directory resolves to the
+    /// directory that holds that record. No daemon source outside its tests
+    /// finds a box directory by reading the index and record on disk itself.
+    /// A test can, to reach a file on disk the daemon wrote.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn record_reads_go_through_the_store() {
+        let tmp = TempDir::new().unwrap();
+        let (store, ids) = store_seeded_with(&tmp, [record_named("written")]).await;
+        let id = ids[0];
+        let handle = open(&store, RecordPredicate::Id(id)).await;
+        let expected_dir = handle.object().await.unwrap().dir();
+
+        let writer = {
+            let handle = handle.clone();
+            crate::traced::spawn(async move {
+                for n in 0..200 {
+                    let mut record = handle.record().await.unwrap();
+                    record
+                        .attrs
+                        .insert("payload".to_string(), "x".repeat(4096 + n));
+                    record.attrs.insert("n".to_string(), n.to_string());
+                    handle.write(record).await.unwrap();
+                }
+            })
+        };
+        let mut reads = 0;
+        while !writer.is_finished() {
+            let found = open(&store, RecordPredicate::Id(id)).await;
+            let record = found.record().await.unwrap();
+            assert_eq!(record.id, id);
+            if let Some(n) = record.attrs.get("n") {
+                let n: usize = n.parse().unwrap();
+                assert_eq!(record.attrs["payload"].len(), 4096 + n, "a whole record");
+            }
+            let dir = store
+                .box_dir(id)
+                .await
+                .unwrap()
+                .expect("the box has a directory");
+            assert_eq!(dir, expected_dir);
+            reads += 1;
+        }
+        writer.await.unwrap();
+        assert!(reads > 0, "the reads ran while the record was written");
+        assert!(
+            store.box_dir(BoxId::mint()).await.unwrap().is_none(),
+            "an id no record names has no directory"
+        );
+
+        let bypass = concat!("BoxDir::", "find(");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut pending = vec![src];
+        let mut found = Vec::new();
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && path.file_name().is_some_and(|name| name != "tests.rs")
+                {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let daemon = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+                    if daemon.contains(bypass) {
+                        found.push(path);
+                    }
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "{bypass} reads records around the store in {found:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn is_retained_is_true_for_a_stored_box_until_it_is_deleted() {
+        let tmp = TempDir::new().unwrap();
+        let (store, ids) = store_seeded_with(&tmp, [record_named("kept")]).await;
+        let id = ids[0];
+
+        assert!(store.is_retained(id).await, "a stored box is retained");
+        assert!(
+            !store.is_retained(BoxId::mint()).await,
+            "an id no record names is not retained"
+        );
+
+        open(&store, RecordPredicate::Id(id))
+            .await
+            .delete()
+            .await
+            .unwrap();
+        assert!(
+            !store.is_retained(id).await,
+            "a deleted box is not retained"
+        );
     }
 }

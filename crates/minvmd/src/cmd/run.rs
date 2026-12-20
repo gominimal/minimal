@@ -538,8 +538,19 @@ fn post_switch_forwarder(
     verb: &str,
     body: &str,
 ) -> std::io::Result<(u16, String)> {
+    let switch = std::os::unix::net::UnixStream::connect(switch_sock)?;
+    exchange_switch_forwarder(switch, verb, body)
+}
+
+/// The exchange half of [`post_switch_forwarder`], on a connection that is already open. An error
+/// here can come after the switch read the request, so the switch may still act on it.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+fn exchange_switch_forwarder(
+    mut switch: std::os::unix::net::UnixStream,
+    verb: &str,
+    body: &str,
+) -> std::io::Result<(u16, String)> {
     use std::io::{Read as _, Write as _};
-    let mut switch = std::os::unix::net::UnixStream::connect(switch_sock)?;
     switch.set_read_timeout(Some(MIRROR_SWITCH_TIMEOUT))?;
     switch.set_write_timeout(Some(MIRROR_SWITCH_TIMEOUT))?;
     let request = format!(
@@ -638,7 +649,7 @@ fn node_mirror_pass(
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 fn spawn_node_mirror(
     boxes: crate::box_registry::BoxRegistry,
-    answerer: crate::net::answerer::AnswererStatus,
+    answerer: zoneanswerer::answerer::AnswererStatus,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("node-mirror".to_string())
@@ -790,8 +801,8 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     use crate::cmd::MARKER_SOCK_ENV;
     use crate::image::resolve_boot_images;
     use crate::lifecycle::{Action, Lifecycle, next_state};
-    use crate::net::answerer::DEFAULT_ANSWERER_PORT;
     use crate::state::{StartingGuard, State, StateDir};
+    use zoneanswerer::answerer::DEFAULT_ANSWERER_PORT;
     // Every record the supervisor emits carries `vm` through a per-phase span, so lines in the
     // shared log stay attributable. `supervisor.start` parents the switch start and `vm.boot`,
     // and ends with the process root at READY below.
@@ -846,9 +857,8 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     //
     // The proxy's attachment table has one attachment per box, held for the VM's life. The registry
     // is its one writer: it issues an attachment before it publishes a box row and withdraws it on
-    // retirement. The stand-in acceptor below gets the same table, so a delivered connection is
-    // attributed only to a live box with an attachment. It is filled for every boot, whatever
-    // binds at the proxy's socket.
+    // retirement. A delivered connection is attributed only to a live box with an attachment. It
+    // is filled for every boot, whatever binds at the proxy's socket.
     let proxy_attachments = crate::bep_attach::Attachments::new();
     // The operator's deny-all opt-out, read once here as the VMM child reads it: the registry
     // compiles a client box with no `egress` section by it.
@@ -926,7 +936,7 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     // The answerer's state, created here so both halves that move it share it: the acquisition
     // loop writes it every pass, and the control socket reads it for the read-only status verb.
     // `starting` is its pre-acquisition value, which the CLI reads as nothing to say yet.
-    let answerer_status = crate::net::answerer::AnswererStatus::starting();
+    let answerer_status = zoneanswerer::answerer::AnswererStatus::starting();
     // A box's row goes with its shuttle connection. This drainer detaches the rows of the
     // addresses a relay carried when it ends and withdraws them once their grace passes with no
     // relay carrying them. Each withdrawal hands the address back to the machine's answerer unless
@@ -982,9 +992,9 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     // It starts before the guest boots, so the node row answers from the moment the VM does. A
     // thread that could not spawn is warned and the VM still boots.
     let mirror_answerer = answerer_status.clone();
-    if let Err(error) = crate::net::answerer::spawn(
+    if let Err(error) = zoneanswerer::answerer::spawn(
         std::sync::Arc::new(boxes.clone()),
-        crate::net::answerer::ChannelPaths::on_this_host(),
+        zoneanswerer::answerer::ChannelPaths::on_this_host(),
         DEFAULT_ANSWERER_PORT,
         answerer_status,
     ) {
@@ -1048,9 +1058,8 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
                 .context("removing stale egress gate socket")?;
             // One token per boot, minted like the marker nonce above: the proof a delivered
             // connection belongs to this boot, written ahead of every delivery's header. The peer
-            // receives it in-process. The stand-in acceptor, a test/e2e surface, gets it over its
-            // start-up channel, so a same-uid host process that finds the socket's path cannot
-            // hold the token.
+            // receives it in-process and the proxy on its standard input, so a same-uid host
+            // process that finds the socket's path cannot hold the token.
             let token: [u8; switch::bep_host::TOKEN_LEN] = {
                 let mut buf = [0u8; switch::bep_host::TOKEN_LEN];
                 std::fs::File::open("/dev/urandom")
@@ -1062,47 +1071,12 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
             // delivered flow dials. When nothing listens there, nothing binds the pool either
             // (`bep_box_source` below), so a box's connection to the proxy's address is reset.
             let proxy_sock = switch_sock.with_file_name(paths::BEP_LISTENER_FILE);
-            // MINVMD_BEP_STUB is the e2e lane's flag: it puts a stand-in acceptor at the path so
-            // the lane can read what a delivery presents. The bind decides, through the handle it
-            // leaves, whether the pool is partitioned by the table's box rows. The handle is
-            // underscore-bound because its serving thread owns the socket for the daemon's life.
-            let stub_enabled = std::env::var_os("MINVMD_BEP_STUB").is_some();
-            let _bep_stub = if stub_enabled {
-                let (start_tx, start_rx) = std::sync::mpsc::channel();
-                match crate::net::bep_stub::spawn(proxy_sock.clone(), start_rx) {
-                    Ok(stub) => {
-                        let _ = start_tx.send(crate::net::bep_stub::StubStart {
-                            token,
-                            daemon_pid: std::process::id(),
-                            attachments: proxy_attachments.clone(),
-                        });
-                        tracing::info!(
-                            sock = %proxy_sock.display(),
-                            "box egress proxy stand-in acceptor up (test/e2e surface)"
-                        );
-                        Some(stub)
-                    }
-                    Err(error) => {
-                        // Fail the boot: a boot under the flag exists to be probed through
-                        // the stand-in, and without one the lane waits on a socket that never
-                        // comes. The bind happens on the calling thread so its failure surfaces
-                        // here.
-                        return Err(error)
-                            .context("binding the box egress proxy stand-in acceptor");
-                    }
-                }
-            } else {
-                None
-            };
-            // A production boot starts `bep serve` on the socket the wire names, with this boot's
-            // token on its standard input, so the token reaches no file and no argv. The stand-in
-            // replaces it under its flag. `bep` keeps its keys in the macOS Keychain, or on Linux
-            // in the TPM or Secret Service, so both hosts start it. Best-effort: a boot without
-            // the proxy, or with one that refuses to start, runs boxes without a credentialed
-            // lane.
-            if !stub_enabled {
-                _bep_proxy = start_bep_proxy(&proxy_sock, &token, &boxes);
-            }
+            // A boot starts `bep serve` on the socket the wire names, with this boot's token on its
+            // standard input, so the token reaches no file and no argv. `bep` keeps its keys in the
+            // macOS Keychain, or on Linux in the TPM or Secret Service, so both hosts start it.
+            // Best-effort: a boot without the proxy, or with one that refuses to start, runs boxes
+            // without a credentialed lane.
+            _bep_proxy = start_bep_proxy(&proxy_sock, &token, &boxes);
             // The wire the peer carries: the acceptor's socket, this boot's token, and the
             // per-source cap that is each registered box's share of the pool. The cap resolves
             // from the env override, then `config.toml`, then the default.
@@ -1114,16 +1088,8 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
             );
             let wire =
                 switch::bep_host::BepWire::new(proxy_sock, token).with_per_source_cap(per_box_cap);
-            // The stand-in binds before it returns, so it listens for the
-            // boot's life. The proxy listens only once its watcher sees its
-            // socket, and stops with its exit.
-            let proxy_listening = if _bep_stub.is_some() {
-                Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                    true,
-                )))
-            } else {
-                _bep_proxy.as_ref().map(BepProxy::listening)
-            };
+            // The proxy listens only once its watcher sees its socket, and stops with its exit.
+            let proxy_listening = _bep_proxy.as_ref().map(BepProxy::listening);
             // The guest door answers the in-VM daemon's proxy-listening
             // read from the same flag the delivery wiring reads.
             if let Some(listening) = &proxy_listening {
@@ -1158,12 +1124,10 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
                     );
                     Some(gvproxy)
                 }
-                // An own-IP VM cannot work without the switch, and neither can a boot under the
-                // stand-in's flag: the stand-in is bound before the switch is spawned, so a
-                // degraded boot would look healthy to a lane waiting on its socket. Fail here
-                // where the cause is. Any other boot tolerates a switch that will not come up and
-                // runs without guest egress.
-                Err(error) if crate::cmd::own_ip_requested() || stub_enabled => {
+                // An own-IP VM cannot work without the switch. Fail here where the cause is. Any
+                // other boot tolerates a switch that will not come up and runs without guest
+                // egress.
+                Err(error) if crate::cmd::own_ip_requested() => {
                     return Err(error).context("spawning host gvproxy switch");
                 }
                 Err(error) => {
@@ -2409,7 +2373,7 @@ const SKIP_NODE_RESERVED: &str = "the node reserves it for its own daemons";
 /// boot binds on the host. The in-guest defaults (:7654/:7655) are not here: a VM's guest daemons
 /// bind them inside the VM, not on the host.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
-const NODE_RESERVED_PORTS: &[u16] = &[crate::net::answerer::DEFAULT_ANSWERER_PORT];
+const NODE_RESERVED_PORTS: &[u16] = &[zoneanswerer::answerer::DEFAULT_ANSWERER_PORT];
 
 /// The mode every ports directory is created with, and the widest mode an
 /// existing one may carry: per user, so another user's VMs never hold a
@@ -2795,73 +2759,23 @@ fn port_holder(port: u16) -> Option<(u32, String)> {
 #[cfg(target_os = "linux")]
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 fn port_holder_with(proc: &std::path::Path, port: u16) -> Option<(u32, String)> {
-    // The listening sockets on the port, on loopback or the wildcard — the
-    // addresses whose holder refuses a bind of 127.0.0.1:<port>.
-    const HOLDING_ADDRS: &[&str] = &[
-        "0100007F",
-        "00000000",
-        "00000000000000000000000000000000",
-        "00000000000000000000000001000000",
-        "0000000000000000FFFF00000100007F",
-    ];
-    let mut sockets = Vec::new();
-    for table in ["net/tcp", "net/tcp6"] {
-        let Ok(text) = std::fs::read_to_string(proc.join(table)) else {
-            continue;
-        };
-        for line in text.lines().skip(1) {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            // local_address is field 1, st field 3 (0A = LISTEN), inode 9.
-            if fields.len() < 10 || fields[3] != "0A" {
-                continue;
-            }
-            let Some((addr, hex_port)) = fields[1].rsplit_once(':') else {
-                continue;
-            };
-            if u16::from_str_radix(hex_port, 16).ok() == Some(port) && HOLDING_ADDRS.contains(&addr)
-            {
-                sockets.push(format!("socket:[{}]", fields[9]));
-            }
-        }
-    }
-    if sockets.is_empty() {
-        return None;
-    }
-    for entry in std::fs::read_dir(proc).ok()?.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
-            continue;
-        };
-        for fd in fds.flatten() {
-            let Ok(target) = std::fs::read_link(fd.path()) else {
-                continue;
-            };
-            if sockets.iter().any(|s| target.as_os_str() == s.as_str()) {
-                let exe = std::fs::read_link(entry.path().join("exe"))
-                    .ok()
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .or_else(|| {
-                        std::fs::read_to_string(entry.path().join("comm"))
-                            .ok()
-                            .map(|c| c.trim().to_string())
-                    });
-                return Some((
-                    pid,
-                    match exe {
-                        Some(exe) => format!("pid {pid} ({exe})"),
-                        None => format!("pid {pid}"),
-                    },
-                ));
-            }
-        }
-    }
-    None
+    let pid = switch::sockets::tcp_loopback_listener_holder(proc, port)?;
+    let dir = proc.join(pid.to_string());
+    let exe = std::fs::read_link(dir.join("exe"))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .or_else(|| {
+            std::fs::read_to_string(dir.join("comm"))
+                .ok()
+                .map(|c| c.trim().to_string())
+        });
+    Some((
+        pid,
+        match exe {
+            Some(exe) => format!("pid {pid} ({exe})"),
+            None => format!("pid {pid}"),
+        },
+    ))
 }
 
 /// Who listens on `port` on this host (see the Linux twin): macOS has no
@@ -2952,10 +2866,20 @@ pub(crate) fn proxy_reclaim_check(
 /// Asks the switch at `switch_sock` to listen on `127.0.0.1:<preferred>` and forward to the guest
 /// proxy at `node`'s `<substitute>` port.
 ///
-/// The forward is noted in the egress gate's publish ledger first, so the gate tracks the
-/// connections it carries. A gate that is not running, or a ledger that refuses the note, publishes
-/// nothing. The switch's `proxy already running` answer counts as success only when the ledger
-/// already held this same forward. A note this attempt made is forgotten when the expose fails.
+/// The forward is noted in the egress gate's publish ledger before the expose, so the gate tracks
+/// the forward's connections from the first one. A gate that is not running, or a ledger that
+/// refuses the note, publishes nothing. The switch's `proxy already running` answer counts as
+/// success only when the ledger already held this same forward. A note this attempt made is
+/// forgotten before the attempt returns when the switch refuses the expose, or when the switch
+/// socket does not accept the connection, because then the switch never saw the request.
+///
+/// An expose that was sent and went unanswered may still bind the listener later. An attempt that
+/// made the note then asks the switch to close the listener, and the note goes only when the switch
+/// answers that it closed one. Any other answer leaves the note, because the expose may still be in
+/// flight. The next attempt finds the note already held, so its expose either binds the listener or
+/// takes the switch's `proxy already running` answer as this forward. An attempt that found the
+/// forward already noted leaves the switch and the ledger alone, because that listener may be a
+/// live forward from an earlier publish.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 pub(crate) fn proxy_reclaim_publisher(
     switch_sock: std::path::PathBuf,
@@ -2973,19 +2897,53 @@ pub(crate) fn proxy_reclaim_publisher(
         let body = format!(
             r#"{{"local":"{listener}:{preferred}","remote":"{node}:{substitute}","protocol":"tcp"}}"#
         );
-        let result = match post_switch_forwarder(&switch_sock, "expose", &body) {
-            Ok((status, _)) if (200..300).contains(&status) => Ok(()),
-            Ok((500, answer)) if answer.trim() == SWITCH_ALREADY_BOUND && !noted => Ok(()),
-            Ok((status, answer)) => Err(format!(
-                "the switch answered the expose with HTTP {status}: {:?}",
-                answer.trim()
-            )),
-            Err(error) => Err(format!("the expose went unanswered: {error}")),
+        let switch = match std::os::unix::net::UnixStream::connect(&switch_sock) {
+            Ok(switch) => switch,
+            Err(error) => {
+                if noted {
+                    ledger.forget_bind(listener, preferred, node);
+                }
+                return Err(format!("the switch did not take the expose: {error}"));
+            }
         };
-        if noted && result.is_err() {
+        let (result, forget) = match exchange_switch_forwarder(switch, "expose", &body) {
+            Ok((status, _)) if (200..300).contains(&status) => (Ok(()), false),
+            Ok((500, answer)) if answer.trim() == SWITCH_ALREADY_BOUND && !noted => (Ok(()), false),
+            Ok((status, answer)) => (
+                Err(format!(
+                    "the switch answered the expose with HTTP {status}: {:?}",
+                    answer.trim()
+                )),
+                noted,
+            ),
+            Err(error) => (
+                Err(format!("the expose went unanswered: {error}")),
+                noted && proxy_reclaim_retract(&switch_sock, listener, preferred),
+            ),
+        };
+        if forget {
             ledger.forget_bind(listener, preferred, node);
         }
         result
+    }
+}
+
+/// Asks the switch at `switch_sock` to close the listener at `listener:port` after an expose went
+/// unanswered. Returns whether the switch answered that it closed a listener there, which is when
+/// the ledger's note for it can go. A `proxy not found` answer does not count, because the
+/// unanswered expose may not have reached the switch's handler yet. Neither does a failure or a
+/// retraction that also goes unanswered, so the note stays and the gate keeps tracking whatever the
+/// switch may serve.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+fn proxy_reclaim_retract(
+    switch_sock: &std::path::Path,
+    listener: std::net::Ipv4Addr,
+    port: u16,
+) -> bool {
+    let body = format!(r#"{{"local":"{listener}:{port}","protocol":"tcp"}}"#);
+    match post_switch_forwarder(switch_sock, "unexpose", &body) {
+        Ok((status, _)) => (200..300).contains(&status),
+        Err(_) => false,
     }
 }
 
@@ -3226,7 +3184,7 @@ fn draw_publish_generation() -> u64 {
 fn bind_box_doors(
     control_sock_path: &std::path::Path,
     boxes: &crate::box_registry::BoxRegistry,
-    answerer: &crate::net::answerer::AnswererStatus,
+    answerer: &zoneanswerer::answerer::AnswererStatus,
     proxy_publish: &crate::control::ProxyPublishStatus,
     bep_listening: &crate::control::BepListening,
 ) -> Result<(
@@ -3279,7 +3237,7 @@ fn bind_box_doors(
 fn guest_report_door_env(
     control_sock_path: &std::path::Path,
     boxes: &crate::box_registry::BoxRegistry,
-    answerer: &crate::net::answerer::AnswererStatus,
+    answerer: &zoneanswerer::answerer::AnswererStatus,
     proxy_publish: &crate::control::ProxyPublishStatus,
     bep_listening: &crate::control::BepListening,
 ) -> std::io::Result<(&'static str, std::path::PathBuf)> {
@@ -4450,7 +4408,7 @@ mod tests {
              the window) nor any of {fresh_attempts} fresh freed ports after it"
         );
 
-        let reserved = crate::net::answerer::DEFAULT_ANSWERER_PORT;
+        let reserved = zoneanswerer::answerer::DEFAULT_ANSWERER_PORT;
         let err = super::configured_node_port(ports.path(), reserved)
             .unwrap_err()
             .to_string();
@@ -4532,10 +4490,14 @@ mod tests {
         let holder = super::port_holder(port);
         let _ = child.kill();
         let _ = child.wait();
+        let (holder_pid, text) = holder.expect("the child's listener has a visible holder");
         assert_eq!(
-            holder.map(|(pid, _)| pid),
-            Some(pid),
+            holder_pid, pid,
             "the holder is the child that listens on 127.0.0.1:{port}"
+        );
+        assert!(
+            text.starts_with(&format!("pid {pid} (")) && text.ends_with(')'),
+            "the holder reads `pid <pid> (<exe>)`: {text}"
         );
     }
 
@@ -4732,7 +4694,7 @@ mod tests {
         // The hook port is the node's own whatever any probe says, so the draw never hands it even
         // while nothing binds it. A VM handed it would publish on the port the host's zone answerer
         // serves from.
-        let hook = crate::net::answerer::DEFAULT_ANSWERER_PORT;
+        let hook = zoneanswerer::answerer::DEFAULT_ANSWERER_PORT;
         assert!(
             !super::loopback_answers(hook),
             "nothing binds the answerer's hook port while this test runs"
@@ -4927,7 +4889,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let control_sock = dir.path().join(crate::control::CONTROL_SOCK_FILE);
         let boxes = crate::box_registry::BoxRegistry::new(switch::DEFAULT_SUBNET);
-        let answerer = crate::net::answerer::AnswererStatus::starting();
+        let answerer = zoneanswerer::answerer::AnswererStatus::starting();
         let proxy_publish = crate::control::ProxyPublishStatus::new();
 
         let (name, door) = super::guest_report_door_env(
@@ -4979,7 +4941,7 @@ mod tests {
     #[test]
     fn box_door_bind_failure_is_a_startup_error() {
         let boxes = crate::box_registry::BoxRegistry::new(switch::DEFAULT_SUBNET);
-        let answerer = crate::net::answerer::AnswererStatus::starting();
+        let answerer = zoneanswerer::answerer::AnswererStatus::starting();
         let proxy_publish = crate::control::ProxyPublishStatus::new();
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5039,6 +5001,81 @@ mod tests {
                 && std::os::unix::net::UnixStream::connect(&door).is_ok(),
             "both doors are live sockets once the startup binds them"
         );
+    }
+
+    #[test]
+    fn daemon_ignores_the_stand_in_variable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const STAND_IN_VAR: &str = "MINVMD_BEP_STUB";
+        let source = include_str!("run.rs");
+        let production = source
+            .split_once("#[cfg(test)]\nmod tests {")
+            .map_or(source, |(production, _)| production);
+        assert!(
+            !production.contains(STAND_IN_VAR),
+            "the daemon's boot reads no stand-in variable"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seen = dir.path().join("seen");
+        let bin = dir.path().join("bep");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" > '{seen}'\n\
+                 exec sleep 30\n",
+                seen = seen.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let listener = dir.path().join("gvproxy-bep.sock");
+        let token = [7u8; switch::bep_host::TOKEN_LEN];
+        let boxes = crate::box_registry::BoxRegistry::new(switch::DEFAULT_SUBNET);
+
+        let previous = (
+            std::env::var_os(STAND_IN_VAR),
+            std::env::var_os(super::BEP_BIN_ENV),
+        );
+        // SAFETY: no other test in this crate reads or writes these two variables.
+        unsafe {
+            std::env::set_var(STAND_IN_VAR, "1");
+            std::env::set_var(super::BEP_BIN_ENV, &bin);
+        }
+        let proxy = super::start_bep_proxy(&listener, &token, &boxes);
+        // SAFETY: as above.
+        unsafe {
+            for (name, value) in [(STAND_IN_VAR, previous.0), (super::BEP_BIN_ENV, previous.1)] {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+
+        let proxy = proxy.expect("the real proxy starts with the variable set");
+        assert_ne!(proxy.pid(), 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::fs::read_to_string(&seen).is_ok_and(|args| args.ends_with('\n')) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the real proxy never ran"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            std::fs::read_to_string(&seen)
+                .unwrap()
+                .starts_with(&format!("serve --listener {}", listener.display())),
+            "the real proxy is started on the boot's socket"
+        );
+        assert!(
+            std::os::unix::net::UnixStream::connect(&listener).is_err(),
+            "no stand-in listens on the proxy's socket"
+        );
+        drop(proxy);
     }
 
     #[test]

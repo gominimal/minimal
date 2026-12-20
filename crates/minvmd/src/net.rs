@@ -26,7 +26,7 @@ pub(crate) mod dns_pins;
 pub(crate) mod drop_limiter;
 pub(crate) mod egress_gate;
 pub use egress_gate::EgressGate;
-pub mod answerer;
+pub use zoneanswerer::answerer;
 mod forward_revoke;
 pub(crate) mod kernel_config;
 mod kernel_facts;
@@ -42,8 +42,8 @@ pub(crate) mod host_exposures;
 pub use baseline::{NodeBaselinePhase, NodePlaneBaseline};
 pub use switch::bep_host::{BepBoxSource, BepWire};
 pub use switch::{BepDevice, BepDeviceEnds, BepHost, BepPeer};
-// Test and e2e only. `pub` so the stub build the `minimal` CLI links does not see it as dead code.
-pub mod bep_stub;
+#[cfg(test)]
+mod bep_stub;
 
 /// Default time to wait for gvproxy to exit on SIGTERM before escalating to
 /// SIGKILL.

@@ -155,17 +155,31 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
     ) -> Result<Self::Artifact, Error> {
         let (dep_paths, breaker_build, cost, depended_on_by) = {
             let s = state_hnd.lock().await;
-            let dep_paths: Vec<PathBuf> = dependencies
+            // Each layer keeps what it is (package, subset outputs, hash), so the sandbox can
+            // link it by name: its path is a temporary directory when it was made in this run.
+            let dep_paths: Vec<(BuildSpecRef, Vec<String>, SpecHash, PathBuf)> = dependencies
                 .into_iter()
                 .map(|dr| match s.get(&dr).unwrap() {
                     Deliverable {
-                        inner: _,
+                        inner,
                         depended_on_by: _,
                         state: DeliverableState::Complete(a),
-                    } => match a {
-                        Either::Left((pd, _meta)) => pd.path().to_path_buf(),
-                        Either::Right(c) => c.path().to_path_buf(),
-                    },
+                    } => {
+                        let path = match a {
+                            Either::Left((pd, _meta)) => pd.path().to_path_buf(),
+                            Either::Right(c) => c.path().to_path_buf(),
+                        };
+                        let (bsr, outputs, hash) = match inner {
+                            DeliverableInner::Build { bsr, spec_hash, .. }
+                            | DeliverableInner::CacheFill { bsr, spec_hash } => {
+                                (*bsr, Vec::new(), spec_hash.clone())
+                            }
+                            DeliverableInner::Subset {
+                                subset, spec_hash, ..
+                            } => (subset.from, subset.outputs.to_vec(), spec_hash.clone()),
+                        };
+                        (bsr, outputs, hash, path)
+                    }
                     _ => unreachable!(),
                 })
                 .collect();
@@ -183,6 +197,12 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
 
             (dep_paths, breaker_build, cost, depended_on_by)
         };
+        // Dropping the guard hands the lock to the next waiter and wakes it into this worker's
+        // LIFO slot, which no other worker steals, so it runs only once this poll returns. What
+        // follows (input hydrate, sandbox setup) can run synchronously for seconds to minutes
+        // before its first await parks, so yield first: otherwise every build queued on the lock,
+        // and every finished build waiting to mark itself complete, waits behind this hydrate.
+        tokio::task::yield_now().await;
 
         let shared_hnd2 = shared_hnd.clone();
         let artifact = async move {
@@ -206,8 +226,15 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                 })
                 .ok();
             });
+            let override_deps = dep_paths
+                .into_iter()
+                .map(|(dep, outputs, hash, path)| {
+                    let name = op::layer_name(&shared.graph, &dep, Some(&outputs[..]), &hash);
+                    (name, path)
+                })
+                .collect();
             let mut b = op::SpecBuild {
-                override_deps: Some(dep_paths.into_iter().collect()),
+                override_deps: Some(override_deps),
                 spec: &bsr,
                 remote_fetcher: &shared.backend.sf,
                 stdout_writer: log_sink.as_ref().map(
@@ -373,6 +400,8 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                 },
             )
         };
+        // As in build: let the lock's next waiter run before the synchronous subset copy.
+        tokio::task::yield_now().await;
 
         let shared_hnd2 = shared_hnd.clone();
         let subset2 = subset.clone();

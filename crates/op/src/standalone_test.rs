@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use anyhow::anyhow;
 use graph::{BuildSpec, BuildSpecRef, SpecTest, SubsetInput, Transitives};
 use lcache::{CacheErr, MetaInner};
@@ -34,7 +32,7 @@ impl<'a> StandaloneTest<'a> {
         build: &BuildSpec,
         test: &SpecTest,
         opts: &Options<'a>,
-    ) -> Result<(BTreeSet<SandboxMapped>, bool, bool), Error> {
+    ) -> Result<(Vec<(sandbox::config::LayerName, SandboxMapped)>, bool, bool), Error> {
         let transitives = Transitives::for_toplevels(
             opts.graph,
             {
@@ -45,15 +43,19 @@ impl<'a> StandaloneTest<'a> {
             false,
         );
 
-        let mut dependencies = BTreeSet::new();
+        let mut dependencies = Vec::new();
         let (mut needs_dns, mut need_internet) = (false, false);
 
         let build_deps: Vec<_> = transitives.into_iter().collect();
         for (bsr, dep_info) in build_deps.into_iter() {
             match dep_info.outputs {
                 None => {
-                    let cache_dir = opts.cache.read_dir(&opts.graph.spec_hash(&bsr))?;
-                    dependencies.insert(SandboxMapped::Dir(cache_dir.path().to_path_buf()));
+                    let spec_hash = opts.graph.spec_hash(&bsr);
+                    let cache_dir = opts.cache.read_dir(&spec_hash)?;
+                    dependencies.push((
+                        crate::layer_name(opts.graph, &bsr, None, &spec_hash),
+                        SandboxMapped::Dir(cache_dir.path().to_path_buf()),
+                    ));
                 }
                 Some(outputs) => {
                     let subset = SubsetInput {
@@ -62,30 +64,39 @@ impl<'a> StandaloneTest<'a> {
                     };
                     let subset_hash = opts.graph.subset_hash(&subset);
 
-                    dependencies.insert(SandboxMapped::Dir(
-                        match opts.cache.read_dir(&subset_hash) {
-                            Ok(cache_dir) => cache_dir,
-                            Err(CacheErr::NotFound) => {
-                                let mut sb = SubsetBuild {
-                                    subset: &subset,
-                                    from_dir: None,
-                                };
-                                let pending_dir = sb.run(opts).await?;
-                                pending_dir.finalize(lcache::EntryMeta {
-                                    inner: MetaInner::Subset(subset.as_spec(opts.graph)),
-                                    fetched: false,
-                                    origin: Some(build.from.as_ref().clone()),
-                                    ..Default::default()
-                                })?;
+                    let name = crate::layer_name(
+                        opts.graph,
+                        &bsr,
+                        Some(&subset.outputs[..]),
+                        &subset_hash,
+                    );
+                    dependencies.push((
+                        name,
+                        SandboxMapped::Dir(
+                            match opts.cache.read_dir(&subset_hash) {
+                                Ok(cache_dir) => cache_dir,
+                                Err(CacheErr::NotFound) => {
+                                    let mut sb = SubsetBuild {
+                                        subset: &subset,
+                                        from_dir: None,
+                                    };
+                                    let pending_dir = sb.run(opts).await?;
+                                    pending_dir.finalize(lcache::EntryMeta {
+                                        inner: MetaInner::Subset(subset.as_spec(opts.graph)),
+                                        fetched: false,
+                                        origin: Some(build.from.as_ref().clone()),
+                                        ..Default::default()
+                                    })?;
 
-                                opts.cache.read_dir(&subset_hash)?
+                                    opts.cache.read_dir(&subset_hash)?
+                                }
+                                Err(e) => {
+                                    return Err(e.into());
+                                }
                             }
-                            Err(e) => {
-                                return Err(e.into());
-                            }
-                        }
-                        .path()
-                        .to_path_buf(),
+                            .path()
+                            .to_path_buf(),
+                        ),
                     ));
                 }
             }
@@ -200,7 +211,7 @@ impl<'a> Runnable for StandaloneTest<'a> {
         let (deps, needs_dns, needs_internet) = self.dependencies(build, test, opts).await?;
 
         let mut config = sandbox::config::Config::new("test")
-            .with_rootfs(deps.into_iter())
+            .with_named_rootfs(deps)
             .with_dns(needs_dns)
             // A test that needs neither DNS nor the internet runs in an empty network namespace,
             // anything else shares the host's.

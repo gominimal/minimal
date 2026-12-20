@@ -299,8 +299,10 @@ impl LaunchSpec {
     }
 }
 
-/// A task box's launch refused because its task declares an attachment entry not under `~/`. It
-/// displays as [`crate::task_attachments::refuse_attachments_outside_home`] words it.
+/// The refusal of a task box's launch whose task declares an attachment entry
+/// that is not under `~/` and that the box's record does not hold as approved.
+/// It prints as [`crate::task_attachments::launch_attachments`]
+/// words it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TaskAttachmentRefused(pub(crate) String);
 
@@ -323,12 +325,21 @@ impl LaunchSpec {
     /// name, in either spelling (`attachment` or `attachments`). `None` for a launch that starts the
     /// shell, a box whose entrypoint is not a run, and a task with no attachment entry.
     ///
-    /// An entry not under `~/`, the box's home, is refused: the box's copy of the file can be
-    /// edited by anything in the box, and no policy judged the task's attachments.
+    /// The box's copy of the file is one anything in the box can edit, so an
+    /// entry that is not under `~/`, the box's home, is mounted only as
+    /// `approved` holds it: the entries the creating client judged against
+    /// the user's policy
+    /// ([`crate::task_attachments::launch_attachments`]). Any other such
+    /// entry is refused.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` carrying a [`TaskAttachmentRefused`] for such an entry.
     pub(crate) fn task_attachment(
         &self,
         ctx: &mctx::Context,
         entrypoint: &LaunchEntrypoint,
+        approved: &[boxes::HostTaskAttachment],
     ) -> io::Result<Option<(String, mfile::EnvAttachments)>> {
         if !matches!(entrypoint, LaunchEntrypoint::Argv { .. }) {
             return Ok(None);
@@ -345,11 +356,15 @@ impl LaunchSpec {
         if task.attachment.dir.is_empty() && task.attachment.file.is_empty() {
             return Ok(None);
         }
-        crate::task_attachments::refuse_attachments_outside_home(&spec.entry, &task.attachment)
-            .map_err(|refusal| {
-                io::Error::new(io::ErrorKind::InvalidInput, TaskAttachmentRefused(refusal))
-            })?;
-        Ok(Some((spec.entry.clone(), task.attachment)))
+        let attachment =
+            crate::task_attachments::launch_attachments(&spec.entry, task.attachment, approved)
+                .map_err(|refusal| {
+                    io::Error::new(io::ErrorKind::InvalidInput, TaskAttachmentRefused(refusal))
+                })?;
+        if attachment.dir.is_empty() && attachment.file.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((spec.entry.clone(), attachment)))
     }
 }
 
@@ -913,6 +928,10 @@ pub(crate) struct SandboxLauncher {
     /// [`super::launch_system_cas`] reads them. A launch on any other host
     /// adds none.
     pub(crate) system_cas: Vec<String>,
+    /// The task attachment entries outside `~/` the box's record holds, as
+    /// the creating client's policy decided each
+    /// ([`boxes::Record::host_task_attachments`]).
+    pub(crate) host_task_attachments: Vec<boxes::HostTaskAttachment>,
     pub(crate) spec: LaunchSpec,
 }
 
@@ -1299,7 +1318,9 @@ impl BoxLauncher for SandboxLauncher {
         let state_base = self.spec.state_base(&ctx, paths.cache)?;
         // Read before anything is reserved too: a refused attachment entry
         // leaves nothing to release.
-        let task_attachment = self.spec.task_attachment(&ctx, &entrypoint)?;
+        let task_attachment =
+            self.spec
+                .task_attachment(&ctx, &entrypoint, &self.host_task_attachments)?;
 
         // The classifier leaf this host-address box's egress verdict is decided on, decided before
         // anything is reserved and before the box's first process exists. A none box has no

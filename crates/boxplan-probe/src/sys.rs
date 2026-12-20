@@ -20,6 +20,9 @@ pub enum Status {
     Unsupported,
     /// The probe could not run: a setting it needs is absent, a tool missing.
     Skip,
+    /// The probe did not answer in time, or ended without an answer: nothing
+    /// is known of the axiom here.
+    NoResult,
 }
 
 impl Status {
@@ -30,6 +33,7 @@ impl Status {
             Status::Broken => "BROKEN",
             Status::Unsupported => "UNSUPPORTED",
             Status::Skip => "SKIP",
+            Status::NoResult => "NORESULT",
         }
     }
 
@@ -361,12 +365,16 @@ pub fn exit_now(status: i32) -> ! {
 
 /// Waits for a child; its wait status, or -1.
 pub fn wait(pid: libc::pid_t) -> i32 {
-    let mut status: libc::c_int = -1;
+    wait_status(pid).unwrap_or(-1)
+}
+
+/// Waits for a child; its wait status, or what waitpid(2) refused with. A
+/// process that ignores SIGCHLD is refused with ECHILD once the child ends.
+pub fn wait_status(pid: libc::pid_t) -> Answer<i32> {
+    let mut status: libc::c_int = 0;
     // SAFETY: waitpid writes one int through the pointer given.
-    unsafe {
-        libc::waitpid(pid, &raw mut status, 0);
-    }
-    status
+    let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+    checked(libc::c_long::from(waited)).map(|_| status)
 }
 
 /// kill(2); what it answers is not read.

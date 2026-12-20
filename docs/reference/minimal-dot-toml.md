@@ -148,11 +148,10 @@ RUST_BACKTRACE = "1"   # this session gets RUST_LOG = "debug" too
 ```
 
 `env_vars` is the key that sets variables, in `minimal.toml` and in a
-loadout file. Minimal reads the older keys `vars` and `vars_lenient` as
-`env_vars`, with a hint. See [Legacy tables](#legacy). A name in
-`env_vars` holds only ASCII letters,
-digits and `_`, and does not start with a digit. Any other name fails with
-exit code 3 in the same way.
+loadout file. Minimal refuses the older keys `vars` and `vars_lenient` with
+exit code 3. See [Legacy tables](#legacy). A name in `env_vars` holds only
+ASCII letters, digits and `_`, and does not start with a digit. Any other
+name fails with exit code 3.
 
 The `network` table also merges by key, not as one value.
 [`network`](#network) gives its rules.
@@ -415,7 +414,9 @@ An entry starts or runs by its settings:
 
 The command refuses an entry that does not fit it with exit code 2, before
 any box exists. The error names the setting and the table that set it.
-Where the other command fits the entry, the error names that command.
+Where the other command fits the entry, the error names that command. A
+`pty_enabled` that the entry's built-in type excludes fails with exit code 3
+instead, as [`pty_enabled`](#pty_enabled) says.
 
 A `[boxes.<name>]` entry without `type` has the built-in type `box`. That
 type has no constraints, and its one default is `loadout_mode = "open"`, so
@@ -435,9 +436,10 @@ second. An entry of the type `box` applies your loadouts, as a session
 does. Set `loadout_mode = "sealed"` on the entry to apply none.
 `min init <name> --type box` appends a `[boxes.<name>]` entry with
 `type = "box"` and `pty_enabled = true`, so `min box start <name>` starts
-it as written. `min task run` and `min session start` refuse an entry of
-the type `box` with exit code 4. Only `min box` and `min ls` show a box of
-the type `box`.
+it as written. `min session start` refuses an entry of the type `box` with
+exit code 4. `min task run` refuses one that has a terminal with exit code
+2, as `min box run` does, and any other with exit code 4. Only `min box`
+and `min ls` show a box of the type `box`.
 
 An entry named `default` takes the name of the session that a project
 without session entries gets. So a `[boxes.default]` entry of the type
@@ -502,6 +504,22 @@ lists the keys a session applies. `packages`, `attachments`, `env_vars`, and
 [`[defaults.session]`](#session). [`trusted_cas`](#trusted_cas) is described
 below.
 
+Minimal reserves these box setting names and does not implement them:
+`volumes`, `on_oom`, `restart`, `machine`, `nesting`, `otel`, `params`,
+`file_imports`, `github_imports` and `github_token_mode`. It also reserves
+`volumes` under `[box]`, `on_oom` and `restart` under `[execution]`,
+`raw_packages` under `[install]`, and `stdin_mimetype`, `stdout_mimetype`
+and `stderr_mimetype` under `[io]`. A reserved key fails with exit code 3
+when a table that the entry takes its settings from sets it. Those tables
+are `[defaults]`, `[defaults.<type>]`, the `defaults` of a type, a selected
+loadout and the entry itself. The error names the key and the table, and
+says to remove the key. `min box spec <name>` refuses the entry with the
+same error.
+
+An `upstream` key in any table but the top-level `[upstream]` fails with
+exit code 3 too. That error names the key and the table, and says that the
+key is not a box setting.
+
 #### `pty_enabled` - Whether the box has a terminal {#pty_enabled}
 
 `pty_enabled` follows the entry's built-in type. A session always has a
@@ -509,13 +527,15 @@ terminal, and a task never has one. An entry whose type is `session`, or a
 type that extends `session`, can set only `pty_enabled = true`. An entry
 whose type is `task`, or a type that extends `task`, can set only
 `pty_enabled = false`. The other value fails with exit code 3, whether the
-table writes the key flat or under `[io]`. The error names the key, the
-table that set it and the entry's built-in type. `min box spec <name>`
-refuses the entry with the same error. An entry of the type `box` can set
+table writes the key flat or under `[io]`. Minimal checks the flat key and the
+key under `[io]` one by one, before the tables merge, and the last table that
+sets each to true or false decides. The error names the key, the table that
+set it and the entry's built-in type. `min box spec <name>` refuses
+the entry with the same error. An entry of the type `box` can set
 either value. An entry of the type `box` that does not set it has
 `pty_enabled = false`. A start needs `true`, and a run needs `false`. A
-`pty_enabled` that is not a boolean fails with exit code 3, and the error
-names the key.
+`pty_enabled` that is not a boolean fails with exit code 3, unless a later
+table replaces it, and the error names the key.
 
 #### `timeout` - How long a box runs {#timeout}
 
@@ -657,9 +677,11 @@ The `network` table merges by key across the places that set it. A place
 that sets a key under `network`, such as `mode`, `egress`, `ingress`, `uses`
 or `bep`, replaces the value of that key. Each key that it does not set keeps
 the value of a less specific place. Inside a key nothing merges, so an
-entry's `egress` replaces the `egress` of `[defaults]`. The flat keys
-`egress_allow_dns`, `egress_allow_subnets` and `egress_deny_subnets` count
-as `egress` here. A place that sets any of them replaces all of `egress`.
+entry's `egress` replaces the `egress` of `[defaults]`. In release 0.8 the
+flat keys `egress_allow_dns`, `egress_allow_subnets` and
+`egress_deny_subnets` count as `egress` here, and a place that sets any of
+them replaces all of `egress`. Release 0.9.0 and later refuse them. See
+[Legacy tables](#legacy).
 
 A place that sets `mode = "none"` clears the `egress` and `ingress` that it
 inherits, because a box with no network cannot use them. An `egress` with
@@ -715,10 +737,12 @@ the table that lists it in `uses`.
 A task entry takes `uses` as a session entry does. Its box gets the hosts
 of each service and the secret of each service that holds one. At a
 terminal, `min task run` asks you to approve that secret for the project,
-as `min session start` does. A run that cannot ask, with no terminal or with
-`--no-input`, leaves out a service's secret that no rule allows or denies
-for the project, and prints a note. It keeps the service's hosts. A rule
-that denies the secret fails the run. The start flag
+as `min session start` does. A task's box has `pty_enabled = false`. With
+no terminal, or with `--no-input`, the creation of such a box cannot ask.
+When the [credential rules](./user-policy.md#how-the-tables-decide) decide
+`ask` for a secret that only a service gives, the creation then leaves the
+secret out and prints a note. It keeps the service's hosts. A decision of
+`deny` fails the run. The start flag
 `--allow-service <NAME>` adds the hosts of one service to a single box,
 as `--allow-dns-hosts` would with each host written out. It adds no secret.
 
@@ -1024,8 +1048,10 @@ Minimal holds is older than `minimum_version`.
 
 ### Legacy tables {#legacy}
 
-Minimal reads these older spellings, each as its new place. Each time
-Minimal reads one, it prints a hint that names the change to make.
+Minimal refuses these older spellings with exit code 3. The error names the
+file and the first older spelling that Minimal finds in it. A hint names the
+change to make. `mip` refuses a `minimal.toml` with an older spelling too,
+and exits with code 1.
 
 | Older spelling | Write instead |
 |---|---|
@@ -1033,18 +1059,23 @@ Minimal reads one, it prints a hint that names the change to make.
 | `[params]` | [`[args]`](#args) |
 | `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
 | `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |
+| `mode = "no-net"` under `network` | [`mode = "none"`](#network) |
+| `mode = "host-net"` under `network` | `mode = "host_ip"` |
+| `mode = "own-ip"` under `network` | `mode = "own_ip"` |
+| `egress_allow_dns` under `network` | `allow_dns_hosts` under `network.egress` |
+| `egress_allow_subnets` under `network` | `allow_subnets` under `network.egress` |
+| `egress_deny_subnets` under `network` | `deny_subnets` under `network.egress` |
 
-The hint for `vars` or `vars_lenient` names the table, such as
-`[sessions.dev]`. A loadout file reads its `vars` and `vars_lenient` the
-same way, and its hint names the loadout file. See
+The error for `vars` or `vars_lenient` names the table, such as
+`[sessions.dev]`. Minimal refuses `vars` and `vars_lenient` in a loadout
+file the same way, and that error names the loadout file. See
 [Loadouts](./loadouts.md#retired-var-keys).
 
-A name that `env_vars` and `vars` in one table both set must have one
-value. Two different values fail with exit code 3, and the error names the
-table and the variable. A `vars_lenient` name that is not POSIX-shaped,
-such as `A-B`, fails as the same name in `env_vars` fails. Rename the
-variable to a POSIX-shaped name, such as `A_B`. Then update each script
-and file that reads the old name.
+Minimal refuses a table that sets `vars` or `vars_lenient` even when the
+table also sets `env_vars`. `env_vars` refuses a name that is not
+POSIX-shaped, such as `A-B`, with exit code 3. When you move such a
+`vars_lenient` entry, rename the variable to a POSIX-shaped name, such as
+`A_B`. Then update each script and file that reads the old name.
 
 Minimal has no profiles. A start or a run of an entry fails with exit code
 3 when a table that the entry takes its settings from sets `profile`,

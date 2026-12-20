@@ -1,8 +1,4 @@
-use std::{
-    collections::{BTreeSet, HashSet},
-    path::PathBuf,
-    time::Instant,
-};
+use std::{path::PathBuf, time::Instant};
 
 use crate::{Error, Materialized, Options, Runnable, SubsetBuild};
 use anyhow::anyhow;
@@ -11,7 +7,7 @@ use globset::GlobSet;
 use graph::{BuildDep, BuildSpec, BuildSpecRef, SubsetInput, Transitives};
 use lcache::{CacheErr, MetaInner, PendingDir};
 use ot::{OpTracker, Operation};
-use sandbox::config::SandboxMapped;
+use sandbox::config::{LayerName, SandboxMapped};
 use tracing::{Instrument, info, info_span};
 
 /// The return value of a successful build of a build-spec.
@@ -31,9 +27,10 @@ pub struct SpecBuild<'a, SF: crate::SourceFetcher> {
     /// Does not override `Local` or `Source` variant build_deps - those will
     /// always be made present automatically.
     ///
-    /// Ordered: `rootfs_mapped` passes these to the sandbox, which hardlinks
-    /// them first-writer-wins, so iteration order must be deterministic.
-    pub override_deps: Option<BTreeSet<PathBuf>>,
+    /// Each dependency comes with its [LayerName]. The sandbox hardlinks the
+    /// layers first-writer-wins in name order, so the order of this list and
+    /// the host paths in it do not change the box.
+    pub override_deps: Option<Vec<(LayerName, PathBuf)>>,
 
     pub stdout_writer: Option<Box<dyn tokio::io::AsyncWrite + Unpin + Send + Sync>>,
     pub stderr_writer: Option<Box<dyn tokio::io::AsyncWrite + Unpin + Send + Sync>>,
@@ -128,7 +125,7 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
         &self,
         build: &BuildSpec,
         opts: &Options<'a>,
-    ) -> Result<(HashSet<SandboxMapped>, bool, bool), Error> {
+    ) -> Result<(Vec<(LayerName, SandboxMapped)>, bool, bool), Error> {
         if let Some(deps) = &self.override_deps {
             // Outside a box, a build with overridden dependencies gets the network. In a box
             // only a patched build does: any other build's own `needs` decide.
@@ -138,21 +135,27 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
                 crate::build_box::declared_needs(opts.graph, self.spec)
             };
             return Ok((
-                deps.iter().map(|p| SandboxMapped::Dir(p.clone())).collect(),
+                deps.iter()
+                    .map(|(name, p)| (name.clone(), SandboxMapped::Dir(p.clone())))
+                    .collect(),
                 needs_dns,
                 needs_internet,
             ));
         }
 
-        let mut dependencies = HashSet::new();
+        let mut dependencies = Vec::new();
         let transitives = Transitives::new(opts.graph, self.spec, true);
 
         let build_deps: Vec<_> = transitives.transitive_runtime_deps.into_iter().collect();
         for (bsr, dep_info) in build_deps.into_iter() {
             match dep_info.outputs {
                 None => {
-                    let cache_dir = opts.cache.read_dir(&opts.graph.spec_hash(&bsr)).unwrap();
-                    dependencies.insert(SandboxMapped::Dir(cache_dir.path().to_path_buf()));
+                    let spec_hash = opts.graph.spec_hash(&bsr);
+                    let cache_dir = opts.cache.read_dir(&spec_hash).unwrap();
+                    dependencies.push((
+                        layer_name(opts.graph, &bsr, None, &spec_hash),
+                        SandboxMapped::Dir(cache_dir.path().to_path_buf()),
+                    ));
                 }
                 Some(outputs) => {
                     let subset = SubsetInput {
@@ -161,30 +164,35 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
                     };
                     let subset_hash = opts.graph.subset_hash(&subset);
 
-                    dependencies.insert(SandboxMapped::Dir(
-                        match opts.cache.read_dir(&subset_hash) {
-                            Ok(cache_dir) => cache_dir,
-                            Err(CacheErr::NotFound) => {
-                                let mut sb = SubsetBuild {
-                                    subset: &subset,
-                                    from_dir: None,
-                                };
-                                let pending_dir = sb.run(opts).await?;
-                                pending_dir.finalize(lcache::EntryMeta {
-                                    inner: MetaInner::Subset(subset.as_spec(opts.graph)),
-                                    fetched: false,
-                                    origin: Some(build.from.as_ref().clone()),
-                                    ..Default::default()
-                                })?;
+                    let name =
+                        layer_name(opts.graph, &bsr, Some(&subset.outputs[..]), &subset_hash);
+                    dependencies.push((
+                        name,
+                        SandboxMapped::Dir(
+                            match opts.cache.read_dir(&subset_hash) {
+                                Ok(cache_dir) => cache_dir,
+                                Err(CacheErr::NotFound) => {
+                                    let mut sb = SubsetBuild {
+                                        subset: &subset,
+                                        from_dir: None,
+                                    };
+                                    let pending_dir = sb.run(opts).await?;
+                                    pending_dir.finalize(lcache::EntryMeta {
+                                        inner: MetaInner::Subset(subset.as_spec(opts.graph)),
+                                        fetched: false,
+                                        origin: Some(build.from.as_ref().clone()),
+                                        ..Default::default()
+                                    })?;
 
-                                opts.cache.read_dir(&subset_hash)?
+                                    opts.cache.read_dir(&subset_hash)?
+                                }
+                                Err(e) => {
+                                    return Err(e.into());
+                                }
                             }
-                            Err(e) => {
-                                return Err(e.into());
-                            }
-                        }
-                        .path()
-                        .to_path_buf(),
+                            .path()
+                            .to_path_buf(),
+                        ),
                     ));
                 }
             }
@@ -292,6 +300,35 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
     }
 }
 
+/// The [LayerName] of the dependency layer `bsr` gives a build: the package's name, the outputs
+/// of a subset of it, and `hash`, a spec hash that is the same on every run for the same layer
+/// (a subset's own hash, or the hash of the package it is taken from). The hash only tells apart
+/// two layers of the same name and outputs, and the loader refuses two packages of one name. A
+/// build's rootfs layers link in this name's order, never in the order of their host paths, which
+/// depend on what was in the cache and on temporary directory names.
+///
+/// # Panics
+///
+/// If `bsr` is not in `graph`. A caller passes the graph the build was planned from, which holds
+/// every build spec the build's layers come from.
+pub fn layer_name(
+    graph: &graph::Graph,
+    bsr: &BuildSpecRef,
+    outputs: Option<&[String]>,
+    hash: &common::SpecHash,
+) -> LayerName {
+    let package = graph
+        .get(bsr)
+        .expect("a layer's build spec is in the graph its build was planned from")
+        .name
+        .clone();
+    LayerName::new(
+        package,
+        outputs.unwrap_or_default().iter().cloned(),
+        hash.0.to_hex().to_string(),
+    )
+}
+
 /// `url` without its credentials, its query and its fragment, or `None`
 /// when it is not a URL.
 pub(crate) fn stripped_url(url: &str) -> Option<String> {
@@ -363,7 +400,7 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
         &self,
         build: &BuildSpec,
         inputs: Vec<SandboxMapped>,
-        rootfs: HashSet<SandboxMapped>,
+        rootfs: Vec<(LayerName, SandboxMapped)>,
         needs_dns: bool,
         needs_internet: bool,
         daemon_id: Option<&String>,
@@ -371,7 +408,7 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
         let needs_network = needs_dns || needs_internet;
         let mut config = sandbox::config::Config::new(&build.name)
             .with_isolated_wd(inputs.into_iter())
-            .with_rootfs(rootfs.into_iter())
+            .with_named_rootfs(rootfs)
             .with_dns(needs_dns)
             // A build that needs neither DNS nor the internet runs in an empty network namespace.
             .with_plan(if needs_network && self.build_box.is_none() {
@@ -511,9 +548,13 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
 
             let mut unmatched: Vec<&str> =
                 output_globs.iter().map(|(name, _)| name.as_str()).collect();
-            for entry in walkdir::WalkDir::new(out_dir.path()) {
-                let entry = entry
-                    .map_err(|e| Error::Other(anyhow!("failed to walk output directory: {}", e)))?;
+            for entry in common::walk::new(out_dir.path()) {
+                let entry = entry.map_err(|e| {
+                    Error::Other(anyhow!(
+                        "failed to walk output directory: {}",
+                        common::walk::error_text(&e)
+                    ))
+                })?;
                 if entry.file_type().is_dir() {
                     continue;
                 }
@@ -897,14 +938,14 @@ mod tests {
         let mut in_a_box = spec_build(&bsr, &fetcher);
         in_a_box.build_box = Some(build_box(Some(some_network())));
         let config = in_a_box
-            .sandbox_config(build, Vec::new(), HashSet::new(), true, true, None)
+            .sandbox_config(build, Vec::new(), Vec::new(), true, true, None)
             .unwrap();
         assert!(config.network.is_some());
         assert_ne!(config.plan, sandbox::NetPlan::host());
 
         let outside = spec_build(&bsr, &fetcher);
         let config = outside
-            .sandbox_config(build, Vec::new(), HashSet::new(), true, true, None)
+            .sandbox_config(build, Vec::new(), Vec::new(), true, true, None)
             .unwrap();
         assert!(config.network.is_none());
         assert_eq!(config.plan, sandbox::NetPlan::host());
@@ -923,7 +964,7 @@ mod tests {
             let mut in_a_box = spec_build(&bsr, &fetcher);
             in_a_box.build_box = Some(build_box(network));
             let config = in_a_box
-                .sandbox_config(build, Vec::new(), HashSet::new(), false, false, None)
+                .sandbox_config(build, Vec::new(), Vec::new(), false, false, None)
                 .unwrap();
             assert!(config.network.is_none());
             assert_eq!(config.plan, sandbox::NetPlan::isolated());
@@ -942,7 +983,7 @@ mod tests {
         let mut in_a_box = spec_build(&bsr, &fetcher);
         in_a_box.build_box = Some(build_box(None));
         let refused = in_a_box
-            .sandbox_config(build, Vec::new(), HashSet::new(), true, false, None)
+            .sandbox_config(build, Vec::new(), Vec::new(), true, false, None)
             .expect_err("the build needs a network its build box does not have");
         assert_eq!(
             refused.to_string(),

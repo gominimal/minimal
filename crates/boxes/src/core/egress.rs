@@ -1588,15 +1588,7 @@ impl Default for ReplyFlows {
 // Host exposures: the client's `[host-exposures]` table.
 // ---------------------------------------------------------------------------
 
-/// The client configuration table that holds the host exposures. Only the
-/// client `config.toml` sets it. A project cannot.
-pub const HOST_EXPOSURES_TABLE: &str = "host-exposures";
-
-/// The warning for a project `minimal.toml` with a `[host-exposures]`
-/// table.
-pub const PROJECT_HOST_EXPOSURES_IGNORED: &str = "minimal.toml has a [host-exposures] table. \
-     A project cannot open host ports to its boxes, so the table is ignored. Put the table in \
-     your own config.toml instead. Run `min dirs` to find that file.";
+use client_config::host_exposures::{HOST_EXPOSURES_TABLE, PROJECT_HOST_EXPOSURES_IGNORED};
 
 /// Returns whether `keys` hold a `[host-exposures]` table, and logs
 /// [`PROJECT_HOST_EXPOSURES_IGNORED`] once when they do.

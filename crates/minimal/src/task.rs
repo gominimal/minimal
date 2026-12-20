@@ -10,7 +10,7 @@ use anyhow::{Context as _, bail};
 use tokio::io::AsyncWriteExt as _;
 use tracing::Instrument as _;
 
-use crate::{BoxRmArgs, BoxRunArgs, BoxStopArgs, GlobalArgs, TypedBoxListArgs};
+use crate::{BoxRunArgs, GlobalArgs};
 
 /// A task's non-zero exit status, carried as a typed error so `main.rs` can downcast it and exit
 /// with the task's own code instead of printing an error. The task's output has already streamed
@@ -117,7 +117,7 @@ pub(crate) fn removed_task_path_flag<'a>(typed: &[String], args: &'a [String]) -
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MisplacedFlag {
     Network,
-    RemovedPath(RunVerb),
+    RemovedPath(&'static str),
 }
 
 /// The refusal of a run with one of its own network flags among the
@@ -148,13 +148,12 @@ impl RunFlagMisplaced {
         }
     }
 
-    /// The refusal of `min task run <entry>` or `min box run <entry>`, as
-    /// `verb` says, with `arg`, `--path` alone or as `--path=<value>`, among
-    /// its arguments.
+    /// The refusal of `<command> <entry>`, a run, with `arg`, `--path`
+    /// alone or as `--path=<value>`, among its arguments.
     #[must_use]
-    pub(crate) fn removed_path(verb: RunVerb, entry: &str, arg: &str) -> Self {
+    pub(crate) fn removed_path(command: &'static str, entry: &str, arg: &str) -> Self {
         Self {
-            kind: MisplacedFlag::RemovedPath(verb),
+            kind: MisplacedFlag::RemovedPath(command),
             ..Self::new(entry, arg)
         }
     }
@@ -171,8 +170,7 @@ impl std::fmt::Display for RunFlagMisplaced {
                  {entry} to set the box's network, or put -- between {entry} and its arguments \
                  to pass it to the task."
             ),
-            MisplacedFlag::RemovedPath(verb) => {
-                let command = verb.command();
+            MisplacedFlag::RemovedPath(command) => {
                 let with_dir = command.replacen("min ", "min -C <dir> ", 1);
                 write!(
                     f,
@@ -316,6 +314,73 @@ pub(crate) fn refuse_connection_vars(
     refused.map_or(Ok(()), Err)
 }
 
+/// The refusal of a run by the judgement of its task's attachment entries
+/// outside `~/` ([`gate_task_attachments`]): an entry the user's
+/// `[patches]` policy denies, one no rule decides where no one can be
+/// asked, one the person did not approve, or one that is neither under `~/`
+/// nor an absolute path. The run refuses it before it creates anything, and
+/// `main.rs` ends the command with [`Self::EXIT_CODE`], the code the box
+/// host's launch gives an entry outside `~/` that no run approved.
+#[derive(Debug)]
+pub struct TaskAttachmentsRefused(anyhow::Error);
+
+impl TaskAttachmentsRefused {
+    pub const EXIT_CODE: u8 = 3;
+
+    /// The refusal whose reason is `error`.
+    #[must_use]
+    pub fn new(error: anyhow::Error) -> Self {
+        Self(error)
+    }
+}
+
+impl std::fmt::Display for TaskAttachmentsRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}\nNo box was created.", self.0)
+    }
+}
+
+impl std::error::Error for TaskAttachmentsRefused {}
+
+/// What a refusal of a host entry adds when the box would run in a VM.
+const HOST_ENTRY_IN_A_VM: &str = "This task's box would run in a VM, which mounts no path of this \
+     machine outside ~/, so an approval would not let it start there. Drop the entry to run the task \
+     in a VM.";
+
+/// `command`, the run the person typed (`min task run` or `min box run`), as
+/// the same run on the native daemon.
+fn on_native_daemon(command: &str) -> String {
+    command.strip_prefix("min ").map_or_else(
+        || command.to_owned(),
+        |verb| format!("min --provider local {verb}"),
+    )
+}
+
+/// `error`, with [`HOST_ENTRY_IN_A_VM`] after it when `in_vm`. On Linux it
+/// also names the other choice for task `task_name`: `command`, the run the
+/// person typed, on the native daemon, which can mount the path once the
+/// policy allows it. On macOS every box runs in a VM.
+fn under_vm(in_vm: bool, command: &str, task_name: &str, error: anyhow::Error) -> anyhow::Error {
+    if !in_vm {
+        error
+    } else if cfg!(target_os = "linux") {
+        anyhow::anyhow!(
+            "{error:#}\n{HOST_ENTRY_IN_A_VM} To keep the entry, run the task on the native daemon, \
+             which can mount the path once your policy allows it: \
+             `{run} {task}`.",
+            run = on_native_daemon(command),
+            task = crate::human_errors::printable(task_name),
+        )
+    } else {
+        anyhow::anyhow!("{error:#}\n{HOST_ENTRY_IN_A_VM}")
+    }
+}
+
+/// `error` as a [`TaskAttachmentsRefused`].
+fn attachments_refused(error: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(TaskAttachmentsRefused::new(error))
+}
+
 /// The refusal of a run whose arguments do not match its task's `args`
 /// schema. The run refuses it before it creates anything, and `main.rs`
 /// ends the command with [`Self::EXIT_CODE`]. It prints the styled usage on
@@ -350,7 +415,8 @@ enum NoRunCommand {
     Steps,
     /// The task's `exec` names no program.
     Empty,
-    /// The task's strings do not evaluate.
+    /// The task's strings do not evaluate, or the entry's `args` need a
+    /// value that a start does not pass.
     Evaluation(String),
     /// The task's `env_vars` sets a name its arguments set too.
     ArgVar(String),
@@ -566,10 +632,11 @@ pub(crate) fn run_command(
     resolve_run_command(verb, task, declared, args, false)
 }
 
-/// The command the box of a start's entry `entry` runs on its terminal:
-/// its run command resolved as [`run_command`] resolves a
-/// task's with no arguments. A start passes its entry no arguments, and the
-/// entry's `args` are not read, so no usage refusal names a command.
+/// The command the box of the entry `entry` runs as its first process,
+/// as the create's spec builder resolves it for any box: its run command
+/// with `args` applied, as [`run_command`] resolves a task's. A run
+/// resolves its command with [`run_command`] first, so its refusals name
+/// the command that was typed. This one's are worded for a start.
 ///
 /// # Errors
 ///
@@ -578,8 +645,9 @@ pub(crate) fn run_command(
 pub(crate) fn entry_run_command(
     entry: &str,
     declared: &mfile::Task,
+    args: &[String],
 ) -> Result<mctx::RunCommand, anyhow::Error> {
-    resolve_run_command("min session start", entry, declared, &[], true)
+    resolve_run_command("min session start", entry, declared, args, true)
 }
 
 fn resolve_run_command(
@@ -596,6 +664,14 @@ fn resolve_run_command(
         entry,
     };
     mctx::task_run_command(declared, verb, task, args).map_err(|error| match error {
+        // The usage text names a command that takes the arguments, and no
+        // command passes arguments to an entry with a terminal.
+        mctx::RunCommandError::Usage { .. } if entry => refused(NoRunCommand::Evaluation(
+            "it declares `args` with no `default`, and a start passes no arguments. Set a \
+             `default` for each of them in minimal.toml"
+                .to_string(),
+        ))
+        .into(),
         mctx::RunCommandError::Usage { plain, ansi } => TaskArgsRefused { plain, ansi }.into(),
         mctx::RunCommandError::Steps => refused(NoRunCommand::Steps).into(),
         mctx::RunCommandError::NoCommand => refused(NoRunCommand::Empty).into(),
@@ -657,28 +733,13 @@ pub(crate) fn run_start_refusal(
     }
 }
 
-/// The verb a run came from: `min task run` or `min box run`. Both share
-/// one run path ([`run_entry`]). The verb only names the command in the
-/// run's span and in its refusals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RunVerb {
-    Task,
-    Box,
-}
-
-impl RunVerb {
-    pub(crate) fn command(self) -> &'static str {
-        match self {
-            Self::Task => "min task run",
-            Self::Box => "min box run",
-        }
-    }
-}
-
 /// What a run creates its box from, whichever verb typed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RunEntry {
-    pub verb: RunVerb,
+    /// The noun the run was typed under.
+    pub filter: crate::TypeFilter,
+    /// The command as typed, such as `min task run`.
+    pub command: &'static str,
     pub entry: String,
     pub detach: bool,
     /// The override flags, as a start takes them.
@@ -691,20 +752,16 @@ pub(crate) struct RunEntry {
 
 impl RunEntry {
     /// The create of this run's box: the
-    /// run's flags on the activation's, with no attach, and the run that
-    /// the box ends with by running `command`. `task_env` holds the
-    /// variables the run stages for that command, `policy` is the user
-    /// policy they were gated by, and `proxy` the host's proxy facts.
+    /// run's flags on the activation's, and the arguments typed after the
+    /// entry's name. `policy` is the user policy the run gated its
+    /// command's variables by, and `proxy` the host's proxy facts.
     pub(crate) fn activation(
         &self,
-        command: mctx::RunCommand,
-        task_env: &minimald_rpc::taskenv::TaskEnv,
         policy: boxes::core::policy::UserPolicy,
         proxy: crate::ProxyHost,
     ) -> crate::BoxCreate {
         let mut args = crate::ActivateArgs::unflagged();
         args.name.clone_from(&self.box_name);
-        args.attach = false;
         let overrides = &self.overrides;
         args.network = overrides.network;
         args.ingress.clone_from(&overrides.ingress);
@@ -721,15 +778,18 @@ impl RunEntry {
             options: crate::ActivationOptions {
                 offer_scaffold: false,
                 entry: Some(self.entry.clone()),
+                // The settings `refuse_run_entry_verb` lets a run have.
+                entry_io: Some(crate::SpecIo {
+                    pty_enabled: false,
+                    lifetime: mfile::spec::Lifetime::UntilComplete,
+                }),
                 box_name: self.box_name.clone(),
                 quic443: other.quic443,
                 vpn_network_names: other.vpn_network_names.clone(),
+                entry_args: self.args.clone(),
+                // Set by the run, from its judgement of the task's entries.
+                host_task_attachments: Vec::new(),
             },
-            run: Some(crate::EntrypointRun {
-                staged_vars: task_env.set.keys().chain(&task_env.drop).cloned().collect(),
-                command,
-                verb: self.verb.command(),
-            }),
             user_policy: Some(policy),
             proxy_host: proxy,
         }
@@ -737,10 +797,12 @@ impl RunEntry {
 }
 
 impl RunEntry {
-    /// The run that `verb` asks for with `args`.
-    pub(crate) fn new(verb: RunVerb, args: BoxRunArgs) -> Self {
+    /// The run that `command`, typed under the noun of `filter`, asks for
+    /// with `args`.
+    pub(crate) fn new(filter: crate::TypeFilter, command: &'static str, args: BoxRunArgs) -> Self {
         Self {
-            verb,
+            filter,
+            command,
             entry: args.entry,
             detach: args.detach,
             overrides: args.overrides,
@@ -891,12 +953,17 @@ impl std::error::Error for TaskFileInvalid {}
 /// declaration. Errors name the fix: untrimmed name → the whitespace rejection; no
 /// config → `min init`; unknown task → the declared list.
 ///
-/// `as_task` is true for `min task run`: its unknown-task list leaves out
-/// the entries that run only through `min box run`.
+/// The declaration comes back rather than being discarded because the
+/// client needs its `env_vars` to resolve them here — see
+/// [`resolve_task_env`].
+///
+/// `command` is the run as typed, under the noun of `filter`: the
+/// unknown-task list leaves out the entries the noun does not cover.
 pub(crate) fn declared_task(
     dir: &camino::Utf8Path,
     task: &str,
-    as_task: bool,
+    filter: crate::TypeFilter,
+    command: &'static str,
 ) -> Result<mfile::Task, anyhow::Error> {
     // Rejected before any lookup: the daemon trims the task name out of the
     // exec command string, so a name with leading or trailing whitespace can
@@ -905,7 +972,7 @@ pub(crate) fn declared_task(
         bail!(untrimmed_task_message(task));
     }
     crate::human_errors::note_project_dir(dir.as_std_path());
-    let file = match mfile::File::from_dir_recursive(dir.as_std_path()) {
+    let file = match crate::project_file(dir) {
         Ok(f) => f,
         Err(mfile::Error::NotFound) => {
             return Err(ProjectFileNotFound {
@@ -924,36 +991,16 @@ pub(crate) fn declared_task(
     if let Some(error) = file.task_entry_refusal(task) {
         return Err(TaskFileInvalid { error }.into());
     }
-    let unlisted = if as_task {
-        crate::box_rooted_entries(dir)
-    } else {
-        std::collections::BTreeSet::new()
-    };
+    let unlisted = crate::excluded_entries(dir, filter);
     Err(TaskNotFound {
         message: unknown_task_message(&file, task, &unlisted),
         unknown: Some(UnknownTask {
             task: task.to_owned(),
             declared: declared_task_names(&file, &unlisted),
-            command: if as_task {
-                "min task run"
-            } else {
-                "min box run"
-            },
+            command,
         }),
     }
     .into())
-}
-
-/// The names of the `env_vars` that an echo `task` declares in its own
-/// table, and none for any other task. An echo task reads no variable
-/// ([`resolve_task_env`]), so the run keeps these names out of the box's
-/// composition: the compose would gate each one, and would fail the run
-/// over an inherited variable that this shell does not set.
-pub(crate) fn echo_unused_vars(task: &mfile::Task) -> impl Iterator<Item = String> + '_ {
-    task.action
-        .as_echo()
-        .into_iter()
-        .flat_map(|_| task.vars.keys().cloned())
 }
 
 /// Resolve a task's declared `env_vars` against the invoking shell, so the
@@ -1123,23 +1170,438 @@ pub(crate) fn gate_task_env(
         // Persist before propagating a refusal: a rule the user chose to
         // record is theirs whether or not this run goes on to fail.
         let after = hooks.into_final_policy();
-        if after != user_policy {
-            match crate::prompt::save_user_policy(policy_path, &after) {
-                Ok(()) => eprintln!("Updated {}", policy_path.display()),
-                Err(e) => {
-                    crate::client_file::defer(&crate::prompt::policy_save_report(
-                        policy_path,
-                        &after,
-                        &e,
-                    ));
-                }
-            }
-        }
+        save_amended_policy(policy_path, &user_policy, &after);
         let task_env = task_env?;
         // Print what was not saved, and fail for a write that failed.
         crate::client_file::finish_after_attach(Ok(()))?;
         Ok((task_env, after))
     }
+}
+
+/// Saves `after`, the policy a prompt left, when it differs from `before`.
+/// A save that fails is deferred to [`crate::client_file::finish_after_attach`].
+fn save_amended_policy(
+    policy_path: &std::path::Path,
+    before: &boxes::core::policy::UserPolicy,
+    after: &boxes::core::policy::UserPolicy,
+) {
+    if after == before {
+        return;
+    }
+    match crate::prompt::save_user_policy(policy_path, after) {
+        Ok(()) => eprintln!("Updated {}", policy_path.display()),
+        Err(e) => {
+            crate::client_file::defer(&crate::prompt::policy_save_report(policy_path, after, &e));
+        }
+    }
+}
+
+/// The entries of `attachment`, task `task_name`'s table, that are not under
+/// `~/`. Each names a path on this machine.
+///
+/// # Errors
+///
+/// An entry that is neither under `~/` nor an absolute path.
+fn host_attachment_entries(
+    task_name: &str,
+    attachment: &mfile::EnvAttachments,
+) -> Result<mfile::EnvAttachments, anyhow::Error> {
+    let mut outside = mfile::EnvAttachments::default();
+    for (kind, declared, kept) in [
+        ("attachments.dir", &attachment.dir, &mut outside.dir),
+        ("attachments.file", &attachment.file, &mut outside.file),
+    ] {
+        for (entry, setting) in declared {
+            if entry.starts_with("~/") {
+                continue;
+            }
+            if !std::path::Path::new(entry).is_absolute() {
+                bail!(
+                    "task '{task_name}' declares {kind}.\"{entry}\", which is neither under \
+                     `~/` nor an absolute path. In the project's minimal.toml, write \
+                     `~/{entry}` for a path in the box's home, or an absolute path for one on \
+                     this machine. A box mounts an absolute path only once the `[patches]` \
+                     section of your user policy allows it, by an `allow` rule or at the \
+                     prompt, and a box in a VM cannot mount one."
+                );
+            }
+            kept.insert(entry.clone(), setting.clone());
+        }
+    }
+    Ok(outside)
+}
+
+/// `outside` as the box's record holds it: an entry in `kept` with the
+/// setting the task declares, any other as ignored.
+fn held_attachments(
+    outside: &mfile::EnvAttachments,
+    kept: &mfile::EnvAttachments,
+) -> Vec<boxes::HostTaskAttachment> {
+    use boxes::HostTaskAttachmentDecision as Decision;
+    let mut held = Vec::new();
+    for (file, declared, kept) in [
+        (false, &outside.dir, &kept.dir),
+        (true, &outside.file, &kept.file),
+    ] {
+        for (path, setting) in declared {
+            let decision = if !kept.contains_key(path) {
+                Decision::Ignored
+            } else {
+                match setting {
+                    mfile::AttachmentSetting::ReadOnly => Decision::ReadOnly,
+                    mfile::AttachmentSetting::ReadWrite => Decision::ReadWrite,
+                }
+            };
+            held.push(boxes::HostTaskAttachment {
+                path: path.clone(),
+                file,
+                decision,
+            });
+        }
+    }
+    held
+}
+
+/// Refuses a run whose task declares in `attachment` an entry outside `~/`,
+/// while the version-skew override is set (`skew_override`,
+/// [`minimal_client::SKEW_OVERRIDE_VAR`]). The override sends the create no
+/// version assertion, so a daemon of another build accepts it, and one that
+/// predates the approval drops it and refuses the entry only at the launch,
+/// after the box exists. Refused here, no box is created. The policy's
+/// decision changes nothing, so the run checks this before it judges the
+/// entries, and the person is asked nothing about a run that cannot go on.
+///
+/// # Errors
+///
+/// A [`TaskAttachmentsRefused`] naming the first entry and the variable, or
+/// [`host_attachment_entries`]'s for an entry that is neither under `~/` nor
+/// an absolute path.
+fn refuse_host_entries_under_skew(
+    task_name: &str,
+    attachment: &mfile::EnvAttachments,
+    skew_override: bool,
+) -> Result<(), anyhow::Error> {
+    if !skew_override {
+        return Ok(());
+    }
+    let outside = host_attachment_entries(task_name, attachment).map_err(attachments_refused)?;
+    match outside.dir.keys().chain(outside.file.keys()).next() {
+        Some(path) => Err(attachments_refused(anyhow::anyhow!(
+            "task '{task_name}' declares the attachment `{path}`, which is not under `~/`, \
+             and {var} is set. Under that override this run cannot tell whether the daemon \
+             reads the approval, so it is not run. Unset {var} to run it.",
+            path = path.escape_debug(),
+            var = minimal_client::SKEW_OVERRIDE_VAR,
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Gate a task's `attachments` entries that are not under `~/` against the
+/// user's `[patches]` policy, in the lane the terminal allows: the
+/// interactive prompt on a real terminal, a refusal carrying the
+/// `[patches] allow` snippet anywhere else. An entry under `~/` names a path
+/// in the box and is not judged here.
+///
+/// Returns each such entry as the policy decided it, for the box's record,
+/// and the policy as the prompt left it, which the interactive lane has
+/// already saved. The daemon mounts an entry outside `~/` only as the record
+/// holds it, since the copy of `minimal.toml` it reads is the box's.
+pub(crate) fn gate_task_attachments(
+    global: &GlobalArgs,
+    declared: &mfile::Task,
+    task_name: &str,
+    command: &'static str,
+    project: &camino::Utf8Path,
+    user_policy: boxes::core::policy::UserPolicy,
+    policy_path: &std::path::Path,
+) -> Result<
+    (
+        Vec<boxes::HostTaskAttachment>,
+        boxes::core::policy::UserPolicy,
+    ),
+    anyhow::Error,
+> {
+    // The create picks its host by the same rule.
+    let in_vm = minimal_client::client_host_kind(global.use_minvmd()) == paths::HostKind::Minvmd;
+    gate_host_entries(
+        in_vm,
+        global,
+        declared,
+        task_name,
+        command,
+        project,
+        user_policy,
+        policy_path,
+    )
+}
+
+/// [`gate_task_attachments`] for a box that would run in a VM (`in_vm`) or
+/// on this machine. A daemon in a VM mounts no entry outside `~/`, approved
+/// or not, so there the person is asked nothing and offered no rule: the run
+/// goes on only when the policy ignores every such entry, and is refused
+/// otherwise, saying why an approval would not help.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments of gate_task_attachments, and whether the box would run in a VM"
+)]
+fn gate_host_entries(
+    in_vm: bool,
+    global: &GlobalArgs,
+    declared: &mfile::Task,
+    task_name: &str,
+    command: &'static str,
+    project: &camino::Utf8Path,
+    user_policy: boxes::core::policy::UserPolicy,
+    policy_path: &std::path::Path,
+) -> Result<
+    (
+        Vec<boxes::HostTaskAttachment>,
+        boxes::core::policy::UserPolicy,
+    ),
+    anyhow::Error,
+> {
+    use mfile::task_attachment_policy as judge;
+
+    let refused =
+        |error: anyhow::Error| attachments_refused(under_vm(in_vm, command, task_name, error));
+
+    let outside =
+        host_attachment_entries(task_name, &declared.attachment).map_err(attachments_refused)?;
+    if outside.dir.is_empty() && outside.file.is_empty() {
+        return Ok((Vec::new(), user_policy));
+    }
+    let home = std::env::home_dir();
+    let vars = judge::ProcessEnv::current();
+    let host = HostEntryJudge {
+        task_name,
+        outside: &outside,
+        policy_path,
+        project: project.as_std_path(),
+        home: home.as_deref(),
+        vars: &vars,
+    };
+    // An allowed entry inside another one that is read-write is refused
+    // before anything is reported, as a denial is.
+    let report = |kept: &mfile::EnvAttachments, ignored: &[String]| {
+        host.refuse_nested(kept).map_err(refused)?;
+        for entry in ignored {
+            eprintln!(
+                "task '{task_name}': your policy ignores the attachment `{entry}`; it is not \
+                 mounted"
+            );
+        }
+        Ok::<_, anyhow::Error>(held_attachments(&outside, kept))
+    };
+    if in_vm {
+        let first = host.entries(&user_policy).map_err(refused)?;
+        let mounted = outside
+            .dir
+            .keys()
+            .chain(outside.file.keys())
+            .find(|path| !first.ignored.contains(path));
+        if let Some(path) = mounted {
+            return Err(refused(anyhow::anyhow!(
+                "task '{task_name}' declares the attachment `{path}`, which is not under `~/`.",
+                path = path.escape_debug(),
+            )));
+        }
+        return Ok((report(&first.kept, &first.ignored)?, user_policy));
+    }
+    if global.no_input || !crate::can_prompt_interactively() {
+        let (kept, ignored) = host.decided(&user_policy).map_err(refused)?;
+        return Ok((report(&kept, &ignored)?, user_policy));
+    }
+    let source = boxes::core::source::Source::Project {
+        path: paths::HostPath::try_new(project.to_owned()).context("Invalid project path")?,
+    };
+    let (kept, ignored, after) = ask_host_entries(&host, &user_policy, |asked| {
+        let hooks = crate::prompt::InteractivePrompt::new(policy_path, user_policy.clone());
+        let answer = hooks.on_host_entry_unapproved(&source, asked);
+        (answer, hooks.into_final_policy())
+    })
+    .map_err(refused)?;
+    if after != user_policy {
+        // Print what was not saved, and fail for a write that failed.
+        crate::client_file::finish_after_attach(Ok(()))?;
+    }
+    Ok((report(&kept, &ignored)?, after))
+}
+
+/// What judging task `task_name`'s attachment entries outside `~/`
+/// (`outside`) against the user's `[patches]` policy reads.
+struct HostEntryJudge<'a> {
+    task_name: &'a str,
+    outside: &'a mfile::EnvAttachments,
+    policy_path: &'a std::path::Path,
+    project: &'a std::path::Path,
+    /// What `~/` expands to.
+    home: Option<&'a std::path::Path>,
+    vars: &'a mfile::task_attachment_policy::ProcessEnv,
+}
+
+impl HostEntryJudge<'_> {
+    /// Every entry as `policy` decides it, with the paths no rule decides.
+    fn entries(
+        &self,
+        policy: &boxes::core::policy::UserPolicy,
+    ) -> anyhow::Result<mfile::task_attachment_policy::TaskAttachmentJudgement> {
+        mfile::task_attachment_policy::judge_task_attachment_entries(
+            self.task_name,
+            self.outside,
+            policy,
+            self.policy_path,
+            self.project,
+            self.home,
+            self.vars,
+        )
+    }
+
+    /// The entries `policy` keeps and the declared form of each one it
+    /// ignores. An entry no rule decides is refused with the
+    /// `[patches] allow` lines that would approve it.
+    fn decided(
+        &self,
+        policy: &boxes::core::policy::UserPolicy,
+    ) -> anyhow::Result<(mfile::EnvAttachments, Vec<String>)> {
+        mfile::task_attachment_policy::judge_task_attachments(
+            self.task_name,
+            self.outside,
+            policy,
+            self.policy_path,
+            self.project,
+            self.home,
+            self.vars,
+        )
+    }
+
+    /// Refuses an entry of `entries` inside a read-write directory entry
+    /// among them, or at its path.
+    fn refuse_nested(&self, entries: &mfile::EnvAttachments) -> anyhow::Result<()> {
+        mfile::task_attachment_policy::refuse_entries_inside_read_write(
+            self.task_name,
+            entries,
+            self.home,
+        )
+    }
+
+    /// The entries that could be mounted: every one but those in `ignored`.
+    fn mountable(&self, ignored: &[String]) -> mfile::EnvAttachments {
+        let mut mountable = self.outside.clone();
+        mountable.dir.retain(|path, _| !ignored.contains(path));
+        mountable.file.retain(|path, _| !ignored.contains(path));
+        mountable
+    }
+}
+
+/// The answer of a prompt about a task's attachment entries outside `~/`,
+/// and the policy it left with the rules chosen for good.
+type HostEntryAnswer = (
+    boxes::core::hooks::HookResult<boxes::core::policy::AttachmentsPolicy>,
+    boxes::core::policy::UserPolicy,
+);
+
+/// The lane of [`gate_host_entries`] that can ask, with `ask` standing for
+/// the prompt.
+///
+/// An entry inside a read-write entry, among those that could be mounted
+/// (every entry the policy does not ignore), is refused before anyone is
+/// asked: no approval would let the pair mount. `ask` is given each path no
+/// rule decides, with the setting of the entry that names it, and returns
+/// the answer and the policy the prompt left. That policy is saved when it
+/// differs from `user_policy`, before an abort is reported. A choice made for
+/// this run alone joins a copy of it that is judged once more and never
+/// saved.
+///
+/// Returns the entries kept, the declared form of each entry ignored, and
+/// the policy the prompt left, without the choices made for this run alone.
+///
+/// # Errors
+///
+/// The refusal of a pair of nested entries, of a denied entry, or of an
+/// aborted prompt.
+fn ask_host_entries(
+    judge: &HostEntryJudge<'_>,
+    user_policy: &boxes::core::policy::UserPolicy,
+    ask: impl FnOnce(&[(&camino::Utf8Path, mfile::AttachmentSetting)]) -> HostEntryAnswer,
+) -> Result<
+    (
+        mfile::EnvAttachments,
+        Vec<String>,
+        boxes::core::policy::UserPolicy,
+    ),
+    anyhow::Error,
+> {
+    use boxes::core::decision::ItemDecision;
+    use boxes::core::hooks::HookResult;
+
+    let first = judge.entries(user_policy)?;
+    judge.refuse_nested(&judge.mountable(&first.ignored))?;
+    if first.undecided.is_empty() {
+        return Ok((first.kept, first.ignored, user_policy.clone()));
+    }
+    let asked: Vec<(&camino::Utf8Path, mfile::AttachmentSetting)> = first
+        .undecided
+        .iter()
+        .map(|path| {
+            (
+                camino::Utf8Path::new(path),
+                asked_setting(judge.outside, path),
+            )
+        })
+        .collect();
+    let (answer, after) = ask(&asked);
+    // Persist before propagating a refusal, as `gate_task_env` does.
+    save_amended_policy(judge.policy_path, user_policy, &after);
+    let HookResult::Decided { decisions, .. } = answer else {
+        return Err(anyhow::anyhow!(
+            "task '{task_name}' was not run: an attachment it declares was not approved",
+            task_name = judge.task_name,
+        ));
+    };
+    // A choice made for this run alone joins a copy of the policy that is
+    // judged once more and never saved.
+    let mut allow = after.attachments().allow().to_vec();
+    let mut ignore = after.attachments().ignore().to_vec();
+    for ((path, _), decision) in asked.iter().zip(decisions) {
+        let pattern = boxes::core::expansion::literal_policy_pattern(path.as_str());
+        match decision {
+            ItemDecision::AllowOnce => allow.push(pattern),
+            ItemDecision::IgnoreOnce => ignore.push(pattern),
+            ItemDecision::UseRule => {}
+        }
+    }
+    let this_run = after.clone().with_attachments(
+        after
+            .attachments()
+            .clone()
+            .with_allow(allow)
+            .with_ignore(ignore),
+    );
+    let (kept, ignored) = judge.decided(&this_run)?;
+    Ok((kept, ignored, after))
+}
+
+/// The setting of the entry of `outside` that `asked` names, a path the prompt asks about:
+/// the declared path, or the path it resolves to through a symbolic link. Read-write when
+/// any entry that names it is, and when none does, so the question never understates
+/// the access.
+fn asked_setting(outside: &mfile::EnvAttachments, asked: &str) -> mfile::AttachmentSetting {
+    let asked = std::path::Path::new(asked);
+    let names = |declared: &str| {
+        std::path::Path::new(declared) == asked
+            || std::fs::canonicalize(declared).is_ok_and(|resolved| resolved == asked)
+    };
+    let mut setting = None;
+    for (declared, declared_setting) in outside.dir.iter().chain(&outside.file) {
+        if names(declared.as_str()) {
+            if *declared_setting == mfile::AttachmentSetting::ReadWrite {
+                return mfile::AttachmentSetting::ReadWrite;
+            }
+            setting = Some(mfile::AttachmentSetting::ReadOnly);
+        }
+    }
+    setting.unwrap_or(mfile::AttachmentSetting::ReadWrite)
 }
 
 /// The non-interactive lane's hook: records what the policy could not
@@ -1471,47 +1933,16 @@ where
     Ok(exit_status)
 }
 
-/// Run a declared task in a box of its own: create the box with the task's
-/// command as its first process, relay that process's output and exit
-/// code, and let the box end when the process returns.
-pub async fn cmd_task_run(global: &GlobalArgs, args: BoxRunArgs) -> Result<(), anyhow::Error> {
-    // macOS resolves no provider and always runs boxes on a VM host, so
-    // the host kind decides, not the flag alone.
-    crate::human_errors::note_task_run(
-        &args.entry,
-        crate::client::client_host_kind(global.use_minvmd()) == paths::HostKind::Minvmd,
-    );
-    run_entry(global, RunEntry::new(RunVerb::Task, args))
-        .await
-        .map(drop)
-}
-
-/// `min task list [--all]`: `min box list`, with
-/// only the task boxes of the current project, or of every project. The
-/// daemon keeps a task's record after the task ends, so an exited task
-/// stays in the list until `min box prune` or `min box rm` removes it.
-pub async fn cmd_task_list(
+/// `min box run <entry>`, and `min task run <entry>` under the task noun:
+/// run a declared entry in a box of its own. `command` is the run as
+/// typed, under the noun of `filter`.
+pub async fn cmd_box_run(
     global: &GlobalArgs,
-    args: TypedBoxListArgs,
+    args: BoxRunArgs,
+    filter: crate::TypeFilter,
+    command: &'static str,
 ) -> Result<(), anyhow::Error> {
-    crate::cmd::cmd_typed_box_list(global, args, boxes::TASK_BOX_TYPE, "task list").await
-}
-
-/// `min task stop <box>`: `min box stop`, filtered to task
-/// boxes.
-pub async fn cmd_task_stop(global: &GlobalArgs, args: BoxStopArgs) -> Result<(), anyhow::Error> {
-    crate::cmd::cmd_typed_box_stop(global, args, boxes::TASK_BOX_TYPE, "task stop").await
-}
-
-/// `min task rm <box>`: `min box rm`, filtered to task boxes.
-pub async fn cmd_task_rm(global: &GlobalArgs, args: BoxRmArgs) -> Result<(), anyhow::Error> {
-    crate::cmd::cmd_typed_box_rm(global, args, boxes::TASK_BOX_TYPE, "task rm").await
-}
-
-/// `min box run <entry>`: the run of [`cmd_task_run`], from an entry the
-/// project declares. Both verbs share [`run_entry`].
-pub async fn cmd_box_run(global: &GlobalArgs, args: BoxRunArgs) -> Result<(), anyhow::Error> {
-    run_entry(global, RunEntry::new(RunVerb::Box, args))
+    run_entry(global, RunEntry::new(filter, command, args))
         .await
         .map(drop)
 }
@@ -1535,6 +1966,10 @@ pub(crate) async fn run_entry_with(
     args: RunEntry,
     proxy: crate::ProxyHost,
 ) -> Result<boxes::SessionId, anyhow::Error> {
+    if !crate::in_one_project_reading() {
+        return crate::with_one_project_reading(Box::pin(run_entry_with(global, args, proxy)))
+            .await;
+    }
     // A network flag typed after the task's first argument would reach the
     // task and leave the box's network unset, so the run refuses it.
     let typed = std::env::args_os()
@@ -1547,7 +1982,7 @@ pub(crate) async fn run_entry_with(
     // after the entry's name parses as an argument, so the run refuses it
     // here, before any box exists.
     if let Some(arg) = removed_task_path_flag(&typed, &args.args) {
-        return Err(RunFlagMisplaced::removed_path(args.verb, &args.entry, arg).into());
+        return Err(RunFlagMisplaced::removed_path(args.command, &args.entry, arg).into());
     }
     // The project is `-C`/`--repo-dir`, else the cwd.
     let effective_path = global
@@ -1564,7 +1999,7 @@ pub(crate) async fn run_entry_with(
     // creates anything. A lifetime other than `until_complete` from any
     // layer of the entry's expansion is one of them. A broken file is left
     // to `declared_task`, which names it.
-    match mfile::File::from_dir_recursive(utf8_path.as_std_path()) {
+    match crate::project_file(&utf8_path) {
         Ok(file) => {
             // The load prints nothing. Its deprecation hints and
             // unknown-field warnings print here, on stderr, each once.
@@ -1580,23 +2015,19 @@ pub(crate) async fn run_entry_with(
                 &utf8_path,
                 Some(&file),
                 &args.entry,
-                args.verb.command(),
-                args.verb == RunVerb::Task,
+                args.filter,
+                args.command,
             )?;
         }
-        Err(mfile::Error::NotFound) => crate::refuse_run_entry_verb(
-            &utf8_path,
-            None,
-            &args.entry,
-            args.verb.command(),
-            args.verb == RunVerb::Task,
-        )?,
+        Err(mfile::Error::NotFound) => {
+            crate::refuse_run_entry_verb(&utf8_path, None, &args.entry, args.filter, args.command)?;
+        }
         Err(_) => {}
     }
     // A declared task is never interactive: the load refuses one.
     // It is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose
     // type's built-in root is `task`.
-    let declared = declared_task(&utf8_path, &args.entry, args.verb == RunVerb::Task)?;
+    let declared = declared_task(&utf8_path, &args.entry, args.filter, args.command)?;
     // Read before the create because the env resolution below is gated on
     // it: a malformed policy, or a variable the policy refuses, must fail
     // with no box built.
@@ -1630,13 +2061,33 @@ pub(crate) async fn run_entry_with(
     // host's `minimal.toml` before anything is created: an argument the
     // task's `args` schema refuses, an empty `exec` or a string that does
     // not evaluate ends the run here. The load already refused `cmdcmd`.
-    let command = run_command(args.verb.command(), &args.entry, &declared, &args.args)?;
-    join_run_command_env(args.verb.command(), &args.entry, &command, &mut task_env)?;
+    let command = run_command(args.command, &args.entry, &declared, &args.args)?;
+    join_run_command_env(args.command, &args.entry, &command, &mut task_env)?;
 
-    let mut create = args.activation(command, &task_env, amended_policy, proxy);
-    if let Some(run) = create.run.as_mut() {
-        run.staged_vars.extend(echo_unused_vars(&declared));
-    }
+    // Refused before the entries are judged: under the override no answer
+    // lets the run go on, so nothing is asked.
+    refuse_host_entries_under_skew(
+        &args.entry,
+        &declared.attachment,
+        minimal_client::skew_override_set(),
+    )?;
+    // Judged before the create, as the variables are: an entry the policy
+    // denies, or does not decide where no one can be asked, fails with no
+    // box built.
+    let (host_task_attachments, amended_policy) = gate_task_attachments(
+        global,
+        &declared,
+        &args.entry,
+        args.command,
+        &utf8_path,
+        amended_policy,
+        &policy_path,
+    )?;
+
+    // The box is created as every box the command line starts is created.
+    // Its spec has no terminal and ends with its command.
+    let mut create = args.activation(amended_policy, proxy);
+    create.options.host_task_attachments = host_task_attachments;
     // A variable the box sets for its proxy or git credential
     // helper is refused here, before any create or approval.
     let vars = crate::run_box_connection_vars(global, &create, &utf8_path)?;
@@ -1644,7 +2095,7 @@ pub(crate) async fn run_entry_with(
     let active = match crate::activate_box(global, create).await {
         Ok(active) => active,
         Err(error) => {
-            let mut error = run_start_refusal(args.verb.command(), &args.entry, error);
+            let mut error = run_start_refusal(args.command, &args.entry, error);
             crate::read_holder_verb(global, &mut error).await;
             return Err(error);
         }
@@ -1688,7 +2139,7 @@ pub(crate) async fn run_entry_with(
 
     let span = tracing::info_span!(
         "task_run",
-        verb = args.verb.command(),
+        verb = args.command,
         box_id = %id,
         box_name = %session_name,
         task = %args.entry,
@@ -2175,18 +2626,12 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
-            "[tasks.check]\nexec = [\"true\"]\n",
+            "[tasks.check]\nexec = [\"make\", \"check\", \"--path\", \"prod\"]\n",
         )
         .unwrap();
         let root = camino::Utf8Path::from_path(project.path()).unwrap();
-        let command = mctx::RunCommand {
-            argv: ["/bin/make", "check", "--path", "prod"]
-                .map(String::from)
-                .to_vec(),
-            env: Default::default(),
-        };
-        let spec = crate::plain_run_box_spec(root, "check", &command).expect("the run has a spec");
-        assert!(!spec.pty_enabled, "a run's command runs on pipes");
+        let spec = crate::plain_entry_box_spec(root, "check", &[]).expect("the box has a spec");
+        assert!(!spec.pty_enabled, "a task's command runs on pipes");
         assert_eq!(
             spec.entrypoint,
             mfile::spec::Entrypoint::Exec(
@@ -2251,8 +2696,11 @@ mod tests {
             ),
         ] {
             std::fs::write(project.join(mfile::MFILE_NAME), body).unwrap();
-            for (as_task, want) in [(false, for_box), (true, for_task)] {
-                let error = declared_task(project, "c", as_task).expect_err("no such task");
+            for (filter, command, want) in [
+                (crate::TypeFilter::ANY, "min box run", for_box),
+                (crate::TypeFilter::TASK, "min task run", for_task),
+            ] {
+                let error = declared_task(project, "c", filter, command).expect_err("no such task");
                 let not_found = error.downcast_ref::<TaskNotFound>().expect("not found");
                 assert_eq!(not_found.message, want, "{body}");
             }
@@ -2269,7 +2717,8 @@ mod tests {
         let err = declared_task(
             camino::Utf8Path::new("/nonexistent-task-test"),
             "build ",
-            true,
+            crate::TypeFilter::TASK,
+            "min task run",
         )
         .expect_err("an untrimmed name must be rejected");
         assert!(err.to_string().contains("whitespace"), "got: {err}");
@@ -2803,8 +3252,743 @@ mod tests {
         assert!(out.is_empty(), "nothing to send: {out:?}");
     }
 
+    /// The attachment gate with no prompt, over a task that declares `dir`
+    /// read-write, `~/out` and the file `file` read-only, under `policy`.
+    fn gate_host_attachments(
+        dir: &std::path::Path,
+        file: &std::path::Path,
+        policy: &str,
+    ) -> Result<Vec<boxes::HostTaskAttachment>, anyhow::Error> {
+        let (_dir, project) = project_with(&format!(
+            "[tasks.cache]\nexec = 'true'\n\
+             attachments.dir.{dir:?} = \"read-write\"\n\
+             attachments.dir.\"~/out\" = \"read-write\"\n\
+             attachments.file.{file:?} = \"read-only\"\n",
+            dir = dir.to_str().unwrap(),
+            file = file.to_str().unwrap(),
+        ));
+        let declared = declared_task(&project, "cache", crate::TypeFilter::TASK, "min task run")
+            .expect("the task loads");
+        let config = tempfile::tempdir().unwrap();
+        let policy_path = config.path().join("user_policy.toml");
+        std::fs::write(&policy_path, policy).unwrap();
+        let user_policy = boxes::core::policy::read_user_policy_or_default(&policy_path).unwrap();
+        let global = GlobalArgs {
+            no_input: true,
+            ..Default::default()
+        };
+        gate_host_entries(
+            false,
+            &global,
+            &declared,
+            "cache",
+            "min task run",
+            &project,
+            user_policy.clone(),
+            &policy_path,
+        )
+        .map(|(held, after)| {
+            assert_eq!(after, user_policy, "no prompt, so no rule is added");
+            held
+        })
+    }
+
+    #[test]
+    fn the_attachment_gate_holds_each_entry_outside_home_as_the_policy_decides_it() {
+        use boxes::HostTaskAttachmentDecision as Decision;
+        let host = tempfile::tempdir().unwrap();
+        let host_dir = host.path().canonicalize().unwrap();
+        let dir = host_dir.join("build-cache");
+        let file = host_dir.join("token");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        let held =
+            |path: &std::path::Path, file: bool, decision: Decision| boxes::HostTaskAttachment {
+                path: path.to_str().unwrap().to_owned(),
+                file,
+                decision,
+            };
+
+        let both = format!("[patches]\nallow = [{dir:?}, {file:?}]\n");
+        assert_eq!(
+            gate_host_attachments(&dir, &file, &both).expect("both entries are allowed"),
+            [
+                held(&dir, false, Decision::ReadWrite),
+                held(&file, true, Decision::ReadOnly),
+            ],
+            "an entry under `~/` is not judged and not held"
+        );
+
+        let one_ignored = format!("[patches]\nallow = [{dir:?}]\nignore = [{file:?}]\n");
+        assert_eq!(
+            gate_host_attachments(&dir, &file, &one_ignored).expect("no entry is refused"),
+            [
+                held(&dir, false, Decision::ReadWrite),
+                held(&file, true, Decision::Ignored),
+            ]
+        );
+
+        let undecided =
+            gate_host_attachments(&dir, &file, &format!("[patches]\nallow = [{dir:?}]\n"))
+                .expect_err("an entry no rule decides is refused where no one can be asked")
+                .to_string();
+        assert!(undecided.contains("would require approval"), "{undecided}");
+        assert!(undecided.ends_with("No box was created."), "{undecided}");
+        assert!(undecided.contains(file.to_str().unwrap()), "{undecided}");
+        assert!(!undecided.contains("build-cache"), "{undecided}");
+
+        let denied = gate_host_attachments(
+            &dir,
+            &file,
+            &format!("[patches]\nallow = [{dir:?}, {file:?}]\ndeny = [{file:?}]\n"),
+        )
+        .expect_err("a denied entry refuses the run");
+        assert!(
+            denied.downcast_ref::<TaskAttachmentsRefused>().is_some(),
+            "{denied:?}"
+        );
+        let denied = denied.to_string();
+        assert!(denied.contains("attachments.file"), "{denied}");
+    }
+
+    /// The attachment gate with no prompt, over a task whose attachment lines
+    /// are `entries`, under `policy`.
+    fn gate_entries(
+        entries: &str,
+        policy: &str,
+    ) -> Result<Vec<boxes::HostTaskAttachment>, anyhow::Error> {
+        let (_dir, project) = project_with(&format!("[tasks.cache]\nexec = 'true'\n{entries}"));
+        let declared = declared_task(&project, "cache", crate::TypeFilter::TASK, "min task run")
+            .expect("the task loads");
+        let config = tempfile::tempdir().unwrap();
+        let policy_path = config.path().join("user_policy.toml");
+        std::fs::write(&policy_path, policy).unwrap();
+        let user_policy = boxes::core::policy::read_user_policy_or_default(&policy_path).unwrap();
+        let global = GlobalArgs {
+            no_input: true,
+            ..Default::default()
+        };
+        gate_host_entries(
+            false,
+            &global,
+            &declared,
+            "cache",
+            "min task run",
+            &project,
+            user_policy,
+            &policy_path,
+        )
+        .map(|(held, _)| held)
+    }
+
+    /// An allowed entry inside an allowed read-write directory entry, or at its
+    /// path, is refused before the create with exit 3, naming both; compared
+    /// by component on the declared and the resolved paths. An outer entry
+    /// that is read-only or ignored lets the inner one through.
+    #[test]
+    fn an_entry_inside_a_read_write_entry_is_refused_before_the_create() {
+        let host = tempfile::tempdir().unwrap();
+        let host = host.path().canonicalize().unwrap();
+        let p = |path: std::path::PathBuf| path.to_str().unwrap().to_owned();
+        let work = p(host.join("work"));
+        let cache = format!("{work}/cache");
+        let token = format!("{work}/token");
+        let link = p(host.join("link"));
+        let via_link = format!("{link}/cache");
+        let close = p(host.join("cache"));
+        let cache2 = p(host.join("cache2"));
+        for dir in [&cache, &close, &cache2] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&token, "x").unwrap();
+        std::os::unix::fs::symlink(&work, &link).unwrap();
+        let all = [&work, &cache, &token, &via_link, &close, &cache2];
+        let allow = format!("[patches]\nallow = {all:?}\n");
+        // An outer directory entry and an inner entry of `kind`.
+        let pair = |outer: &str, set: &str, kind: &str, inner: &str, inner_set: &str| {
+            format!(
+                "attachments.dir.{outer:?} = \"{set}\"\n\
+                 attachments.{kind}.{inner:?} = \"{inner_set}\"\n"
+            )
+        };
+        let refused = |entries: String, inner: &str| {
+            let refused = gate_entries(&entries, &allow).expect_err(inner);
+            assert!(
+                refused.downcast_ref::<TaskAttachmentsRefused>().is_some(),
+                "{refused:?}"
+            );
+            let text = refused.to_string();
+            assert!(
+                text.contains(&format!("\"{inner}\" inside the read-write"))
+                    && text.contains(&format!("attachments.dir.\"{work}\""))
+                    && text.ends_with("No box was created."),
+                "{text}"
+            );
+        };
+
+        refused(
+            pair(&work, "read-write", "dir", &cache, "read-only"),
+            &cache,
+        );
+        refused(
+            pair(&work, "read-write", "file", &token, "read-only"),
+            &token,
+        );
+        // Declared elsewhere, the entry resolves inside the outer one.
+        refused(
+            pair(&work, "read-write", "dir", &via_link, "read-only"),
+            &via_link,
+        );
+        // The same path as a directory and as a file: the judge refuses a directory declared as a
+        // file before the pair is looked at.
+        let both = gate_entries(
+            &pair(&work, "read-write", "file", &work, "read-only"),
+            &allow,
+        )
+        .expect_err("a directory declared as a file entry");
+        assert!(
+            both.downcast_ref::<TaskAttachmentsRefused>().is_some(),
+            "{both:?}"
+        );
+        let both = both.to_string();
+        assert!(
+            both.contains("is a directory, and the entry declares a file")
+                && both.ends_with("No box was created."),
+            "{both}"
+        );
+
+        // The holder of a read-only mount cannot change what a path inside it names.
+        gate_entries(
+            &pair(&work, "read-only", "dir", &cache, "read-write"),
+            &allow,
+        )
+        .expect("an outer read-only entry lets the inner one through");
+        // An ignored entry is not mounted.
+        let held = gate_entries(
+            &pair(&work, "read-write", "dir", &cache, "read-write"),
+            &format!("[patches]\nallow = [{cache:?}]\nignore = [{work:?}]\n"),
+        )
+        .expect("an ignored outer entry lets the inner one through");
+        let decisions: Vec<_> = held.iter().map(|h| (h.path.as_str(), h.decision)).collect();
+        assert_eq!(
+            decisions,
+            [
+                (work.as_str(), boxes::HostTaskAttachmentDecision::Ignored),
+                (cache.as_str(), boxes::HostTaskAttachmentDecision::ReadWrite),
+            ]
+        );
+        // A sibling whose name starts with the other's is not inside it.
+        gate_entries(
+            &pair(&close, "read-write", "dir", &cache2, "read-write"),
+            &allow,
+        )
+        .expect("`cache2` is not inside `cache`");
+    }
+
+    /// With input allowed but no terminal to ask on, the gate takes the
+    /// headless lane: an entry no rule decides is refused with the allow
+    /// lines, and nothing is asked. Where a terminal can prompt, as when the
+    /// tests run in one, there is nothing to check.
+    #[test]
+    fn with_no_terminal_the_gate_refuses_an_undecided_entry_without_asking() {
+        if crate::can_prompt_interactively() {
+            return;
+        }
+        let host = tempfile::tempdir().unwrap();
+        let dir = host.path().canonicalize().unwrap().join("build-cache");
+        std::fs::create_dir(&dir).unwrap();
+        let dir = dir.to_str().unwrap().to_owned();
+        let (_project_dir, project) = project_with(&format!(
+            "[tasks.cache]\nexec = 'true'\nattachments.dir.{dir:?} = \"read-write\"\n"
+        ));
+        let declared = declared_task(&project, "cache", crate::TypeFilter::TASK, "min task run")
+            .expect("the task loads");
+        let config = tempfile::tempdir().unwrap();
+        let policy_path = config.path().join("user_policy.toml");
+        let global = GlobalArgs {
+            no_input: false,
+            ..Default::default()
+        };
+        let policy = boxes::core::policy::UserPolicy::empty();
+        let refused = gate_host_entries(
+            false,
+            &global,
+            &declared,
+            "cache",
+            "min task run",
+            &project,
+            policy,
+            &policy_path,
+        )
+        .expect_err("an entry no rule decides is refused where no one can be asked")
+        .to_string();
+        assert!(
+            refused.contains("would require approval") && refused.contains(&dir),
+            "{refused}"
+        );
+    }
+
+    /// Where the box would run in a VM, a host entry that would be mounted is
+    /// refused before anyone is asked, approved or not: the refusal names the
+    /// entry and says that an approval would not let it start there, and it
+    /// offers no rule. An entry the policy ignores does not refuse the run. On
+    /// this machine the refusal of an undecided entry offers the rule and does
+    /// not speak of a VM.
+    #[test]
+    fn a_host_entry_for_a_box_in_a_vm_is_refused_without_asking() {
+        let host = tempfile::tempdir().unwrap();
+        let dir = host.path().canonicalize().unwrap().join("build-cache");
+        std::fs::create_dir(&dir).unwrap();
+        let dir = dir.to_str().unwrap().to_owned();
+        let (_project_dir, project) = project_with(&format!(
+            "[tasks.cache]\nexec = 'true'\nattachments.dir.{dir:?} = \"read-write\"\n"
+        ));
+        let declared = declared_task(&project, "cache", crate::TypeFilter::TASK, "min task run")
+            .expect("the task loads");
+        let config = tempfile::tempdir().unwrap();
+        let policy_path = config.path().join("user_policy.toml");
+        let policy = |text: &str| {
+            std::fs::write(&policy_path, text).unwrap();
+            boxes::core::policy::read_user_policy_or_default(&policy_path).unwrap()
+        };
+        // Input is allowed, so on this machine a terminal would be asked.
+        let global = GlobalArgs::default();
+        let gate = |in_vm: bool, rules: &str| {
+            gate_host_entries(
+                in_vm,
+                &global,
+                &declared,
+                "cache",
+                "min task run",
+                &project,
+                policy(rules),
+                &policy_path,
+            )
+        };
+        let refusal = |rules: &str| {
+            let refused = gate(true, rules).expect_err("a VM mounts no such entry");
+            assert!(
+                refused.downcast_ref::<TaskAttachmentsRefused>().is_some(),
+                "{refused:?}"
+            );
+            refused.to_string()
+        };
+
+        for rules in ["", &format!("[patches]\nallow = [{dir:?}]\n")] {
+            let in_vm = refusal(rules);
+            assert!(
+                in_vm.contains(&format!("`{dir}`, which is not under `~/`"))
+                    && in_vm.contains(HOST_ENTRY_IN_A_VM)
+                    && in_vm.ends_with("No box was created."),
+                "{in_vm}"
+            );
+            assert!(
+                !in_vm.contains("would require approval") && !in_vm.contains("[patches]"),
+                "{in_vm}"
+            );
+            // On Linux the native daemon is the other choice; on macOS every box runs in a VM.
+            assert_eq!(
+                in_vm.contains("run the task on the native daemon")
+                    && in_vm.contains("`min --provider local task run cache`"),
+                cfg!(target_os = "linux"),
+                "{in_vm}"
+            );
+        }
+        // The other choice is the run the person typed, on the native daemon.
+        if cfg!(target_os = "linux") {
+            let typed = gate_host_entries(
+                true,
+                &global,
+                &declared,
+                "cache",
+                "min box run",
+                &project,
+                policy(""),
+                &policy_path,
+            )
+            .expect_err("a VM mounts no such entry")
+            .to_string();
+            assert!(
+                typed.contains("`min --provider local box run cache`"),
+                "{typed}"
+            );
+        }
+        let (held, _) = gate(true, &format!("[patches]\nignore = [{dir:?}]\n"))
+            .expect("an ignored entry is not mounted, so it does not refuse the run");
+        assert_eq!(
+            held,
+            [boxes::HostTaskAttachment {
+                path: dir.clone(),
+                file: false,
+                decision: boxes::HostTaskAttachmentDecision::Ignored,
+            }]
+        );
+
+        // The provider decides which of the two a run is.
+        let by_provider = |provider: crate::Provider| {
+            let global = GlobalArgs {
+                no_input: true,
+                provider: Some(provider),
+                ..Default::default()
+            };
+            gate_task_attachments(
+                &global,
+                &declared,
+                "cache",
+                "min task run",
+                &project,
+                policy(""),
+                &policy_path,
+            )
+            .expect_err("an entry no rule decides is refused where no one can be asked")
+            .to_string()
+        };
+        assert!(
+            by_provider(crate::Provider::LocalMinvmd).contains(HOST_ENTRY_IN_A_VM),
+            "the VM provider"
+        );
+        if !cfg!(target_os = "macos") {
+            let native = by_provider(crate::Provider::Local);
+            assert!(
+                native.contains("would require approval") && !native.contains(HOST_ENTRY_IN_A_VM),
+                "{native}"
+            );
+        }
+    }
+
+    /// Under the version-skew override a run whose task declares an entry
+    /// outside `~/` is refused before the entries are judged, with exit 3,
+    /// naming the entry and the variable. Without the override, or with no
+    /// such entry, it goes on.
+    #[test]
+    fn a_host_entry_under_the_skew_override_is_refused_before_the_create() {
+        let entries = |dirs: &[&str]| mfile::EnvAttachments {
+            dir: dirs
+                .iter()
+                .map(|dir| ((*dir).to_string(), mfile::AttachmentSetting::ReadWrite))
+                .collect(),
+            ..Default::default()
+        };
+        let declared = entries(&["~/.cache", "/work/build-cache"]);
+        let refused = refuse_host_entries_under_skew("cache", &declared, true)
+            .expect_err("the override cannot tell whether the daemon reads the approval");
+        assert!(
+            refused.downcast_ref::<TaskAttachmentsRefused>().is_some(),
+            "{refused:?}"
+        );
+        let text = refused.to_string();
+        assert!(
+            text.contains("`/work/build-cache`")
+                && text.contains(minimal_client::SKEW_OVERRIDE_VAR)
+                && text.ends_with("No box was created."),
+            "{text}"
+        );
+        assert!(refuse_host_entries_under_skew("cache", &declared, false).is_ok());
+        assert!(refuse_host_entries_under_skew("cache", &entries(&["~/.cache"]), true).is_ok());
+        assert!(refuse_host_entries_under_skew("cache", &entries(&[]), true).is_ok());
+    }
+
+    /// The prompt asks about a path with the setting of the entry that names it, as declared or
+    /// through a symbolic link, and as read-write when no entry or a read-write one does.
+    #[test]
+    fn the_prompt_asks_with_the_setting_of_the_entry_that_names_the_path() {
+        use mfile::AttachmentSetting::{ReadOnly, ReadWrite};
+        let host = tempfile::tempdir().unwrap();
+        let host = host.path().canonicalize().unwrap();
+        let target = host.join("target");
+        let link = host.join("link");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let p = |path: &std::path::Path| path.to_str().unwrap().to_owned();
+        let mut outside = mfile::EnvAttachments::default();
+        outside.dir.insert(p(&link), ReadOnly);
+        outside.dir.insert("/no/such/rw".to_owned(), ReadWrite);
+        assert_eq!(asked_setting(&outside, &p(&link)), ReadOnly);
+        assert_eq!(
+            asked_setting(&outside, &p(&target)),
+            ReadOnly,
+            "the link's target"
+        );
+        assert_eq!(asked_setting(&outside, "/no/such/rw"), ReadWrite);
+        assert_eq!(
+            asked_setting(&outside, "/elsewhere"),
+            ReadWrite,
+            "no entry names it"
+        );
+        outside.file.insert(p(&target), ReadWrite);
+        assert_eq!(
+            asked_setting(&outside, &p(&target)),
+            ReadWrite,
+            "a read-write entry names it too"
+        );
+    }
+
+    /// What a [`HostEntryJudge`] borrows: a project, a policy file that does
+    /// not exist yet, and the task's directory entries outside `~/`.
+    struct HostEntryFixture {
+        _project_dir: tempfile::TempDir,
+        project: std::path::PathBuf,
+        _config: tempfile::TempDir,
+        policy_path: std::path::PathBuf,
+        outside: mfile::EnvAttachments,
+        home: Option<std::path::PathBuf>,
+        vars: mfile::task_attachment_policy::ProcessEnv,
+    }
+
+    impl HostEntryFixture {
+        fn new(dirs: &[(&str, mfile::AttachmentSetting)]) -> Self {
+            let project_dir = tempfile::tempdir().unwrap();
+            let project = project_dir.path().canonicalize().unwrap();
+            let config = tempfile::tempdir().unwrap();
+            let policy_path = config.path().join("user_policy.toml");
+            let mut outside = mfile::EnvAttachments::default();
+            for (path, setting) in dirs {
+                outside.dir.insert((*path).to_owned(), setting.clone());
+            }
+            Self {
+                _project_dir: project_dir,
+                project,
+                _config: config,
+                policy_path,
+                outside,
+                home: std::env::home_dir(),
+                vars: mfile::task_attachment_policy::ProcessEnv::current(),
+            }
+        }
+
+        fn judge(&self) -> HostEntryJudge<'_> {
+            HostEntryJudge {
+                task_name: "cache",
+                outside: &self.outside,
+                policy_path: &self.policy_path,
+                project: &self.project,
+                home: self.home.as_deref(),
+                vars: &self.vars,
+            }
+        }
+
+        fn saved(&self) -> boxes::core::policy::UserPolicy {
+            boxes::core::policy::read_user_policy_or_default(&self.policy_path).unwrap()
+        }
+    }
+
+    /// A policy whose `[patches]` holds `allow` and `ignore`.
+    fn patches(allow: &[&str], ignore: &[&str]) -> boxes::core::policy::UserPolicy {
+        let literal = |paths: &[&str]| -> Vec<String> {
+            paths
+                .iter()
+                .map(|path| boxes::core::expansion::literal_policy_pattern(path))
+                .collect()
+        };
+        boxes::core::policy::UserPolicy::empty().with_attachments(
+            boxes::core::policy::AttachmentsPolicy::empty()
+                .with_allow(literal(allow))
+                .with_ignore(literal(ignore)),
+        )
+    }
+
+    /// Two fresh directories, `a` and `b`, under a canonical temporary one.
+    fn two_host_dirs() -> (tempfile::TempDir, String, String) {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().canonicalize().unwrap();
+        let [a, b] = ["a", "b"].map(|name| {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            dir.to_str().unwrap().to_owned()
+        });
+        (host, a, b)
+    }
+
+    /// Allow once and ignore once decide this run: the entry allowed once is
+    /// kept with its setting, the one ignored once is ignored, and neither
+    /// choice is in the policy returned or saved.
+    #[test]
+    fn a_one_time_choice_decides_this_run_and_is_never_saved() {
+        use boxes::core::decision::ItemDecision;
+        use boxes::core::hooks::HookResult;
+        use mfile::AttachmentSetting::{ReadOnly, ReadWrite};
+        let (_host, a, b) = two_host_dirs();
+        let fixture = HostEntryFixture::new(&[(a.as_str(), ReadWrite), (b.as_str(), ReadOnly)]);
+        let before = boxes::core::policy::UserPolicy::empty();
+        let (kept, ignored, after) = ask_host_entries(&fixture.judge(), &before, |asked| {
+            assert_eq!(
+                asked,
+                [
+                    (camino::Utf8Path::new(&a), ReadWrite),
+                    (camino::Utf8Path::new(&b), ReadOnly),
+                ]
+            );
+            let decisions = asked
+                .iter()
+                .map(|(path, _)| {
+                    if path.as_str() == a {
+                        ItemDecision::AllowOnce
+                    } else {
+                        ItemDecision::IgnoreOnce
+                    }
+                })
+                .collect();
+            (HookResult::decided(decisions), before.clone())
+        })
+        .expect("both entries are decided for this run");
+        assert_eq!(kept.dir.keys().collect::<Vec<_>>(), [&a]);
+        assert_eq!(kept.dir[&a], ReadWrite);
+        assert!(kept.file.is_empty());
+        assert_eq!(ignored.as_slice(), std::slice::from_ref(&b));
+        assert_eq!(
+            after, before,
+            "a one-time choice is not in the policy returned"
+        );
+        assert!(
+            !fixture.policy_path.exists(),
+            "a one-time choice is not saved"
+        );
+    }
+
+    /// A rule the prompt added for good is saved and returned, and the entry
+    /// it allows is kept.
+    #[test]
+    fn a_rule_chosen_at_the_prompt_is_saved_and_returned() {
+        use boxes::core::decision::ItemDecision;
+        use boxes::core::hooks::HookResult;
+        let (_host, a, _) = two_host_dirs();
+        let fixture = HostEntryFixture::new(&[(a.as_str(), mfile::AttachmentSetting::ReadOnly)]);
+        let before = boxes::core::policy::UserPolicy::empty();
+        let rule = patches(&[a.as_str()], &[]);
+        let (kept, ignored, after) = ask_host_entries(&fixture.judge(), &before, |asked| {
+            assert_eq!(asked.len(), 1);
+            (
+                HookResult::decided(vec![ItemDecision::UseRule]),
+                rule.clone(),
+            )
+        })
+        .expect("the rule allows the entry");
+        assert!(kept.dir.contains_key(&a), "{kept:?}");
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(after, rule);
+        assert_eq!(
+            fixture.saved().attachments().allow(),
+            rule.attachments().allow()
+        );
+    }
+
+    /// An aborted prompt refuses the run, and a rule chosen for good before
+    /// the abort is saved first.
+    #[test]
+    fn an_aborted_prompt_saves_the_rules_chosen_before_it_refuses() {
+        use boxes::core::hooks::HookResult;
+        use mfile::AttachmentSetting::{ReadOnly, ReadWrite};
+        let (_host, a, b) = two_host_dirs();
+        let fixture = HostEntryFixture::new(&[(a.as_str(), ReadWrite), (b.as_str(), ReadOnly)]);
+        let before = boxes::core::policy::UserPolicy::empty();
+        let rule = patches(&[], &[b.as_str()]);
+        let refused = ask_host_entries(&fixture.judge(), &before, |_| {
+            (HookResult::abort(), rule.clone())
+        })
+        .expect_err("an aborted prompt refuses the run")
+        .to_string();
+        assert!(refused.contains("was not approved"), "{refused}");
+        assert_eq!(
+            fixture.saved().attachments().ignore(),
+            rule.attachments().ignore()
+        );
+    }
+
+    /// An entry inside a read-write entry that could be mounted is refused
+    /// before anyone is asked. With the outer entry ignored by the policy,
+    /// the inner one is asked about.
+    #[test]
+    fn a_nested_pair_is_refused_before_anyone_is_asked() {
+        use boxes::core::decision::ItemDecision;
+        use boxes::core::hooks::HookResult;
+        use mfile::AttachmentSetting::{ReadOnly, ReadWrite};
+        let (_host, work, _) = two_host_dirs();
+        let cache = format!("{work}/cache");
+        std::fs::create_dir(&cache).unwrap();
+        let fixture =
+            HostEntryFixture::new(&[(work.as_str(), ReadWrite), (cache.as_str(), ReadOnly)]);
+        let refused = ask_host_entries(
+            &fixture.judge(),
+            &boxes::core::policy::UserPolicy::empty(),
+            |_| panic!("no one is asked about a pair that cannot mount"),
+        )
+        .expect_err("the pair is refused")
+        .to_string();
+        assert!(
+            refused.contains(&format!("\"{cache}\" inside the read-write")),
+            "{refused}"
+        );
+        assert!(!fixture.policy_path.exists());
+
+        let outer_ignored = patches(&[], &[work.as_str()]);
+        let (kept, ignored, _) = ask_host_entries(&fixture.judge(), &outer_ignored, |asked| {
+            assert_eq!(asked, [(camino::Utf8Path::new(&cache), ReadOnly)]);
+            (
+                HookResult::decided(vec![ItemDecision::AllowOnce]),
+                outer_ignored.clone(),
+            )
+        })
+        .expect("an ignored outer entry is not mounted");
+        assert!(kept.dir.contains_key(&cache), "{kept:?}");
+        assert_eq!(ignored.as_slice(), std::slice::from_ref(&work));
+    }
+
+    #[test]
+    fn the_attachment_gate_judges_nothing_for_a_task_that_stays_under_home() {
+        let (_dir, project) = project_with(
+            "[tasks.p]\nexec = 'true'\nattachments.dir.\"~/out\" = \"read-write\"\n\n\
+             [tasks.rel]\nexec = 'true'\nattachments.dir.\"out\" = \"read-write\"\n",
+        );
+        let global = GlobalArgs {
+            no_input: true,
+            ..Default::default()
+        };
+        // A policy file that does not exist: nothing reads it.
+        let policy_path = project.as_std_path().join("no-policy.toml");
+        let policy = boxes::core::policy::UserPolicy::empty();
+        let declared = declared_task(&project, "p", crate::TypeFilter::TASK, "min task run")
+            .expect("the task loads");
+        let (held, _) = gate_host_entries(
+            false,
+            &global,
+            &declared,
+            "p",
+            "min task run",
+            &project,
+            policy.clone(),
+            &policy_path,
+        )
+        .expect("an entry under `~/` needs no approval");
+        assert!(held.is_empty());
+
+        let declared = declared_task(&project, "rel", crate::TypeFilter::TASK, "min task run")
+            .expect("the task loads");
+        let refused = gate_host_entries(
+            false,
+            &global,
+            &declared,
+            "rel",
+            "min task run",
+            &project,
+            policy,
+            &policy_path,
+        )
+        .expect_err("a relative entry names no path");
+        assert!(
+            refused.downcast_ref::<TaskAttachmentsRefused>().is_some(),
+            "{refused:?}"
+        );
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("neither under `~/` nor an absolute path")
+                && refused.contains("`[patches]`")
+                && refused.contains("a box in a VM cannot mount one"),
+            "{refused}"
+        );
+    }
+
     #[tokio::test]
-    async fn cmd_task_run_rejects_an_undeclared_task_client_side() {
+    async fn task_run_rejects_an_undeclared_task_client_side() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
@@ -2830,7 +4014,7 @@ mod tests {
             args: vec![],
         };
 
-        let err = cmd_task_run(&global, args)
+        let err = cmd_box_run(&global, args, crate::TypeFilter::TASK, "min task run")
             .await
             .expect_err("an undeclared task must be rejected before the daemon");
         let msg = err.to_string();
@@ -2839,7 +4023,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cmd_task_run_refuses_an_unapproved_inherited_var_client_side() {
+    async fn task_run_refuses_an_unapproved_inherited_var_client_side() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
@@ -2875,7 +4059,7 @@ mod tests {
             args: vec![],
         };
 
-        let err = cmd_task_run(&global, args)
+        let err = cmd_box_run(&global, args, crate::TypeFilter::TASK, "min task run")
             .await
             .expect_err("an unapproved inherited variable must be refused before the daemon");
         let msg = err.to_string();
@@ -2891,7 +4075,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cmd_task_run_rejects_an_unset_inherited_var_client_side() {
+    async fn task_run_rejects_an_unset_inherited_var_client_side() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
@@ -2929,7 +4113,7 @@ mod tests {
             args: vec![],
         };
 
-        let err = cmd_task_run(&global, args)
+        let err = cmd_box_run(&global, args, crate::TypeFilter::TASK, "min task run")
             .await
             .expect_err("an unset inherited variable must be rejected before the daemon");
         let msg = err.to_string();
@@ -2956,13 +4140,14 @@ mod tests {
     fn run_network(
         project: &camino::Utf8Path,
         task: &str,
-        verb: RunVerb,
+        filter: crate::TypeFilter,
         network: Option<crate::CliNetworkMode>,
         flags: &crate::EgressArgs,
         kind: paths::HostKind,
     ) -> Result<crate::tests::RunNetwork, anyhow::Error> {
         let run = RunEntry {
-            verb,
+            filter,
+            command: crate::tests::run_command_of(filter),
             entry: task.to_owned(),
             detach: false,
             overrides: crate::StartOverrideArgs {
@@ -2986,7 +4171,7 @@ mod tests {
         run_network(
             project,
             task,
-            RunVerb::Task,
+            crate::TypeFilter::TASK,
             network,
             flags,
             paths::HostKind::Minimald,
@@ -3006,7 +4191,7 @@ mod tests {
         let net = run_network(
             &project,
             "build",
-            RunVerb::Box,
+            crate::TypeFilter::ANY,
             None,
             &crate::EgressArgs::default(),
             paths::HostKind::Minvmd,
@@ -3104,18 +4289,18 @@ mod tests {
         .expect_err("an egress flag on a none box is refused");
     }
 
-    /// A more specific `mode` spelled `no-net` clears the `ingress` of an
-    /// earlier layer as `none` does, so that ingress does not refuse the
-    /// run. An `ingress` with no such mode still does.
+    /// A more specific `mode = "none"` clears the `ingress` of an earlier
+    /// layer, so that ingress does not refuse the run. An `ingress` with no
+    /// such mode still refuses.
     #[test]
-    fn task_legacy_no_net_mode_clears_inherited_ingress() {
+    fn task_none_mode_clears_inherited_ingress() {
         let (_dir, project) = project_with(
             "[defaults.network]\nmode = \"own_ip\"\ningress = [{ port = 8080 }]\n\n\
-             [tasks.offline]\nexec = 'true'\n\n[tasks.offline.network]\nmode = \"no-net\"\n\n\
+             [tasks.offline]\nexec = 'true'\n\n[tasks.offline.network]\nmode = \"none\"\n\n\
              [tasks.online]\nexec = 'true'\n",
         );
         let offline = box_network(&project, "offline", None, &crate::EgressArgs::default())
-            .expect("no-net clears the inherited ingress");
+            .expect("none clears the inherited ingress");
         assert_eq!(offline.mode, boxes::NetworkMode::NoNet);
         assert_eq!(offline.policy.ingress, None);
         let online = box_network(&project, "online", None, &crate::EgressArgs::default())
@@ -3136,7 +4321,8 @@ mod tests {
              [tasks.coder.network]\nmode = \"own_ip\"\n\n\
              [tasks.coder.network.egress]\nallow_dns_hosts = [\"github.com\"]\n",
         );
-        declared_task(&project, "coder", true).expect("a task entry may declare its network");
+        declared_task(&project, "coder", crate::TypeFilter::TASK, "min task run")
+            .expect("a task entry may declare its network");
         let net = box_network(&project, "coder", None, &crate::EgressArgs::default())
             .expect("an own_ip task runs on a native host");
         assert_eq!(net.mode, boxes::NetworkMode::OwnIp);
@@ -3159,22 +4345,20 @@ mod tests {
         assert_eq!(net.mode, boxes::NetworkMode::HostNet);
         assert_eq!(net.mode_layer, None);
 
-        // A legacy spelling in `[defaults.task]` reads as the current mode,
-        // with its hint.
+        // A mode in `[defaults.task]` names that table as its layer.
         let (_dir, defaults) = project_with(
-            "[defaults.task.network]\nmode = \"own-ip\"\n\n[tasks.lint]\nexec = 'true'\n",
+            "[defaults.task.network]\nmode = \"own_ip\"\n\n[tasks.lint]\nexec = 'true'\n",
         );
         let net = box_network(&defaults, "lint", None, &crate::EgressArgs::default()).unwrap();
         assert_eq!(net.mode, boxes::NetworkMode::OwnIp);
         assert_eq!(net.mode_layer.as_deref(), Some("[defaults.task]"));
-        assert_eq!(net.hints.len(), 1, "{:?}", net.hints);
 
-        // On a host that runs boxes in a VM, a run with no written name
-        // refuses the file's own_ip, and names its own command.
+        // On a host that runs boxes in a VM, a box with no terminal and no
+        // written name refuses the file's own_ip.
         let refusal = run_network(
             &project,
             "coder",
-            RunVerb::Box,
+            crate::TypeFilter::ANY,
             None,
             &crate::EgressArgs::default(),
             paths::HostKind::Minvmd,
@@ -3200,7 +4384,7 @@ mod tests {
     fn task_type_entry_run_takes_its_type_network() {
         let (_dir, project) = project_with(CI_TASK_PROJECT);
         let mut specs = Vec::new();
-        for verb in [RunVerb::Task, RunVerb::Box] {
+        for verb in [crate::TypeFilter::TASK, crate::TypeFilter::ANY] {
             let net = run_network(
                 &project,
                 "check",
@@ -3225,8 +4409,7 @@ mod tests {
                 net.mode,
                 net.policy,
             );
-            let declared = declared_task(&project, "check", true).expect("the entry is a task");
-            let expanded = crate::session_box_expansion(
+            let expanded = crate::box_entry_expansion(
                 &project,
                 Some("check"),
                 true,
@@ -3239,19 +4422,14 @@ mod tests {
                 Some(&["make".to_owned()][..]),
                 "{verb:?}: the type's packages are the box's"
             );
-            crate::stamp_session_spec_with(
+            crate::stamp_box_spec_with(
                 &mut request,
                 &project,
                 Some("check"),
                 None,
                 None,
                 &crate::SelectedLoadouts::default(),
-                Some(&crate::EntrypointRun {
-                    command: run_command(verb.command(), "check", &declared, &[])
-                        .expect("the task resolves"),
-                    staged_vars: std::collections::BTreeSet::new(),
-                    verb: verb.command(),
-                }),
+                &[],
             )
             .expect("the spec encodes");
             let stored: mfile::spec::BoxSpec =
@@ -3287,9 +4465,10 @@ mod tests {
         assert_eq!(specs[0], specs[1], "both verbs store the same spec");
 
         let (_dir, project) = project_with("[boxes.build]\ntype = \"task\"\nexec = \"make\"\n");
-        declared_task(&project, "build", true).expect("a [boxes] task entry is a task");
+        declared_task(&project, "build", crate::TypeFilter::TASK, "min task run")
+            .expect("a [boxes] task entry is a task");
         assert!(
-            crate::session_box_expansion(
+            crate::box_entry_expansion(
                 &project,
                 Some("build"),
                 true,
@@ -3306,7 +4485,6 @@ mod tests {
             "[tasks.p]\nargs.word = \"string\"\nargs.phrase = \"string\"\n\
              exec = [\"printf\", \"[%s]\\n\", \"%{word}\", \"%{phrase}\"]\n",
         );
-        let declared = declared_task(&project, "p", true).expect("the entry is a task");
         let args = ["--word", "a\tb\r\n", "--phrase", " b  c "].map(str::to_string);
         let net = box_network(&project, "p", None, &crate::EgressArgs::default())
             .expect("the task's network resolves");
@@ -3316,19 +4494,14 @@ mod tests {
             net.mode,
             net.policy,
         );
-        crate::stamp_session_spec_with(
+        crate::stamp_box_spec_with(
             &mut request,
             &project,
             Some("p"),
             None,
             None,
             &crate::SelectedLoadouts::default(),
-            Some(&crate::EntrypointRun {
-                command: run_command("min task run", "p", &declared, &args)
-                    .expect("the task resolves"),
-                staged_vars: std::collections::BTreeSet::new(),
-                verb: "min task run",
-            }),
+            &args,
         )
         .expect("the spec encodes");
         let spec = request.spec.expect("a spec");
@@ -3339,67 +4512,18 @@ mod tests {
         );
     }
 
-    // The create checks the lifetime of the spec it sends, not only the
-    // one the run read first.
-    #[test]
-    fn a_run_refuses_the_lifetime_of_the_spec_it_sends() {
-        let (dir, project) = project_with("[tasks.p]\nexec = \"true\"\n");
-        let declared = declared_task(&project, "p", true).expect("the entry is a task");
-        let stamp = |declared: mfile::Task| {
-            let net = box_network(&project, "p", None, &crate::EgressArgs::default())
-                .expect("the task's network resolves");
-            let mut request = minimald_rpc::CreateSessionRequest::new(
-                String::new(),
-                paths::HostAbsPath::try_new(project.clone()).unwrap(),
-                net.mode,
-                net.policy,
-            );
-            let stamped = crate::stamp_session_spec_with(
-                &mut request,
-                &project,
-                Some("p"),
-                None,
-                None,
-                &crate::SelectedLoadouts::default(),
-                Some(&crate::EntrypointRun {
-                    command: run_command("min task run", "p", &declared, &[])
-                        .expect("the task resolves"),
-                    staged_vars: std::collections::BTreeSet::new(),
-                    verb: "min task run",
-                }),
-            );
-            (stamped, request.spec)
-        };
-        let (stamped, spec) = stamp(declared.clone());
-        stamped.expect("an until_complete task passes");
-        assert!(spec.is_some());
-        std::fs::write(
-            dir.path().join(mfile::MFILE_NAME),
-            "[tasks.p]\nexec = \"true\"\nlifetime = \"until_stopped\"\n",
-        )
-        .unwrap();
-        let (stamped, spec) = stamp(declared);
-        let error = stamped.expect_err("the changed lifetime is refused");
-        let refused = error
-            .downcast_ref::<RunLifetimeRefused>()
-            .expect("a lifetime refusal");
-        assert_eq!(RunLifetimeRefused::EXIT_CODE, 2);
-        assert_eq!(
-            refused.to_string(),
-            "Task p has lifetime \"until_stopped\", which [tasks.p] in minimal.toml sets. \
-             min task run runs a task only with lifetime \"until_complete\", which ends the \
-             box when the task's command ends. Set lifetime = \"until_complete\" in [tasks.p]."
-        );
-        assert!(spec.is_none(), "nothing is sent");
-    }
-
     #[test]
     fn task_type_entry_default_without_action_is_refused_for_its_command() {
         let (_dir, project) = project_with("[boxes.default]\ntype = \"task\"\n");
         let file = mfile::File::from_dir_recursive(project.as_std_path()).expect("loads");
-        let error =
-            crate::refuse_run_entry_verb(&project, Some(&file), "default", "min task run", true)
-                .expect_err("no run command");
+        let error = crate::refuse_run_entry_verb(
+            &project,
+            Some(&file),
+            "default",
+            crate::TypeFilter::TASK,
+            "min task run",
+        )
+        .expect_err("no run command");
         assert!(
             error.downcast_ref::<crate::EntryVerbRefusal>().is_some(),
             "{error:#}"
@@ -3413,9 +4537,14 @@ mod tests {
         // A project with no task named `default` keeps the terminal refusal.
         let (_dir, project) = project_with("[tasks.build]\nexec = \"true\"\n");
         let file = mfile::File::from_dir_recursive(project.as_std_path()).expect("loads");
-        let error =
-            crate::refuse_run_entry_verb(&project, Some(&file), "default", "min task run", true)
-                .expect_err("a terminal");
+        let error = crate::refuse_run_entry_verb(
+            &project,
+            Some(&file),
+            "default",
+            crate::TypeFilter::TASK,
+            "min task run",
+        )
+        .expect_err("a terminal");
         assert!(
             error.downcast_ref::<RunNeedsTerminal>().is_some(),
             "{error:#}"
@@ -3437,7 +4566,8 @@ mod tests {
         ] {
             let (_dir, project) = project_with(&toml);
             let run = RunEntry {
-                verb: RunVerb::Task,
+                filter: crate::TypeFilter::TASK,
+                command: "min task run",
                 entry: "check".to_owned(),
                 detach: false,
                 overrides: crate::StartOverrideArgs {
@@ -3494,7 +4624,7 @@ mod tests {
             ),
         ] {
             let (_dir, project) = project_with(&toml);
-            for verb in [RunVerb::Task, RunVerb::Box] {
+            for verb in [crate::TypeFilter::TASK, crate::TypeFilter::ANY] {
                 let refusal = run_network(
                     &project,
                     "check",
@@ -3560,7 +4690,8 @@ mod tests {
              `extends` so that the chain ends at a built-in type."
         );
         crate::refuse_unresolved_run_entry(&project, "build").expect("a built-in type resolves");
-        declared_task(&project, "build", true).expect("the [tasks] entry still runs");
+        declared_task(&project, "build", crate::TypeFilter::TASK, "min task run")
+            .expect("the [tasks] entry still runs");
 
         // A task entry with no run command leaves the file loading, and its run refuses it for the
         // command it lacks.
@@ -3569,16 +4700,22 @@ mod tests {
              [tasks.build]\nexec = \"true\"\n",
         );
         let file = mfile::File::from_dir_recursive(project.as_std_path()).expect("loads");
-        let error =
-            crate::refuse_run_entry_verb(&project, Some(&file), "check", "min task run", true)
-                .expect_err("no run command");
+        let error = crate::refuse_run_entry_verb(
+            &project,
+            Some(&file),
+            "check",
+            crate::TypeFilter::TASK,
+            "min task run",
+        )
+        .expect_err("no run command");
         assert_eq!(
             error.to_string(),
             "Cannot run check. `[boxes.check]` in minimal.toml sets no run command. min task \
              run runs only an entry that sets one of `exec`, `bash` or `echo`. Set one of them \
              in `[boxes.check]`."
         );
-        declared_task(&project, "build", true).expect("the other task still runs");
+        declared_task(&project, "build", crate::TypeFilter::TASK, "min task run")
+            .expect("the other task still runs");
     }
 
     /// The network flag and the egress flags reach the create request, and
@@ -3616,10 +4753,8 @@ mod tests {
         );
         assert_eq!(request.config.network, boxes::NetworkMode::OwnIp);
         assert_eq!(request.config.policy.egress.as_ref(), Some(&expected));
-        let declared = declared_task(&project, "build", true).unwrap();
-        let command = run_command("min task run", "build", &declared, &[]).unwrap();
         let spec =
-            crate::run_box_spec(&request, &project, "build", &command).expect("the run has a spec");
+            crate::entry_box_spec(&request, &project, "build", &[]).expect("the run has a spec");
         assert_eq!(spec.network.mode, boxes::NetworkMode::OwnIp);
         assert_eq!(spec.network.policy.egress, Some(expected));
 
@@ -3713,7 +4848,7 @@ mod tests {
             "[defaults.session.network]\nquic443 = \"block\"\n\n\
              [tasks.build]\nexec = 'true'\n\n\
              [tasks.build.network]\nmode = \"own_ip\"\n\
-             egress_allow_dns = [\"build.example\"]\n\n\
+             egress = { allow_dns_hosts = [\"build.example\"] }\n\n\
              [tasks.lint]\nexec = 'true'\n",
         );
         let net = box_network(&applied, "build", None, &crate::EgressArgs::default())
@@ -3972,7 +5107,7 @@ mod tests {
         let refusal = run_network(
             &project,
             "build",
-            RunVerb::Task,
+            crate::TypeFilter::TASK,
             Some(crate::CliNetworkMode::OwnIp),
             &crate::EgressArgs::default(),
             paths::HostKind::Minvmd,

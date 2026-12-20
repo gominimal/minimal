@@ -636,6 +636,7 @@ mod tests {
             bound_ports: BTreeSet::new(),
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
+            host_task_attachments: Vec::new(),
             infrastructure_cas: Vec::new(),
             host_trusted_cas: Vec::new(),
             box_type: None,

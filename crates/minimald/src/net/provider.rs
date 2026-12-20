@@ -18,7 +18,7 @@ use crate::net::policy::ControlChannel;
 
 /// Reports an own-address box's lease to the proxy's routing table.
 /// The registry keys the lease by the stable `BoxId`, so it stays with the session across a rename.
-/// A task launch carries none, because a task owns no proxy route.
+/// A build's process carries none, because it owns no proxy route.
 #[derive(Debug, Clone)]
 pub(crate) struct OwnAddressReporter {
     registry: Arc<RwLock<crate::net::dns::HostnameRegistry>>,
@@ -385,7 +385,8 @@ pub(crate) fn attached_lease(
 /// reports its lease through. `box_addresses` holds the addresses the VM host handed the box's
 /// registration, and an `OwnIp` PTask attaches at that switch address instead of drawing one, because the
 /// host-side table's row is keyed by it. `decision` is the verdict decision this launch read for the box
-/// before reserving anything, never another launch's. A task launch goes through [`task_network_for`].
+/// before reserving anything, never another launch's. A build's process goes
+/// through [`build_network_for`].
 pub(crate) fn network_for(
     mode: NetworkMode,
     switch: &Arc<Mutex<SwitchClient>>,
@@ -417,42 +418,28 @@ pub(crate) fn network_for(
     }
 }
 
-/// [`network_for`] for a task run. An `OwnIp` task attaches at one of `task_addresses`, the addresses the VM
-/// host registered with its session's box, never at the box's own address or one it draws. With none it
-/// draws, which only a native switch does ([`SwitchClient::attach_task_slot`]).
-///
-/// A `HostNet` task runs in its box's existing leaf, so its plan follows `box_verdict` and `decision`.
-/// Without a box leaf it gets the plan [`network_for`] builds from the policy. Every other mode is
-/// [`network_for`]'s with no reporter and no box addresses, because a task owns no proxy route.
-pub(crate) fn task_network_for(
-    mode: NetworkMode,
+/// The network of one process of a package build: an
+/// `OwnIp` attach at one of `addresses`, the task addresses the VM host
+/// registered for the build, each a host-side row under the build's egress,
+/// never at a box's own address and never at one it draws. No addresses is
+/// the plain draw, which only a native switch makes
+/// ([`SwitchClient::attach_task_slot`]). It carries no reporter and no handed
+/// box addresses: a build owns no proxy route.
+pub(crate) fn build_network_for(
     switch: &Arc<Mutex<SwitchClient>>,
     identity: &str,
     policy: Option<boxes::BoxPolicy>,
-    task_addresses: Vec<std::net::Ipv4Addr>,
-    box_verdict: Option<sandbox::config::Verdict>,
-    decision: Option<crate::net::classifier::Decision>,
+    addresses: Vec<std::net::Ipv4Addr>,
 ) -> Arc<dyn Network> {
-    match (mode, box_verdict) {
-        (NetworkMode::HostNet, Some(verdict)) => Arc::new(HostIpAddressNetwork {
-            switch: Arc::clone(switch),
-            verdict,
-            decision,
-            steering: steering_seed(identity, policy.as_ref()),
-            seams: SteeringSeams::default(),
-            answerer: std::sync::Mutex::new(None),
-        }),
-        (NetworkMode::OwnIp, _) => Arc::new(OwnIpNetwork {
-            switch: Arc::clone(switch),
-            identity: identity.to_string(),
-            policy,
-            own_address: None,
-            box_addresses: None,
-            task_slots: Some(task_addresses),
-            reserved: std::sync::Mutex::new(None),
-        }),
-        _ => network_for(mode, switch, identity, policy, None, None, None),
-    }
+    Arc::new(OwnIpNetwork {
+        switch: Arc::clone(switch),
+        identity: identity.to_string(),
+        policy,
+        own_address: None,
+        box_addresses: None,
+        task_slots: Some(addresses),
+        reserved: std::sync::Mutex::new(None),
+    })
 }
 
 /// A host-address box shares the daemon host's network namespace, so its plan is [`sandbox::HostNet`],
@@ -818,15 +805,15 @@ struct OwnIpNetwork {
     /// The launch's whole box policy, carried into the relay gate.
     policy: Option<boxes::BoxPolicy>,
     /// The registry handle the lease is reported through on attach.
-    /// `None` for a task launch, which owns no proxy route.
+    /// `None` for a build's process, which owns no proxy route.
     own_address: Option<OwnAddressReporter>,
     /// The addresses the VM host handed this box's registration. The PTask attaches at the switch address
     /// instead of drawing one, because the host-side table's row is keyed by it, and the host names the box
     /// by the published loopback address. `None` for an unregistered launch, which draws on a native switch
     /// and is refused on a VM host's.
     box_addresses: Option<boxes::BoxAddresses>,
-    /// For a task launch, the task addresses the VM host registered with the session's box.
-    /// The PTask attaches at the first one no task run holds. `None` for a box's own launch.
+    /// For a build's process ([`build_network_for`]), the task addresses the VM host registered for the
+    /// build. The PTask attaches at the first one no other process holds. `None` for a box's own launch.
     task_slots: Option<Vec<std::net::Ipv4Addr>>,
     /// Taken by `plan`, taken back out by `attach` or `abandon`. A `std` mutex,
     /// never held across an await, so a cancelled launch cannot leak it.
@@ -847,7 +834,7 @@ impl std::fmt::Debug for OwnIpNetwork {
 impl Network for OwnIpNetwork {
     /// Leases an address and makes sure the switch is up, then describes the tap the sandbox layer builds.
     /// It runs before the process starts, because the sandbox layer assigns the address as it creates the tap.
-    /// The lease is the host's handed address for a registered box, a free task address for a task launch, and
+    /// The lease is the host's handed address for a registered box, a free task address for a build's process, and
     /// otherwise a self-allocated one, which only a native switch draws.
     fn plan(&self) -> PlanFuture<'_> {
         Box::pin(async move {
@@ -1350,77 +1337,6 @@ mod tests {
         assert!(
             plan(None).plan().await.is_ok(),
             "a box that is not deny-all is unaffected"
-        );
-    }
-
-    /// A task in a deny leaf repeats the box launch's stale carve-out check with the carve-out the leaf's tree
-    /// records, and never falls back to the constant answerer address.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn task_in_a_deny_leaf_refuses_a_stale_carve_out() {
-        use crate::net::classifier::{clear_live_answerer, set_live_answerer, task_box_decision};
-        use sandbox::config::{ClassifierLeaf, Verdict};
-
-        let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
-        let recorded = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 7656);
-        std::fs::create_dir(tree.path().join("carve-out-127.0.0.1-7656"))
-            .expect("the carve-out record the privileged step writes");
-        let deny = ClassifierLeaf::under(tree.path(), "b", Verdict::Deny);
-        let allow = ClassifierLeaf::under(tree.path(), "b", Verdict::Allow);
-        assert_eq!(
-            task_box_decision(&deny).and_then(|decision| decision.carve_out()),
-            Some(recorded),
-            "a deny leaf gives the carve-out its tree records"
-        );
-        assert!(
-            task_box_decision(&allow).is_none(),
-            "an allow leaf gives no decision"
-        );
-
-        let native = Arc::new(Mutex::new(SwitchClient::new(
-            "/usr/bin/gvproxy",
-            "/run/minimal/gvproxy",
-        )));
-        let plan = || {
-            task_network_for(
-                NetworkMode::HostNet,
-                &native,
-                "s-task",
-                None,
-                Vec::new(),
-                Some(Verdict::Deny),
-                task_box_decision(&deny),
-            )
-        };
-
-        set_live_answerer(std::net::SocketAddr::V4(recorded));
-        let live = plan()
-            .plan()
-            .await
-            .expect("a carve-out naming the live bind plans the task");
-        assert_eq!(
-            live.resolver(),
-            &Resolver::Nameservers(vec![*recorded.ip()]),
-            "the task resolves through the live bind"
-        );
-
-        set_live_answerer(std::net::SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            7700,
-        ));
-        let refusal = plan()
-            .plan()
-            .await
-            .expect_err("a carve-out naming another bind refuses the task");
-        assert!(
-            refusal.to_string().contains("its name lookups would fail"),
-            "the task is refused as a stale carve-out: {refusal}"
-        );
-
-        clear_live_answerer();
-        assert!(
-            plan().plan().await.is_err(),
-            "no live answerer refuses the task"
         );
     }
 
