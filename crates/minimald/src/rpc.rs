@@ -455,6 +455,14 @@ async fn serve_create_session(
             ) {
                 return Ok(CreateSessionReply::refused(refused.to_string()));
             }
+            // An approved task attachment names a path on the machine `min`
+            // runs on. In a guest the daemon's filesystem is another
+            // machine's, so the path would name something else.
+            if let Some(refused) =
+                host_entries_in_a_vm_reply(in_microvm, &req.config.host_task_attachments)
+            {
+                return Ok(refused);
+            }
             // Kept because the manager consumes the config.
             let egress = req.config.policy.egress.clone();
             req.config.attrs.remove(HOST_IP_ENFORCEMENT_ATTR);
@@ -641,6 +649,24 @@ async fn serve_create_session(
             })
         })
         .await
+}
+
+/// The `CreateSession` reply that refuses a create carrying a task attachment
+/// entry outside `~/` to be mounted, on a daemon in a VM
+/// ([`crate::task_attachments::refuse_host_entries_in_a_vm`]), or `None`.
+/// It ends the client with 3, the code the launch gives an entry outside
+/// `~/` that no run approved.
+fn host_entries_in_a_vm_reply(
+    in_microvm: bool,
+    held: &[boxes::HostTaskAttachment],
+) -> Option<CreateSessionReply> {
+    let refused = crate::task_attachments::refuse_host_entries_in_a_vm(in_microvm, held).err()?;
+    Some(CreateSessionReply::Err {
+        error: refused,
+        code: None,
+        exit_code: Some(3),
+        hint: None,
+    })
 }
 
 /// The `CreateSession` reply for an activation refused on a host with no

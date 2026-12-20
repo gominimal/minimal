@@ -1540,6 +1540,7 @@ pub(crate) fn plan_start_with(
             quic443: other.quic443,
             vpn_network_names: other.vpn_network_names.clone(),
             entry_args: Vec::new(),
+            host_task_attachments: Vec::new(),
         },
         written_name: start
             .name
@@ -2258,6 +2259,10 @@ pub struct ActivationOptions {
     /// The arguments typed after the entry's name, which the entry's run
     /// command takes.
     pub entry_args: Vec<String>,
+    /// The task's attachment entries outside `~/`, as the user's policy
+    /// decided each, for the box's record to hold. Empty for any create but
+    /// a task's run.
+    pub host_task_attachments: Vec<boxes::HostTaskAttachment>,
 }
 
 impl From<bool> for ActivationOptions {
@@ -8263,6 +8268,10 @@ pub(crate) async fn activate_box(
         minimald_rpc::CreateSessionRequest::new(String::new(), abs_path.clone(), network, policy);
     request.config.name = request_name(args.name.as_deref());
     request.config.hooks_enabled = !args.no_hooks;
+    // The run's attachment entries outside `~/`, as the user's policy
+    // decided them. The box's record holds them, and a launch mounts no
+    // other such entry.
+    request.config.host_task_attachments = options.host_task_attachments.clone();
     // The version gate: a daemon of another build refuses the create
     // outright, before it allocates anything to tear down. `None` under the
     // skew override, which is what lets an operator proceed.

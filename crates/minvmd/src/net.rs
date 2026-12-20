@@ -44,6 +44,8 @@ pub use switch::bep_host::{BepBoxSource, BepWire};
 pub use switch::{BepDevice, BepDeviceEnds, BepHost, BepPeer};
 #[cfg(test)]
 mod bep_stub;
+#[cfg(test)]
+mod decision_cases;
 
 /// Default time to wait for gvproxy to exit on SIGTERM before escalating to
 /// SIGKILL.

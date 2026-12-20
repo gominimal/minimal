@@ -1042,6 +1042,7 @@ dependencies = [
  "libc",
  "lzma-rs",
  "nickel-lang-core",
+ "nix 0.32.0",
  "ot",
  "rand 0.10.4",
  "reqwest",
@@ -3998,9 +3999,11 @@ dependencies = [
 name = "mfile"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "args",
  "base64 0.23.1",
  "boxtypes",
+ "camino",
  "client-config",
  "common",
  "indoc",
@@ -4247,6 +4250,7 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json_lenient",
+ "tokio",
 ]
 
 [[package]]
@@ -4349,7 +4353,6 @@ dependencies = [
  "args",
  "blake3",
  "boxes",
- "camino",
  "check",
  "checkouts",
  "clap",
@@ -4380,7 +4383,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "toml",
  "tracing",
  "tracing-subscriber",
  "version",
@@ -4942,6 +4944,7 @@ dependencies = [
  "mfile",
  "oci-spec",
  "ot",
+ "paths",
  "rayon",
  "rcache",
  "sandbox",
@@ -6587,6 +6590,7 @@ dependencies = [
  "hex",
  "libc",
  "nix 0.32.0",
+ "paths",
  "sha2 0.11.3",
  "shlex",
  "tempfile",

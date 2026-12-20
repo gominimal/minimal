@@ -1,9 +1,11 @@
 //! The shared network kernel's decision for one frame a box sent, asked with the box's rules and
-//! answered as the relay's [`FrameVerdict`].
+//! answered as the relay's [`FrameVerdict`], with the name the kernel's table of reasons gives each
+//! refusal. The relay and the hostname proxy decide a box's own connections here.
 //!
 //! The question is the one the kernel's stateless arms answer: the frame's facts, the box's lease
 //! and the rules compiled from its policy. Nothing here reads a table, so replies to inbound flows,
-//! DNS admissions and box names are not part of the answer.
+//! DNS admissions and box names are not part of the answer. The relay applies those to the
+//! undeclared-subnet refusal this answers.
 
 use std::net::Ipv4Addr;
 
@@ -12,8 +14,10 @@ use netcore::frame::{Facts, Reason, parse_frame};
 use netcore::judge::SentKind;
 use netcore::plan::{Plan, PlanError};
 use netcore::policy::{self, Abilities, Declared, Enforced, Net, Rules, Section};
+use netcore::report::{self, Reported};
 use netcore::route::{Said, frame_of};
-use netcore::row::{Cidr, Dest, RowArm, decide_row};
+use netcore::row::{Cidr, Dest, PROTO_TCP, PROTO_UDP, RowArm, decide_row};
+use netcore::split::Arm;
 
 use super::SwitchSubnet;
 
@@ -31,12 +35,22 @@ const ETHERTYPE_ARP: u16 = 0x0806;
 const ETHERTYPE_VLAN: u16 = 0x8100;
 
 /// One box's rules in the shared kernel's terms: the switch's address plan, the rules compiled
-/// from the box's policy, the box's lease and whether the host alias is open to it.
+/// from the box's policy, the box's lease, whether the host alias is open to it, and the openings
+/// the daemon adds at its own addresses.
 pub struct SharedRules {
     plan: Plan,
     rules: Rules,
     lease: u32,
     alias_open: bool,
+    /// TCP to this port on the node address is decided by the box's rules, because the hostname
+    /// proxy listens there. Every other frame to the node address is refused. This opening is
+    /// interim. It is removed once the host-OS name resolution hook, the answerer and the
+    /// published addresses are all deployed on the host.
+    hostname_proxy_port: Option<u16>,
+    /// TCP and UDP to the host alias are decided by the box's protocol and deny rules, and an
+    /// `allow_subnets` that does not cover the alias does not refuse them, because the VM host
+    /// daemon's gate decides them against the current `[host-exposures]` table.
+    host_alias_passed_on: bool,
 }
 
 impl SharedRules {
@@ -66,7 +80,53 @@ impl SharedRules {
             rules: effective.rules(),
             lease: u32::from(lease),
             alias_open,
+            hostname_proxy_port: None,
+            host_alias_passed_on: false,
         })
+    }
+
+    /// Opens TCP to `port` on the node address to the box's rules, while the hostname proxy is
+    /// served there. `None` leaves the node address refused.
+    #[must_use]
+    pub fn with_hostname_proxy_port(mut self, port: Option<u16>) -> Self {
+        self.hostname_proxy_port = port;
+        self
+    }
+
+    /// Passes TCP and UDP to the host alias on to the VM host daemon's gate, for a box that names
+    /// the host on a relay whose frames cross that gate.
+    #[must_use]
+    pub fn with_host_alias_passed_on(mut self) -> Self {
+        self.host_alias_passed_on = true;
+        self
+    }
+
+    /// The one source address the box's frames may carry.
+    #[must_use]
+    pub fn lease(&self) -> Ipv4Addr {
+        Ipv4Addr::from(self.lease)
+    }
+}
+
+/// A frame the shared decision refuses: the relay's drop reason and the name the kernel's table of
+/// reasons gives the refusal, which the daemon logs as `rule_matched`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedRefusal {
+    /// The relay's drop reason, which carries the destination and protocol the log line names.
+    pub reason: DropReason,
+    /// The refusal's name in `netcore::report::NAMES`.
+    pub rule: &'static str,
+}
+
+impl SharedRefusal {
+    fn named(reason: DropReason, rule: u8) -> Self {
+        Self {
+            reason,
+            rule: report::NAMES
+                .get(usize::from(rule))
+                .copied()
+                .unwrap_or_else(|| reason.rule()),
+        }
     }
 }
 
@@ -115,23 +175,48 @@ fn net_of(entry: &str) -> Net {
 
 /// The shared kernel's answer for one frame the box sent, in the relay's terms.
 ///
-/// A frame from a source other than the lease is dropped first. A frame the kernel cannot read is
-/// dropped as the relay names the same family or the same short read. A frame to the node address
-/// is dropped as an infrastructure destination, whatever the box's rules allow. Every other frame is
-/// decided by the kernel's stateless arms, and each drop arm is named by the relay's drop reason
-/// for the same destination.
+/// It is [`shared_refusal`] without the refusal's name.
 #[must_use]
 pub fn shared_verdict(rules: &SharedRules, frame: &[u8]) -> FrameVerdict {
+    shared_refusal(rules, frame).map_or(FrameVerdict::Admit, |refusal| {
+        FrameVerdict::Drop(refusal.reason)
+    })
+}
+
+/// The shared kernel's refusal of one frame the box sent, or `None` when it admits the frame.
+///
+/// A frame from a source other than the lease is refused first. A frame the kernel cannot read is
+/// refused as the relay names the same family or the same short read. A frame to the node address
+/// is refused as an infrastructure destination, whatever the box's rules allow, except TCP at the
+/// hostname proxy's port. Every other frame is decided by the kernel's stateless arms, and each
+/// refusing arm is given the relay's drop reason for the same destination and the name the
+/// kernel's table gives that arm.
+#[must_use]
+pub fn shared_refusal(rules: &SharedRules, frame: &[u8]) -> Option<SharedRefusal> {
     let facts = parse_frame(frame);
-    let sent = match frame_of(&facts) {
+    let said = frame_of(&facts);
+    let sent = match said {
         Said::Frame(frame) => frame.sent,
-        Said::ShortHeader => return FrameVerdict::Drop(DropReason::Truncated),
-        Said::NotAFrame => return FrameVerdict::Drop(unreadable(&facts, frame)),
+        Said::ShortHeader => {
+            let rule = report::said(said).unwrap_or(report::TRUNCATED_IPV4);
+            return Some(SharedRefusal::named(DropReason::Truncated, rule));
+        }
+        Said::NotAFrame => {
+            let rule = match &facts {
+                Facts::Other(why) => report::not_a_frame(*why),
+                _ => report::TRUNCATED_IPV4,
+            };
+            return Some(SharedRefusal::named(unreadable(&facts, frame), rule));
+        }
     };
     if sent.src != rules.lease {
-        return FrameVerdict::Drop(DropReason::ForeignSource {
+        let reason = DropReason::ForeignSource {
             src: sent.src.to_be_bytes(),
             lease: rules.lease.to_be_bytes(),
+        };
+        return Some(SharedRefusal {
+            reason,
+            rule: reason.rule(),
         });
     }
     let dest = match sent.kind {
@@ -142,34 +227,48 @@ pub fn shared_verdict(rules: &SharedRules, frame: &[u8]) -> FrameVerdict {
             port: l4.map_or(0, |l4| l4.dport),
         },
     };
-    let arm = decide_row(&rules.plan, rules.rules.get(), rules.alias_open, dest);
-    let Dest::V4 { dst, proto, .. } = dest else {
-        return FrameVerdict::Admit;
+    let Dest::V4 { dst, proto, port } = dest else {
+        return None;
+    };
+    let passed_on = rules.host_alias_passed_on
+        && dst == rules.plan.host_alias()
+        && (proto == PROTO_TCP || proto == PROTO_UDP);
+    let arm = decide_row(
+        &rules.plan,
+        rules.rules.get(),
+        rules.alias_open || passed_on,
+        dest,
+    );
+    let infrastructure = DropReason::InfrastructureDestination {
+        dst: dst.to_be_bytes(),
+        proto,
     };
     // The node address is one of the switch's own addresses, and `decide_row` has no arm for it.
-    if dst == rules.plan.node() {
-        return FrameVerdict::Drop(DropReason::InfrastructureDestination {
-            dst: dst.to_be_bytes(),
-            proto,
-        });
+    // The opening for TCP at the hostname proxy port is interim. It is removed once the host-OS
+    // name resolution hook, the answerer and the published addresses are all deployed on the host.
+    let hostname_proxy = proto == PROTO_TCP && rules.hostname_proxy_port == Some(port);
+    if dst == rules.plan.node() && !hostname_proxy {
+        return Some(SharedRefusal::named(infrastructure, report::INFRASTRUCTURE));
     }
-    let dst = dst.to_be_bytes();
-    match arm {
-        RowArm::Arp | RowArm::LaneAdmit | RowArm::Resolver | RowArm::Rules => FrameVerdict::Admit,
+    let to = dst.to_be_bytes();
+    let reason = match arm {
+        RowArm::Arp | RowArm::LaneAdmit | RowArm::Resolver | RowArm::Rules => return None,
+        RowArm::UndeclaredSubnet if passed_on => return None,
         RowArm::ControlSurface
         | RowArm::InfraFixed
         | RowArm::AliasClosed
         | RowArm::InfraPlane
-        | RowArm::InfraPrivate => {
-            FrameVerdict::Drop(DropReason::InfrastructureDestination { dst, proto })
-        }
-        RowArm::LaneRefuse => {
-            FrameVerdict::Drop(DropReason::UncredentialedProxyDestination { dst, proto })
-        }
-        RowArm::UndeclaredProtocol => FrameVerdict::Drop(DropReason::UndeclaredProtocol { proto }),
-        RowArm::DeniedSubnet => FrameVerdict::Drop(DropReason::DeniedSubnet { dst, proto }),
-        RowArm::UndeclaredSubnet => FrameVerdict::Drop(DropReason::UndeclaredSubnet { dst, proto }),
-    }
+        | RowArm::InfraPrivate => infrastructure,
+        RowArm::LaneRefuse => DropReason::UncredentialedProxyDestination { dst: to, proto },
+        RowArm::UndeclaredProtocol => DropReason::UndeclaredProtocol { proto },
+        RowArm::DeniedSubnet => DropReason::DeniedSubnet { dst: to, proto },
+        RowArm::UndeclaredSubnet => DropReason::UndeclaredSubnet { dst: to, proto },
+    };
+    let rule = match report::arm(Arm::Row(0, arm), false) {
+        Reported::Rule(rule) => rule,
+        Reported::Internal => report::INFRASTRUCTURE,
+    };
+    Some(SharedRefusal::named(reason, rule))
 }
 
 /// The relay's drop reason for a frame the kernel reads as neither IPv4 nor ARP.
