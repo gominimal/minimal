@@ -3490,16 +3490,24 @@ fn ipv4_frame(proto: u8, dst: [u8; 4], dst_port: u16) -> Vec<u8> {
     f.extend_from_slice(&0u16.to_be_bytes()); // header checksum (unread)
     f.extend_from_slice(&[10, 0, 0, 5]); // src: the box itself
     f.extend_from_slice(&dst);
-    // L4 header: enough of one for the port to be readable.
+    // L4 header: 20 bytes, read as a whole TCP header or as a UDP header and its payload.
     f.extend_from_slice(&40000u16.to_be_bytes()); // src port
     f.extend_from_slice(&dst_port.to_be_bytes());
-    f.extend_from_slice(&[0u8; 12]); // seq/ack (unread)
+    let mut rest = [0u8; 16];
+    match proto {
+        6 => rest[8] = 0x50,                                    // TCP data offset 5
+        17 => rest[0..2].copy_from_slice(&20u16.to_be_bytes()), // UDP length
+        _ => {}
+    }
+    f.extend_from_slice(&rest);
     f
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn own_ip_default_deny_all() {
-    use boxes::core::egress::{EgressRules, FrameVerdict};
+    use boxes::core::egress::FrameVerdict;
+
+    use crate::net::shared_decision::{SharedRules, shared_verdict};
     use minimald_rpc::{CreateSession, CreateSessionRequest};
 
     // The switch gateway, which is the resolver Minimal owns for a box.
@@ -3528,13 +3536,15 @@ async fn own_ip_default_deny_all() {
     );
     assert_eq!(effective.ingress, None);
 
-    let rules = EgressRules::from_policy(effective.egress.as_ref(), resolver, lease);
-    let verdict_on = |proto: u8, dst: [u8; 4], port: u16| {
-        boxes::core::egress::verdict(
-            &boxes::core::egress::summarize(&ipv4_frame(proto, dst, port)),
-            &rules,
-        )
-    };
+    let rules = SharedRules::new(
+        Some(&effective),
+        crate::net::SwitchSubnet::default(),
+        std::net::Ipv4Addr::from(lease),
+        false,
+    )
+    .expect("the default subnet holds a lease");
+    let verdict_on =
+        |proto: u8, dst: [u8; 4], port: u16| shared_verdict(&rules, &ipv4_frame(proto, dst, port));
     for (proto, name) in [(6u8, "tcp"), (17, "udp"), (1, "icmp")] {
         assert!(
             matches!(verdict_on(proto, external, 443), FrameVerdict::Drop(_)),
