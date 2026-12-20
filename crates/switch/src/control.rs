@@ -43,9 +43,21 @@ impl Answer {
 /// The bytes of a `POST` of the JSON `body` to `path`.
 #[must_use]
 pub fn request_bytes(path: &str, body: &[u8]) -> Vec<u8> {
+    build_request(path, body, "")
+}
+
+/// The bytes of a `POST` of the JSON `body` to `path` whose head asks the server to close the
+/// connection after its answer. Use it only on a stream where a server close keeps the answer,
+/// such as the switch's unix control socket on the host, never on the vsock shuttle.
+#[must_use]
+pub fn closing_request_bytes(path: &str, body: &[u8]) -> Vec<u8> {
+    build_request(path, body, "Connection: close\r\n")
+}
+
+fn build_request(path: &str, body: &[u8], extra_headers: &str) -> Vec<u8> {
     let mut request = format!(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\n\r\n",
+         Content-Length: {}\r\n{extra_headers}\r\n",
         body.len()
     )
     .into_bytes();
@@ -281,5 +293,17 @@ mod tests {
         assert!(request.contains("Content-Length: 7\r\n"));
         assert!(!request.to_ascii_lowercase().contains("connection: close"));
         assert!(request.ends_with("\r\n\r\n{\"a\":1}"));
+    }
+
+    #[test]
+    fn control_request_closing_head_differs_only_by_its_close_header() {
+        let closing = String::from_utf8(closing_request_bytes("/p", b"{\"a\":1}")).unwrap();
+        assert_eq!(
+            closing,
+            "POST /p HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+             Content-Length: 7\r\nConnection: close\r\n\r\n{\"a\":1}"
+        );
+        let plain = String::from_utf8(request_bytes("/p", b"{\"a\":1}")).unwrap();
+        assert_eq!(closing.replace("Connection: close\r\n", ""), plain);
     }
 }
