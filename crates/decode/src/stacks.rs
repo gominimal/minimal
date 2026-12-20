@@ -572,7 +572,7 @@ impl Stack {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone())),
             ),
-            patch: Default::default(),
+            attachment: Default::default(),
             inherit_cwd: false,
             interactive: false,
             args: Default::default(),

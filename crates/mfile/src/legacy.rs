@@ -3,15 +3,19 @@
 //!
 //! Releases before [`REFUSING_RELEASE`] read each one as its new spelling and return a hint. From
 //! [`REFUSING_RELEASE`] on, each one fails with [`Error::LegacyTable`], which exits 3.
+//!
+//! [`past_grace`] is the one release test for every legacy spelling: these tables, the
+//! `[network]` spellings that [`crate::network::canonicalize_at`] refuses, and the old spellings
+//! that `min` refuses on its command line.
 
 use std::fmt;
 use std::path::Path;
 
-use boxes::core::loadout::{LegacyVarKey, Loadout};
+use boxtypes::core::loadout::{LegacyVarKey, Loadout};
 
 use crate::{Error, File, Session};
 
-/// The first release that refuses the legacy tables.
+/// The first release that refuses the legacy tables and the other legacy spellings.
 pub const REFUSING_RELEASE: (u64, u64, u64) = (0, 9, 0);
 
 /// The release this build reports.
@@ -34,6 +38,16 @@ pub enum LegacyTable {
         table: Option<String>,
         file: String,
     },
+    /// A legacy `mode` spelling under `[network]`, and its current spelling.
+    NetworkMode {
+        legacy: &'static str,
+        current: &'static str,
+    },
+    /// A flat egress key under `[network]`, and its key under `[network.egress]`.
+    FlatEgressKey {
+        flat: &'static str,
+        nested: &'static str,
+    },
 }
 
 impl LegacyTable {
@@ -51,6 +65,10 @@ impl LegacyTable {
             LegacyTable::VarKey {
                 key, table: None, ..
             } => format!("`{}`", key.key()),
+            LegacyTable::NetworkMode { legacy, .. } => {
+                format!("`mode = \"{legacy}\"` under [network]")
+            }
+            LegacyTable::FlatEgressKey { flat, .. } => format!("`{flat}` under [network]"),
         }
     }
 
@@ -81,6 +99,12 @@ impl LegacyTable {
                 "Rename `[session]` to `[defaults.session]` in minimal.toml.".to_owned()
             }
             LegacyTable::Params => "Rename `[params]` to `[args]` in minimal.toml.".to_owned(),
+            LegacyTable::NetworkMode { current, .. } => {
+                format!("Set `mode = \"{current}\"` under [network] in minimal.toml.")
+            }
+            LegacyTable::FlatEgressKey { flat, nested } => format!(
+                "Move the list of `{flat}` to `{nested}` under [network.egress] in minimal.toml."
+            ),
             LegacyTable::VarKey { key, table, file } => {
                 let place = match table {
                     Some(table) => format!("{table} in {file}"),
@@ -106,6 +130,8 @@ impl LegacyTable {
             LegacyTable::Session => "[session]",
             LegacyTable::Params => "[params]",
             LegacyTable::VarKey { key, .. } => key.key(),
+            LegacyTable::NetworkMode { legacy, .. } => legacy,
+            LegacyTable::FlatEgressKey { flat, .. } => flat,
         };
         format!(
             "{} Release {major}.{minor}.{patch} and later refuse `{old}`.",
@@ -249,10 +275,12 @@ pub(crate) fn settle(
     }
     admit(&found, release, path)?;
 
-    if file.session.is_some() {
+    if let Some(old) = &file.session {
         file.session_tables = "[session]";
+        check_session_network(old.extra.get("network"), "[session]")?;
     }
     if let Some(toml::Value::Table(mut new)) = file.defaults.extra.remove("session") {
+        check_session_network(new.get("network"), "[defaults.session]")?;
         file.session_tables = if file.session.is_some() {
             "[session] and [defaults.session]"
         } else {
@@ -643,21 +671,88 @@ fn legacy_vars(key: LegacyVarKey, value: &toml::Value) -> Option<Vec<(String, to
     }
 }
 
+/// Checks the `network` table of a session layer, `table`, at load. Its keys
+/// and their shapes are checked by the expansion's own check of an entry's
+/// `network`, so a key that is not a `[network]` key is refused
+/// with the words the expansion uses. The values of `quic443` and `bep` are
+/// read as the box reads them. The table stays raw in [`Session::extra`]:
+/// the expansion reads it from the file and merges it by key.
+///
+/// # Errors
+///
+/// [`Error::InvalidSpecKey`] for a key that is not the schema's or a value
+/// of the wrong shape, and [`Error::Format`] for a `quic443` or `bep` value
+/// that the box cannot read. [`Error::InvalidSpecKey`] exits 3.
+///
+/// [`settle`] runs it for a file read from its bytes, and [`crate::File::validate`]
+/// runs it again for a file that arrives through serde and skips `settle`.
+pub(crate) fn check_session_network(
+    network: Option<&toml::Value>,
+    table: &str,
+) -> Result<(), Error> {
+    let Some(network) = network else {
+        return Ok(());
+    };
+    let layer = format!("`{table}` in minimal.toml");
+    if let Some((key, problem)) = crate::expand::layer_key_problem("network", network) {
+        return Err(Error::InvalidSpecKey {
+            key,
+            layer,
+            problem,
+            in_project_file: true,
+        });
+    }
+    let value_error = |key: &str, error: toml::de::Error| {
+        Error::Format(<toml::de::Error as serde::de::Error>::custom(format!(
+            "{layer} sets `network.{key}`: {}",
+            error.message()
+        )))
+    };
+    if let Some(value) = network.get("quic443") {
+        toml::Value::try_into::<boxtypes::core::bep::Quic443>(value.clone())
+            .map_err(|e| value_error("quic443", e))?;
+    }
+    if let Some(value) = network.get("bep") {
+        toml::Value::try_into::<boxtypes::core::bep::BepSettings>(value.clone())
+            .map_err(|e| value_error("bep", e))?;
+    }
+    Ok(())
+}
+
 impl Session {
     fn deserialize_table(table: toml::Table) -> Result<Self, Error> {
         toml::Value::Table(table).try_into().map_err(Error::Format)
     }
 }
 
+/// The releases that the tests of each legacy spelling run at.
+#[cfg(test)]
+pub(crate) mod releases {
+    /// A release inside the grace window, which reads a legacy spelling with a hint.
+    pub(crate) const IN_GRACE: &str = "0.8.0-dev.412.gd9915d40";
+
+    /// Releases that refuse a legacy spelling.
+    pub(crate) const REFUSING: [&str; 4] = ["0.9.0", "0.9.0-dev.1.gabc", "0.10.3", "1.0.0"];
+
+    /// Releases that read a legacy spelling with a hint.
+    pub(crate) const READING: [&str; 6] = [
+        "0.8.0",
+        "0.8.0-dev.3.gabc",
+        "0.8.4",
+        "0.7.2",
+        "0.0.1",
+        "unknown",
+    ];
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
+    use super::releases::{IN_GRACE, READING, REFUSING};
     use super::*;
     use crate::entry::read_entries;
     use crate::expand::{Layers, expand};
-
-    const IN_GRACE: &str = "0.8.0-dev.412.gd9915d40";
 
     #[test]
     fn an_invalid_name_is_reported_against_the_key_that_set_it() {
@@ -731,6 +826,30 @@ mod tests {
         (expand(entry, &layers).expect("expands").spec, hints)
     }
 
+    // The legacy `[session]` reads as `[defaults.session]`,
+    // so its `network` takes the same keys and is checked the same way. The
+    // table stays raw for the expansion.
+    #[test]
+    fn legacy_session_network_is_checked_as_defaults_session() {
+        let (file, _) = settled(
+            "[session.network]\nquic443 = \"auto\"\nmode = \"none\"\n",
+            IN_GRACE,
+        )
+        .expect("both are network keys");
+        let session = file.session.expect("a session");
+        let network = session.extra["network"].as_table().expect("a table");
+        assert_eq!(network["mode"].as_str(), Some("none"));
+        assert_eq!(network["quic443"].as_str(), Some("auto"));
+
+        let err = settled("[session.network.bep]\nquic443 = \"auto\"\n", IN_GRACE)
+            .expect_err("quic443 is not a [network.bep] key");
+        assert_eq!(
+            err.to_string(),
+            "`[session]` in minimal.toml sets `network.bep.quic443`, which is not a box \
+             setting. Remove the key or correct its name."
+        );
+    }
+
     fn settled(src: &str, release: &str) -> Result<(File, Vec<LegacyTable>), Error> {
         let mut file: File = toml::from_str(src).expect("test TOML parses");
         let hints = settle(&mut file, release, None)?;
@@ -759,7 +878,10 @@ mod tests {
         assert_eq!(spec["lifetime"].as_str(), Some("until_stopped"));
         assert_eq!(spec["exec_enabled"].as_bool(), Some(false));
         assert_eq!(spec["packages"].as_array().map(Vec::len), Some(1));
-        assert_eq!(spec["patches"]["/etc/motd"]["inline"].as_str(), Some("hi"));
+        assert_eq!(
+            spec["attachments"]["/etc/motd"]["inline"].as_str(),
+            Some("hi")
+        );
         assert_eq!(spec["env_vars"]["EDITOR"].as_str(), Some("hx"));
         assert_eq!(
             spec["lifecycle_hooks"][0]["on_activate"]["value"].as_str(),
@@ -868,7 +990,7 @@ mod tests {
                 LegacyTable::Params,
             ),
         ];
-        for release in ["0.9.0", "0.9.0-dev.1.gabc", "0.10.3", "1.0.0"] {
+        for release in REFUSING {
             assert!(past_grace(release), "{release}");
             for (src, legacy) in &cases {
                 let refused = format!("hint: {}", legacy.change());
@@ -882,14 +1004,7 @@ mod tests {
                 assert!(err.to_string().contains(&legacy.what()), "{err}");
             }
         }
-        for release in [
-            "0.8.0",
-            "0.8.0-dev.3.gabc",
-            "0.8.4",
-            "0.7.2",
-            "0.0.1",
-            "unknown",
-        ] {
+        for release in READING {
             assert!(!past_grace(release), "{release}");
             for (src, _) in &cases {
                 canonicalize(&mut doc(src), release).expect("inside grace");
@@ -902,6 +1017,19 @@ mod tests {
             err.to_string(),
             "minimal.toml: this release no longer reads the `[session]` table.\n\
              hint: Rename `[session]` to `[defaults.session]` in minimal.toml."
+        );
+        let err = Error::LegacyTable {
+            path: None,
+            legacy: LegacyTable::NetworkMode {
+                legacy: "own-ip",
+                current: "own_ip",
+            },
+        };
+        assert_eq!(err.exit_code(), Some(3));
+        assert_eq!(
+            err.to_string(),
+            "minimal.toml: this release no longer reads `mode = \"own-ip\"` under [network].\n\
+             hint: Set `mode = \"own_ip\"` under [network] in minimal.toml."
         );
         let new = "[defaults]\nstate_key = \"dev\"\n\
                    [defaults.session]\npackages = [\"git\"]\n\
@@ -1068,9 +1196,9 @@ mod tests {
     }
 
     fn loadout(src: &str, path: &str) -> Loadout {
-        toml::from_str::<boxes::core::loadout::LoadoutFile>(src)
+        toml::from_str::<boxtypes::core::loadout::LoadoutFile>(src)
             .expect("test loadout parses")
-            .into_loadout(boxes::core::loadout::LoadoutName::try_new("ed").expect("a name"))
+            .into_loadout(boxtypes::core::loadout::LoadoutName::try_new("ed").expect("a name"))
             .with_path(path)
     }
 

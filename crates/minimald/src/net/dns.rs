@@ -6,6 +6,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+#[cfg(target_os = "linux")]
+use std::path::Path;
 
 use boxes::core::egress::EgressRules;
 #[cfg(target_os = "linux")]
@@ -17,6 +19,7 @@ use serde::Serialize;
 use std::time::Duration;
 
 use super::SwitchSubnet;
+use switch::sockets;
 
 /// The DNS suffix every PTask box name carries.
 pub const HOSTNAME_SUFFIX: &str = boxes::core::zone_answer::ZONE_APEX;
@@ -2121,7 +2124,6 @@ impl RangeVerdict {
 #[derive(Debug)]
 pub struct LoopbackLeaseBook {
     record: camino::Utf8PathBuf,
-    staging: camino::Utf8PathBuf,
     /// Read-only, because `flock` needs no write access and a write-open
     /// descriptor on the state volume at unmount defeats the journal's
     /// clean-replay check and wedges the volume read-only on the next boot.
@@ -2160,7 +2162,6 @@ impl LoopbackLeaseBook {
             .sub_path_unchecked(LEASE_RECORD_FILE)
             .as_utf8_path()
             .to_path_buf();
-        let staging = camino::Utf8PathBuf::from(format!("{record}.tmp"));
         let lock_path = state_root
             .sub_path_unchecked(LEASE_LOCK_FILE)
             .as_utf8_path()
@@ -2176,7 +2177,6 @@ impl LoopbackLeaseBook {
         let (verdict_landing, _) = tokio::sync::watch::channel(verdict);
         Ok(Self {
             record,
-            staging,
             lock: std::sync::Mutex::new(Some(lock)),
             verdict: std::sync::atomic::AtomicU8::new(verdict.key()),
             verdict_landing,
@@ -2482,17 +2482,11 @@ impl LoopbackLeaseBook {
         }
     }
 
-    /// Writes the record to the staging file and renames it, so a crash
-    /// mid-write leaves the last complete record.
+    /// Replaces the record whole, so a crash mid-write leaves the last
+    /// complete record.
     fn write(&self, entries: &[LeaseEntry]) -> std::io::Result<()> {
-        let file = std::fs::File::create(&self.staging)?;
-        serde_json_lenient::to_writer(&file, &entries)?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(target_os = "linux")]
-        common::renameat2::renameat2_cwd(self.staging.as_std_path(), self.record.as_std_path(), 0)?;
-        #[cfg(not(target_os = "linux"))]
-        std::fs::rename(&self.staging, &self.record)?;
+        let bytes = serde_json_lenient::to_vec(&entries)?;
+        paths::replace::replace_file(self.record.as_std_path(), &bytes, 0o644)?;
         Ok(())
     }
 }
@@ -2570,15 +2564,11 @@ pub enum ConnectingOwner {
 ///
 /// A holder in no classifier leaf is put to its PID namespace, because a host
 /// without the classifier places no box in a leaf
-/// ([`crate::box_runtime::host_address_box_in_namespace`]). A holder whose
+/// ([`super::box_in_namespace`]). A holder whose
 /// namespace cannot be read makes the owner unknown.
 #[must_use]
 pub fn connecting_box(peer: SocketAddrV4, local: SocketAddrV4) -> ConnectingOwner {
-    connecting_box_with(
-        peer,
-        local,
-        crate::box_runtime::host_address_box_in_namespace,
-    )
+    connecting_box_with(peer, local, super::box_in_namespace)
 }
 
 /// [`connecting_box`], with the box that runs in a PID namespace named by
@@ -2596,7 +2586,7 @@ pub(crate) fn connecting_box_with(
         let Some(inode) = client_socket_inode(peer, local) else {
             return ConnectingOwner::Unknown;
         };
-        let Some(holders) = socket_holders(inode) else {
+        let Some(holders) = sockets::socket_holders(Path::new("/proc"), inode) else {
             return ConnectingOwner::Unknown;
         };
         // Read each holder's cgroup and PID namespace, then check that the
@@ -2605,8 +2595,8 @@ pub(crate) fn connecting_box_with(
         // so it counts as unreadable.
         owner_of_holders(holders.into_iter().map(|pid| {
             let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-            let namespaces = crate::box_runtime::pid_namespaces_of(pid);
-            if !holds_socket(pid, inode) {
+            let namespaces = super::pid_namespaces_of(pid);
+            if !sockets::holds_socket(Path::new(&format!("/proc/{pid}/fd")), inode) {
                 return None;
             }
             holder_box(&cgroup, namespaces.as_deref(), &box_in_namespace)
@@ -2624,7 +2614,7 @@ pub(crate) fn connecting_box_with(
 /// not grow with the number of pairs.
 #[must_use]
 pub fn connecting_boxes(pairs: &[(SocketAddrV4, SocketAddrV4)]) -> Vec<ConnectingOwner> {
-    connecting_boxes_with(pairs, crate::box_runtime::host_address_box_in_namespace)
+    connecting_boxes_with(pairs, super::box_in_namespace)
 }
 
 /// [`connecting_boxes`], with the box that runs in a PID namespace named by
@@ -2642,9 +2632,9 @@ fn connecting_boxes_with(
         if !on_node.contains(&true) {
             return vec![ConnectingOwner::OffNode; pairs.len()];
         }
-        let tables: Vec<String> = ["/proc/net/tcp", "/proc/net/tcp6"]
+        let tables: Vec<(String, bool)> = PROC_NET_TCP_TABLES
             .iter()
-            .filter_map(|table| std::fs::read_to_string(table).ok())
+            .filter_map(|&(table, v6)| Some((std::fs::read_to_string(table).ok()?, v6)))
             .collect();
         let inodes: Vec<Option<u64>> = pairs
             .iter()
@@ -2653,10 +2643,9 @@ fn connecting_boxes_with(
                 if !on_node {
                     return None;
                 }
-                let (ours, theirs) = (socket_table_keys(*peer), socket_table_keys(*local));
                 tables
                     .iter()
-                    .find_map(|text| socket_row_inode(text, &ours, &theirs))
+                    .find_map(|(text, v6)| socket_row_inode(text, *v6, *peer, *local))
             })
             .collect();
         let wanted: BTreeSet<u64> = inodes.iter().flatten().copied().collect();
@@ -2717,33 +2706,21 @@ struct Holder {
 #[cfg(target_os = "linux")]
 fn socket_holders_of(wanted: &BTreeSet<u64>) -> Option<BTreeMap<u32, Holder>> {
     let held_by = |pid: u32| -> Vec<u64> {
-        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-            return Vec::new();
-        };
-        fds.flatten()
-            .filter_map(|fd| {
-                let link = std::fs::read_link(fd.path()).ok()?;
-                let inode = link
-                    .to_str()?
-                    .strip_prefix("socket:[")?
-                    .strip_suffix(']')?
-                    .parse::<u64>()
-                    .ok()?;
-                wanted.contains(&inode).then_some(inode)
-            })
+        sockets::socket_inodes(Path::new(&format!("/proc/{pid}/fd")))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|inode| wanted.contains(inode))
             .collect()
     };
-    let holders = std::fs::read_dir("/proc")
+    let holders = sockets::pids(Path::new("/proc"))
         .ok()?
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_string_lossy().parse::<u32>().ok())
         .filter_map(|pid| {
             let held = held_by(pid);
             if held.is_empty() {
                 return None;
             }
             let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
-            let namespaces = crate::box_runtime::pid_namespaces_of(pid);
+            let namespaces = super::pid_namespaces_of(pid);
             let still = held_by(pid);
             Some((
                 pid,
@@ -2768,76 +2745,29 @@ fn node_holds_address(ip: Ipv4Addr) -> bool {
     ip.is_loopback() || ip.is_unspecified() || std::net::UdpSocket::bind((ip, 0)).is_ok()
 }
 
-/// The kernel's socket-table spelling of an IPv4 socket address: the
-/// address as one little-endian word, then the port, both in upper-case hex
-/// (`0100007F:1F90` for `127.0.0.1:8080`), and the v4-mapped IPv6 spelling
-/// the `tcp6` table prints for the same address.
-fn socket_table_keys(addr: SocketAddrV4) -> [String; 2] {
-    let word = u32::from(*addr.ip()).swap_bytes();
-    let port = addr.port();
-    [
-        format!("{word:08X}:{port:04X}"),
-        format!("0000000000000000FFFF0000{word:08X}:{port:04X}"),
-    ]
-}
-
 /// The inode of the socket whose local end is `peer` and whose remote end is
 /// `local`: the client end of a connection the accepting side sees from
 /// `peer` to `local`.
 #[cfg(target_os = "linux")]
 fn client_socket_inode(peer: SocketAddrV4, local: SocketAddrV4) -> Option<u64> {
-    let ours = socket_table_keys(peer);
-    let theirs = socket_table_keys(local);
-    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(text) = std::fs::read_to_string(table) else {
-            continue;
-        };
-        if let Some(inode) = socket_row_inode(&text, &ours, &theirs) {
-            return Some(inode);
-        }
-    }
-    None
+    PROC_NET_TCP_TABLES.iter().find_map(|&(table, v6)| {
+        let text = std::fs::read_to_string(table).ok()?;
+        socket_row_inode(&text, v6, peer, local)
+    })
 }
 
 /// The inode of the first row of one socket table whose local address is
-/// one of `ours` and whose remote address is one of `theirs`. Inode `0` is
-/// a socket no process holds (a time-wait row), so it is skipped.
-fn socket_row_inode(table: &str, ours: &[String; 2], theirs: &[String; 2]) -> Option<u64> {
-    table.lines().skip(1).find_map(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let (local, remote, inode) = (fields.get(1)?, fields.get(2)?, fields.get(9)?);
-        if !ours.iter().any(|key| key == local) || !theirs.iter().any(|key| key == remote) {
-            return None;
-        }
-        inode.parse().ok().filter(|inode| *inode != 0)
-    })
-}
-
-/// Every process that holds a descriptor for the socket `inode`, in `/proc`
-/// order. A socket can have several holders: a forked child keeps its
-/// parent's descriptors, and a descriptor can be passed over a Unix socket.
-/// `None` when `/proc` cannot be read.
-#[cfg(target_os = "linux")]
-fn socket_holders(inode: u64) -> Option<Vec<u32>> {
-    let holders = std::fs::read_dir("/proc")
-        .ok()?
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_string_lossy().parse::<u32>().ok())
-        .filter(|pid| holds_socket(*pid, inode))
-        .collect();
-    Some(holders)
-}
-
-/// Whether process `pid` holds a descriptor for the socket `inode` now.
-#[cfg(target_os = "linux")]
-fn holds_socket(pid: u32, inode: u64) -> bool {
-    let target = format!("socket:[{inode}]");
-    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return false;
-    };
-    fds.flatten().any(|fd| {
-        std::fs::read_link(fd.path()).is_ok_and(|link| link.as_os_str() == target.as_str())
-    })
+/// `peer` and whose remote address is `local`, either as an IPv4 address or
+/// as its v4-mapped IPv6 address. Inode `0` is a socket no process holds (a
+/// time-wait row), so it is skipped.
+fn socket_row_inode(table: &str, v6: bool, peer: SocketAddrV4, local: SocketAddrV4) -> Option<u64> {
+    sockets::rows(table, v6)
+        .find(|row| {
+            sockets::ipv4_of(row.local) == Some(peer)
+                && sockets::ipv4_of(row.remote) == Some(local)
+                && row.inode != 0
+        })
+        .map(|row| row.inode)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2947,62 +2877,23 @@ pub(crate) fn unix_now_secs() -> u64 {
 #[cfg(target_os = "linux")]
 fn listening_reserved_range_addresses() -> impl Iterator<Item = Ipv4Addr> {
     let mut seen = BTreeSet::new();
-    for (table, v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
+    for &(table, v6) in PROC_NET_TCP_TABLES {
         let Ok(text) = std::fs::read_to_string(table) else {
             // A missing table (a kernel with it disabled) means nothing is published there.
             continue;
         };
-        for line in text.lines().skip(1) {
-            let Some(address) = listen_local_v4(line, v6) else {
-                continue;
-            };
-            if in_reserved_local_range(address) {
-                seen.insert(address);
-            }
-        }
+        // An established or time-wait socket at an in-range address is a
+        // client of a publish, not a publish. A v6 address that is not
+        // v4-mapped names no IPv4 address.
+        seen.extend(
+            sockets::rows(&text, v6)
+                .filter(sockets::SocketRow::is_listening)
+                .filter_map(|row| sockets::ipv4_of(row.local))
+                .map(|local| *local.ip())
+                .filter(|address| in_reserved_local_range(*address)),
+        );
     }
     seen.into_iter()
-}
-
-/// The local IPv4 address of one line of the kernel's socket table, or
-/// `None` for any other line: the header, a truncated row, a socket in any
-/// state but `TCP_LISTEN` (an established or time-wait socket at an in-range
-/// address is a client of a publish, not a publish), or a v6 address that is
-/// not the v4-mapped shape, which names no IPv4 address.
-#[cfg(target_os = "linux")]
-fn listen_local_v4(line: &str, v6: bool) -> Option<Ipv4Addr> {
-    let mut fields = line.split_whitespace();
-    fields.next()?;
-    let local = fields.next()?;
-    // `rem_address`, then `st`: `0A` is `TCP_LISTEN`.
-    let _remote = fields.next()?;
-    if fields.next()? != "0A" {
-        return None;
-    }
-    let word = if v6 {
-        // Four little-endian 32-bit words. Only the v4-mapped shape names an
-        // IPv4 address: two zero words, the `::ffff:0:0/96` marker
-        // (`0xFFFF0000` printed little-endian), then the address in the
-        // last word. `get` reads every slice out of bounds as `None`, so a
-        // short or malformed row is skipped, never panicked on.
-        if local.get(..16) != Some("0000000000000000")
-            || local.get(16..24) != Some("FFFF0000")
-            || local.get(32..33) != Some(":")
-        {
-            return None;
-        }
-        local.get(24..32)?
-    } else {
-        if local.get(8..9) != Some(":") {
-            return None;
-        }
-        local.get(..8)?
-    };
-    // The kernel prints each 32-bit word little-endian, so the address is
-    // the byte-swapped word: `0100007F` reads as `127.0.0.1`.
-    Some(Ipv4Addr::from(
-        u32::from_str_radix(word, 16).ok()?.swap_bytes(),
-    ))
 }
 
 /// What the listeners on this node say about one port of a host-address
@@ -3032,41 +2923,6 @@ pub enum ListenerReach {
 /// whether it is the `tcp6` table.
 const PROC_NET_TCP_TABLES: &[(&str, bool)] = &[("/proc/net/tcp", false), ("/proc/net/tcp6", true)];
 
-/// The local address and port of one `TCP_LISTEN` row of the kernel's socket
-/// table, or `None` for any other row. `v6` says the row is from the `tcp6`
-/// table, whose address is four little-endian 32-bit words.
-fn listener_local(line: &str, v6: bool) -> Option<(IpAddr, u16)> {
-    let mut fields = line.split_whitespace();
-    fields.next()?;
-    let local = fields.next()?;
-    let _remote = fields.next()?;
-    if fields.next()? != "0A" {
-        return None;
-    }
-    let (address, port) = local.split_once(':')?;
-    let port = u16::from_str_radix(port, 16).ok()?;
-    let address = if v6 {
-        if address.len() != 32 {
-            return None;
-        }
-        let mut octets = [0u8; 16];
-        for (index, chunk) in octets.chunks_mut(4).enumerate() {
-            let word = u32::from_str_radix(address.get(index * 8..index * 8 + 8)?, 16).ok()?;
-            chunk.copy_from_slice(&word.swap_bytes().to_be_bytes());
-        }
-        let v6 = std::net::Ipv6Addr::from(octets);
-        v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4)
-    } else {
-        if address.len() != 8 {
-            return None;
-        }
-        IpAddr::V4(Ipv4Addr::from(
-            u32::from_str_radix(address, 16).ok()?.swap_bytes(),
-        ))
-    };
-    Some((address, port))
-}
-
 /// The [`ListenerReach`] of `port` from the text of the kernel's socket
 /// tables, each with whether it is the `tcp6` table. `dial` is the address
 /// the proxy connects to. The kernel gives a connection to the listener at
@@ -3090,13 +2946,11 @@ fn listener_reach<'a>(
     let mut at_dial = false;
     let mut wildcard = false;
     for (text, v6) in tables {
-        for line in text.lines().skip(1) {
-            let Some((address, listened)) = listener_local(line, v6) else {
-                continue;
-            };
-            if listened != port {
+        for row in sockets::rows(text, v6).filter(sockets::SocketRow::is_listening) {
+            if row.local.port() != port {
                 continue;
             }
+            let address = row.local.ip().to_canonical();
             if address.is_unspecified() {
                 wildcard = true;
             } else if address == IpAddr::V4(Ipv4Addr::LOCALHOST) {
@@ -3228,12 +3082,6 @@ pub(crate) enum SteeringVerdict {
     Drop,
 }
 
-/// A DNS name lowercased, with no root dot: `github.com` for `GitHub.com.`.
-fn steering_normalized(name: &str) -> String {
-    let lowered = name.to_ascii_lowercase();
-    lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
-}
-
 impl SteeringPlan {
     pub(crate) fn new<'a>(
         box_label: impl Into<String>,
@@ -3244,7 +3092,10 @@ impl SteeringPlan {
     ) -> Self {
         Self {
             box_label: box_label.into(),
-            names: names.into_iter().map(steering_normalized).collect(),
+            names: names
+                .into_iter()
+                .map(boxes::core::dns_name::ascii_form_of)
+                .collect(),
             proxy,
             listener,
             upstream,
@@ -3253,7 +3104,7 @@ impl SteeringPlan {
 
     fn steers(&self, question: &hickory_proto::op::Query) -> bool {
         self.names
-            .contains(&steering_normalized(&question.name().to_string()))
+            .contains(&boxes::core::dns_name::ascii_form(question.name().iter()))
     }
 
     /// The verdict for one datagram from the box, with the same rules as the
@@ -3283,7 +3134,7 @@ impl SteeringPlan {
         let Some(question) = query.queries.iter().find(|q| self.steers(q)).cloned() else {
             return SteeringVerdict::Forward;
         };
-        let name = steering_normalized(&question.name().to_string());
+        let name = boxes::core::dns_name::ascii_form(question.name().iter());
         let reply = |rcode: ResponseCode, answers: Vec<Record>| {
             let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
             reply.metadata = Metadata::response_from_request(&query.metadata);
@@ -3805,8 +3656,13 @@ mod tests {
     fn loopback_only_listener_read_from_proc_net_tcp() {
         let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
         let row = |local: &str, state: &str| {
+            let remote = if local.len() > 13 {
+                "00000000000000000000000000000000:0000"
+            } else {
+                "00000000:0000"
+            };
             format!(
-                "   0: {local} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0 20 4 30 10 -1\n"
+                "   0: {local} {remote} {state} 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0 20 4 30 10 -1\n"
             )
         };
         // 127.0.0.1:8080, 0.0.0.0:9090 and 10.0.0.5:7070 listen. An
@@ -4097,7 +3953,7 @@ mod tests {
             let own = crate::box_runtime::pid_namespace_of(std::process::id())
                 .expect("this process's namespace is readable");
             assert_eq!(
-                crate::box_runtime::pid_namespaces_of(std::process::id())
+                crate::net::pid_namespaces_of(std::process::id())
                     .expect("this process's namespaces are readable")
                     .first(),
                 Some(&own),
@@ -4124,23 +3980,19 @@ mod tests {
     fn socket_row_inode_finds_the_client_end() {
         let peer = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 4), 40000);
         let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080);
-        let ours = socket_table_keys(peer);
-        let theirs = socket_table_keys(local);
-        assert_eq!(ours[0], "0400007F:9C40");
-        assert_eq!(theirs[0], "0100007F:1F90");
         let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode";
         let v4 = format!(
             "{header}\n   0: 0100007F:1F90 0400007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 111 1\n   1: 0400007F:9C40 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 222 1\n"
         );
-        assert_eq!(socket_row_inode(&v4, &ours, &theirs), Some(222));
+        assert_eq!(socket_row_inode(&v4, false, peer, local), Some(222));
         let v6 = format!(
             "{header}\n   0: 0000000000000000FFFF00000400007F:9C40 0000000000000000FFFF00000100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 333 1\n"
         );
-        assert_eq!(socket_row_inode(&v6, &ours, &theirs), Some(333));
+        assert_eq!(socket_row_inode(&v6, true, peer, local), Some(333));
         let time_wait = format!(
             "{header}\n   0: 0400007F:9C40 0100007F:1F90 06 00000000:00000000 00:00000000 00000000     0        0 0 1\n"
         );
-        assert_eq!(socket_row_inode(&time_wait, &ours, &theirs), None);
+        assert_eq!(socket_row_inode(&time_wait, false, peer, local), None);
     }
 
     #[cfg(target_os = "linux")]
@@ -4154,8 +4006,11 @@ mod tests {
             panic!("an IPv4 connection");
         };
         let inode = client_socket_inode(peer, local).expect("the client socket is in the table");
-        assert!(holds_socket(std::process::id(), inode));
-        assert!(socket_holders(inode).is_some_and(|pids| pids.contains(&std::process::id())));
+        assert!(sockets::holds_socket(Path::new("/proc/self/fd"), inode));
+        assert!(
+            sockets::socket_holders(Path::new("/proc"), inode)
+                .is_some_and(|pids| pids.contains(&std::process::id()))
+        );
         assert_eq!(connecting_box(peer, local), ConnectingOwner::NoBox);
         drop(client);
     }

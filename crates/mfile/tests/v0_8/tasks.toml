@@ -1,0 +1,44 @@
+# A project with tasks, in the spelling that release 0.8.0 reads with no
+# warning.
+
+[upstream]
+repo = "https://github.com/gominimal/pkgs"
+branch = "main"
+locked_commit = "d39aaaa581f983d6b3ba5eaaf383485a602f37f0"
+
+[stack]
+use = "pnpm"
+build_packages = ["railway"]
+
+[defaults]
+state_key = "dev"
+
+[defaults.session]
+packages = ["base", "git", "nano"]
+
+[defaults.task]
+packages = ["base"]
+timeout = "30m"
+
+[tasks.dev]
+exec = "pnpm run dev"
+
+[tasks.preview]
+env_vars.PORT = "8080"
+bash = "pnpm run build && pnpm run start"
+
+[tasks.deploy]
+packages = ["railway"]
+exec = "railway up"
+
+[tasks.test]
+description = "Run the tests and keep the coverage report"
+bash = "pnpm test -- --coverage"
+timeout = "10m"
+state_key = "test"
+file_exports = ["coverage/report.html"]
+hooks_on_resume = true
+
+[boxes.lint]
+type = "task"
+echo = "lint is not set up yet"

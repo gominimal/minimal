@@ -30,8 +30,6 @@ fn entry(n: u128, name: Option<&str>, project: &str) -> minimald_rpc::ListSessio
     }
 }
 
-/// An entry backed by a git repository: branch in the sidebar row, repo
-/// root in the detail Info section.
 fn entry_with_git(
     n: u128,
     name: &str,
@@ -95,6 +93,7 @@ fn record(name: Option<&str>, network: NetworkMode) -> boxes::Record {
         // No run ever minted these records, so none ends with one.
         ends_with_run: false,
         sealed_deliveries: Vec::new(),
+        host_task_attachments: Vec::new(),
         infrastructure_cas: Vec::new(),
         host_trusted_cas: Vec::new(),
         box_type: None,
@@ -163,8 +162,7 @@ fn filtered_with_status() {
     model.filter.input = "bench".to_string();
     model.clamp_cursor();
     model.status = Some("refreshed".to_string());
-    // Render with constrained width to exercise potential overlap between
-    // the hints and the status.
+    // The narrow width makes the hints and the status overlap.
     let backend = TestBackend::new(80, 30);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal
@@ -258,7 +256,6 @@ fn detail_pane_with_policy() {
             policy_error: None,
         },
     );
-    // Focus the session.
     model.cursor = 1;
     insta::assert_snapshot!(render(&mut model));
 }
@@ -332,9 +329,8 @@ fn detail_pane_marks_the_allow_all_default() {
     insta::assert_snapshot!(render(&mut model));
 }
 
-/// NET-134: a host-address box that declared a credentialed upstream shows
-/// the lane in the pane, marked `(not in effect: host_ip box)`, in the row
-/// text `min session policy` prints (one shared sessions function).
+/// A host-address box that declared a credentialed upstream shows the lane in the pane, marked
+/// `(not in effect: host_ip box)`, in the row text `min session policy` prints.
 #[test]
 fn detail_pane_marks_a_credentialed_upstream_lane_not_in_effect() {
     let mut model = fixed_model(vec![host(
@@ -361,10 +357,9 @@ fn detail_pane_marks_a_credentialed_upstream_lane_not_in_effect() {
     insta::assert_snapshot!(render(&mut model));
 }
 
-/// BEP-085: a host-address box on a VM host reaches the Box Egress Proxy
-/// through the host-side gate, so the pane shows its declared lane with no
-/// not-in-effect mark. The box under the native `host` group keeps the mark
-/// (see the test above).
+/// A host-address box on a VM host reaches the Box Egress Proxy through the host-side gate, so
+/// the pane shows its declared lane with no not-in-effect mark. The box under the native `host`
+/// group keeps the mark.
 #[test]
 fn detail_pane_shows_a_host_ip_lane_in_effect_on_a_vm_host() {
     let mut model = fixed_model(vec![host(
@@ -397,9 +392,8 @@ fn detail_pane_shows_a_host_ip_lane_in_effect_on_a_vm_host() {
     insta::assert_snapshot!(rendered);
 }
 
-/// A daemon that predates `GetEffectiveSessionPolicy` refuses the RPC: the
-/// pane keeps the record and names the failure rather than showing
-/// "loading policy…" for an answer that never comes.
+/// When the daemon refuses the `GetEffectiveSessionPolicy` RPC, the pane keeps the record and
+/// names the failure rather than showing "loading policy…" for an answer that never comes.
 #[test]
 fn detail_pane_names_an_unavailable_policy() {
     let mut model = fixed_model(vec![host(
@@ -450,7 +444,6 @@ fn detail_pane_marks_the_deny_all_default() {
             policy_error: None,
         },
     );
-    // Focus the session.
     model.cursor = 1;
     insta::assert_snapshot!(render(&mut model));
 }
@@ -490,7 +483,6 @@ fn detail_pane_shows_dynamic_ingress() {
             policy_error: None,
         },
     );
-    // Focus the session.
     model.cursor = 1;
     insta::assert_snapshot!(render(&mut model));
 }
@@ -515,15 +507,12 @@ fn sidebar_and_info_show_git_context() {
     assert!(api_row.contains('⎇'), "branch glyph missing: {api_row}");
     assert!(api_row.contains("main"), "branch name missing: {api_row}");
 
-    // Focus the worktree session: its repo root and the worktree tag
-    // appear in the right column of the Info section.
     model.cursor = 2;
     let rendered = render(&mut model);
     assert!(
         rendered.contains("/src/web-wt (worktree)"),
         "worktree-tagged repo root missing:\n{rendered}"
     );
-    // A plain repo root renders without the tag.
     model.cursor = 1;
     let rendered = render(&mut model);
     let info_row = rendered
@@ -584,8 +573,7 @@ fn detail_pane_spells_the_network_mode_word() {
     assert!(!net_row.contains("OwnIp"), "net row: {net_row}");
 }
 
-/// A session with no git info renders neither a repo nor a branch row,
-/// keeping the Info column layout byte-identical to pre-git renders.
+/// A session with no git info renders neither a repo nor a branch row.
 #[test]
 fn info_section_omits_git_rows_without_git_info() {
     let mut model = fixed_model(vec![host(
@@ -634,7 +622,6 @@ fn sidebar_truncates_a_long_branch() {
         !row.contains(&"x".repeat(20)),
         "full branch must not fit: {row}"
     );
-    // The right-aligned cells survive truncation.
     assert!(row.contains("own_ip"), "network label clipped: {row}");
 }
 
@@ -715,7 +702,6 @@ fn sidebar_scrolls_to_keep_the_cursor_visible() {
         rendered.contains("▸ s39"),
         "the cursor's row must be drawn:\n{rendered}"
     );
-    // And the top of the list has scrolled away.
     assert!(
         !rendered.lines().any(|l| l.contains("s00")),
         "s00 should be scrolled off:\n{rendered}"
@@ -751,8 +737,7 @@ fn sidebar_marks_a_failed_host_unreachable() {
 
 /// A provider whose daemon is another build gets its own group, marked
 /// refused beside its daemon's version, and with the cursor on that group
-/// the detail pane shows the refusal. The other provider keeps its sessions
-/// (gominimal/inbox#1143).
+/// the detail pane shows the refusal. The other provider keeps its sessions.
 #[test]
 fn a_refused_provider_shows_its_refusal() {
     let mut model = fixed_model(vec![host("host", vec![entry(1, Some("api"), "/src/api")])]);
@@ -771,13 +756,12 @@ fn a_refused_provider_shows_its_refusal() {
             }]),
         },
     );
-    // Rows: host header, api, vm header.
     model.cursor = 2;
     insta::assert_snapshot!(render(&mut model));
 }
 
 /// A long daemon version is cut in the refused row, and `refused` still
-/// shows (gominimal/inbox#1143).
+/// shows.
 #[test]
 fn a_refused_provider_with_a_long_version_keeps_its_label() {
     let mut model = fixed_model(vec![host("host", vec![entry(1, Some("api"), "/src/api")])]);

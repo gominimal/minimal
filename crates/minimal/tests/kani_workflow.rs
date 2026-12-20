@@ -1,18 +1,12 @@
-//! The Kani lane is path-scoped inside its frozen workflow: the `changes`
-//! job runs the proofs on a pull request only when a listed prefix changed.
-//! The Box Egress Proxy crate carries proofs of its own (docs/specs/24), so
-//! a pull request touching only `crates/bep/**` must run the lane. This is
-//! the plan's check for gominimal/minimal#1510: the frozen filter names the
-//! crate, so no proof in it can go green by never being run.
+//! Checks that the path filter of the Kani workflow names every crate that carries proofs, so no
+//! proof goes green by never being run.
 
 // The in-process daemon's async bodies are deep: rustc's default query depth (128)
-// overflows computing their layout (`queries overflow the depth limit!`), as the
-// daemon crates themselves already declare.
+// overflows computing their layout (`queries overflow the depth limit!`).
 #![recursion_limit = "256"]
 use std::path::PathBuf;
 
 fn repo_root() -> PathBuf {
-    // CARGO_MANIFEST_DIR is crates/minimal; the workspace root is two up.
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
@@ -46,7 +40,9 @@ fn kani_workflow_filter_names_bep_crate() {
 
 /// The lane proves the harnesses `scripts/kani-harnesses.txt` names, so the
 /// filter names that file and every crate in it: a pull request that changes
-/// the list, or only one listed crate, runs the lane.
+/// the list, or only one listed crate, runs the lane. A crate's harnesses
+/// behind a feature are listed as `<crate>-<suffix>`; such a name stands for
+/// its crate.
 #[test]
 fn kani_workflow_filter_names_the_harness_list_and_its_crates() {
     let (path, filter_lines) = kani_filter_lines();
@@ -62,10 +58,23 @@ fn kani_workflow_filter_names_the_harness_list_and_its_crates() {
     let list = repo_root().join("scripts/kani-harnesses.txt");
     let listed =
         std::fs::read_to_string(&list).unwrap_or_else(|e| panic!("read {}: {e}", list.display()));
-    let mut crates: Vec<&str> = listed
+    let names: Vec<&str> = listed
         .lines()
         .filter(|l| !l.starts_with('#'))
         .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    let is_crate = |name: &str| repo_root().join("crates").join(name).is_dir();
+    let mut crates: Vec<&str> = names
+        .iter()
+        .map(|&name| {
+            if is_crate(name) {
+                return name;
+            }
+            name.rmatch_indices('-')
+                .map(|(at, _)| &name[..at])
+                .find(|&prefix| is_crate(prefix))
+                .unwrap_or_else(|| panic!("{} names {name}, no crate", list.display()))
+        })
         .collect();
     crates.sort_unstable();
     crates.dedup();
@@ -80,17 +89,8 @@ fn kani_workflow_filter_names_the_harness_list_and_its_crates() {
     }
 }
 
-/// The telemetry crate and the VM host daemon carry Kani harnesses of their
-/// own (the switches' opt-in and endpoint rules and the spool prune plan;
-/// the guest boot line's token writer and budget). The lane's runner,
-/// `scripts/kani.sh`, must prove them against the harnesses
-/// `scripts/kani-harnesses.txt` names for each crate, so none can go green
-/// by never being run.
-///
-/// The list is checked against Kani's own only when the lane runs; that a
-/// pull request touching either crate runs it is
-/// `kani_workflow_filter_names_the_harness_list_and_its_crates`. Spec:
-/// TEL-001, TEL-002, TEL-004, TEL-017 (their Kani proofs).
+/// `scripts/kani.sh` must run `mlog` and `minvmd`, and the harness list must name harnesses
+/// for both.
 #[test]
 fn kani_runner_proves_the_telemetry_crates() {
     let path = repo_root().join("scripts/kani.sh");
@@ -124,13 +124,9 @@ fn kani_runner_proves_the_telemetry_crates() {
     }
 }
 
-/// One runaway harness cannot take the runner.
-/// With `KANI_MEM_MAX` unset, the CI case, since the workflow sets none,
-/// `scripts/kani.sh` caps each crate's `cargo kani` at 14G, and only an
-/// explicit `KANI_MEM_MAX=off` runs without a ceiling. The runner's guard
-/// block is run as written, under `sh` with no `systemd-run` on `PATH` (the
-/// `ulimit` path a GitHub-hosted runner takes), and reports the ceiling it
-/// chose.
+/// With `KANI_MEM_MAX` unset, `scripts/kani.sh` caps each crate's `cargo kani` at 14G, and only
+/// `KANI_MEM_MAX=off` removes the ceiling. The guard block runs under `sh` with no `systemd-run`
+/// on `PATH`, the `ulimit` path of a GitHub-hosted runner.
 #[test]
 fn kani_runner_caps_memory_when_unset() {
     let path = repo_root().join("scripts/kani.sh");

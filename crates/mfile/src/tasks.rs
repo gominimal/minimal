@@ -1,4 +1,4 @@
-use super::{EnvPatches, EnvVarValue, StrOrList};
+use super::{EnvAttachments, EnvVarValue, StrOrList};
 use args::ArgsSpec;
 use std::collections::{BTreeMap, HashMap};
 
@@ -24,16 +24,22 @@ pub struct Task {
     pub packages: Vec<String>,
     /// Environment variables to set on the process this task launches.
     ///
-    /// Ordered like the patch tables next to it, so hash order cannot make the same declaration
+    /// Ordered like the attachment tables next to it, so hash order cannot make the same declaration
     /// name a different variable in its error from run to run.
     ///
     /// Read from `env_vars` only. A `vars` key stays in
     /// [`Task::extra`], where the expansion refuses it.
     #[serde(default, rename = "env_vars")]
     pub vars: BTreeMap<String, EnvVarValue>,
-    /// Files/directories to be patched into the sandbox this task executes in.
-    #[serde(default, alias = "patches")]
-    pub patch: EnvPatches,
+    /// Files/directories to be attached into the sandbox this task executes in.
+    #[serde(
+        default,
+        rename = "attachments",
+        alias = "attachment",
+        alias = "patches",
+        alias = "patch"
+    )]
+    pub attachment: EnvAttachments,
 
     /// Whether to use the current working directory of the invocation, instead
     /// of the default which is the directory containing the minimal file.
@@ -217,6 +223,23 @@ impl TaskAction {
 mod tests {
     use super::*;
     use indoc::indoc;
+
+    /// `attachments` is the key of a task's mounts. `attachment`, `patches` and `patch` are older
+    /// names that still parse.
+    #[test]
+    fn attachments_key_in_task() {
+        for key in ["attachments", "attachment", "patches", "patch"] {
+            let raw = format!("exec = \"x\"\n{key}.file.\"~/.toolrc\" = \"read-only\"\n");
+            let t: Task = toml::from_str(&raw).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(t.attachment.file.len(), 1, "{key}");
+        }
+    }
+
+    #[test]
+    fn both_key_names_set_fails() {
+        let raw = "exec = \"x\"\nattachments.file.\"~/a\" = \"read-only\"\npatches.file.\"~/b\" = \"read-only\"\n";
+        toml::from_str::<Task>(raw).unwrap_err();
+    }
 
     #[test]
     fn exec_str_empty_does_not_panic() {

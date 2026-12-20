@@ -125,18 +125,18 @@ pub fn add_wait_spinner_bar(msg: &'static str) -> indicatif::ProgressBar {
 
 /// Add a file-count progress bar to the process-global `MultiProgress`.
 ///
-/// The bar is a `▗` followed by up to `PATCHES_BAR_TAIL_UNITS` `" ▚"` units in proportion to
+/// The bar is a `▗` followed by up to `ATTACHMENTS_BAR_TAIL_UNITS` `" ▚"` units in proportion to
 /// `pos / len`. Indicatif's `{wide_bar}` cannot put spaces between filled cells, so a custom
 /// `{tail}` key renders it and pads the unfilled part with two spaces per unit to keep
 /// `{pos}/{len}` in a fixed column.
-fn add_patches_bar(total: u64) -> indicatif::ProgressBar {
-    const PATCHES_BAR_TAIL_UNITS: usize = 30;
+fn add_attachments_bar(total: u64) -> indicatif::ProgressBar {
+    const ATTACHMENTS_BAR_TAIL_UNITS: usize = 30;
 
     let bar = ot::global_progress().add(indicatif::ProgressBar::hidden());
     bar.set_length(total);
     bar.set_style(
         indicatif::ProgressStyle::with_template(
-            "  {msg} {tail} {pos}/{len} patches ({per_sec}, {eta})",
+            "  {msg} {tail} {pos}/{len} attachments ({per_sec}, {eta})",
         )
         .expect("valid template")
         .with_key(
@@ -148,18 +148,18 @@ fn add_patches_bar(total: u64) -> indicatif::ProgressBar {
                     .map(|len| (state.pos() as f64) / (len as f64))
                     .unwrap_or(0.0)
                     .clamp(0.0, 1.0);
-                let filled = (progress * PATCHES_BAR_TAIL_UNITS as f64).round() as usize;
+                let filled = (progress * ATTACHMENTS_BAR_TAIL_UNITS as f64).round() as usize;
                 let _ = w.write_str("▗");
                 for _ in 0..filled {
                     let _ = w.write_str(" ▚");
                 }
-                for _ in 0..(PATCHES_BAR_TAIL_UNITS - filled) {
+                for _ in 0..(ATTACHMENTS_BAR_TAIL_UNITS - filled) {
                     let _ = w.write_str("  ");
                 }
             },
         ),
     );
-    bar.set_message("Uploading composition patches");
+    bar.set_message("Uploading composition attachments");
     bar
 }
 
@@ -673,64 +673,70 @@ impl Client {
         .await
     }
 
-    /// Stream a zstd-compressed tarball of composition patches to the daemon's
-    /// `WorkspacePatchesTarZst` subsystem, which unpacks each entry under
+    /// Stream a zstd-compressed tarball of composition attachments to the daemon's
+    /// `WorkspaceAttachmentsTarZst` subsystem, which unpacks each entry under
     /// `<workspace>/patches/<destination>`.
     ///
-    /// `patches` is a list of `(host_path, sandbox_destination)` pairs pulled from the finalized
+    /// `attachments` is a list of `(host_path, sandbox_destination)` pairs pulled from the finalized
     /// [`Composition`]. An empty list is a no-op and opens no channel. Callers dedup by
-    /// destination first with [`dedup_patch_uploads`].
+    /// destination first with [`dedup_attachment_uploads`].
     ///
     /// The archive is streamed with `follow_symlinks: true`, so a `/nix/store/…` link source is
     /// copied by value rather than arriving as a link into a store the sandbox doesn't have.
     ///
-    /// Each entry carries the source file's own permission bits, so a patched script stays
+    /// Each entry carries the source file's own permission bits, so an attached script stays
     /// runnable and a read-only source (a store path, a `0400` secret) lands read-only and takes
     /// a `chmod` to edit in the box. The daemon masks off setuid/setgid/sticky on unpack.
     ///
     /// [`Composition`]: boxes::core::compose::Composition
-    pub async fn upload_patches(
+    pub async fn upload_attachments(
         &mut self,
         session_id: boxes::SessionId,
-        patches: &[(std::path::PathBuf, paths::SandboxRelPath)],
+        attachments: &[(std::path::PathBuf, paths::SandboxRelPath)],
     ) -> Result<(), anyhow::Error> {
-        if patches.is_empty() {
+        if attachments.is_empty() {
             return Ok(());
         }
-        let bar = add_patches_bar(patches.len() as u64);
-        let result = self.upload_patches_with(session_id, patches, &bar).await;
+        let bar = add_attachments_bar(attachments.len() as u64);
+        let result = self
+            .upload_attachments_with(session_id, attachments, &bar)
+            .await;
         bar.finish_and_clear();
         result
     }
 
-    /// [`Self::upload_patches`] without terminal progress output.
+    /// [`Self::upload_attachments`] without terminal progress output.
     /// For callers that own the screen themselves (the `min dash` TUI),
     /// where a progress bar would corrupt the frame.
-    pub async fn upload_patches_quiet(
+    pub async fn upload_attachments_quiet(
         &mut self,
         session_id: boxes::SessionId,
-        patches: &[(std::path::PathBuf, paths::SandboxRelPath)],
+        attachments: &[(std::path::PathBuf, paths::SandboxRelPath)],
     ) -> Result<(), anyhow::Error> {
-        if patches.is_empty() {
+        if attachments.is_empty() {
             return Ok(());
         }
         // A hidden bar that is never added to the global MultiProgress
         // renders nowhere; the upload loop still gets its counter.
         let bar = indicatif::ProgressBar::hidden();
-        self.upload_patches_with(session_id, patches, &bar).await
+        self.upload_attachments_with(session_id, attachments, &bar)
+            .await
     }
 
-    async fn upload_patches_with(
+    async fn upload_attachments_with(
         &mut self,
         session_id: boxes::SessionId,
-        patches: &[(std::path::PathBuf, paths::SandboxRelPath)],
+        attachments: &[(std::path::PathBuf, paths::SandboxRelPath)],
         bar: &indicatif::ProgressBar,
     ) -> Result<(), anyhow::Error> {
         let bar_for_loop = bar.clone();
         self.stream_upload(
             session_id,
-            constcat::concat!(minimald_rpc::RPC_SUBSYSTEM_PREFIX, "WorkspacePatchesTarZst"),
-            "composition patch",
+            constcat::concat!(
+                minimald_rpc::RPC_SUBSYSTEM_PREFIX,
+                "WorkspaceAttachmentsTarZst"
+            ),
+            "composition attachment",
             async |writer| {
                 // SSH channel writers are not Sync but `TarZstArchive` requires Sync, so go
                 // through the pipe: its tx (a `DuplexStream`) is Sync, and its rx pumps into the
@@ -743,7 +749,7 @@ impl Client {
                     // cause (the encoder then fails with "broken pipe" once the upstream file
                     // read has failed).
                     let build_result: Result<(), anyhow::Error> = async {
-                        for (host_path, dest) in patches {
+                        for (host_path, dest) in attachments {
                             archive
                                 .add_file(
                                     host_path,
@@ -755,7 +761,7 @@ impl Client {
                                 .await
                                 .with_context(|| {
                                     format!(
-                                        "adding patch {} → {}",
+                                        "adding attachment {} → {}",
                                         host_path.display(),
                                         dest.as_str()
                                     )
@@ -787,9 +793,9 @@ impl Client {
     /// it. An empty list is a no-op: no channel is opened and no hooks-ready marker is written,
     /// which lets `FinalizeSession` skip its marker check for an all-inline composition.
     ///
-    /// This is a separate stream from [`upload_patches`](Self::upload_patches) because patch
-    /// destinations are arbitrary home-relative paths, so any prefix reserved inside the patch
-    /// archive is one a user could legitimately claim, and the whole patch tree is copied into the
+    /// This is a separate stream from [`upload_attachments`](Self::upload_attachments) because attachment
+    /// destinations are arbitrary home-relative paths, so any prefix reserved inside the attachment
+    /// archive is one a user could legitimately claim, and the whole attachment tree is copied into the
     /// sandbox home at finalize, which is not where scripts belong.
     pub async fn upload_hook_scripts(
         &mut self,
@@ -809,7 +815,7 @@ impl Client {
             async |writer| {
                 crate::file_upload::stream_via_pipe(writer, async |tx| {
                     let mut archive = crate::file_upload::TarZstArchive::new(tx);
-                    // Always finalize, even on a build error, as `upload_patches` does:
+                    // Always finalize, even on a build error, as `upload_attachments` does:
                     // `async_tar::Builder` panics from `Drop` if dropped unfinished.
                     let build_result: Result<(), anyhow::Error> = async {
                         for s in scripts {
@@ -844,7 +850,7 @@ impl Client {
         .await
     }
 
-    /// Common plumbing behind the workspace, patch and hook-script uploads.
+    /// Common plumbing behind the workspace, attachment and hook-script uploads.
     async fn stream_upload<F>(
         &mut self,
         session_id: boxes::SessionId,
@@ -1407,36 +1413,42 @@ pub fn skew_override_set() -> bool {
     std::env::var_os(SKEW_OVERRIDE_VAR).is_some_and(|v| !v.is_empty())
 }
 
-/// The client-side patches of a loadout contribution as `(host path, sandbox destination)` upload
-/// pairs, for [`Client::upload_patches`].
+/// The client-side attachments of a loadout contribution as `(host path, sandbox destination)` upload
+/// pairs, for [`Client::upload_attachments`].
 ///
 /// Collect them before the contribution moves into the `ConfigureLoadout` RPC: they land in the
 /// final composition whether the response is `Materialized` or `Pending`, so the client is
-/// authoritative for them. Pass them through [`dedup_patch_uploads`] before the upload.
+/// authoritative for them. Pass them through [`dedup_attachment_uploads`] before the upload.
 #[must_use]
-pub fn contribution_patch_uploads(
+pub fn contribution_attachment_uploads(
     contribution: &boxes::wire::request::WireContribution,
 ) -> Vec<(std::path::PathBuf, paths::SandboxRelPath)> {
     contribution
-        .patches
+        .attachments
         .iter()
         .map(|p| {
             (
-                p.patch.host_path.as_utf8_path().as_std_path().to_path_buf(),
-                p.patch.destination.clone(),
+                p.attachment
+                    .host_path
+                    .as_utf8_path()
+                    .as_std_path()
+                    .to_path_buf(),
+                p.attachment.destination.clone(),
             )
         })
         .collect()
 }
 
-/// Sort patch upload pairs by sandbox destination and collapse
+/// Sort attachment upload pairs by sandbox destination and collapse
 /// same-destination duplicates. Dedup by destination, not host path:
 /// two loadouts may name the same destination, and the composer's
 /// post-gate check guarantees such duplicates are exact matches (same
 /// source), so collapsing is safe.
-pub fn dedup_patch_uploads(patches: &mut Vec<(std::path::PathBuf, paths::SandboxRelPath)>) {
-    patches.sort_by(|a, b| a.1.as_str().cmp(b.1.as_str()));
-    patches.dedup_by(|a, b| a.1.as_str() == b.1.as_str());
+pub fn dedup_attachment_uploads(
+    attachments: &mut Vec<(std::path::PathBuf, paths::SandboxRelPath)>,
+) {
+    attachments.sort_by(|a, b| a.1.as_str().cmp(b.1.as_str()));
+    attachments.dedup_by(|a, b| a.1.as_str() == b.1.as_str());
 }
 
 /// This CLI's build, to be asserted by an RPC that acts before it replies, such as
@@ -2304,9 +2316,9 @@ mod tests {
         );
     }
 
-    fn wire_patch(host: &str, dest: &str) -> boxes::wire::primitives::WireSessionPatch {
-        boxes::wire::primitives::WireSessionPatch {
-            patch: boxes::wire::primitives::WireResolvedPatch {
+    fn wire_attachment(host: &str, dest: &str) -> boxes::wire::primitives::WireSessionAttachment {
+        boxes::wire::primitives::WireSessionAttachment {
+            attachment: boxes::wire::primitives::WireResolvedAttachment {
                 host_path: paths::HostAbsPath::try_new(host).unwrap(),
                 destination: paths::SandboxRelPath::try_new(dest).unwrap(),
             },
@@ -2317,19 +2329,19 @@ mod tests {
     }
 
     #[test]
-    fn patch_uploads_map_sort_and_dedup_by_destination() {
+    fn attachment_uploads_map_sort_and_dedup_by_destination() {
         let contribution = boxes::wire::request::WireContribution {
-            patches: vec![
-                wire_patch("/tmp/first.patch", "zeta/first.patch"),
-                wire_patch("/tmp/second.patch", "alpha/second.patch"),
-                wire_patch("/tmp/third.patch", "alpha/second.patch"),
+            attachments: vec![
+                wire_attachment("/tmp/first.patch", "zeta/first.patch"),
+                wire_attachment("/tmp/second.patch", "alpha/second.patch"),
+                wire_attachment("/tmp/third.patch", "alpha/second.patch"),
             ],
             ..Default::default()
         };
-        let mut patches = super::contribution_patch_uploads(&contribution);
-        super::dedup_patch_uploads(&mut patches);
+        let mut attachments = super::contribution_attachment_uploads(&contribution);
+        super::dedup_attachment_uploads(&mut attachments);
         assert_eq!(
-            patches,
+            attachments,
             vec![
                 (
                     std::path::PathBuf::from("/tmp/second.patch"),
@@ -2343,9 +2355,11 @@ mod tests {
             "sorted by destination, duplicates collapsed"
         );
         assert!(
-            super::contribution_patch_uploads(&boxes::wire::request::WireContribution::default())
-                .is_empty(),
-            "a patchless composition uploads nothing"
+            super::contribution_attachment_uploads(
+                &boxes::wire::request::WireContribution::default()
+            )
+            .is_empty(),
+            "an attachmentless composition uploads nothing"
         );
     }
 }
@@ -2890,7 +2904,7 @@ mod rpc_status_tests {
         let verdict = || boxes::wire::request::ContributionVerdict {
             session_id,
             vars: Vec::new(),
-            patches: Vec::new(),
+            attachments: Vec::new(),
             lifecycle_hooks: Vec::new(),
         };
         let body = |r: &Errorable<BoxStep>| serde_json_lenient::to_vec(r).unwrap();

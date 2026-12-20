@@ -1,48 +1,11 @@
-//! The guest telemetry door
-//! (`docs/specs/25-spec-telemetry/guest-vsock.md`): the host-side end of
-//! the vsock port the guest daemon ships its telemetry records over.
+//! The host end of the vsock port the guest daemon ships its telemetry records over.
 //!
-//! The `run` supervisor binds [`GUEST_TELEMETRY_SOCK_FILE`] beside the
-//! control socket and hands its path to the VMM child in
-//! [`GUEST_TELEMETRY_SOCK_ENV`]; the child registers it for
-//! [`VSOCK_TELEMETRY_PORT`] (guest to host), the same way the READY marker
-//! and the guest report door are wired. Each connection libkrun bridges in
-//! is the guest's pid-1 daemon: the port exists only for this VM, the
-//! socket is owner-only, and inside the guest no box can open an `AF_VSOCK`
-//! socket. That last claim is `sandbox`'s, not this crate's: no
-//! socket-family seal admits the family (`sandbox::tests::no_seal_admits_af_vsock`),
-//! and each seal's filter refuses `socket(AF_VSOCK)` with `EAFNOSUPPORT`
-//! (`sandbox::tests::every_seal_refuses_a_vsock_socket`). A change to the
-//! seals that admits `AF_VSOCK` opens this door to box code.
-//!
-//! What arrives is data, never identity: frames of one OTLP-JSON line each
-//! (a 4-byte big-endian length, then the line), at most [`MAX_FRAME_BYTES`]
-//! long, and at most [`GUEST_BYTES_PER_SEC`] a second with a
-//! [`GUEST_BURST_BYTES`] burst for the VM, across reconnects ([`ByteBudget`]),
-//! each accepted line charged the larger of its frame and the line the host
-//! spools for it.
-//! A line is accepted only when a strict JSON parse (`serde_json`: no
-//! comments, no trailing commas, no duplicate top-level key) reads one
-//! object whose one key is `resourceSpans` or `resourceLogs`, holding an
-//! array of exactly one resource entry ([`accept_line`]). Every resource in
-//! it is stamped by this process ([`stamp`]): every `minimal.*` attribute
-//! the guest wrote, at any level (resource, scope, span, span event and
-//! link, log record), is dropped and `minimal.forwarded_by` and
-//! `minimal.vm` go first in the resource, followed by the host's own
-//! `OTEL_RESOURCE_ATTRIBUTES` within bounds ([`carried_attributes`]), so a
-//! receiver can tell a guest's records from the host's by what the host
-//! says, not what the guest says. The line is then serialized again from the
-//! parsed, stamped value, and only that text leaves the door: appended to this
-//! process's spool, so `min bug` and the lab see the guest's records beside the
-//! host's, and, as one request built from the parsed entries of a batch
-//! ([`request_body`]), sent by the forwarder thread to the host's endpoint for
-//! the signal under the host's switches (`mlog::otel::forward_request`): off
-//! means dropped, on means sent with the headers that endpoint gets. The
-//! collector so reads what this parser read, never the guest's bytes. The guest
-//! never names an endpoint, and nothing the guest sent is ever logged here:
-//! lengths, counts and error kinds only. When the VMM child exits, the
-//! supervisor drains the door ([`drain_at_exit`], bounded by [`DRAIN_AT_EXIT`])
-//! so the guest's last batch reaches the endpoint too.
+//! Frames of one OTLP-JSON line each are read, stamped with the host's provenance, spooled, and
+//! forwarded to the host's endpoint. Only text serialized again from the parsed, stamped value
+//! leaves the door, so the collector never reads the guest's bytes, and the guest never names an
+//! endpoint. The socket is owner-only, and no box in the guest can open an `AF_VSOCK` socket
+//! because the `sandbox` seals refuse the family. A seal that admits `AF_VSOCK` opens this door to
+//! box code. Nothing the guest sent is logged here, only lengths, counts and error kinds.
 
 use std::fmt;
 use std::io::{self, Read};
@@ -55,9 +18,7 @@ use std::time::{Duration, Instant};
 use mlog::otel::{Forwarded, Signal};
 use serde_json::{Map, Value};
 
-/// The vsock port the guest daemon connects out to (CID 2) with its
-/// telemetry: beside the READY marker's 7350, the host time updates' 7351
-/// and the report door's 7352.
+/// The vsock port the guest daemon connects out to (CID 2) with its telemetry.
 pub const VSOCK_TELEMETRY_PORT: u32 = 7353;
 
 /// The host socket the door is bound at, beside the control socket.
@@ -67,27 +28,15 @@ pub const GUEST_TELEMETRY_SOCK_FILE: &str = "guest-telemetry.sock";
 /// child registers [`VSOCK_TELEMETRY_PORT`] against it when set.
 pub const GUEST_TELEMETRY_SOCK_ENV: &str = "MINVMD_GUEST_TELEMETRY_SOCK";
 
-/// A frame longer than this closes the connection: a spool line is a few
-/// hundred bytes, and a record bigger than a spool segment is not one. The
-/// guest's sender drops a longer record rather than send it (the bound is
-/// shared, `mlog::otel::FORWARD_MAX_FRAME_BYTES`).
+/// A frame longer than this closes the connection. The guest's sender drops a longer record
+/// rather than send it (the bound is shared, `mlog::otel::FORWARD_MAX_FRAME_BYTES`).
 pub const MAX_FRAME_BYTES: usize = mlog::otel::FORWARD_MAX_FRAME_BYTES;
 
-/// The guest's share of this host's spool and endpoint: bytes a VM may
-/// cost per second, sustained, where a line costs the larger of its frame
-/// and the stamped line the host spools for it ([`read_frames`]). The
-/// frames past it are refused and counted (they stay in the guest's own
-/// spool). Each VM's lines go to a spool of its own under the host's spool
-/// directory, bounded at `mlog::otel::GUEST_SPOOL_MAX_BYTES` (8 MiB) and
-/// pruned on its own (`mlog::otel::spool_guest_line`), so a flooding guest
-/// can only cycle its own earlier lines; this rate is what keeps that guest
-/// from costing the host's endpoint and disk more than a bounded trickle.
-/// The arithmetic: a VM writes at most its 4 MiB burst plus 64 KiB a second
-/// into its spool, so one VM at the limit fills it in
-/// (8 - 4) MiB / 64 KiB/s = 64 s and then stays there; N VMs cost N such
-/// spools, never one another's. A guest at full tilt records a few hundred
-/// spans a second of a few hundred bytes each; this bounds a guest that
-/// floods, not one that works.
+/// Bytes per second, sustained, that a VM may cost this host's spool and endpoint. A line costs
+/// the larger of its frame and the stamped line the host spools for it ([`read_frames`]), and
+/// frames past the rate are refused and counted. Each VM spools to a file of its own, bounded at
+/// `mlog::otel::GUEST_SPOOL_MAX_BYTES` (8 MiB), so a flooding guest can only cycle its own lines.
+/// Past the 4 MiB burst, one VM at this rate fills its spool in (8 - 4) MiB / 64 KiB/s = 64 s.
 pub const GUEST_BYTES_PER_SEC: u64 = 64 * 1024;
 /// The burst [`GUEST_BYTES_PER_SEC`] allows: the guest sender's own queue
 /// bound in bytes, so a guest that comes back with a full queue
@@ -102,39 +51,30 @@ pub const BATCH_BYTES: usize = 256 * 1024;
 /// See [`BATCH_LINES`].
 pub const FLUSH_IDLE: Duration = Duration::from_secs(1);
 
-/// Batches waiting for the forwarder thread. A host endpoint that hangs
-/// costs `EXPORT_TIMEOUT` per batch there; with this many waiting the door
-/// drops the next batch (the lines are in the spool) and keeps reading, so
-/// the guest's connection never stalls on the host's collector.
+/// Batches that may wait for the forwarder thread. When all are waiting the door drops the next
+/// batch (its lines are in the spool) and keeps reading, so a hung host endpoint never stalls the
+/// guest's connection.
 pub const FORWARD_QUEUE_BATCHES: usize = 16;
 
-/// The resource attribute naming the forwarder: `minvmd`.
 pub const FORWARDED_BY_ATTR: &str = "minimal.forwarded_by";
-/// The resource attribute naming the VM the record came from.
 pub const VM_ATTR: &str = "minimal.vm";
 
-/// Lines accepted (stamped, spooled, and batched for the forward).
 static ACCEPTED: AtomicU64 = AtomicU64::new(0);
 /// Frames refused: not UTF-8, not one OTLP-JSON request, or over the VM's
 /// byte budget.
 static REFUSED: AtomicU64 = AtomicU64::new(0);
-/// Lines forwarded to the host's endpoint.
 static FORWARDED: AtomicU64 = AtomicU64::new(0);
 /// Lines a failed forward lost (spooled still).
 static FAILED: AtomicU64 = AtomicU64::new(0);
 /// Lines dropped at the forwarder queue, with the forwarder stuck.
 static QUEUE_DROPPED: AtomicU64 = AtomicU64::new(0);
-/// A forward failure has been logged (once per process).
 static WARNED: AtomicBool = AtomicBool::new(false);
-/// Connections served so far (the guest reconnects after a bad frame).
 static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
-/// What the door still owes the host's endpoint, for [`drain_at_exit`].
 static PENDING: Pending = Pending::new();
 
-/// How long the supervisor waits at exit for the door to hand the guest's
-/// last records to the host's endpoint ([`drain_at_exit`]). The VM is gone
-/// by then, so this only delays the supervisor's own exit; a collector
-/// that hangs costs at most this, and the lines stay in the spool.
+/// How long the supervisor waits at exit for the door to hand the guest's last records to the
+/// host's endpoint ([`drain_at_exit`]). A hung collector costs at most this, and the lines stay in
+/// the spool.
 pub const DRAIN_AT_EXIT: Duration = Duration::from_secs(2);
 
 /// The door's outstanding work: guest connections still being read, and
@@ -194,12 +134,10 @@ impl Pending {
     }
 }
 
-/// At the supervisor's exit, after the VMM child is gone: wait up to
-/// `timeout` for the door to read the guest's connection to its end (the
-/// VMM's exit closes it) and for the forwarder to hand every queued batch
-/// to the host's endpoint, so a collector gets the guest's last records
-/// (its shutdown), not only the spool. Logs the door's counts either way.
-/// Returns whether it drained.
+/// At the supervisor's exit, after the VMM child is gone: wait up to `timeout` for the door to
+/// read the guest's connection to its end (the VMM's exit closes it) and for the forwarder to
+/// settle every queued batch, so a collector gets the guest's last records. Logs the door's counts
+/// either way. Returns whether it drained.
 pub fn drain_at_exit(timeout: Duration) -> bool {
     let drained = PENDING.wait_drained(timeout);
     if drained {
@@ -249,13 +187,11 @@ fn refuse() {
     }
 }
 
-/// Bind the guest telemetry door at [`GUEST_TELEMETRY_SOCK_FILE`] beside
-/// `control_sock_path` and serve it on a dedicated thread, answering the
-/// bound path so the caller hands the VMM child the same socket it
-/// registers [`VSOCK_TELEMETRY_PORT`] for. The bind runs the control
-/// socket's posture (path length, 0700 owned parent, stale socket removed,
-/// 0600) on the calling thread, so a failure surfaces to the supervisor's
-/// own startup handling. A second thread forwards the batches.
+/// Bind the guest telemetry door at [`GUEST_TELEMETRY_SOCK_FILE`] beside `control_sock_path`,
+/// serve it on a dedicated thread, and return the bound path for the VMM child to register
+/// [`VSOCK_TELEMETRY_PORT`] against. The bind applies the control socket's posture (path length,
+/// 0700 owned parent, stale socket removed, 0600) on the calling thread, so a failure reaches the
+/// supervisor's startup handling. A second thread forwards the batches.
 pub fn spawn_guest_telemetry_door(control_sock_path: &Path) -> io::Result<PathBuf> {
     let sock_path = control_sock_path.with_file_name(GUEST_TELEMETRY_SOCK_FILE);
     crate::sock::check_uds_path_len(&sock_path)?;
@@ -295,8 +231,7 @@ fn accept_loop(listener: UnixListener, vm: &str, forward: &SyncSender<(Signal, V
         match stream {
             Ok(stream) => {
                 if crate::control::peer_uid(&stream)
-                    // The VMM child dials as `minimal-vmm` (formerly BEP-047,
-                    // gominimal/inbox#1184).
+                    // The VMM child dials as `minimal-vmm`.
                     .and_then(crate::control::check_guest_peer_uid)
                     .is_err()
                 {
@@ -377,20 +312,16 @@ fn forward_loop(rx: Receiver<(Signal, Vec<Value>)>) {
     }
 }
 
-/// Read frames from `r` until it ends: each frame is charged to `budget`,
-/// and each accepted line ([`accept_line`]) is stamped with this host's
-/// provenance and its resource attributes `host` ([`stamp`]), serialized
-/// again, spooled, and pushed into `batches`, which hands full batches to
-/// `flush`. A read that times out flushes everything batched and carries
-/// on, keeping any part of a frame already read (a timeout inside the
-/// 4-byte length or the line never shifts the framing); the end of the stream,
-/// and an error, flush and return. A frame over [`MAX_FRAME_BYTES`], or an
-/// empty one, is the error that ends the connection; a frame that is not one
-/// OTLP-JSON request, or one past the VM's byte budget, is refused and counted,
-/// and the next one is read. The budget is charged the frame before the parse
-/// and, for a line that is accepted, what its spooled form (the stamped line
-/// and its newline) is longer than the frame, so an accepted line costs the
-/// larger of the two; a line refused at that second charge has paid its frame.
+/// Read frames from `r` until it ends, charging each to `budget`. Each accepted line
+/// ([`accept_line`]) is stamped ([`stamp`]) with this host's provenance and the resource
+/// attributes `host`, serialized again, spooled, and pushed into `batches`, which hands full
+/// batches to `flush`. A read that times out flushes everything batched and carries on, keeping
+/// any part of a frame already read. The end of the stream and an error flush and return. A frame
+/// over [`MAX_FRAME_BYTES`], or an empty one, is the error that ends the connection. A frame that
+/// is not one OTLP-JSON request, or is past the VM's byte budget, is refused and counted, and the
+/// next one is read. The budget is charged the frame before the parse and then, for an accepted
+/// line, whatever its spooled form (the stamped line and its newline) adds beyond the frame, so a
+/// line costs the larger of the two.
 pub(crate) fn read_frames<R: Read>(
     r: &mut R,
     vm: &str,
@@ -624,13 +555,10 @@ impl<'de> serde::Deserialize<'de> for OneKey {
     }
 }
 
-/// The signal and the one resource entry of `line`, when the line is
-/// exactly one OTLP-JSON request: strict JSON (`serde_json`, so no
-/// comments, trailing commas or other leniencies), one object with one key,
-/// `resourceSpans` or `resourceLogs`, whose value is an array of exactly
-/// one entry. A spool line is one record, so one resource; a line with two
-/// is not one the guest's spool wrote. Anything else is `None`, so what the
-/// host spools and forwards is only what a spool writer writes.
+/// The signal and the one resource entry of `line`, when it is exactly one OTLP-JSON request:
+/// strict JSON, one object with one key, `resourceSpans` or `resourceLogs`, whose value is an
+/// array of exactly one entry. Anything else is `None`, so the host spools and forwards only what
+/// a spool writer writes.
 pub(crate) fn accept_line(line: &str) -> Option<(Signal, Vec<Value>)> {
     let OneKey(key, value) = serde_json::from_str(line).ok()?;
     let signal = [Signal::Traces, Signal::Logs]
@@ -659,13 +587,10 @@ const MAX_HOST_ATTRS: usize = 16;
 const MAX_HOST_ATTR_KEY_BYTES: usize = 128;
 /// The longest host attribute value stamped, in bytes.
 const MAX_HOST_ATTR_VALUE_BYTES: usize = 256;
-/// The most bytes the host's attributes add to one record, as written
-/// ([`stamped_attr_bytes`]). The stamp is charged to the guest's byte budget
-/// with the rest of its spooled line ([`read_frames`]): were it free, a
-/// guest's smallest frame would grow by the whole set on the host's disk and
-/// on its way to the collector. So a full set costs every record 1 KiB of
-/// the VM's [`GUEST_BYTES_PER_SEC`], about 60 records a second at the cap
-/// where a few short labels leave several hundred.
+/// The most bytes the host's attributes add to one record, as written ([`stamped_attr_bytes`]).
+/// The stamp is charged to the guest's byte budget with the rest of its spooled line
+/// ([`read_frames`]), so a full set costs every record 1 KiB of the VM's
+/// [`GUEST_BYTES_PER_SEC`].
 const MAX_HOST_ATTRS_BYTES: usize = 1024;
 
 /// What [`host_attributes`] adds to every accepted record, in bytes, for
@@ -678,13 +603,11 @@ fn stamped_attr_bytes(key: &str, value: &str) -> usize {
     string_attr(key, value).to_string().len() + 1
 }
 
-/// This host's caller-provided resource attributes, the ones its own
-/// records carry (`OTEL_RESOURCE_ATTRIBUTES`, read the SDK's way by
-/// `mlog::otel::env_resource_attributes`), as far as [`carried_attributes`]
-/// lets them reach a guest's records; computed once. They go from this
-/// process's environment into the lines it spools and forwards, never onto
-/// the guest's boot line. One line says how many are carried and
-/// what they add to a record, at info when any pair is left out.
+/// This host's `OTEL_RESOURCE_ATTRIBUTES` (read the SDK's way by
+/// `mlog::otel::env_resource_attributes`) as far as [`carried_attributes`] lets them reach a
+/// guest's records, computed once. They go into the lines this process spools and forwards, never
+/// onto the guest's boot line. One log line says how many are carried and what they add to a
+/// record, at info when any pair is left out.
 fn host_attributes() -> &'static [(String, String)] {
     static CARRIED: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
     CARRIED.get_or_init(|| {
@@ -713,21 +636,17 @@ fn host_attributes() -> &'static [(String, String)] {
     })
 }
 
-/// The pairs of `pairs` that may be stamped on a guest's records, in order.
-/// A pair is left out when its key is in `minimal.*` or is one the guest's
-/// own resource sets (`mlog::otel::OWN_RESOURCE_KEYS`), which [`stamp`] would
-/// not write; when its key is longer than [`MAX_HOST_ATTR_KEY_BYTES`] or has
-/// a character other than an ASCII letter, digit, `.`, `_` or `-`; when its
-/// value is longer than [`MAX_HOST_ATTR_VALUE_BYTES`] or has a character
-/// other than printable ASCII; and when either looks like a credential: a
-/// key the diagnostic bundle masks
-/// (`diagnostics::redact::is_credential_attribute_key`), or a key or a value
-/// its scrub would change (`diagnostics::redact::scrub_secrets`). The same
-/// rules a bundle applies, so nothing reaches a guest record that a bundle
-/// of the host's own spool would mask. Of the pairs that remain, at most
-/// [`MAX_HOST_ATTRS`] are carried and, as written, at most
-/// [`MAX_HOST_ATTRS_BYTES`]: the first pair that would pass that total ends
-/// the set. A pair left out never counts toward either bound.
+/// The pairs of `pairs` that may be stamped on a guest's records, in order. A pair is left out
+/// when its key is in `minimal.*` or is one the guest's own resource sets
+/// (`mlog::otel::OWN_RESOURCE_KEYS`), when its key is longer than [`MAX_HOST_ATTR_KEY_BYTES`] or
+/// has a character other than an ASCII letter, digit, `.`, `_` or `-`, when its value is longer
+/// than [`MAX_HOST_ATTR_VALUE_BYTES`] or has a character other than printable ASCII, and when
+/// either looks like a credential: a key the diagnostic bundle masks
+/// (`diagnostics::redact::is_credential_attribute_key`), or a key or a value its scrub would
+/// change (`diagnostics::redact::scrub_secrets`). Of the pairs that remain, at most
+/// [`MAX_HOST_ATTRS`] are carried and, as written, at most [`MAX_HOST_ATTRS_BYTES`]: the first
+/// pair that would pass that total ends the set. A pair left out never counts toward either
+/// bound.
 fn carried_attributes(pairs: &[(String, String)]) -> Vec<(String, String)> {
     let reserved =
         |k: &str| k.starts_with("minimal.") || mlog::otel::OWN_RESOURCE_KEYS.contains(&k);
@@ -763,22 +682,16 @@ fn carried_attributes(pairs: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Stamp every resource entry in `resources` with this host's provenance:
-/// any `minimal.*` attribute the guest put anywhere in the entry is dropped
-/// (that namespace is the host's to state): in the resource, and in each
-/// scope, span, span event, span link and log record
-/// ([`drop_minimal_below_the_resource`]). Then `minimal.forwarded_by=minvmd`
-/// and `minimal.vm=<vm>` go first in the resource, then each pair of `host`
-/// (this host's resource attributes, [`host_attributes`]) as a string
-/// attribute that replaces any the guest wrote under the same key. A
-/// `host` key in `minimal.*` is skipped, and so is one the guest's own
-/// resource sets (`mlog::otel::OWN_RESOURCE_KEYS`): on the host those win
-/// over `OTEL_RESOURCE_ATTRIBUTES` too, so the guest keeps its own
-/// `service.version`. An entry with no resource gets one; an entry
-/// or a resource that is not an object, or attributes that are not an
-/// array, are replaced by ones that are, so no entry leaves unstamped. The
-/// values are this host's, never the guest's, and `vm` is reduced to a boot
-/// token (letters, digits, `-` and `_`).
+/// Stamp every resource entry in `resources` with this host's provenance. Any `minimal.*`
+/// attribute the guest put in the entry is dropped, in the resource and in each scope, span, span
+/// event, span link and log record ([`drop_minimal_below_the_resource`]). Then
+/// `minimal.forwarded_by=minvmd` and `minimal.vm=<vm>` go first in the resource, followed by each
+/// pair of `host` ([`host_attributes`]) as a string attribute that replaces any the guest wrote
+/// under the same key. A `host` key in `minimal.*` is skipped, and so is one the guest's own
+/// resource sets (`mlog::otel::OWN_RESOURCE_KEYS`), so the guest keeps its own `service.version`.
+/// An entry with no resource gets one, and an entry, resource or attributes of the wrong type are
+/// replaced, so no entry leaves unstamped. `vm` is reduced to a boot token (letters, digits, `-`
+/// and `_`).
 pub(crate) fn stamp(resources: &mut [Value], vm: &str, host: &[(String, String)]) {
     let vm: String = vm
         .chars()
@@ -1023,9 +936,6 @@ mod tests {
         ]
     }
 
-    /// Strict JSON, one object, one key, one resource entry: everything
-    /// else is refused, the leniencies `serde_json_lenient` would take
-    /// included, and a duplicate top-level key, and an array of two.
     #[test]
     fn only_one_otlp_request_per_line_is_accepted() {
         assert_eq!(accept_line(SPAN).map(|(s, _)| s), Some(Signal::Traces));
@@ -1055,10 +965,6 @@ mod tests {
         }
     }
 
-    /// The host's provenance goes first in the resource; whatever
-    /// `minimal.*` the guest wrote there is gone, so there is one
-    /// `minimal.vm` and it is the host's; an entry with no resource gets
-    /// one; the VM name is reduced to boot-token characters.
     #[test]
     fn a_forwarded_line_is_stamped_with_the_hosts_provenance() {
         assert_eq!(attrs(&stamped(SPAN)[0]), stamp_pairs("default"));
@@ -1083,7 +989,6 @@ mod tests {
             "attributes that are not an array are replaced"
         );
 
-        // Every entry is stamped, not the first only.
         let mut two = vec![
             serde_json::from_str::<Value>("{\"resource\":{\"attributes\":[]}}").unwrap(),
             serde_json::from_str::<Value>(
@@ -1097,10 +1002,6 @@ mod tests {
         }
     }
 
-    /// The host's resource attributes follow its provenance on every
-    /// forwarded line and replace a guest's value under the same key; a
-    /// `minimal.*` key and a key the guest's own resource sets are the
-    /// guest's to keep (`service.version` stays the guest's build).
     #[test]
     fn the_hosts_resource_attributes_are_stamped_on_forwarded_lines() {
         let line = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[\
@@ -1133,9 +1034,6 @@ mod tests {
         assert_eq!(got.len(), 5, "{got:?}");
     }
 
-    /// Only bounded, plain, credential-free pairs of the host's resource
-    /// attributes reach a guest's records, at most `MAX_HOST_ATTRS` of them
-    /// and at most `MAX_HOST_ATTRS_BYTES` of keys and values together.
     #[test]
     fn only_bounded_plain_attributes_without_credentials_are_carried() {
         let pairs = |p: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -1192,11 +1090,6 @@ mod tests {
         );
     }
 
-    /// The host's attributes are part of the line the host spools, so the
-    /// VM's budget is charged for them: a budget of three lines as spooled
-    /// with the host's labels admits three, and the same budget counted
-    /// without the labels admits fewer. The bound on the set is what keeps
-    /// that cost small, and `stamped_attr_bytes` is what one pair costs.
     #[test]
     fn the_hosts_attributes_are_charged_to_the_guests_budget() {
         let host: Vec<(String, String)> = (0..4)
@@ -1233,9 +1126,6 @@ mod tests {
         );
     }
 
-    /// What leaves the door is serialized from the parsed value: a batch of
-    /// lines with escapes and non-ASCII text is one strict-JSON request with
-    /// every entry stamped.
     #[test]
     fn a_batch_is_one_strict_json_request_serialized_from_the_parsed_lines() {
         let tricky = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[\
@@ -1381,9 +1271,6 @@ mod tests {
         }
     }
 
-    /// A read timeout part-way through a frame's 4-byte length, or its
-    /// line, keeps the bytes already read: the frame after it is read
-    /// whole, not shifted, and the timeout flushed what was batched.
     #[test]
     fn a_read_timeout_inside_a_frame_keeps_the_framing() {
         let second = frame(LOG);
@@ -1418,8 +1305,6 @@ mod tests {
         }
     }
 
-    /// The byte budget: a burst, then refusals until it refills at its
-    /// rate, never past the burst.
     #[test]
     fn the_byte_budget_admits_a_burst_then_its_rate() {
         let mut b = ByteBudget::new(1000, 4000);
@@ -1436,9 +1321,6 @@ mod tests {
         assert!(b.admit(t0 + Duration::from_secs(3600), 4000));
     }
 
-    /// A guest that floods and reconnects gets no fresh budget: the budget
-    /// is the VM's, so the second connection's frames are charged against
-    /// what the first spent.
     #[test]
     fn a_reconnect_does_not_reset_the_byte_budget() {
         // What an accepted line costs: its spooled form, which is longer
@@ -1466,18 +1348,8 @@ mod tests {
         assert_eq!(accepted, 3, "four lines sent, three lines' budget");
     }
 
-    /// The guest's share of the host spool, measured on the line the host
-    /// writes. A stamped line is longer than its frame (two stamp
-    /// attributes, serialized again), so the door charges an accepted line
-    /// the larger of the two: a budget of exactly three spooled lines admits
-    /// three, where charging frames alone admitted more. So a guest's spool
-    /// gains at most the budget's bytes, and the arithmetic in
-    /// [`GUEST_BYTES_PER_SEC`]'s doc (and `mlog::otel::spool_guest_line`'s)
-    /// holds: past the burst, one VM at the limit fills its own 8 MiB spool
-    /// in about a minute, and N VMs fill N spools, never one another's.
     #[test]
     fn the_guest_budget_fills_only_the_guests_own_spool() {
-        // One VM's spool bound.
         const SPOOL_BYTES: u64 = mlog::otel::GUEST_SPOOL_MAX_BYTES;
         const RECORD: &str = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[\
             {\"key\":\"service.name\",\"value\":{\"stringValue\":\"minimald\"}}]},\
@@ -1534,11 +1406,6 @@ mod tests {
         }
     }
 
-    /// The guest's `minimal.*` attributes go at every
-    /// level, not only the resource: a scope, span, span event, span link or
-    /// log record that claims `minimal.vm` or `minimal.forwarded_by` loses
-    /// the claim, and every other attribute stays. The host's stamp is the
-    /// only `minimal.*` left in a forwarded line.
     #[test]
     fn a_guests_minimal_attributes_are_dropped_at_every_level() {
         let forged = |key: &str| {
@@ -1585,8 +1452,6 @@ mod tests {
         assert_eq!(r[0]["scopeSpans"][1]["spans"], "x");
     }
 
-    /// The exit drain waits for the open connection to end and for every
-    /// queued line to be settled by the forwarder, and no longer.
     #[test]
     fn the_exit_drain_waits_for_the_connection_and_the_forwarder() {
         let p = Pending::new();
@@ -1613,8 +1478,6 @@ mod tests {
         });
     }
 
-    /// A forwarder that never finishes (a hung collector) bounds the exit
-    /// drain at its timeout.
     #[test]
     fn the_exit_drain_gives_up_at_its_bound() {
         let p = Pending::new();
@@ -1625,9 +1488,6 @@ mod tests {
         assert!(waited >= Duration::from_millis(200) && waited < Duration::from_secs(2));
     }
 
-    /// A forwarder that hangs (a host collector that never answers) never
-    /// stops the door reading: with the batch queue full the next batch is
-    /// dropped and counted, and the stream is read to its end.
     #[test]
     fn a_stuck_forwarder_never_stops_the_reader() {
         let (tx, rx) = sync_channel::<(Signal, Vec<Value>)>(1);

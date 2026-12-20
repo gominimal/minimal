@@ -1,6 +1,6 @@
 ---
 title: Tasks
-description: "Full task schema reference: packages, exec, bash and echo actions, state_key, env_vars, patches, args, and the network a task gets."
+description: "Full task schema reference: packages, exec, bash and echo actions, state_key, env_vars, attachments, args, and the network a task gets."
 ---
 
 # Tasks
@@ -25,7 +25,7 @@ _Optional_
 installs in the task's box, beside the packages of the stack.
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 packages = ["python"] # Additionally install python
 ```
 
@@ -34,14 +34,14 @@ packages = ["python"] # Additionally install python
 `exec` is the command that the task runs. Write it as one string:
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 exec = "pnpm build"
 ```
 
 or as a program and its list of arguments:
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 exec = ["pnpm", "build"]
 ```
 
@@ -52,7 +52,7 @@ as `/bin/pnpm`.
 `bash` is a bash command that the task runs.
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 bash = "echo \"hello\" > hello.txt"
 ```
 
@@ -94,7 +94,7 @@ through, escape it as `%{"%"}{`:
 
 ```toml
 # Fails: `%{http_code}` is read as interpolation of an undefined `http_code`.
-[tasks.probe_broken]
+[tasks.probe-broken]
 exec = 'curl -s -o /dev/null -w "%{http_code}" https://example.com'
 
 # Works: `%{"%"}{` yields a literal `%{`.
@@ -166,7 +166,7 @@ _Optional_
 name in [`mip status`](./cli-mip.md).
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 description = "Run the dev server with hot reload"
 ```
 
@@ -178,7 +178,7 @@ _Optional_
 `state_key` controls caching of build artifacts and files between runs.
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 state_key = "dev" # Cache build artifacts under 'dev'
 ```
 
@@ -220,17 +220,18 @@ _Optional_
 `env_vars` sets environment variables in the tasks' runtime environment. Variables
 set here take precedence over any inherited from the stack.
 
-`env_vars` is the key that sets a task's variables. `min` reads a task's older
-`vars` key as its `env_vars`, and prints a hint that names the task's table
-and the change. See [Legacy tables](./minimal-dot-toml.md#legacy). A name
-holds only ASCII letters, digits and `_`, and does not start with a digit.
+`env_vars` is the key that sets a task's variables. Minimal refuses a task's
+older `vars` and `vars_lenient` keys with exit code 3. The error names the
+task's table, and a hint names the change to make. See
+[Legacy tables](./minimal-dot-toml.md#legacy). A name holds only ASCII
+letters, digits and `_`, and does not start with a digit.
 
 A task sets `env_vars` in its own table. For `min task run`, the task's box
 also takes the `env_vars` of `[defaults]`, of `[defaults.<type>]` and of the
 `defaults` of its type, by name, and the task's own value wins:
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 env_vars.CC = "gcc"
 env_vars.AWS_PROJECT = "zest"
 ```
@@ -239,7 +240,7 @@ Environment variables can also inherit their value from the parent process. To d
 declare the variable with the value `{ inherit = true }`:
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 env_vars.TOKEN = { inherit = true }
 ```
 
@@ -348,28 +349,28 @@ TUI app as a [`[sessions.<name>]` entry](./minimal-dot-toml.md#entries)
 instead, and start it with `min box start <name>`.
 
 
-### `patches` - Map in files/directories from the system
+### `attachments` - Map in files/directories from the system
 
-_Optional. `patches` is an alias of the canonical `patch` key; both parse_
+_Optional. `attachments` is the key. `attachment`, `patches` and `patch` are older names of it, and each still parses. A table that sets two of these names is refused._
 
-`patches` maps files and directories into the task's box.
+`attachments` maps files and directories into the task's box.
 
 ```toml
-[tasks.my_task]
-patches.dir."~/.claude" = "read-write"
-patches.file."~/.claude.json" = "read-write"
+[tasks.my-task]
+attachments.dir."~/.claude" = "read-write"
+attachments.file."~/.claude.json" = "read-write"
 ```
 
-`patches` has two optional tables, `dir` and `file`. Each one maps a path to its mode. The mode is
+`attachments` has two optional tables, `dir` and `file`. Each one maps a path to its mode. The mode is
 `"read-only"` or `"ro"` for a read-only mapping, or `"read-write"` or `"rw"` for a writable
 mapping.
 
 If a mapped file or directory does not exist on the host, a read-write mapping creates an empty
 file or directory. A read-only mapping never creates its source: the path must already exist, and a
-missing read-only source is an error naming the task and the patch declaration.
+missing read-only source is an error naming the task and the attachment declaration.
 
 A mapped path is absolute or starts with `~/`. `min` expands the `~` to the user's home
-directory. A task the daemon runs takes only `~/` paths (see below).
+directory. An absolute path names a path on your machine, and your policy decides it (see below).
 
 `mip run <task>` checks each entry against the `[patches]` section of your
 [user policy](./user-policy.md) before it builds the sandbox, and so does a `min run <task>` from
@@ -378,23 +379,37 @@ with `policy denied`. An ignored entry is left out, with a warning. An entry tha
 refuses the run and prints the `[patches] allow` snippet that would approve it, since `mip` does not
 prompt.
 
-A task the daemon runs (`min task run <task>`, or `min task run` / `min run` inside a box) may
-patch in only paths under `~/`, which expands to the box's home. The daemon reads the task from
-the box's copy of `minimal.toml`, which anything in the box can edit, and holds no copy of your
-policy, so it does not mount host paths for a task. The daemon refuses a task that declares any
-other entry, such as an absolute path, with exit 3. Its message names the task and the entry. The
-daemon mounts none of that task's patches. For `min task run <task>` on the host, the box exists
-first. The daemon refuses when the box starts the task's command, and the box stays, stopped:
-`min box rm <box>` removes it.
+For a task the daemon runs, a `~/` path expands to the box's home. `min task run <task>` and
+`min box run <task>` on your machine judge each entry that is not under `~/` against the
+`[patches]` section of your [user policy](./user-policy.md) before they create a box. An entry
+that an `allow` rule matches, or that you approve at the prompt on a terminal, is mounted by a
+native daemon at the path it names, read-only or read-write as the entry says. It is a live mount,
+not a copy: a task with a read-write entry can change or delete what is there. An entry that an
+`ignore` rule matches is left out, with a warning. The run is refused with exit 3, and no box is
+created, for an entry that a `deny` rule matches, one that no rule decides when there is no
+terminal to ask on, one you do not approve, and one that is neither under `~/` nor an absolute
+path. A file entry cannot name a directory: declare it under `attachments.dir`. An entry inside a
+read-write directory entry of the same task that your policy does not ignore, or at its path, is
+refused before you are asked: drop the inner entry, or make the outer one read-only.
+
+A box in a VM cannot mount a path of your machine. Where the box would run in a VM, the run is
+refused with exit 3, before any box is created, for each such entry that your policy does not
+ignore. On macOS every box runs in a VM. On Linux, `min --provider local task run <task>` runs
+the task on the native daemon instead.
+
+The daemon reads the task from the box's copy of `minimal.toml`, which anything in the box can
+edit. When the box starts the task's command, it mounts an entry outside `~/` only as the run
+approved it when it created the box. An entry that was not approved, or that the box's copy now
+declares with another setting, refuses the task with exit 3. Its message names the task and the
+entry, and the daemon mounts none of that task's attachments. The box stays, stopped:
+`min box rm <box>` removes it. Start a new run from your machine instead.
 A [loadout](./loadouts.md) copies host files in when the box starts, and your `[patches]` policy
 judges them then. The box gets a copy, not a live mount, so a loadout does not stand in for a
 socket, a read-write host directory or a file that changes later.
 
-Inside a box, the in-sandbox `min run <task>` helper can run a task from a nested task
-sandbox. Such a task cannot declare patches, because `~/` there names another home than the
-box's. Its refusal suggests `min task run <task>` only when every entry is under `~/`. A
-`min run <task>` from the command of a task that `min task run` started follows the `~/` rule
-above.
+Inside a box, `min task run <task>` runs the task's command as a process of that box, and the
+box mounts nothing for it. The helper refuses a task that declares any `attachments` entry. See
+[`task run`](./sandbox-operations.md#run) for what a box can run.
 
 The daemon mounts a `~/` mapping inside the box's home or the project tree at the matching path
 under `/home` or `/workbench`. It mounts the mapping on top of the box's read-write mounts, so a
@@ -408,7 +423,7 @@ _Optional, Default `false`_
 root.
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 inherit_cwd = true
 ```
 
@@ -486,11 +501,11 @@ Where the task runs sets its network mode:
   from [`--network`](./cli-min.md#task-run), else from the task's
   `network.mode`, else `host_ip`. The command also takes `--ingress` and
   the egress flags.
-- `min run <task>` inside a box runs the task beside that box. The task takes
-  that box's mode.
+- `min run <task>` inside a box runs the task as a process of that box. The
+  task has that box's network and mode.
 
 ```toml
-[tasks.offline_check]
+[tasks.offline-check]
 exec = ["cargo", "test", "--offline"]
 network.mode = "none"
 ```
@@ -499,8 +514,8 @@ A task box asks for the credentials of the services in its `network.uses`, as
 any box does. This includes `uses = ["github"]`, which `min init` writes
 under `[defaults.network]` when the project's `origin` remote is on
 github.com. At a terminal, `min task run` asks whether to give the box such
-a credential. A task's box ends with its run, so min keeps a yes as a rule
-in your `user_policy.toml`. "Yes, for every box in
+a credential. A task's box has no terminal, and each run starts a new box,
+so min keeps a yes as a rule in your `user_policy.toml`. "Yes, for every box in
 <project>" does the same for a session.
 After a yes, later runs of the project ask nothing, with or without a
 terminal. A plain no is not kept, so the next run asks again. A run with no
@@ -531,15 +546,16 @@ at that address. The VM helper assigns the proxy port there, so read it from
 network namespace. `127.0.0.1` inside the task is the task's own loopback,
 so a connection to it does not reach the hostname proxy on the host.
 Outbound traffic goes through the switch, so a task that fetches from the
-network does not need the proxy. A task that runs inside an `own_ip` box
-follows the box's egress policy. When the box cannot reach a destination,
-the task cannot reach it either. The task gets none of the box's ingress.
+network does not need the proxy.
+
+A task that you run inside a box is a process of that box. It has the box's
+network and no address of its own. The helper refuses the task when its
+`network` differs from what the box runs with. See
+[`task run`](./sandbox-operations.md#run).
 
 Every macOS host is a VM-backed host. On such a host, `min task run`
 refuses `own_ip` for a task whose box has no written name. Give the box a
-name with `--name <name>`, or set the task's `[box] name`. A task that runs
-inside an `own_ip` box there takes one of the task addresses that the VM
-host keeps for that box.
+name with `--name <name>`, or set the task's `[box] name`.
 
 `none` gives the task no network. Every connection to a destination outside
 the task fails. When a task needs the network, set a mode that has one in

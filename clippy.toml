@@ -29,4 +29,5 @@ too-many-arguments-threshold = 7
 disallowed-methods = [
     { path = "tar::Entry::unpack", reason = "resolves hardlink targets against the process CWD, escaping the destination root; use `Archive::unpack` or intercept hardlinks (see `common::archive::extract_tar_impl`)" },
     { path = "async_tar::Entry::unpack", reason = "resolves hardlink targets against the process CWD, escaping the destination root; use `Archive::unpack` or intercept hardlinks (see `common::archive::extract_tar_impl`)" },
+    { path = "walkdir::WalkDir::new", reason = "holds one directory open per level, so a tree deeper than the open-file limit fails part way down; use `common::walk::new`, which bounds it" },
 ]

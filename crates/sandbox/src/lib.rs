@@ -161,11 +161,13 @@ impl<C: Channel> Sandbox<C> {
             .map_err(|e| Error::IO("create rootfs dir", rootfs.clone(), e))?;
         let hardlinking_start = SystemTime::now();
         // `layers`, in link order, identify the layer that won each recorded collision
-        // (`log_rootfs_collisions`).
+        // (`log_rootfs_collisions`), and `labels` name them in its log lines. The order is
+        // `Config::rootfs`'s, which puts named layers in name order, not host-path order.
         let mut collisions = common::LinkCollisions::recording();
         let mut layers: Vec<PathBuf> = Vec::with_capacity(config.rootfs.len() + 2);
+        let mut labels: Vec<String> = Vec::with_capacity(config.rootfs.len() + 2);
         for i in config.rootfs.iter() {
-            let layer = match i {
+            let layer = match &i.mapped {
                 config::SandboxMapped::Dir(p) => p.as_path(),
                 config::SandboxMapped::TempDir(td) => td.path(),
                 config::SandboxMapped::File(p) | config::SandboxMapped::FileCopy { src: p, .. } => {
@@ -173,10 +175,15 @@ impl<C: Channel> Sandbox<C> {
                 }
             };
             hardlink_dir_contents_counted(layer, &rootfs, &mut collisions)?;
+            labels.push(match &i.name {
+                Some(name) => name.to_string(),
+                None => layer_label(layer),
+            });
             layers.push(layer.to_path_buf());
         }
         let synth = base_dir.join("synth");
         hardlink_dir_contents_counted(&synth, &rootfs, &mut collisions)?;
+        labels.push(layer_label(&synth));
         layers.push(synth);
 
         // With `MINIMAL_INTERNAL_CS_BUILD=1` and the mirror directory present, its contents are
@@ -186,10 +193,11 @@ impl<C: Channel> Sandbox<C> {
             let cs_mirror = Path::new("/root/.cache/minimal/cs-mirror");
             if cs_mirror.exists() {
                 hardlink_dir_contents_counted(cs_mirror, &rootfs, &mut collisions)?;
+                labels.push(layer_label(cs_mirror));
                 layers.push(cs_mirror.to_path_buf());
             }
         }
-        log_rootfs_collisions(&collisions, &layers, &rootfs);
+        log_rootfs_collisions(&collisions, &layers, &labels, &rootfs);
         tracing::trace!("rootfs hardlinking took {:?}", hardlinking_start.elapsed());
 
         // Autotools and libtool default to lib64/ on aarch64. The usr/lib64 -> lib symlink makes
@@ -374,7 +382,7 @@ pub struct Container {
     run_dir: PathBuf,
     /// Whether the pre-exec closure calls `setsid(2)` without taking a controlling terminal.
     new_session: bool,
-    /// The patches whose mount point is in the session's home or workbench, bound by the pre-exec
+    /// The attachments whose mount point is in the session's home or workbench, bound by the pre-exec
     /// closure through handles rather than by hakoniwa by path, sorted by where they land.
     session_binds: Vec<session_bind::SessionBind>,
     /// The status a command exits with when a setup step of its pre-exec closure fails.
@@ -1336,10 +1344,10 @@ fn exec_box_program(
         report: closure_report,
         code: unstarted_code,
     };
-    // Binds the session's home and workbench patches first. Each source and mount point is opened
+    // Binds the session's home and workbench attachments first. Each source and mount point is opened
     // once beneath its tree, refusing a path out of it, and the bind goes through those handles, so
     // a link the box swaps in after a check cannot redirect it. The box's user namespace still
-    // holds CAP_SYS_ADMIN over this mount namespace. A patch that cannot be bound ends the box.
+    // holds CAP_SYS_ADMIN over this mount namespace. An attachment that cannot be bound ends the box.
     if let Err((what, e)) = session_bind::bind_all(session_binds) {
         exit_child(&what, &e, &exit);
     }
@@ -2579,7 +2587,7 @@ impl<C: Channel> Sandbox<C> {
         let mounts = session_bind::plan(&trees, self.config.wd.fs_mappings(), locked_ms_flags)
             .map_err(|path| {
                 Error::Execution(ExecutionError::MountError {
-                    msg: "a patch read from the session's home or workbench must land in the \
+                    msg: "an attachment read from the session's home or workbench must land in the \
                           home or workbench. Put the entry's path under one of them",
                     path,
                 })
@@ -3055,9 +3063,14 @@ impl Sandbox {
         let output_dir = self.base_dir.join("build").join("output");
         let dest_dir = dest_dir.as_ref();
 
-        for entry in walkdir::WalkDir::new(&output_dir) {
-            let entry =
-                entry.map_err(|e| Error::IO("walking outputs", output_dir.clone(), e.into()))?;
+        for entry in common::walk::new(&output_dir) {
+            let entry = entry.map_err(|e| {
+                Error::IO(
+                    "walking outputs",
+                    output_dir.clone(),
+                    common::walk::io_error(e),
+                )
+            })?;
             let path = entry.path();
             let file_type = entry.file_type();
 
@@ -3176,15 +3189,37 @@ fn hardlink_dir_contents_counted(
         .map_err(Error::HardlinkFailed)
 }
 
+/// How a rootfs log line names a layer that has no [`config::LayerName`]: its directory's name.
+fn layer_label(layer: &Path) -> String {
+    layer.file_name().map_or_else(
+        || layer.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
 /// Logs the paths that more than one rootfs layer shipped: a WARN per differing path, then a
-/// summary that is INFO when some paths differ and DEBUG when all match.
-fn log_rootfs_collisions(c: &common::LinkCollisions, layers: &[PathBuf], rootfs: &Path) {
+/// summary that is INFO when some paths differ and DEBUG when all match. `labels` name
+/// `layers`, index for index: a package layer by its package and outputs.
+fn log_rootfs_collisions(
+    c: &common::LinkCollisions,
+    layers: &[PathBuf],
+    labels: &[String],
+    rootfs: &Path,
+) {
+    let label = |p: &Path| {
+        layers
+            .iter()
+            .position(|l| l == p)
+            .and_then(|i| labels.get(i))
+            .cloned()
+            .unwrap_or_else(|| p.display().to_string())
+    };
     for d in &c.differing {
         let winner = collision_winner(rootfs, layers, &d.rel);
         tracing::warn!(
             path = %d.rel.display(),
-            winner = winner.map(|w| w.display().to_string()).as_deref().unwrap_or("unknown"),
-            loser = %d.loser.display(),
+            winner = winner.map(label).as_deref().unwrap_or("unknown"),
+            loser = %label(d.loser.as_path()),
             why = d.why,
             "rootfs: two layers ship this path with different contents; the \
              first-linked file, the winner's, stays"
@@ -3199,11 +3234,7 @@ fn log_rootfs_collisions(c: &common::LinkCollisions, layers: &[PathBuf], rootfs:
             differ = c.differ,
             named = kept,
             unnamed = c.differ.saturating_sub(kept as u64),
-            layers = %layers
-                .iter()
-                .map(|l| l.file_name().map_or_else(|| l.display().to_string(), |n| n.to_string_lossy().into_owned()))
-                .collect::<Vec<_>>()
-                .join(","),
+            layers = %labels.join(","),
             "rootfs: paths shipped by more than one layer; the first-linked file stays"
         );
     } else if c.total() > 0 {
@@ -5534,6 +5565,88 @@ int main(void) {
         assert!(!base.join("rootfs").join("usr").exists());
     }
 
+    /// Two layers ship `usr/bin/sh` with different contents, as `bash` and `bash-bootstrap` do.
+    /// Named, the layer that wins is the one whose name sorts first, whichever of the two has
+    /// the earlier host path. Unnamed, the host paths decide, which is what made a build's box
+    /// depend on the temporary directory a dependency was built in.
+    #[tokio::test]
+    async fn named_layers_pick_the_same_winner_whatever_their_host_paths() {
+        use crate::config::LayerName;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let layer = |dir: &str, contents: &[u8]| {
+            let root = tmp.path().join(dir);
+            fs::create_dir_all(root.join("usr").join("bin")).unwrap();
+            fs::write(root.join("usr").join("bin").join("sh"), contents).unwrap();
+            root
+        };
+        let bash = || LayerName::new("bash", std::iter::empty::<String>(), "h1");
+        let bootstrap = || LayerName::new("bash-bootstrap", std::iter::empty::<String>(), "h2");
+        // Each case puts `bash` at a host path that sorts after, then before, the bootstrap's.
+        let cases = [
+            (
+                layer("zz-bash", b"bash"),
+                layer("aa-boot", b"bash-bootstrap"),
+            ),
+            (
+                layer("aa-bash", b"bash"),
+                layer("zz-boot", b"bash-bootstrap"),
+            ),
+        ];
+        let base = tmp.path().join("boxes");
+        let sh_in = |sandbox: &Sandbox<()>| {
+            fs::read(sandbox.rootfs().join("usr").join("bin").join("sh")).unwrap()
+        };
+
+        let mut named = Vec::new();
+        let mut unnamed = Vec::new();
+        for (bash_dir, boot_dir) in &cases {
+            let config = Config::new("named-layers")
+                .with_isolated_wd(std::iter::empty())
+                .with_named_rootfs([
+                    (bootstrap(), SandboxMapped::Dir(boot_dir.clone())),
+                    (bash(), SandboxMapped::Dir(bash_dir.clone())),
+                ]);
+            let order: Vec<_> = config
+                .rootfs
+                .iter()
+                .map(|l| l.name.as_ref().map(|n| n.package().to_string()))
+                .collect();
+            assert_eq!(
+                order,
+                [Some("bash".to_string()), Some("bash-bootstrap".to_string())],
+                "named layers link in name order"
+            );
+            let sandbox = config
+                .build(&base, ())
+                .await
+                .expect("building the named-layer box");
+            named.push(sh_in(&sandbox));
+
+            let sandbox = Config::new("unnamed-layers")
+                .with_isolated_wd(std::iter::empty())
+                .with_rootfs(
+                    [
+                        SandboxMapped::Dir(boot_dir.clone()),
+                        SandboxMapped::Dir(bash_dir.clone()),
+                    ]
+                    .into_iter(),
+                )
+                .build(&base, ())
+                .await
+                .expect("building the unnamed-layer box");
+            unnamed.push(sh_in(&sandbox));
+        }
+        assert_eq!(
+            named,
+            [b"bash".to_vec(), b"bash".to_vec()],
+            "the layer named first wins wherever the layers sit on the host"
+        );
+        assert_ne!(
+            unnamed[0], unnamed[1],
+            "unnamed layers link in host-path order, so moving them changes the winner"
+        );
+    }
+
     #[test]
     fn sandbox_new_rejects_mapped_file_in_rootfs() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -6541,7 +6654,7 @@ int main(void) {
     /// stage.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_session_tree_patch_never_reaches_hakoniwas_mount_list() {
+    fn a_session_tree_attachment_never_reaches_hakoniwas_mount_list() {
         let (_tmp, base) = make_base_with_synth();
         let trees = tempfile::TempDir::new().unwrap();
         let home = trees.path().join("home");
@@ -7394,16 +7507,16 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// A session box with a read-only patch in its home, one in its workbench, and one from
+    /// A session box with a read-only attachment in its home, one in its workbench, and one from
     /// outside both that lands under `/home` has each mounted read-only at its place by the
     /// pre-exec closure before the program runs, and the stage the outside one came through is
     /// gone.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_closure_binds_a_session_boxs_patches_at_their_place() {
+    async fn the_closure_binds_a_session_boxs_attachments_at_their_place() {
         if let Some(reason) = user_namespaces_restriction() {
             eprintln!(
-                "skipping the_closure_binds_a_session_boxs_patches_at_their_place: this host \
+                "skipping the_closure_binds_a_session_boxs_attachments_at_their_place: this host \
                  denies the unprivileged user namespace every sandbox starts by unsharing: \
                  {reason}"
             );
@@ -7435,8 +7548,8 @@ int main(int argc, char **argv) {
             mapping(&working.join("w"), "/workbench/w"),
             mapping(&outside, "/home/o"),
         ];
-        let patches = ["/home/x", "/workbench/w", "/home/o"];
-        let mut probe_args: Vec<String> = patches
+        let attachments = ["/home/x", "/workbench/w", "/home/o"];
+        let mut probe_args: Vec<String> = attachments
             .iter()
             .flat_map(|p| [format!("MOUNTINFO:{p}"), format!("WRITE:{p}/token")])
             .collect();
@@ -7448,9 +7561,9 @@ int main(int argc, char **argv) {
         .await;
         let report = held.release_and_report().await;
 
-        for patch in patches {
+        for attachment in attachments {
             let mount = report
-                .get(&format!("mountinfo {patch}"))
+                .get(&format!("mountinfo {attachment}"))
                 .cloned()
                 .unwrap_or_else(|| "no report".to_string());
             let flags: Vec<&str> = mount
@@ -7461,14 +7574,14 @@ int main(int argc, char **argv) {
                 .collect();
             assert!(
                 mount != "absent" && flags.contains(&"ro") && flags.contains(&"nosuid"),
-                "{patch} is a read-only, nosuid mount of its own in the box: {mount:?}"
+                "{attachment} is a read-only, nosuid mount of its own in the box: {mount:?}"
             );
             assert_eq!(
                 report
-                    .get(&format!("open {patch}/token"))
+                    .get(&format!("open {attachment}/token"))
                     .map(String::as_str),
                 Some("errno 30"),
-                "{patch}/token cannot be opened for writing (EROFS): {report:?}"
+                "{attachment}/token cannot be opened for writing (EROFS): {report:?}"
             );
         }
         assert_eq!(

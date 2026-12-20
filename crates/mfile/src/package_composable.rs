@@ -2,18 +2,18 @@
 //! package injects, tagged [`Source::Package`].
 //!
 //! It reads `env_state_wiring` (one var per entry, value `/state/<prefix>`) and `env_dir_mappings`
-//! and `env_file_mappings` (one patch per entry, source == dest == the `path` field). Entries with
+//! and `env_file_mappings` (one attachment per entry, source == dest == the `path` field). Entries with
 //! `class = 'Credential` are dropped by the extractor, `read_only` is discarded because it has no
-//! meaning under copy semantics, and `class = 'State` entries flow through as ordinary patches that
-//! [`PatchesPolicy`] can gate.
+//! meaning under copy semantics, and `class = 'State` entries flow through as ordinary attachments that
+//! [`AttachmentsPolicy`] can gate.
 //!
-//! [`Composable`]: boxes::core::compose::Composable
-//! [`Source::Package`]: boxes::core::source::Source::Package
-//! [`PatchesPolicy`]: boxes::core::policy::PatchesPolicy
+//! [`Composable`]: boxtypes::core::compose::Composable
+//! [`Source::Package`]: boxtypes::core::source::Source::Package
+//! [`AttachmentsPolicy`]: boxtypes::core::policy::AttachmentsPolicy
 
-use boxes::core::compose::{Composable, Contribution, Error};
-use boxes::core::primitives::{Patch, PatchDest, ResolvedVar, VarValue};
-use boxes::core::source::{ProvenancedPatch, ProvenancedVar, Source};
+use boxtypes::core::compose::{Composable, Contribution, Error};
+use boxtypes::core::primitives::{Attachment, AttachmentDest, ResolvedVar, VarValue};
+use boxtypes::core::source::{ProvenancedAttachment, ProvenancedVar, Source};
 
 /// One `env_state_wiring` entry: an env var the package wants
 /// pointed at a `/state/<prefix>` directory in the sandbox.
@@ -52,12 +52,11 @@ impl PackageFsMapping {
     }
 }
 
-/// The runtime-env contribution of a single package, ready to feed [`SessionComposer::add`].
+/// The runtime-env contribution of a single package, ready to feed the daemon's
+/// `SessionComposer::add`.
 ///
-/// `state_wiring` produces env vars and `fs_mappings` produces patches. The call site that
+/// `state_wiring` produces env vars and `fs_mappings` produces attachments. The call site that
 /// extracts them from `BuildSpec.attrs` drops `class = 'Credential` entries.
-///
-/// [`SessionComposer::add`]: boxes::daemon::composer::SessionComposer::add
 #[derive(Debug, Clone)]
 pub struct PackageComposable {
     package_name: String,
@@ -89,16 +88,16 @@ impl PackageComposable {
 }
 
 impl Composable for PackageComposable {
-    /// Materializes one [`ProvenancedVar`] per state-wiring entry and one [`ProvenancedPatch`] per
+    /// Materializes one [`ProvenancedVar`] per state-wiring entry and one [`ProvenancedAttachment`] per
     /// fs-mapping entry, each tagged [`Source::Package`]. The `env` closure is unused.
     ///
     /// # Errors
     ///
-    /// Returns a [`Composable::Error`] if a mapping's `path` fails [`PatchDest`]'s validation
+    /// Returns a [`Composable::Error`] if a mapping's `path` fails [`AttachmentDest`]'s validation
     /// (empty, contains `..`). That is a package-declaration bug, so it surfaces instead of
     /// dropping the entry.
     ///
-    /// [`Source::Package`]: boxes::core::source::Source::Package
+    /// [`Source::Package`]: boxtypes::core::source::Source::Package
     fn contribute(
         self,
         _env: &dyn Fn(&str) -> Result<String, std::env::VarError>,
@@ -129,9 +128,9 @@ impl Composable for PackageComposable {
                     (source, trimmed)
                 }
             };
-            let dest = PatchDest::try_new(&dest_path)?;
-            c.push_patch(ProvenancedPatch::new(
-                Patch::new(source_pattern, dest),
+            let dest = AttachmentDest::try_new(&dest_path)?;
+            c.push_attachment(ProvenancedAttachment::new(
+                Attachment::new(source_pattern, dest),
                 source.clone(),
             ));
         }
@@ -142,7 +141,7 @@ impl Composable for PackageComposable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boxes::core::source::Provenanced;
+    use boxtypes::core::source::Provenanced;
 
     #[test]
     fn contribute_maps_state_wiring_to_slash_state_vars() {
@@ -191,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn contribute_maps_fs_mappings_to_patches() {
+    fn contribute_maps_fs_mappings_to_attachments() {
         let comp = PackageComposable::new(
             "claude-code",
             Vec::new(),
@@ -207,30 +206,30 @@ mod tests {
         let env = |_: &str| Err(std::env::VarError::NotPresent);
         let contribution = comp.contribute(&env).expect("contribute succeeds");
 
-        assert_eq!(contribution.patches().len(), 2);
+        assert_eq!(contribution.attachments().len(), 2);
         assert!(contribution.vars().is_empty());
         let expected_source = Source::Package {
             name: "claude-code".into(),
         };
         let by_source: std::collections::HashMap<&str, &str> = contribution
-            .patches()
+            .attachments()
             .iter()
             .map(|pp| {
                 (
-                    pp.patch().source(),
-                    pp.patch().dest().as_sandbox_path().as_str(),
+                    pp.attachment().source(),
+                    pp.attachment().dest().as_sandbox_path().as_str(),
                 )
             })
             .collect();
         // Sources keep `~/` because expansion happens at gate time. Dests lose it, because
-        // `PatchDest::try_new` normalizes it out: a literal `~` directory would otherwise land in
+        // `AttachmentDest::try_new` normalizes it out: a literal `~` directory would otherwise land in
         // the sandbox home as `/home/~/.claude/…`.
         assert_eq!(by_source.get("~/.claude/**").copied(), Some(".claude"));
         assert_eq!(
             by_source.get("~/.config/claude/settings.json").copied(),
             Some(".config/claude/settings.json"),
         );
-        for pp in contribution.patches() {
+        for pp in contribution.attachments() {
             assert_eq!(pp.source(), &expected_source);
         }
     }
@@ -247,17 +246,17 @@ mod tests {
             );
             let env = |_: &str| Err(std::env::VarError::NotPresent);
             let contribution = comp.contribute(&env).expect("contribute succeeds");
-            let patch = &contribution.patches()[0];
+            let attachment = &contribution.attachments()[0];
             assert_eq!(
-                patch.patch().source(),
+                attachment.attachment().source(),
                 "~/.claude/**",
                 "trailing slashes should collapse before appending /**"
             );
             assert_eq!(
-                patch.patch().dest().as_sandbox_path().as_str(),
+                attachment.attachment().dest().as_sandbox_path().as_str(),
                 ".claude",
                 "dest should be the trimmed dir path with the leading `~/` stripped \
-                 by PatchDest::try_new (destinations are already home-relative)",
+                 by AttachmentDest::try_new (destinations are already home-relative)",
             );
         }
     }

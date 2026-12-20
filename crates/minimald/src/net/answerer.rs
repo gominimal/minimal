@@ -18,12 +18,15 @@ use std::time::Duration;
 use hickory_proto::op::{Message, MessageType, Metadata, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, SOA};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use boxes::core::zone_answer;
+use boxes::core::zone_answer::{
+    self, DAEMON_HOLDER, Hello, PublishRequest, RefusedRow, RegisteredRow, RegistrationReply,
+    SERVICE_HOLDER,
+};
 
 use super::SwitchSubnet;
 use super::dns::{HOSTNAME_SUFFIX, HostnameRegistry, ZoneEntry};
@@ -454,12 +457,6 @@ const REBIND_BACKOFF: Duration = Duration::from_millis(250);
 /// How long a hello's reply or a publish's ack may take before it counts as a refusal.
 const CHANNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The hello reply's `holder` for the installed service.
-const SERVICE_HOLDER: &str = "service";
-
-/// The `holder` for a daemon hosting the interim.
-const DAEMON_HOLDER: &str = "daemon";
-
 /// A path override from `var`, honoured only in test and debug builds.
 fn debug_path_override(var: &str) -> Option<PathBuf> {
     #[cfg(any(test, debug_assertions))]
@@ -487,6 +484,49 @@ pub fn resolve_install_marker() -> PathBuf {
     debug_path_override(INSTALL_MARKER_ENV).unwrap_or_else(|| PathBuf::from(INSTALL_MARKER))
 }
 
+/// One running box, as the carve-out re-check reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct RunningBox {
+    /// The box's name, or its id when it has none.
+    pub(crate) name: String,
+    /// Whether its launch placed it in a classifier leaf that decides its egress per box.
+    pub(crate) placed_per_box: bool,
+    /// Its network mode.
+    pub(crate) network: boxes::NetworkMode,
+    /// Its declared egress rules.
+    pub(crate) egress: Option<boxes::EgressPolicy>,
+}
+
+/// What the answerer's acquisition reads from the daemon and reports to it.
+pub(crate) trait AnswererDaemon: Send + Sync + 'static {
+    /// The boxes the daemon runs now. The error is a message for the log.
+    fn running_boxes(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<RunningBox>, String>> + Send;
+
+    /// Whether the host decides a host-address box's egress verdict per box, as it stands now.
+    fn can_decide_per_box(&self) -> bool;
+
+    /// Records `port` as the port the answerer serves this daemon's names on.
+    fn set_answerer_port(&self, port: u16) -> impl std::future::Future<Output = ()> + Send;
+
+    /// Records that the answerer serves this daemon's names on no port.
+    fn clear_answerer_port(&self) -> impl std::future::Future<Output = ()> + Send;
+
+    /// The port the hostname proxy serves on, once it has recorded one.
+    fn hostname_proxy_port(&self) -> impl std::future::Future<Output = Option<u16>> + Send;
+}
+
+/// What the daemon gives the answerer's acquisition when it starts it.
+pub(crate) struct AnswererInputs<D> {
+    /// The daemon's side: its running boxes, the host's ability and the port record.
+    pub(crate) daemon: D,
+    /// The box names the answerer publishes and serves.
+    pub(crate) registry: Arc<std::sync::RwLock<HostnameRegistry>>,
+    /// The directory that holds this daemon's node id.
+    pub(crate) identity_dir: PathBuf,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct AnswererPaths {
     channel: PathBuf,
@@ -512,7 +552,7 @@ fn recorded_service_bind(marker: &std::path::Path) -> Option<SocketAddr> {
 /// live-answerer cell. A unit whose bind cannot be read clears all three, so the plan-time check
 /// refuses new native deny-all launches as stale, and warns once until a bind is read again.
 async fn adopt_service_bind(
-    state: &crate::server::ServerStateHandle,
+    daemon: &impl AnswererDaemon,
     status: &AnswererStatus,
     holder: &str,
     marker: &std::path::Path,
@@ -521,7 +561,7 @@ async fn adopt_service_bind(
     if let Some(bind) = recorded_service_bind(marker) {
         *unit_warned = false;
         status.set(registered_status(holder, bind.port()));
-        state.set_zone_answerer_port(bind.port()).await;
+        daemon.set_answerer_port(bind.port()).await;
         crate::net::classifier::set_live_answerer(bind);
         return Some(bind);
     }
@@ -538,7 +578,7 @@ async fn adopt_service_bind(
         );
     }
     status.set(minimald_rpc::ZoneAnswererStatus::Starting);
-    state.clear_zone_answerer_port().await;
+    daemon.clear_answerer_port().await;
     crate::net::classifier::clear_live_answerer();
     None
 }
@@ -600,48 +640,6 @@ fn classify_carve_out_target(target: SocketAddrV4, facts: &HolderFacts) -> Carve
         }
         Ok(_) | Err(_) => CarveOutHolder::Free,
     }
-}
-
-/// One zone row on the wire. The holder re-applies the address gate as it folds the row in, so no
-/// registration can put an address in the zone that the host may not be told.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RegisteredRow {
-    name: String,
-    address: Option<Ipv4Addr>,
-    /// A live row with no address is a held name with nothing to tell (NODATA), not a dead one.
-    live: bool,
-}
-
-/// The first line a node sends on the channel. A version mismatch is the one reason a healthy
-/// channel refuses a node outright.
-#[derive(Debug, Serialize, Deserialize)]
-struct Hello {
-    node: String,
-    version: u32,
-}
-
-/// One publish message: a whole table's zone rows, on one line.
-#[derive(Debug, Serialize, Deserialize)]
-struct PublishRequest {
-    rows: Vec<RegisteredRow>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RefusedRow {
-    name: String,
-    reason: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct RegistrationReply {
-    ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    refused: Vec<RefusedRow>,
-    /// `service` or `daemon`. Absent on a publish's reply.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    holder: Option<String>,
 }
 
 /// Every message on the channel is a single line.
@@ -890,6 +888,8 @@ fn observed_rows_of(
             name: row.name,
             address: row.address,
             live: true,
+            address_only: false,
+            node_address: false,
         })
         .collect();
     (generation, rows)
@@ -1140,13 +1140,13 @@ fn surface_channel_lost(status: &AnswererStatus, erroring: &mut bool, why: &str)
 /// here, so its reported `zone_answerer_port` is cleared and no stale port says the lost one is
 /// its own.
 async fn surface_error(
-    state: &crate::server::ServerStateHandle,
+    daemon: &impl AnswererDaemon,
     status: &AnswererStatus,
     port: u16,
     erroring: &mut bool,
     why: &str,
 ) {
-    state.clear_zone_answerer_port().await;
+    daemon.clear_answerer_port().await;
     if !*erroring {
         *erroring = true;
         tracing::warn!(
@@ -1167,7 +1167,7 @@ async fn surface_error(
 /// the last refusal logged, so the same stale state is named once and the return to a matching
 /// bind logs one info line.
 async fn recheck_live_carve_outs(
-    manager: &crate::box_manager::BoxManagerHandle,
+    daemon: &impl AnswererDaemon,
     live: Option<SocketAddr>,
     facts: &HolderFacts,
     said: &mut Option<String>,
@@ -1181,7 +1181,7 @@ async fn recheck_live_carve_outs(
         }
     }
     // Only a host that decides per box has carve-outs the table enforces.
-    if !crate::box_runtime::host_ip_enforcement_fact().can_decide_per_box() {
+    if !daemon.can_decide_per_box() {
         return;
     }
     // Re-read the recorded carve-out, because the table's target cannot have moved with the bind.
@@ -1197,7 +1197,7 @@ async fn recheck_live_carve_outs(
     })
     .await
     .unwrap_or_default();
-    recheck_live_carve_outs_against(manager, recorded, live, facts, said).await;
+    recheck_live_carve_outs_against(daemon, recorded, live, facts, said).await;
 }
 
 #[cfg(test)]
@@ -1209,7 +1209,7 @@ thread_local! {
 
 /// [`recheck_live_carve_outs`] over a caller-named recorded half, so tests reach every arm.
 async fn recheck_live_carve_outs_against(
-    manager: &crate::box_manager::BoxManagerHandle,
+    daemon: &impl AnswererDaemon,
     recorded: Option<SocketAddrV4>,
     live: Option<SocketAddr>,
     facts: &HolderFacts,
@@ -1226,8 +1226,8 @@ async fn recheck_live_carve_outs_against(
                 return;
             }
             // Live deny-all boxes placed per box over host addresses.
-            let infos = match manager.list().await {
-                Ok(infos) => infos,
+            let running = match daemon.running_boxes().await {
+                Ok(running) => running,
                 Err(error) => {
                     tracing::warn!(
                         component = COMPONENT,
@@ -1237,26 +1237,15 @@ async fn recheck_live_carve_outs_against(
                     return;
                 }
             };
-            for info in infos {
-                let Some(record) = manager
-                    .get_record(crate::box_manager::BoxKeyPredicate::Id(info.id))
-                    .await
-                    .ok()
-                    .flatten()
-                else {
-                    continue;
-                };
-                let placed = info.attrs.as_ref().is_some_and(|attrs| {
-                    attrs.host_ip_enforcement == Some(minimald_rpc::HostIpEnforcement::PerBox)
-                });
-                if !placed
-                    || record.network != boxes::NetworkMode::HostNet
-                    || crate::net::classifier::verdict_of(record.policy.egress.as_ref())
+            for running_box in running {
+                if !running_box.placed_per_box
+                    || running_box.network != boxes::NetworkMode::HostNet
+                    || crate::net::classifier::verdict_of(running_box.egress.as_ref())
                         != sandbox::config::Verdict::Deny
                 {
                     continue;
                 }
-                let name = info.name.clone().unwrap_or_else(|| info.id.to_string());
+                let name = running_box.name;
                 if let Some((target, CarveOutHolder::NonMinimal)) = holder {
                     tracing::error!(
                         component = COMPONENT,
@@ -1298,15 +1287,59 @@ async fn recheck_live_carve_outs_against(
     }
 }
 
-/// Drives the publish-or-host acquisition until `state`'s shutdown token ends it.
+/// How long [`log_live_name_surface`] waits for the hostname proxy to record its port. The two
+/// listeners start together and normally land milliseconds apart. A proxy still unrecorded after
+/// this is retrying a held port, and its own startup line records it when it lands.
+const PROXY_PORT_SETTLE: Duration = Duration::from_secs(2);
+
+/// Logs that this daemon's answerer is bound on `zone_answerer_port`, and whether the hostname
+/// proxy serves beside it, at the moment the bind succeeds.
+///
+/// The line claims only the daemon's half: the answerer is bound. Native DNS is the live name
+/// surface only once the host's resolver routes the zone to it, which this daemon cannot read, so
+/// the line points at `min ls`. The proxy's port is read after [`PROXY_PORT_SETTLE`], because the
+/// two listeners start on separate drivers and neither waits for the other.
+pub(crate) async fn log_live_name_surface(daemon: &impl AnswererDaemon, zone_answerer_port: u16) {
+    let hostname_proxy_port = settled_proxy_port(daemon).await;
+    let proxy_half = match hostname_proxy_port {
+        Some(port) => format!("the hostname proxy keeps serving on 127.0.0.1:{port}"),
+        None => "the hostname proxy is not serving (yet)".to_string(),
+    };
+    tracing::info!(
+        answerer_bound = true,
+        zone_answerer_port,
+        proxy_serves = hostname_proxy_port.is_some(),
+        hostname_proxy_port = ?hostname_proxy_port,
+        "this daemon's box-zone answerer is bound on 127.0.0.1:{zone_answerer_port}; \
+         native DNS is the live name surface on the host once its resolver routes \
+         the zone to it; `min ls` reports the host's surface; {proxy_half}"
+    );
+}
+
+/// The hostname proxy's recorded port, polled until it lands or [`PROXY_PORT_SETTLE`] runs out.
+async fn settled_proxy_port(daemon: &impl AnswererDaemon) -> Option<u16> {
+    const POLL: Duration = Duration::from_millis(25);
+    let deadline = tokio::time::Instant::now() + PROXY_PORT_SETTLE;
+    loop {
+        if let Some(port) = daemon.hostname_proxy_port().await {
+            return Some(port);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Drives the publish-or-host acquisition until `shutdown` ends it.
 pub(crate) async fn acquire(
-    state: crate::server::ServerStateHandle,
+    inputs: AnswererInputs<impl AnswererDaemon>,
     hook_port: u16,
     status: AnswererStatus,
+    shutdown: CancellationToken,
 ) {
-    let shutdown = state.shutdown_token().await;
     acquire_at(
-        state,
+        inputs,
         hook_port,
         status,
         AnswererPaths {
@@ -1321,20 +1354,19 @@ pub(crate) async fn acquire(
 
 /// [`acquire`] over caller-named paths.
 async fn acquire_at(
-    state: crate::server::ServerStateHandle,
+    inputs: AnswererInputs<impl AnswererDaemon>,
     hook_port: u16,
     status: AnswererStatus,
     paths: AnswererPaths,
     shutdown: CancellationToken,
 ) {
-    let manager = state.box_manager().await;
-    let registry = manager.hostnames();
+    let AnswererInputs {
+        daemon,
+        registry,
+        identity_dir,
+    } = inputs;
     let track = publish_track_of(&registry);
     track.set_publishing(paths.marker.exists());
-    let identity_dir = match state.daemon_identity_dir().await {
-        Some(dir) => std::path::PathBuf::from(dir.as_str()),
-        None => std::path::PathBuf::from(state.minimal_state_dir().await.as_str()),
-    };
     let node = node_id(&identity_dir);
     let mut commands = status.attach_commands();
     let mut retry = CHANNEL_RETRY;
@@ -1390,7 +1422,7 @@ async fn acquire_at(
                 // The status and box replies name it too, because this daemon's hook port can
                 // be pinned elsewhere than where the service serves.
                 let service_bind = adopt_service_bind(
-                    &state,
+                    &daemon,
                     &status,
                     &published.holder,
                     &paths.marker,
@@ -1419,7 +1451,7 @@ async fn acquire_at(
                         &shutdown,
                     ),
                     recheck_live_carve_outs(
-                        &manager,
+                        &daemon,
                         service_bind,
                         &holder_facts,
                         &mut carve_out_said,
@@ -1429,7 +1461,7 @@ async fn acquire_at(
                     // The connection's end withdraws the rows, so the cell clears with it.
                     crate::net::classifier::clear_live_answerer();
                     recheck_live_carve_outs(
-                        &manager,
+                        &daemon,
                         None,
                         &HolderFacts::of(&paths, &status, None).await,
                         &mut carve_out_said,
@@ -1441,7 +1473,7 @@ async fn acquire_at(
             // An installed service whose channel did not answer is an error, never a reason to host.
             Err(error) if installed => {
                 surface_error(
-                    &state,
+                    &daemon,
                     &status,
                     hook_port,
                     &mut erroring,
@@ -1477,7 +1509,7 @@ async fn acquire_at(
             // A live channel that refuses or times out is an error, never a reason to host.
             Err(error) => {
                 surface_error(
-                    &state,
+                    &daemon,
                     &status,
                     hook_port,
                     &mut erroring,
@@ -1493,8 +1525,7 @@ async fn acquire_at(
         match tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, hook_port)).await {
             Ok(socket) => {
                 host_the_interim(
-                    &state,
-                    &manager,
+                    &daemon,
                     &registry,
                     &mut commands,
                     socket,
@@ -1515,7 +1546,7 @@ async fn acquire_at(
             // recheck cadence.
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
                 let why = channelless_holder_error(hook_port, hook_port_holder(hook_port));
-                surface_error(&state, &status, hook_port, &mut erroring, &why).await;
+                surface_error(&daemon, &status, hook_port, &mut erroring, &why).await;
                 wait_out_commands(&mut commands, PORT_RECHECK, &shutdown).await;
             }
             Err(error) => {
@@ -1523,7 +1554,7 @@ async fn acquire_at(
                     "could not bind the zone answerer's hook port 127.0.0.1:{hook_port}: \
                      {error}; free port {hook_port} or set the answerer's port"
                 );
-                surface_error(&state, &status, hook_port, &mut erroring, &why).await;
+                surface_error(&daemon, &status, hook_port, &mut erroring, &why).await;
                 wait_out_commands(&mut commands, PORT_RECHECK, &shutdown).await;
             }
         }
@@ -1662,8 +1693,7 @@ enum WindowEnd {
 /// service's channel, or when a re-bind fails, which the caller's next pass surfaces.
 #[expect(clippy::too_many_arguments, reason = "the loop's own state, threaded")]
 async fn host_the_interim(
-    state: &crate::server::ServerStateHandle,
-    manager: &crate::box_manager::BoxManagerHandle,
+    daemon: &impl AnswererDaemon,
     registry: &Arc<std::sync::RwLock<HostnameRegistry>>,
     commands: &mut mpsc::Receiver<HandoverCommand>,
     socket: tokio::net::UdpSocket,
@@ -1732,16 +1762,16 @@ async fn host_the_interim(
         });
         serve_task = Some(task);
         let bound = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), hook_port);
-        state.set_zone_answerer_port(hook_port).await;
+        daemon.set_answerer_port(hook_port).await;
         crate::net::classifier::set_live_answerer(bound);
         recheck_live_carve_outs(
-            manager,
+            daemon,
             Some(bound),
             &HolderFacts::of(paths, status, Some(bound)).await,
             carve_out_said,
         )
         .await;
-        crate::rpc::log_live_name_surface(state, hook_port).await;
+        log_live_name_surface(daemon, hook_port).await;
         if let Some(reply_to) = rebound.take() {
             let _ = reply_to.send(ReleaseReply::acted(format!(
                 "re-bound the interim answerer at 127.0.0.1:{hook_port}"
@@ -1768,7 +1798,7 @@ async fn host_the_interim(
                     status.set(minimald_rpc::ZoneAnswererStatus::Starting);
                     status.set_hosting(false);
                     let lost = HolderFacts::of(paths, status, None).await;
-                    recheck_live_carve_outs(manager, None, &lost, carve_out_said).await;
+                    recheck_live_carve_outs(daemon, None, &lost, carve_out_said).await;
                     // A serve that fails at once would re-bind in a hot loop, so wait first.
                     tokio::select! {
                         biased;
@@ -1779,7 +1809,7 @@ async fn host_the_interim(
                     // again so a deny-all box whose lookups now reach a foreign listener is named
                     // before the re-bind.
                     let lost = HolderFacts::of(paths, status, None).await;
-                    recheck_live_carve_outs(manager, None, &lost, carve_out_said).await;
+                    recheck_live_carve_outs(daemon, None, &lost, carve_out_said).await;
                     match tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, hook_port)).await {
                         Ok(bound_again) => {
                             socket = Some(bound_again);
@@ -1848,7 +1878,7 @@ async fn host_the_interim(
                                         node,
                                     );
                                     let service_bind = adopt_service_bind(
-                                        state,
+                                        daemon,
                                         status,
                                         &published.holder,
                                         &paths.marker,
@@ -1856,7 +1886,7 @@ async fn host_the_interim(
                                     )
                                     .await;
                                     recheck_live_carve_outs(
-                                        manager,
+                                        daemon,
                                         service_bind,
                                         &HolderFacts {
                                             interim: None,
@@ -1880,7 +1910,7 @@ async fn host_the_interim(
                                     {
                                         crate::net::classifier::clear_live_answerer();
                                         recheck_live_carve_outs(
-                                            manager,
+                                            daemon,
                                             None,
                                             &HolderFacts::of(paths, status, None).await,
                                             carve_out_said,
@@ -2005,35 +2035,7 @@ async fn release_window(
 /// The pid and executable of the process holding UDP `127.0.0.1:port`, read from `/proc`.
 /// `None` when it is not visible, such as another user's process.
 fn hook_port_holder(port: u16) -> Option<(u32, String)> {
-    let wanted = [
-        format!("0100007F:{port:04X}"),
-        format!("00000000:{port:04X}"),
-    ];
-    let table = std::fs::read_to_string("/proc/net/udp").ok()?;
-    let inode = table.lines().skip(1).find_map(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        (fields.len() > 9 && wanted.iter().any(|want| fields[1] == want))
-            .then(|| fields[9].to_string())
-    })?;
-    let target = format!("socket:[{inode}]");
-    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
-            continue;
-        };
-        if fds.flatten().any(|fd| {
-            std::fs::read_link(fd.path()).is_ok_and(|link| link.as_os_str() == target.as_str())
-        }) {
-            let exe = std::fs::read_link(entry.path().join("exe")).map_or_else(
-                |_| "an unreadable executable".to_string(),
-                |exe| exe.display().to_string(),
-            );
-            return Some((pid, exe));
-        }
-    }
-    None
+    switch::sockets::udp_loopback_port_holder(port)
 }
 
 /// The error for a held hook port that no answerer channel answers.
@@ -2066,6 +2068,24 @@ mod tests {
     use super::super::DEFAULT_SUBNET;
     use super::super::dns::{DEFAULT_HOST_ID, is_host_answerable};
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn port_holder_is_read_through_the_shared_parser() {
+        let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let exe = std::fs::read_link("/proc/self/exe")
+            .unwrap()
+            .display()
+            .to_string();
+        let holder = hook_port_holder(port);
+        assert_eq!(holder, Some((std::process::id(), exe.clone())));
+        let message = channelless_holder_error(port, holder);
+        assert!(
+            message.contains(&format!("pid {} ({exe})", std::process::id())),
+            "the message names the holding program: {message}"
+        );
+    }
 
     #[derive(Clone, Default)]
     struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
@@ -2656,7 +2676,8 @@ mod tests {
                     .expect("the acquisition's own runtime builds");
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&runtime, async move {
-                    acquire_at(state, hook_port, status, paths, shutdown).await
+                    let inputs = crate::server::answerer_inputs(&state).await;
+                    acquire_at(inputs, hook_port, status, paths, shutdown).await
                 });
             })
             .expect("the acquisition's thread spawns")
@@ -3235,6 +3256,7 @@ mod tests {
         // The mock launcher records the fact's per-box placement on attach, and only a running box has
         // the attrs the re-check filters on. The shell stays bound so the box keeps running.
         let channel = client.open_shell(id).await;
+        let daemon = server.state.clone();
         let manager = server.state.box_manager().await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -3267,7 +3289,7 @@ mod tests {
         let mut said = None;
         let facts = HolderFacts::default();
         recheck_live_carve_outs(
-            &manager,
+            &daemon,
             Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7001)),
             &facts,
             &mut said,
@@ -3277,7 +3299,7 @@ mod tests {
         assert_eq!(after_first, 1, "one stale state is one line per box");
 
         recheck_live_carve_outs(
-            &manager,
+            &daemon,
             Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7001)),
             &facts,
             &mut said,
@@ -3293,7 +3315,7 @@ mod tests {
         // documented port.
         let recorded = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_udp_port());
         recheck_live_carve_outs_against(
-            &manager,
+            &daemon,
             Some(recorded),
             Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7002)),
             &facts,
@@ -3307,7 +3329,7 @@ mod tests {
             "a changed bind is a new stale state, named once"
         );
 
-        recheck_live_carve_outs_against(&manager, Some(recorded), None, &facts, &mut said).await;
+        recheck_live_carve_outs_against(&daemon, Some(recorded), None, &facts, &mut said).await;
         let after_clear = stale_lines(&capture.contents());
         assert_eq!(
             after_clear,
@@ -3316,7 +3338,7 @@ mod tests {
         );
 
         recheck_live_carve_outs_against(
-            &manager,
+            &daemon,
             Some(recorded),
             Some(SocketAddr::V4(recorded)),
             &facts,
@@ -3340,7 +3362,7 @@ mod tests {
         let Ok(SocketAddr::V4(foreign_at)) = foreign.local_addr() else {
             panic!("the foreign listener is IPv4");
         };
-        recheck_live_carve_outs_against(&manager, Some(foreign_at), None, &facts, &mut said).await;
+        recheck_live_carve_outs_against(&daemon, Some(foreign_at), None, &facts, &mut said).await;
         let log = capture.contents();
         let foreign_line = log
             .lines()
@@ -3363,6 +3385,129 @@ mod tests {
 
         drop(channel);
         crate::box_runtime::clear_host_ip_enforcement_fact();
+    }
+
+    /// A daemon stand-in that answers the re-check from fixed values and counts its box reads.
+    struct GivenDaemon {
+        boxes: Vec<RunningBox>,
+        decides: bool,
+        box_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AnswererDaemon for GivenDaemon {
+        async fn running_boxes(&self) -> Result<Vec<RunningBox>, String> {
+            self.box_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.boxes.clone())
+        }
+
+        fn can_decide_per_box(&self) -> bool {
+            self.decides
+        }
+
+        async fn set_answerer_port(&self, _port: u16) {}
+
+        async fn clear_answerer_port(&self) {}
+
+        async fn hostname_proxy_port(&self) -> Option<u16> {
+            None
+        }
+    }
+
+    /// The re-check after a name service restart reads the running boxes and the host's ability
+    /// from the values it is given, with no server and no box manager, and logs the same lines.
+    #[tokio::test]
+    async fn name_service_recheck_reads_only_what_it_is_given() {
+        let capture = crate::test_harness::captured_log();
+        let deny_all = Some(boxes::EgressPolicy::deny_all());
+        let running = vec![
+            RunningBox {
+                name: "given-stale-box".to_string(),
+                placed_per_box: true,
+                network: boxes::NetworkMode::HostNet,
+                egress: deny_all.clone(),
+            },
+            RunningBox {
+                name: "given-unplaced-box".to_string(),
+                placed_per_box: false,
+                network: boxes::NetworkMode::HostNet,
+                egress: deny_all.clone(),
+            },
+            RunningBox {
+                name: "given-own-address-box".to_string(),
+                placed_per_box: true,
+                network: boxes::NetworkMode::OwnIp,
+                egress: deny_all,
+            },
+        ];
+        let named = |log: &str, name: &str| -> usize {
+            log.lines()
+                .filter(|line| {
+                    line.contains("no longer names the answerer actually serving")
+                        && line.contains(&format!("session={name}"))
+                })
+                .count()
+        };
+
+        // A host that cannot decide per box has no carve-outs to re-check, so the boxes are not read.
+        let undecided = GivenDaemon {
+            boxes: running.clone(),
+            decides: false,
+            box_reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut said = None;
+        recheck_live_carve_outs(
+            &undecided,
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7003)),
+            &HolderFacts::default(),
+            &mut said,
+        )
+        .await;
+        assert_eq!(
+            undecided
+                .box_reads
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the re-check reads no box on a host that cannot decide per box"
+        );
+        assert_eq!(said, None, "nothing is named");
+
+        // A stale carve-out names the one placed, host-address, deny-all box it was given.
+        let decided = GivenDaemon {
+            boxes: running,
+            decides: true,
+            box_reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let recorded = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_udp_port());
+        recheck_live_carve_outs_against(
+            &decided,
+            Some(recorded),
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7004)),
+            &HolderFacts::default(),
+            &mut said,
+        )
+        .await;
+        assert_eq!(
+            decided.box_reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the boxes come from the daemon value"
+        );
+        let log = capture.contents();
+        assert_eq!(
+            named(&log, "given-stale-box"),
+            1,
+            "the stale box is named: {log}"
+        );
+        assert_eq!(
+            named(&log, "given-unplaced-box"),
+            0,
+            "an unplaced box is skipped"
+        );
+        assert_eq!(
+            named(&log, "given-own-address-box"),
+            0,
+            "an own-address box is skipped"
+        );
     }
 
     /// A socket at the channel path without the install marker is treated as absent, because the path
@@ -3481,6 +3626,7 @@ mod tests {
                         error: Some("refused: this test's channel answers no".to_string()),
                         refused: Vec::new(),
                         holder: None,
+                        address: None,
                     },
                 )
                 .await;
@@ -3938,43 +4084,16 @@ mod tests {
         assert!(runtime.block_on(waiter.wait(Duration::ZERO)));
     }
 
-    /// The VM host daemon's snapshot of every type the channel carries. This daemon's copies of the
-    /// node-side types must fit it.
+    /// The VM host daemon keeps every channel message's bytes in this file for the protocol
+    /// version. The lines this daemon writes, and the replies it reads, must be those bytes.
     const WIRE_SNAPSHOT: &str = include_str!("../../../minvmd/tests/golden/answerer_channel.json");
 
-    /// Asserts that `sent` carries every field the answerer requires and no field it does not know,
-    /// each as the JSON type the answerer reads.
-    fn assert_fits_the_wire<T: Serialize>(types: &serde_json_lenient::Value, ty: &str, sent: &T) {
-        let full = types[ty]["full"]
-            .as_object()
-            .unwrap_or_else(|| panic!("the wire snapshot has no {ty}"));
-        let required = types[ty]["minimal"].as_object().unwrap_or(full);
-        let sent = serde_json_lenient::to_value(sent).expect("the line serializes");
-        let sent = sent.as_object().expect("a channel line is a JSON object");
-        for field in required.keys() {
-            assert!(
-                sent.contains_key(field),
-                "this daemon's {ty} leaves out `{field}`, which the answerer requires"
-            );
-        }
-        for (field, value) in sent {
-            let pinned = full.get(field).unwrap_or_else(|| {
-                panic!(
-                    "this daemon's {ty} sends `{field}`, which the wire snapshot does not \
-                     have. Add the field to the VM host daemon's {ty} in \
-                     crates/minvmd/src/net/answerer.rs; its snapshot test says what to do next."
-                )
-            });
-            assert_eq!(
-                std::mem::discriminant(value),
-                std::mem::discriminant(pinned),
-                "this daemon's {ty} sends `{field}` as another JSON type than the wire's"
-            );
-        }
+    fn json<T: Serialize>(line: &T) -> serde_json_lenient::Value {
+        serde_json_lenient::to_value(line).expect("the line serializes")
     }
 
     #[test]
-    fn channel_lines_fit_the_wire_snapshot() {
+    fn box_name_messages_match_the_kept_bytes() {
         let snapshot: serde_json_lenient::Value =
             serde_json_lenient::from_str(WIRE_SNAPSHOT).expect("the snapshot is JSON");
         assert_eq!(
@@ -3983,46 +4102,48 @@ mod tests {
         );
         let types = &snapshot["types"];
 
-        let row = RegisteredRow {
-            name: "web.min.internal".to_string(),
-            address: Some(Ipv4Addr::new(127, 0, 64, 9)),
-            live: true,
+        let hello = Hello {
+            node: "/var/lib/minimal#default".to_string(),
+            version: CHANNEL_PROTOCOL_VERSION,
         };
-        assert_fits_the_wire(
-            types,
-            "Hello",
-            &Hello {
-                node: "/var/lib/minimal#native".to_string(),
-                version: CHANNEL_PROTOCOL_VERSION,
-            },
+        assert_eq!(json(&hello), types["Hello"]["full"]);
+
+        // The rows this daemon publishes never set the VM-only flags, so a row it sends is the
+        // kept full row without them, and a bare row is the kept minimal row.
+        let row = |name: &str, address: Option<Ipv4Addr>, live: bool| RegisteredRow {
+            name: name.to_string(),
+            address,
+            live,
+            address_only: false,
+            node_address: false,
+        };
+        let mut full_row = types["RegisteredRow"]["full"].clone();
+        let full_fields = full_row.as_object_mut().expect("a row is a JSON object");
+        full_fields.remove("address_only");
+        full_fields.remove("node_address");
+        assert_eq!(
+            json(&row(
+                "web.min.internal",
+                Some(Ipv4Addr::new(127, 0, 64, 9)),
+                true
+            )),
+            full_row
         );
-        assert_fits_the_wire(types, "RegisteredRow", &row);
-        assert_fits_the_wire(types, "PublishRequest", &PublishRequest { rows: vec![row] });
+        assert_eq!(
+            json(&row("web.min.internal", None, false)),
+            types["RegisteredRow"]["minimal"]
+        );
 
         for form in ["full", "minimal"] {
             let pinned = &types["RegistrationReply"][form];
             let reply: RegistrationReply = serde_json_lenient::from_value(pinned.clone())
                 .unwrap_or_else(|error| panic!("the {form} reply does not parse: {error}"));
-            assert_eq!(pinned["ok"], reply.ok);
-            assert_eq!(pinned["error"].as_str(), reply.error.as_deref());
-            assert_eq!(pinned["holder"].as_str(), reply.holder.as_deref());
-            let refused: Vec<RefusedRow> = match pinned.get("refused") {
-                Some(rows) => {
-                    serde_json_lenient::from_value(rows.clone()).expect("the refused rows parse")
-                }
-                None => Vec::new(),
-            };
-            assert_eq!(refused, reply.refused);
-            assert_fits_the_wire(types, "RegistrationReply", &reply);
+            assert_eq!(&json(&reply), pinned, "the {form} reply changes when read");
         }
-        assert_fits_the_wire(
-            types,
-            "RefusedRow",
-            &RefusedRow {
-                name: "web.min.internal".to_string(),
-                reason: "another node holds the name".to_string(),
-            },
-        );
+        let refused: RefusedRow =
+            serde_json_lenient::from_value(types["RefusedRow"]["full"].clone())
+                .expect("the refused row parses");
+        assert_eq!(json(&refused), types["RefusedRow"]["full"]);
     }
 }
 
@@ -4124,12 +4245,7 @@ pub(crate) mod stand_in {
                                     );
                                     let _ = write_line(
                                         &mut stream,
-                                        &RegistrationReply {
-                                            ok: true,
-                                            error: None,
-                                            refused: Vec::new(),
-                                            holder: Some(SERVICE_HOLDER.to_string()),
-                                        },
+                                        &RegistrationReply::hello(SERVICE_HOLDER),
                                     )
                                     .await;
                                     continue;
@@ -4148,12 +4264,7 @@ pub(crate) mod stand_in {
                                 }
                                 let _ = write_line(
                                     &mut stream,
-                                    &RegistrationReply {
-                                        ok: true,
-                                        error: None,
-                                        refused: Vec::new(),
-                                        holder: None,
-                                    },
+                                    &RegistrationReply::published(Vec::new()),
                                 )
                                 .await;
                             }
@@ -4216,7 +4327,8 @@ pub(crate) mod stand_in {
                             .expect("the acquisition's own runtime builds");
                         let local = tokio::task::LocalSet::new();
                         local.block_on(&runtime, async move {
-                            acquire_at(state, hook_port, status, paths, shutdown).await;
+                            let inputs = crate::server::answerer_inputs(&state).await;
+                            acquire_at(inputs, hook_port, status, paths, shutdown).await;
                         });
                     })
                     .expect("the acquisition's thread spawns")
