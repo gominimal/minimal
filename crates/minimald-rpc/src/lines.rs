@@ -316,9 +316,13 @@ mod tests {
     #[test]
     fn line_reader_resumes_after_a_timeout() {
         let mut stream = Slices(
-            [Some(&b"{\"a\":"[..]), None, Some(&b"1}\n{\"b\":2}\n{\"c\""[..])]
-                .into_iter()
-                .collect(),
+            [
+                Some(&b"{\"a\":"[..]),
+                None,
+                Some(&b"1}\n{\"b\":2}\n{\"c\""[..]),
+            ]
+            .into_iter()
+            .collect(),
         );
         let mut partial = Vec::new();
         let error = read_line_resumable(&mut stream, &mut partial, 64).unwrap_err();

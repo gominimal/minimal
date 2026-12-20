@@ -24,7 +24,7 @@
 //! most 15 s, as the shared decision sets.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, UdpSocket};
 use std::os::unix::io::AsRawFd as _;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use hickory_proto::op::{Message, MessageType, Metadata, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, SOA};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
-use minimald_rpc::ZoneAnswererStatus;
+use minimald_rpc::{ZoneAnswererStatus, lines};
 use serde::Serialize;
 
 use boxes::core::zone_answer::{
@@ -100,7 +100,7 @@ const CHANNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const CHANNEL_RETRY: Duration = Duration::from_millis(250);
 
 /// Slice at which the serving loops poll their stop flag. It is a read timeout and not a
-/// non-blocking flip, see [`read_line_resumable`].
+/// non-blocking flip, see [`read_channel_line`].
 const CONNECTION_POLL: Duration = Duration::from_millis(250);
 
 /// Longer than the privileged step's whole handover (2 s for the port, 5 s for the unit), so a
@@ -1162,45 +1162,15 @@ fn zone_soa() -> Record {
     Record::from_rdata(apex, zone_answer::ANSWER_TTL_SECS, RData::SOA(soa))
 }
 
-/// Resumes across read timeouts, keeping the bytes read so far in `partial`, so a caller that
-/// polls between timeout slices never loses a line the timeout split. A close before any byte
-/// reads as no request. A line past [`MAX_REQUEST_LINE`] is an error.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "cut at `read`, the byte count `read()` reported, or at `newline`, an index `position` found inside `buf[..read]`"
-)]
-fn read_line_resumable(
-    stream: &mut UnixStream,
-    partial: &mut Vec<u8>,
-) -> io::Result<Option<String>> {
-    if let Some(newline) = partial.iter().position(|byte| *byte == b'\n') {
-        let line: Vec<u8> = partial.drain(..newline).collect();
-        partial.remove(0);
-        return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
-    }
-    let mut buf = [0u8; 1024];
-    loop {
-        let read = stream.read(&mut buf)?;
-        if read == 0 {
-            return if partial.is_empty() {
-                Ok(None)
-            } else {
-                // A peer that died mid-write: hand back what arrived, not a hang until a timeout.
-                Ok(Some(String::from_utf8_lossy(partial).into_owned()))
-            };
+/// Reads one channel line into `partial`, which keeps a split line's bytes across read timeouts.
+/// A close before any byte reads as no request, and a close inside a line hands back what arrived
+/// rather than waiting for a timeout. A line past [`MAX_REQUEST_LINE`] is an error.
+fn read_channel_line(stream: &mut UnixStream, partial: &mut Vec<u8>) -> io::Result<Option<String>> {
+    match lines::read_line_resumable(stream, partial, MAX_REQUEST_LINE) {
+        Err(lines::LineError::Cut { partial }) => {
+            Ok(Some(String::from_utf8_lossy(&partial).into_owned()))
         }
-        if let Some(newline) = buf[..read].iter().position(|byte| *byte == b'\n') {
-            partial.extend_from_slice(&buf[..newline]);
-            let line = std::mem::take(partial);
-            return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
-        }
-        partial.extend_from_slice(&buf[..read]);
-        if partial.len() > MAX_REQUEST_LINE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("channel line exceeded {MAX_REQUEST_LINE} bytes without a newline"),
-            ));
-        }
+        read => read.map_err(io::Error::from),
     }
 }
 
@@ -1260,7 +1230,7 @@ impl Drop for RefusalSlot {
 /// A reply is a single write on the other side, so a fresh buffer per read is all it needs.
 fn read_reply_line(stream: &mut UnixStream) -> io::Result<Option<String>> {
     let mut partial = Vec::new();
-    read_line_resumable(stream, &mut partial)
+    read_channel_line(stream, &mut partial)
 }
 
 fn parse_hello(line: &str) -> Result<Hello, String> {
@@ -1271,22 +1241,8 @@ fn parse_node_line(line: &str) -> Result<NodeLine, String> {
     serde_json_lenient::from_str(line).map_err(|error| error.to_string())
 }
 
-/// Every message on the channel is a single line, so a read on the other side answers a whole
-/// message per call.
-fn write_line<T: ?Sized + Serialize>(stream: &mut UnixStream, message: &T) -> io::Result<()> {
-    let mut line = serde_json_lenient::to_string(message).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("channel line did not serialize: {error}"),
-        )
-    })?;
-    line.push('\n');
-    stream.write_all(line.as_bytes())?;
-    stream.flush()
-}
-
 fn write_reply(stream: &mut UnixStream, reply: &RegistrationReply) -> io::Result<()> {
-    write_line(stream, reply)
+    lines::write_json_line(stream, reply)
 }
 
 /// The kernel's answer for who holds the other end of `stream`. The credential is decided at
@@ -1590,7 +1546,7 @@ fn serve_registration(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        match read_line_resumable(&mut stream, &mut partial) {
+        match read_channel_line(&mut stream, &mut partial) {
             Ok(Some(line)) => {
                 if !accept_publish(
                     &mut stream,
@@ -1823,7 +1779,7 @@ impl Registration {
 
     fn request<T: Serialize>(&mut self, line: &T) -> io::Result<RegistrationReply> {
         let _ = self.stream.set_read_timeout(Some(CHANNEL_REPLY_TIMEOUT));
-        write_line(&mut self.stream, line)?;
+        lines::write_json_line(&mut self.stream, line)?;
         let reply_line = read_reply_line(&mut self.stream)?.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -1905,7 +1861,7 @@ fn connect_and_publish(sock: &Path, node: &str, rows: Vec<RegisteredRow>) -> io:
     let _ = registration
         .stream
         .set_read_timeout(Some(CHANNEL_REPLY_TIMEOUT));
-    write_line(
+    lines::write_json_line(
         &mut registration.stream,
         &Hello {
             node: node.to_string(),
@@ -3411,6 +3367,7 @@ pub fn serve_service(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
     use std::time::Instant;
 
     use hickory_proto::op::Query;
@@ -4951,7 +4908,7 @@ mod tests {
         stream
             .set_read_timeout(Some(CHANNEL_REPLY_TIMEOUT))
             .expect("the read bound arms");
-        write_line(
+        lines::write_json_line(
             &mut stream,
             &Hello {
                 node: "vm-late".to_string(),
@@ -4996,7 +4953,7 @@ mod tests {
         stream
             .set_read_timeout(Some(CHANNEL_REPLY_TIMEOUT))
             .expect("the read bound arms");
-        write_line(
+        lines::write_json_line(
             &mut stream,
             &Hello {
                 node: "vm-old".to_string(),
@@ -5060,7 +5017,7 @@ mod tests {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { continue };
                     let mut partial = Vec::new();
-                    if read_line_resumable(&mut stream, &mut partial).is_ok() {
+                    if read_channel_line(&mut stream, &mut partial).is_ok() {
                         let _sent = stream.write_all(refusal.as_bytes());
                     }
                 }
