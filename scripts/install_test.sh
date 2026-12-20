@@ -1934,6 +1934,19 @@ finalize-install" "$(cat "$HF16/finalize.calls")" \
     check 0 "$rc" "an install with no rules installed exits 0"
     want_err "missing rules are not called an update" grep -qF "$fi_rules_named" "$OUT"
     want_ok "missing rules are a setup" grep -qxF "  Needs setup: $fi_rules_line" "$OUT"
+
+    # Only the rules item's facts count: another item whose fact names the
+    # box network rules leaves a missing rules item a setup.
+    HF19="$root/hf19"; mkdir -p "$HF19"
+    printf '%s:\n  ✗ %s\n      today: %s\n  ✗ %s\n      today: %s\n' "$fi_status" \
+        "kvm access" "the box network rules need a kvm group" \
+        "$fi_rules_line" "deny-all egress is not enforced for boxes that share this machine's address" \
+        >"$HF19/finalize.summary"
+    printf '#!/bin/sh\nnft -f /usr/local/lib/minimal/classifier.nft\n' >"$HF19/finalize.script"
+    run fi_other_item "$HF19"
+    check 0 "$rc" "an install with the phrase under another item exits 0"
+    want_err "the phrase under another item is not an update" grep -qF "$fi_rules_named" "$OUT"
+    want_ok "the rules item stays a setup" grep -qxF "  Needs setup: $fi_rules_line" "$OUT"
 }
 
 case_checksum_mismatch() {

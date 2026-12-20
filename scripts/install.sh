@@ -3339,6 +3339,22 @@ fi_ran_lines() {
     '
 }
 
+# fi_rules_state — "stale" when the probe summary on stdin lists the rules
+# item as missing and its indented facts name the box network rules, and
+# "current" otherwise. Facts are joined with spaces, so a phrase the probe
+# wraps across two lines still matches.
+fi_rules_state() {
+    awk -v rules="$fi_rules_label" '
+        /^  (✓|✗) / { inblock = ($0 == "  ✗ " rules); next }
+        /^   / { if (inblock) facts = facts " " $0; next }
+        { inblock = 0 }
+        END {
+            gsub(/[ \t]+/, " ", facts)
+            print (index(facts, "box network rules") > 0 ? "stale" : "current")
+        }
+    '
+}
+
 offer_finalize_install() {
     [ -x "$bindir/min" ] || return 0
     _fi_summary="$tmpdir/finalize-summary"
@@ -3362,9 +3378,9 @@ offer_finalize_install() {
     # The probe's own warnings (a broken named VM it skipped) are not the
     # summary; the installer prints the status lines and nothing else.
     # Rules from an older release, or rules made for other DNS servers, are
-    # out of date: the probe's facts for that item name the box network rules.
-    _fi_rules=current
-    grep -qF 'box network rules' "$_fi_summary" && _fi_rules=stale
+    # out of date: the probe's facts under the missing rules item, and under
+    # no other item, name the box network rules.
+    _fi_rules="$(fi_rules_state <"$_fi_summary")"
     grep -v '^warning: ' "$_fi_summary" | fi_card_lines "$_fi_names" "$_fi_rules" >&2 || true
     [ -s "$_fi_script" ] || return 0
     _fi_tty="${MINIMAL_OVERRIDE_TTY:-/dev/tty}"
