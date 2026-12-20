@@ -315,11 +315,49 @@ async fn every_decision_case_holds_in_the_daemon() {
     );
 }
 
+/// The spec that lists what the table must include, relative to this crate's manifest.
+const SPEC_PATH: &str = "../../docs/specs/34-spec-one-rule-one-place/34-spec-one-rule-one-place.md";
+
+/// The requirement IDs in the spec's line that lists what the table must include.
+///
+/// The spec is read when the test runs, not compiled in, so an edit to the spec fails this test
+/// and no other.
+fn spec_listed_requirements() -> Vec<String> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SPEC_PATH);
+    let spec = std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("cannot read the spec {}: {err}", path.display()));
+    let line = spec
+        .lines()
+        .find(|line| line.contains("THE SYSTEM SHALL include in the table"))
+        .unwrap_or_else(|| {
+            panic!(
+                "{} has no line that lists what the table must include",
+                path.display()
+            )
+        });
+    let listed: Vec<String> = line
+        .split('(')
+        .skip(1)
+        .filter_map(|part| part.split(')').next())
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        !listed.is_empty(),
+        "the spec's list names no requirement: {line}"
+    );
+    listed
+}
+
 #[test]
 fn decision_cases_cover_the_listed_requirements() {
     let table = table();
     let listed = &table.requirements;
     assert!(!listed.is_empty(), "the table lists no requirement");
+    let spec_listed = spec_listed_requirements();
+    assert_eq!(
+        listed, &spec_listed,
+        "the table's requirements list differs from the spec's list in {SPEC_PATH}"
+    );
     for id in listed {
         let named = table
             .cases
