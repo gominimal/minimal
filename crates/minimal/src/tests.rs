@@ -36140,7 +36140,9 @@ async fn one_project_starts_the_same_from_everywhere() {
 fn upgrade_guide_lists_refused_connections() {
     let page = "docs/guide/upgrade-from-0-8.md";
     let text = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(page),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(page),
     )
     .unwrap_or_else(|e| panic!("{page} must be readable: {e}"));
     let section = text
