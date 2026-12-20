@@ -24,6 +24,13 @@ boxes - core::record::kani_proofs::state_is_exactly_one
 boxes - core::switch_request::kani_proofs::kani_switch_request_applied_iff_table_admits
 boxes cover core::egress::kani_proofs::kani_rebinding_intersection_admits_no_denied_address
 boxes cover core::loopback::kani_proofs::kani_loopback_alloc_injective
+boxinit - logic::proofs::kani_a_decimal_reads_back
+boxinit - logic::proofs::kani_a_hex_reads_back
+boxinit - logic::proofs::kani_a_signal_goes_only_to_the_program
+boxinit - logic::proofs::kani_a_signal_report_is_one_line_with_the_number
+boxinit - logic::proofs::kani_decimal_reads_digits_alone
+boxinit - logic::proofs::kani_exit_code_is_the_programs_or_128_more_than_its_signal
+boxinit - logic::proofs::kani_hex_reads_digits_alone
 boxtypes - core::policy::kani_proofs::allowed_is_identity
 boxtypes - core::policy::kani_proofs::combine_is_associative
 boxtypes - core::policy::kani_proofs::combine_is_commutative

@@ -287,6 +287,12 @@ impl From<sandbox::Error> for Error {
                 sandbox::error::ExecutionError::SpawnRefused(_) => {
                     Self::Other(anyhow::anyhow!(e.to_string()))
                 }
+                #[cfg(target_os = "linux")]
+                sandbox::error::ExecutionError::NoInit(why) => {
+                    // The cause itself, not its text: it prints the same and a caller can
+                    // still find it by type.
+                    Self::Other(anyhow::Error::new(why))
+                }
             },
             sandbox::Error::Output(e) => Self::Other(e.into()),
             sandbox::Error::MappedFile(p) => Self::Other(anyhow::anyhow!(
