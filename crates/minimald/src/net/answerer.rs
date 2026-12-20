@@ -18,7 +18,7 @@ use std::time::Duration;
 use hickory_proto::op::{Message, MessageType, Metadata, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, SOA};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
-use serde::Serialize;
+use minimald_rpc::lines;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -642,49 +642,15 @@ fn classify_carve_out_target(target: SocketAddrV4, facts: &HolderFacts) -> Carve
     }
 }
 
-/// Every message on the channel is a single line.
-async fn write_line<T: ?Sized + Serialize>(
-    stream: &mut tokio::net::UnixStream,
-    message: &T,
-) -> io::Result<()> {
-    let mut line = serde_json_lenient::to_string(message).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("channel line did not serialize: {error}"),
-        )
-    })?;
-    line.push('\n');
-    use tokio::io::AsyncWriteExt as _;
-    stream.write_all(line.as_bytes()).await?;
-    stream.flush().await
-}
-
-/// Reads one reply line. Callers bound it with [`CHANNEL_REPLY_TIMEOUT`].
+/// Reads one reply line. Callers bound it with [`CHANNEL_REPLY_TIMEOUT`]. A close inside a line
+/// hands back the bytes that arrived.
 async fn read_reply_line(stream: &mut tokio::net::UnixStream) -> io::Result<Option<String>> {
-    use tokio::io::AsyncReadExt as _;
-
-    let mut line = Vec::new();
-    let mut buf = [0u8; 1024];
-    loop {
-        let read = stream.read(&mut buf).await?;
-        if read == 0 {
-            return if line.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(String::from_utf8_lossy(&line).into_owned()))
-            };
+    let mut partial = Vec::new();
+    match lines::read_line_resumable_async(stream, &mut partial, MAX_REQUEST_LINE).await {
+        Err(lines::LineError::Cut { partial }) => {
+            Ok(Some(String::from_utf8_lossy(&partial).into_owned()))
         }
-        if let Some(newline) = buf[..read].iter().position(|byte| *byte == b'\n') {
-            line.extend_from_slice(&buf[..newline]);
-            return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
-        }
-        line.extend_from_slice(&buf[..read]);
-        if line.len() > MAX_REQUEST_LINE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("channel line exceeded {MAX_REQUEST_LINE} bytes without a newline"),
-            ));
-        }
+        read => read.map_err(io::Error::from),
     }
 }
 
@@ -699,7 +665,7 @@ impl Registration {
     /// Re-publishes `rows` and waits for the ack. An error means the publish did not land and the
     /// caller must connect again. Refused rows come back with the ack.
     async fn send(&mut self, rows: Vec<RegisteredRow>) -> io::Result<Vec<RefusedRow>> {
-        write_line(&mut self.stream, &PublishRequest { rows }).await?;
+        lines::write_json_line_async(&mut self.stream, &PublishRequest { rows }).await?;
         let reply_line =
             tokio::time::timeout(CHANNEL_REPLY_TIMEOUT, read_reply_line(&mut self.stream))
                 .await
@@ -804,7 +770,7 @@ async fn connect_and_publish(
     let mut stream = tokio::net::UnixStream::connect(channel)
         .await
         .map_err(foreign_channel_connect)?;
-    write_line(
+    lines::write_json_line_async(
         &mut stream,
         &Hello {
             node: node.to_string(),
@@ -3619,7 +3585,7 @@ mod tests {
                     return;
                 };
                 let _ = read_reply_line(&mut stream).await;
-                let _ = write_line(
+                let _ = lines::write_json_line_async(
                     &mut stream,
                     &RegistrationReply {
                         ok: false,
@@ -4088,7 +4054,7 @@ mod tests {
     /// version. The lines this daemon writes, and the replies it reads, must be those bytes.
     const WIRE_SNAPSHOT: &str = include_str!("../../../minvmd/tests/golden/answerer_channel.json");
 
-    fn json<T: Serialize>(line: &T) -> serde_json_lenient::Value {
+    fn json<T: serde::Serialize>(line: &T) -> serde_json_lenient::Value {
         serde_json_lenient::to_value(line).expect("the line serializes")
     }
 
@@ -4243,7 +4209,7 @@ pub(crate) mod stand_in {
                                         "the daemon's node id names what it runs as: {}",
                                         hello.node
                                     );
-                                    let _ = write_line(
+                                    let _ = lines::write_json_line_async(
                                         &mut stream,
                                         &RegistrationReply::hello(SERVICE_HOLDER),
                                     )
@@ -4262,7 +4228,7 @@ pub(crate) mod stand_in {
                                 if let Some(gate) = gate {
                                     gate.notified().await;
                                 }
-                                let _ = write_line(
+                                let _ = lines::write_json_line_async(
                                     &mut stream,
                                     &RegistrationReply::published(Vec::new()),
                                 )
