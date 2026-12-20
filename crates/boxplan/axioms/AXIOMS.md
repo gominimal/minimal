@@ -88,6 +88,7 @@ launcher relies on the row.
 | A51 | `/proc/sys/kernel/ostype` belongs to kernel uid 0 and kernel gid 0, and `stat` shows its owner in the caller's own ids: the id of the caller's user namespace that maps onto kernel uid 0, whatever its number there, and the overflow uid (`kernel.overflowuid`, 65534) where none does; the gid the same way, from the gid map alone. The caller's own uid, its capabilities and the text of its own map do not decide it: a namespace made below one mapped `0 1000 1` reads its own map as `0 0 1`. | `fs/proc/proc_sysctl.c`, `proc_sys_make_inode` (`GLOBAL_ROOT_UID`, `GLOBAL_ROOT_GID`); `fs/stat.c`, `cp_new_stat` (`from_kuid_munged` into the caller's namespace) | `ids::Authority::kernel_root_uid` and `kernel_root_gid`, which the shell reads this way once at daemon start; theorem I1. An owner that reads as the overflow id does not tell a namespace with no such id from one whose id 65534 is the kernel's, and the shell takes it as naming that id |
 | A52 | A uid map with a line onto id 0 of the writer's own user namespace needs `CAP_SETFCAP` there, beside what A8 asks: held by the writer when it writes the map of a child's namespace, or held when it made the namespace for the one line it writes itself. Without it the write is refused (`EPERM`), the one line onto the writer's own id included. A gid map onto gid 0 needs nothing beyond A8. | `kernel/user_namespace.c`, `verify_root_map` (asked first in `new_idmap_permitted`), `create_user_ns` (`parent_could_setfcap`) | `ids::Authority::may_set_file_capabilities` and theorem I6: an `ids::Identity::SelfMapped` for a daemon whose own uid is 0 has its one line onto that uid, and is planned only where the daemon holds `CAP_SETFCAP`. A range never maps the daemon's id 0 (I1) |
 | A53 | A process searches another's `/proc/<pid>/fd` where the directory's owner and mode allow it: the directory is the target's own while the target is dumpable, and id 0's once it is not. It reaches a descriptor named there only where the kernel's read check of the target passes (`PTRACE_MODE_READ_FSCREDS`): the target's ids are all the caller's, the target is dumpable, and it is in the caller's own user namespace with a permitted set that the caller's effective set holds; `CAP_SYS_PTRACE` stands in for each, as in A50. The open that follows is of the file itself, and the file's own owner and mode decide it as they decide any open. So a caller with the target's ids, in its user namespace, whose effective set holds the target's permitted set, opens one that its ids may open while the target is dumpable, and is refused (`EACCES`) once it is not. `PR_SET_DUMPABLE` 0 makes a process not dumpable until its next exec; a change of its effective uid or gid sets the flag to `fs.suid_dumpable`, which may be 1. | `fs/proc/fd.c`, `proc_fd_permission`; `fs/proc/base.c`, `proc_fd_access_allowed`, `task_dump_owner`; `kernel/ptrace.c`, `__ptrace_may_access`; `security/commoncap.c`, `cap_ptrace_access_check`; `kernel/cred.c`, `commit_creds` | `creds::DropStep::ClearDumpable` and theorem C7: a command joined to a running self-mapped box has the box's kernel uid, and from `ClearCapabilitySets` to `Exec` no capability a process of the box lacks, so the step that clears the flag comes before, and after the last change of id. Its status pipe and lifeline are then not opened by a process of the box. The probe opens a pipe of a process of its own id and capability sets, and tries no attach |
+| A54 | The exclusive lock `flock` gives on a file belongs to one open of the file at a time. Another open that asks for it without waiting is refused (`EWOULDBLOCK`) for as long as a descriptor of the holding open is left, in any process; the lock is gone when the last of them is closed, the death of the process that held it included. | `fs/locks.c`, `flock_lock_inode`, `flock_locks_conflict`, `locks_remove_flock`; `fs/file_table.c`, `__fput` | the shell's slots (`sandbox::config::take_id_slot`): a root process holds a slot's file locked for as long as a box of its own has the slot's range, and gives `ids::free_slot` every slot it finds locked as taken, so two root processes of one host give no two live boxes one range. A box's supervisor keeps the open it was born with and no launch keeps a descriptor of it (`fds`, theorem D8), and a supervisor whose daemon is gone leaves only when the box's first process has ended, so a slot stays locked while a process of its box can run, its holder dead or not, and is free again when both are gone (`boxlaunch`'s `a_slots_lock_is_the_supervisors_for_as_long_as_the_box_runs`, `sandbox`'s `a_killed_root_processes_slot_stays_locked_while_its_box_runs`) |
 
 ## The starting states
 
@@ -116,7 +117,8 @@ run on that kernel. The first eight columns are a VM of a distro: 5.15 Ubuntu
 22.04, 6.1 Debian 12, 6.8 Ubuntu 24.04, 6.12 Debian 13, 6.19 Fedora 44, 7.0
 Ubuntu 26.04, 7.2 Arch, 7.3 Ubuntu 26.10. The last two are kernels 6.18.67
 and 7.3.8 in a VM of their own. Last run: 2026-12-10 for the distros,
-2026-12-12 for the last two, and 2026-12-14 there for A53.
+2026-12-12 for the last two, and there 2026-12-14 for A53 and 2026-12-15 for
+A54.
 
 | Axioms | 5.15 | 6.1 | 6.8 | 6.12 | 6.19 | 7.0 | 7.2 | 7.3 | 6.18.67 | 7.3.8 |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -128,7 +130,7 @@ and 7.3.8 in a VM of their own. Last run: 2026-12-10 for the distros,
 | A38, A39 | H | H | H | H | H | - | H | H | H | H |
 | A44, A45 | - | - | - | - | - | - | - | - | H | H |
 | A46 | - | - | - | - | - | - | - | - | U | U |
-| A47 to A53 | - | - | - | - | - | - | - | - | H | H |
+| A47 to A54 | - | - | - | - | - | - | - | - | H | H |
 
 A46 has not been seen to hold: it is about a kernel without IPv6. Its probe
 prints `UNSUPPORTED` on 6.18.67 and 7.3.8, kernels with IPv6.
@@ -145,9 +147,9 @@ As an ordinary user the probe has run on fewer kernels:
 
 On 6.18.67 and 7.3.8 the probe has run in each setting of the table below.
 No setting printed `BROKEN`, the two kernels printed the same status for
-every axiom, and A46 is `UNSUPPORTED` in each. A53 is later than those runs:
-it has run on both as root and as an ordinary user, and holds in each. What
-a setting cannot ask, it skips:
+every axiom, and A46 is `UNSUPPORTED` in each. A53 and A54 are later than
+those runs: each has run on both as root and as an ordinary user, and holds
+in each. What a setting cannot ask, it skips:
 
 | The probe runs as | Skipped |
 |---|---|

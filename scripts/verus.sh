@@ -97,13 +97,12 @@ else
 fi
 
 # limit <crate>: the resource limit the crate's proofs run at. netcore's are
-# kept passing at the lane's limit. boxplan runs at Verus's default, 10: it
-# does not pass at 0.3. Measured 2026-12-10, it passes at 0.5 and not at
-# 0.45: its two dearest proofs are a one-step lemma of `creds` (C3) and
-# `fds::apply`, each under a twentieth of the limit.
+# kept passing at the lane's limit. boxplan runs at 4: it does not pass at
+# 0.3. Measured 2026-12-16, it passes at 2 and not at 1.5: its dearest proof,
+# a one-step lemma of `creds` (C3), takes under half of the limit.
 limit() {
     case "$1" in
-    boxplan) echo 10 ;;
+    boxplan) echo 4 ;;
     *) echo "$VERUS_RLIMIT" ;;
     esac
 }
@@ -190,6 +189,6 @@ locks() {
 }
 
 expect netcore 717
-expect boxplan 213
+expect boxplan 221
 
 exit "$failed"

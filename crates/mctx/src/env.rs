@@ -1819,6 +1819,31 @@ impl<'a> Env<'a> {
         )
     }
 
+    /// Whether this env's boxes go to the box launcher.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn names_the_box_launcher(&self) -> bool {
+        self.sandbox.box_launcher() == sandbox::config::BoxLauncherChoice::Boxlaunch
+    }
+
+    /// Runs one invocation in a box the box launcher starts, on this
+    /// process's own standard streams. See
+    /// [`sandbox::Sandbox::run_launched_inheriting`].
+    ///
+    /// # Errors
+    ///
+    /// The plan or the launch failed, or the launcher refused the box.
+    #[cfg(target_os = "linux")]
+    pub async fn run_launched_inheriting(
+        &mut self,
+        invocation: &Invocation,
+    ) -> Result<sandbox::launch_run::LaunchEnd, Error> {
+        self.sandbox
+            .run_launched_inheriting(invocation)
+            .await
+            .map_err(Error::from)
+    }
+
     /// Runs a sequence of invocations inside the sandbox, optionally streaming
     /// stdout and stderr to the provided async writers.
     pub async fn run<W1, W2>(

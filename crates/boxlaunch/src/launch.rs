@@ -174,6 +174,7 @@ pub struct LaunchSpec {
     autokill: bool,
     held: bool,
     cgroup: Option<Arc<OwnedFd>>,
+    slot_lock: Option<Arc<OwnedFd>>,
     hostname: Option<CString>,
     under_init: bool,
     init_report: Option<CString>,
@@ -220,6 +221,7 @@ impl LaunchSpec {
             autokill: false,
             held: false,
             cgroup: None,
+            slot_lock: None,
             hostname: None,
             under_init: false,
             init_report: None,
@@ -383,6 +385,21 @@ impl LaunchSpec {
     pub fn with_init(mut self, report: Option<&OsStr>) -> io::Result<Self> {
         self.init_report = report.map(c_string).transpose()?;
         self.under_init = true;
+        Ok(self)
+    }
+
+    /// The same launch, whose supervisor keeps `lock`: the open of the file
+    /// whose lock holds the box's id slot (boxplan's D8). The lock is the
+    /// open's, so the slot stays locked until the daemon's copy and the
+    /// supervisor's are both closed: for as long as a process of the box
+    /// can run, the daemon gone or not. The launch closes its copy and the
+    /// program has none.
+    ///
+    /// # Errors
+    ///
+    /// The error of duplicating `lock`.
+    pub fn with_slot_lock(mut self, lock: BorrowedFd<'_>) -> io::Result<Self> {
+        self.slot_lock = Some(Arc::new(lock.try_clone_to_owned()?));
         Ok(self)
     }
 
@@ -660,6 +677,7 @@ fn start(
         control_r: control_read.as_raw_fd(),
         lifeline_r: lifeline_read.as_raw_fd(),
         info_w: info_write.as_raw_fd(),
+        slot_lock: spec.slot_lock.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
         daemon_ends: [
             status_read.as_raw_fd(),
             control_write.as_raw_fd(),
@@ -675,6 +693,7 @@ fn start(
             &control_read,
             &lifeline_read,
             &info_write,
+            spec.slot_lock.as_deref(),
         )?),
         path: spec.program.as_ptr(),
         argv: argv.as_ptr(),
@@ -907,7 +926,9 @@ fn clone_supervisor(
 
 /// The numbers of the descriptors the supervisor keeps of the copy of the
 /// daemon's table it is born with, from the kernel's table
-/// ([`boxplan::fds`]): its own ends of the four pipes. Everything else it
+/// ([`boxplan::fds`]): its own ends of the four pipes, and the lock of the
+/// box's id slot where the daemon holds one; without one the first of the
+/// four is named twice. Everything else it
 /// closes, but the box's standard streams, which it has put under the
 /// numbers 0 to 2 by then. A table that names anything else is one this shell does not know
 /// how to follow, and the launch is refused.
@@ -916,10 +937,11 @@ fn supervisor_keeps(
     control_read: &OwnedFd,
     lifeline_read: &OwnedFd,
     info_write: &OwnedFd,
-) -> io::Result<[u32; 4]> {
+    slot_lock: Option<&OwnedFd>,
+) -> io::Result<[u32; 5]> {
     let unknown = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
     let born = fds::run(
-        FdState::initial(true),
+        FdState::initial(true, slot_lock.is_some()),
         &[FdStep::OpenPipes, FdStep::CloneSupervisor],
     )
     .map_err(|violation| unknown(format!("the kernel refuses the plan: {violation:?}")))?;
@@ -929,6 +951,7 @@ fn supervisor_keeps(
     known.control_read = true;
     known.lifeline_read = true;
     known.info_write = true;
+    known.slot_lock = slot_lock.is_some();
     // The box's standard streams, which it puts where the daemon's own
     // were: they are kept by taking the three numbers no range closes.
     known.box_streams = true;
@@ -942,6 +965,7 @@ fn supervisor_keeps(
         fd_number(control_read)?,
         fd_number(lifeline_read)?,
         fd_number(info_write)?,
+        fd_number(slot_lock.unwrap_or(status_write))?,
     ])
 }
 

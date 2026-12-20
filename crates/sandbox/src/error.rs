@@ -34,6 +34,10 @@ pub enum ExecutionError {
     #[cfg(target_os = "linux")]
     #[error("Invocation spawn failed: {0}")]
     SpawnFailed(#[source] hakoniwa::Error),
+    /// The box launcher does not launch this box as hakoniwa does.
+    #[cfg(target_os = "linux")]
+    #[error("{}", launch_refused(.0))]
+    LaunchRefused(#[source] crate::Refusal),
     #[error("Failed to mount {}: {}", path.display(), msg)]
     MountError { msg: &'static str, path: PathBuf },
     /// The plan needs its own network namespace and this host cannot create one. Falling back
@@ -106,4 +110,19 @@ pub enum OutputError {
         target.display()
     )]
     ExternalSymlink { symlink: PathBuf, target: PathBuf },
+}
+
+/// A refusal of the box launcher's plan, with the word that the switch is
+/// on and what runs the box. An attachment the hakoniwa path's box fails on
+/// too gets the first and not the second.
+#[cfg(target_os = "linux")]
+fn launch_refused(refusal: &crate::Refusal) -> String {
+    use crate::config::BOX_LAUNCHER_ENV;
+    if matches!(refusal, crate::Refusal::AttachmentRefused { .. }) {
+        return format!("{BOX_LAUNCHER_ENV}=boxlaunch is set: {refusal}");
+    }
+    format!(
+        "{BOX_LAUNCHER_ENV}=boxlaunch is set: {refusal}. To run this box, run without \
+         {BOX_LAUNCHER_ENV}"
+    )
 }

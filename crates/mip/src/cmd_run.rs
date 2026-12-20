@@ -308,6 +308,19 @@ pub async fn run_task(
     let (_interactive, invocations) = env.task_invocations(task, parsed_args.as_ref()).await?;
 
     for (i, inv) in invocations.iter().enumerate() {
+        if env.names_the_box_launcher() {
+            let end = env.run_launched_inheriting(inv).await?;
+            if end.code != 0 {
+                return Err(Error::Execution {
+                    idx: i,
+                    code: end.code,
+                    reason: end.reason,
+                    stderr: String::new(),
+                    stdout: String::new(),
+                });
+            }
+            continue;
+        }
         // One launch per invocation, as `sandbox::run_with_cancel` does: a
         // spawn is what gets a namespace, so each needs its own plan.
         let planned = env.plan_launch().await?;

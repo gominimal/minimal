@@ -1600,7 +1600,7 @@ fn a_running_box_holds_the_descriptors_the_kernel_plans() {
         Launch::Started,
         "{events:?}"
     );
-    let planned = boxplan::fds::run(FdState::initial(true), fd_plan(false, false)).unwrap();
+    let planned = boxplan::fds::run(FdState::initial(true, false), fd_plan(false, false)).unwrap();
     assert!(planned.as_planned(false));
     let first = launching.first_pid().expect("the box has a first process");
 
@@ -1630,6 +1630,65 @@ fn a_running_box_holds_the_descriptors_the_kernel_plans() {
         "the program's standard streams"
     );
     drop(stray);
+}
+
+/// D8 in running code. The daemon here holds the lock of a slot's file and
+/// gives it to the launch: with the program running the supervisor holds
+/// the file and the program does not, and with this process's own copy
+/// closed the file stays locked until the box has ended.
+#[test]
+fn a_slots_lock_is_the_supervisors_for_as_long_as_the_box_runs() {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    let name = "a_slots_lock_is_the_supervisors_for_as_long_as_the_box_runs";
+    let path = std::env::temp_dir().join(format!("boxlaunch-{}-slot", std::process::id()));
+    let locked_by_another = || {
+        let file = std::fs::File::create(&path).unwrap();
+        // SAFETY: flock on a descriptor this closure owns; it touches no
+        // memory.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+    };
+    let lock = std::fs::File::create(&path).unwrap();
+    // SAFETY: flock on a descriptor this test owns; it touches no memory.
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let spec = sleep_spec("30").with_slot_lock(lock.as_fd()).unwrap();
+    let Some(mut launching) = start(name, &spec) else {
+        return;
+    };
+    let mut events: Vec<String> = Vec::new();
+    assert_eq!(
+        launching.drive(&mut events).unwrap(),
+        Launch::Started,
+        "{events:?}"
+    );
+    let planned = boxplan::fds::run(FdState::initial(true, true), fd_plan(false, false)).unwrap();
+    assert!(planned.as_planned(false));
+    assert!(planned.supervisor.slot_lock && !planned.launch.slot_lock);
+    let first = launching.first_pid().expect("the box has a first process");
+    let (pipes, pidfds, _) = planned_beyond_stdio(planned.supervisor);
+    let with_the_lock = (pipes, pidfds, vec![path.to_string_lossy().into_owned()]);
+    assert_eq!(
+        settled(launching.pid(), &with_the_lock),
+        with_the_lock,
+        "the supervisor's descriptors"
+    );
+    assert_eq!(
+        settled(first, &planned_beyond_stdio(planned.launch)),
+        planned_beyond_stdio(planned.launch),
+        "the program's descriptors"
+    );
+    drop(spec);
+    drop(lock);
+    assert!(locked_by_another(), "the supervisor holds the lock");
+    drop(launching);
+    let started = Instant::now();
+    while locked_by_another() && started.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!locked_by_another(), "the lock outlived the box");
+    let _ = std::fs::remove_file(&path);
 }
 
 /// A program that reads a line and says it on both of its outputs, then
@@ -2997,6 +3056,59 @@ fn a_given_terminal_is_a_terminals_box_end() {
     drop(master);
 }
 
+/// A stream given beside a box's terminal is the program's as it is: what
+/// the program writes there goes there and not to the terminal, whose end
+/// is still its input and its other stream. A terminal is not given beside
+/// one, and nothing is beside streams that are no given terminal.
+#[test]
+fn a_stream_beside_a_given_terminal_is_the_programs_as_it_is() {
+    let name = "a_stream_beside_a_given_terminal_is_the_programs_as_it_is";
+    let (_master, slave) = a_terminal_of_the_daemons();
+    let (_other_master, other) = a_terminal_of_the_daemons();
+    let refused = Streams::given_terminal(slave)
+        .unwrap()
+        .beside_its_terminal(Some(other), None)
+        .expect_err("a terminal beside a terminal");
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+    let (_, write) = io::pipe().unwrap();
+    let refused = Streams::null()
+        .unwrap()
+        .beside_its_terminal(Some(write.into()), None)
+        .expect_err("a stream beside no terminal");
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+
+    let (master, slave) = a_terminal_of_the_daemons();
+    let (mut read, write) = io::pipe().unwrap();
+    let script = "[ -t 0 ] && [ ! -t 1 ] && [ -t 2 ] && echo beside; echo shown >&2";
+    let Some(spec) = with_an_identity_of_ours(name, shell_spec(script)) else {
+        return;
+    };
+    let streams = Streams::given_terminal(slave)
+        .unwrap()
+        .beside_its_terminal(Some(write.into()), None)
+        .unwrap();
+    assert!(streams.is_terminal());
+    let Some(mut launching) = launched_or_skip(name, spawn(&spec, streams)) else {
+        return;
+    };
+    let mut events: Vec<String> = Vec::new();
+    assert_eq!(
+        launching.drive(&mut events).unwrap(),
+        Launch::Started,
+        "{events:?}"
+    );
+    let exit = launching.wait().unwrap();
+    let said = read_terminal(master);
+    let mut written = String::new();
+    read.read_to_string(&mut written).unwrap();
+    assert!(exit.success(), "{exit:?}: {said:?} {written:?}");
+    assert_eq!(written, "beside\n");
+    assert!(
+        said.contains("shown") && !said.contains("beside"),
+        "{said:?}"
+    );
+}
+
 /// The daemon's lever on a given terminal is its master, as on a terminal
 /// of the box's own: closing it is the end of the program's input, at once.
 #[test]
@@ -3326,7 +3438,7 @@ fn the_daemons_master_is_the_only_one_of_a_boxs_terminal() {
         .take_terminal()
         .expect("the daemon holds the master");
 
-    let planned = boxplan::fds::run(FdState::initial(false), fd_plan(false, true)).unwrap();
+    let planned = boxplan::fds::run(FdState::initial(false, false), fd_plan(false, true)).unwrap();
     assert!(planned.as_planned(true));
     assert!(planned.daemon.terminal_master && !planned.supervisor.terminal_master);
     let first = launching.first_pid().expect("the box has a first process");
@@ -6531,7 +6643,7 @@ fn a_box_with_a_tap_holds_no_descriptor_of_its_network() {
         })
         .unwrap();
     assert_eq!(reading, Launch::Started, "{events:?}");
-    let planned = boxplan::fds::run(FdState::initial(false), fd_plan(false, false)).unwrap();
+    let planned = boxplan::fds::run(FdState::initial(false, false), fd_plan(false, false)).unwrap();
     let first = launching.first_pid().expect("the box has a first process");
     assert_eq!(
         settled(launching.pid(), &planned_beyond_stdio(planned.supervisor)),
@@ -7720,7 +7832,7 @@ fn a_box_with_an_id_range_is_sent_its_binds() {
 
     // The supervisor holds what the table plans for it, and no clone; the
     // program holds nothing.
-    let planned = boxplan::fds::run(FdState::initial(false), fd_plan(true, false)).unwrap();
+    let planned = boxplan::fds::run(FdState::initial(false, false), fd_plan(true, false)).unwrap();
     assert!(planned.as_planned(false));
     assert!(!planned.supervisor.binds && !planned.launch.binds && !planned.daemon.binds);
     let first = launching.first_pid().expect("the box has a first process");

@@ -177,6 +177,15 @@ pub enum FirstExit {
     Signal(i32),
 }
 
+impl From<FirstExit> for boxplan::status::FirstEnd {
+    fn from(exit: FirstExit) -> Self {
+        match exit {
+            FirstExit::Code(code) => Self::Code(code),
+            FirstExit::Signal(signal) => Self::Signal(signal),
+        }
+    }
+}
+
 /// How many bytes the record of a [`FirstExit`] has.
 pub const EXIT_RECORD_LEN: usize = 8;
 
@@ -217,17 +226,18 @@ impl FirstExit {
 }
 
 /// The descriptor ranges, inclusive, the supervisor closes so that it holds
-/// only the standard streams and the four it is given (`keep`). Up to five
-/// ranges: before, between and after the kept ones.
+/// only the standard streams and the five it is given (`keep`). Up to six
+/// ranges: before, between and after the kept ones. A supervisor with fewer
+/// to keep names one of them twice.
 ///
 /// Every other descriptor of the daemon arrives in a fork-style clone,
 /// close-on-exec or not, and the supervisor never execs. A
 /// supervisor that kept another box's lifeline would keep that box alive.
 #[must_use]
-pub fn stray_ranges(keep: [u32; 4]) -> [Option<(u32, u32)>; 5] {
+pub fn stray_ranges(keep: [u32; 5]) -> [Option<(u32, u32)>; 6] {
     let mut keep = keep;
     keep.sort_unstable();
-    let mut ranges = [None; 5];
+    let mut ranges = [None; 6];
     // The first descriptor not yet decided; `None` once past `u32::MAX`.
     let mut next = Some(FIRST_STRAY_FD);
     for (slot, fd) in ranges.iter_mut().zip(keep) {
@@ -389,26 +399,45 @@ mod tests {
     #[test]
     fn strays_are_everything_but_stdio_and_the_kept() {
         assert_eq!(
-            stray_ranges([9, 3, 5, 12]),
+            stray_ranges([9, 3, 5, 12, 7]),
             [
                 None,
                 Some((4, 4)),
-                Some((6, 8)),
+                Some((6, 6)),
+                Some((8, 8)),
                 Some((10, 11)),
                 Some((13, u32::MAX))
             ]
         );
         assert_eq!(
-            stray_ranges([0, 1, 2, 2]),
-            [None, None, None, None, Some((3, u32::MAX))]
+            stray_ranges([9, 3, 5, 12, 12]),
+            [
+                None,
+                Some((4, 4)),
+                Some((6, 8)),
+                Some((10, 11)),
+                None,
+                Some((13, u32::MAX))
+            ]
         );
         assert_eq!(
-            stray_ranges([7, 7, 8, 9]),
-            [Some((3, 6)), None, None, None, Some((10, u32::MAX))]
+            stray_ranges([0, 1, 2, 2, 2]),
+            [None, None, None, None, None, Some((3, u32::MAX))]
         );
         assert_eq!(
-            stray_ranges([4, 5, 6, u32::MAX]),
-            [Some((3, 3)), None, None, Some((7, u32::MAX - 1)), None]
+            stray_ranges([7, 7, 8, 9, 9]),
+            [Some((3, 6)), None, None, None, None, Some((10, u32::MAX))]
+        );
+        assert_eq!(
+            stray_ranges([4, 5, 6, u32::MAX, u32::MAX]),
+            [
+                Some((3, 3)),
+                None,
+                None,
+                Some((7, u32::MAX - 1)),
+                None,
+                None
+            ]
         );
     }
 }

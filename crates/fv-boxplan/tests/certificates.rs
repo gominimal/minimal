@@ -16,6 +16,15 @@ use fv_model::Of;
 use fv_recheck::recheck;
 use std::time::Instant;
 
+/// The file, kept under `FV_CERT_DIR` where that is set.
+fn keep(name: &str, file: &str) {
+    if let Some(dir) = std::env::var_os("FV_CERT_DIR") {
+        let dir = std::path::Path::new(&dir);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.cert")), file).unwrap();
+    }
+}
+
 #[test]
 fn every_instance_has_a_certificate_both_checkers_accept() {
     let (mut files, mut bytes, mut states) = (0_usize, 0_usize, 0_usize);
@@ -26,6 +35,7 @@ fn every_instance_has_a_certificate_both_checkers_accept() {
         let certified = check(model, None, explore(&model, None)).unwrap();
         let file = text(name, &certified, &[]);
         let wrote = started.elapsed();
+        keep(name, &file);
         let started = Instant::now();
         let again = verify(&model, name, &[], &file)
             .unwrap_or_else(|why| panic!("{name}: with the model: {why:?}"));

@@ -1,10 +1,11 @@
-//! The system calls of A47 to A52 that `sys` does not have, each returning
+//! The system calls of A47 to A54 that `sys` does not have, each returning
 //! the kernel's own answer: a value, or the error number it refused with.
 //!
 //! Every `unsafe` block here is one call into the kernel with arguments this
 //! file built.
 
-use crate::sys::{Answer, c_string, checked};
+use crate::sys::{Answer, c_string, checked, descriptor};
+use std::os::fd::RawFd;
 
 /// CAP_NET_BIND_SERVICE, as capset(2) numbers it.
 pub const CAP_NET_BIND_SERVICE: u32 = 10;
@@ -95,4 +96,19 @@ pub fn owner(path: &str) -> Answer<(u32, u32)> {
     };
     checked(libc::c_long::from(result))?;
     Ok((found.st_uid, found.st_gid))
+}
+
+/// Asks for the exclusive lock of an open file, without waiting for it.
+pub fn lock_now(fd: RawFd) -> Answer<()> {
+    // SAFETY: two integers.
+    checked(libc::c_long::from(unsafe {
+        libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB)
+    }))
+    .map(|_| ())
+}
+
+/// dup(2): another descriptor of the same open file.
+pub fn dup(fd: RawFd) -> Answer<RawFd> {
+    // SAFETY: one integer.
+    descriptor(libc::c_long::from(unsafe { libc::dup(fd) }))
 }

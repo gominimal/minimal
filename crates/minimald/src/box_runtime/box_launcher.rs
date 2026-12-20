@@ -1,7 +1,7 @@
 //! The box launcher switch: which launcher runs a box's first process.
 //!
 //! `MINIMALD_BOX_LAUNCHER` is read once, when the daemon starts
-//! ([`init_box_launcher_from_env`]). Unset, empty or `hakoniwa`, every box
+//! ([`init_box_launcher_from_env`], the sandbox layer's). Unset, empty or `hakoniwa`, every box
 //! launches through hakoniwa as it always has. `boxlaunch` runs these
 //! boxes through our own launcher (`boxlaunch`, planned by
 //! `sandbox::launch_plan`): an argv entrypoint on pipes, or the login shell
@@ -29,99 +29,17 @@
 
 use super::*;
 
-use std::os::unix::process::ExitStatusExt as _;
 use std::process::ExitStatus;
-use std::sync::OnceLock;
 use std::time::Duration;
 
-use boxplan::status::{Launch, Stage};
-
-/// The code hakoniwa gives a container that failed or was signalled, with
-/// no inner exit code. A launcher box's account uses the same one, so the
-/// host loop and the record read both launchers alike.
-const CONTAINER_FAILURE_CODE: i32 = 125;
+use boxplan::status::Launch;
 
 /// How long the host reads on for a released program's exec before it goes
 /// back to its loop: the drop and the exec take a few system calls. What is
 /// not read by then is read at the box's end.
 const PROGRAM_START_GRACE: Duration = Duration::from_millis(250);
 
-/// The environment variable that picks the launcher.
-pub const BOX_LAUNCHER_ENV: &str = "MINIMALD_BOX_LAUNCHER";
-
-/// Which launcher runs a box's first process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BoxLauncherChoice {
-    /// hakoniwa, as every box has launched until now.
-    #[default]
-    Hakoniwa,
-    /// Our own launcher, for the boxes it does not refuse.
-    Boxlaunch,
-}
-
-impl BoxLauncherChoice {
-    /// The choice a value of [`BOX_LAUNCHER_ENV`] names.
-    ///
-    /// # Errors
-    ///
-    /// A value that names no launcher: a typo must not run every box
-    /// through hakoniwa while the person believes otherwise.
-    pub fn from_env_value(value: Option<&str>) -> Result<Self, String> {
-        match value.map(str::trim) {
-            None | Some("" | "hakoniwa") => Ok(Self::Hakoniwa),
-            Some("boxlaunch") => Ok(Self::Boxlaunch),
-            Some(other) => Err(format!(
-                "{BOX_LAUNCHER_ENV}={other:?} names no box launcher: use \"boxlaunch\", or \
-                 \"hakoniwa\" (the default)"
-            )),
-        }
-    }
-
-    /// The word for logs.
-    #[must_use]
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Hakoniwa => "hakoniwa",
-            Self::Boxlaunch => "boxlaunch",
-        }
-    }
-}
-
-/// The daemon's choice, read once at its start.
-static CHOSEN: OnceLock<BoxLauncherChoice> = OnceLock::new();
-
-/// Reads [`BOX_LAUNCHER_ENV`] once, for the daemon's life, and returns the
-/// choice. A later call returns the first choice.
-///
-/// # Errors
-///
-/// A value that names no launcher ([`BoxLauncherChoice::from_env_value`]).
-pub fn init_box_launcher_from_env() -> Result<BoxLauncherChoice, String> {
-    if let Some(chosen) = CHOSEN.get() {
-        return Ok(*chosen);
-    }
-    let value = match std::env::var(BOX_LAUNCHER_ENV) {
-        Ok(value) => Some(value),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(value)) => {
-            return Err(format!(
-                "{BOX_LAUNCHER_ENV}={value:?} names no box launcher: use \"boxlaunch\", or \
-                 \"hakoniwa\" (the default)"
-            ));
-        }
-    };
-    let choice = BoxLauncherChoice::from_env_value(value.as_deref())?;
-    Ok(*CHOSEN.get_or_init(|| choice))
-}
-
-/// The daemon's choice; hakoniwa where nothing chose (a tool). Read by the
-/// production launcher; a test of the launcher poses the choice on the
-/// launcher it builds.
-#[cfg(not(test))]
-#[must_use]
-pub(crate) fn chosen_box_launcher() -> BoxLauncherChoice {
-    CHOSEN.get().copied().unwrap_or_default()
-}
+use sandbox::config::BOX_LAUNCHER_ENV;
 
 /// A refusal of the sandbox's plan, which names its feature itself, with
 /// the word that the switch is on and what launches the box. An attachment
@@ -136,146 +54,39 @@ fn sandbox_refusal(refusal: &sandbox::Refusal) -> String {
     )
 }
 
-/// The account of a boxlaunch box's end, in hakoniwa's terms, so everything
-/// that reads one today reads this the same.
-///
-/// `status` is the supervisor's. `reading` is what the launch's status pipe
-/// said. `first` is the supervisor's own record of how the box's first
-/// process ended ([`boxlaunch::Launching::first_exit`]), which tells a
-/// program that exits 137 from one SIGKILL ended, and one that exits 113
-/// from a supervisor whose lifeline closed. The mapping:
-///
-/// * the program ran and exited: its code, with that code as the inner one,
-///   whatever the code;
-/// * the program ran and a signal ended it: 128 plus the signal with no
-///   inner code, as hakoniwa reports `received signal`;
-/// * no record, and the supervisor was signalled (the daemon's kill): 125
-///   with no inner code and hakoniwa's `container received signal SIGKILL`,
-///   which `sandbox_failure` does not count as a failure of the sandbox;
-/// * no record, and the supervisor exited on its own account (lifeline
-///   closed, nobody asked, the watch failed, or anything else): 125 with no
-///   inner code;
-/// * the program's exec failed: 127 with 127 as the inner code, as the
-///   hakoniwa path's pre-exec closure exits;
-/// * any other stage failed, or the launch broke off before its program:
-///   125 with no inner code, which `sandbox_failure` reports as the box's
-///   sandbox failing, with this reason.
+/// The account of a boxlaunch box's end
+/// ([`sandbox::launch_run::launch_end`]), as the daemon's [`ExitReason`]: the
+/// session host, the task run and `sandbox_failure` read a box the same
+/// whichever launched it.
 pub(crate) fn boxlaunch_exit(
     status: ExitStatus,
     reading: Launch,
     first: Option<boxlaunch::FirstExit>,
     program: &str,
 ) -> ExitReason {
-    let failure = |reason: String| ExitReason {
-        code: CONTAINER_FAILURE_CODE,
-        exit_code: None,
+    let sandbox::launch_run::LaunchEnd {
+        code,
+        exit_code,
         reason,
-    };
-    if reading == Launch::Started {
-        match first {
-            Some(boxlaunch::FirstExit::Code(code)) => {
-                return ExitReason {
-                    code,
-                    exit_code: Some(code),
-                    reason: format!("process({program}) exited with code {code}"),
-                };
-            }
-            Some(boxlaunch::FirstExit::Signal(signal)) => {
-                return ExitReason {
-                    code: 128 + signal,
-                    exit_code: None,
-                    reason: format!("process({program}) received signal {}", signal_name(signal)),
-                };
-            }
-            None => {}
-        }
-    }
-    if let Some(signal) = status.signal() {
-        return failure(format!("container received signal {}", signal_name(signal)));
-    }
-    let code = status.code().unwrap_or(CONTAINER_FAILURE_CODE);
-    match reading {
-        Launch::Started => match code {
-            boxlaunch::protocol::EXIT_LIFELINE_CLOSED => {
-                failure("box launcher: the supervisor's lifeline closed".to_owned())
-            }
-            boxlaunch::protocol::EXIT_NOBODY_ASKS => failure(
-                "box launcher: the supervisor could not name the box's first process".to_owned(),
-            ),
-            boxlaunch::protocol::EXIT_WATCH_FAILED => {
-                failure("box launcher: the supervisor could not watch the box".to_owned())
-            }
-            _ => failure(format!(
-                "box launcher: the supervisor exited with code {code} and left no record of the \
-                 box's first process"
-            )),
-        },
-        Launch::Failed {
-            stage: Stage::Exec,
-            errno,
-        } => ExitReason {
-            code: 127,
-            exit_code: Some(127),
-            reason: format!(
-                "box launcher: exec {program} failed: {}",
-                io::Error::from_raw_os_error(errno)
-            ),
-        },
-        Launch::Failed { stage, errno } => failure(format!(
-            "box launcher: the launch failed at its {} stage: {}",
-            boxlaunch::telemetry::stage_word(stage),
-            io::Error::from_raw_os_error(errno)
-        )),
-        Launch::Broken { expecting } => failure(format!(
-            "box launcher: the launch broke off {} (supervisor exit {code})",
-            expecting.map_or_else(
-                || "after its last stage".to_owned(),
-                |stage| format!("at its {} stage", boxlaunch::telemetry::stage_word(stage))
-            )
-        )),
-        Launch::Expecting(stage) => failure(format!(
-            "box launcher: the launch ended at its {} stage (supervisor exit {code})",
-            boxlaunch::telemetry::stage_word(stage)
-        )),
-        Launch::Ready => failure(format!(
-            "box launcher: the launch ended before its exec (supervisor exit {code})"
-        )),
-    }
-}
-
-/// How a box's program ended, read with the signal its init reported: the
-/// init exits with `128 + n` for a program signal `n` ended, which reads as
-/// an exit the program made, and its report says it was the signal. Any
-/// other report leaves the end as the supervisor said it.
-fn as_its_init_reported(
-    first: Option<boxlaunch::FirstExit>,
-    signal: Option<i32>,
-) -> Option<boxlaunch::FirstExit> {
-    match (first, signal) {
-        (Some(boxlaunch::FirstExit::Code(code)), Some(signal)) if code == 128 + signal => {
-            Some(boxlaunch::FirstExit::Signal(signal))
-        }
-        (first, _) => first,
+    } = sandbox::launch_run::launch_end(status, reading, first, program);
+    ExitReason {
+        code,
+        exit_code,
+        reason,
     }
 }
 
 /// How a box's first process ended, as its end is recorded: read with the
 /// report of its init at `init_end`, where it has one
-/// ([`as_its_init_reported`]), and otherwise as the supervisor said it.
+/// ([`sandbox::launch_run::as_its_init_reported`]), and otherwise as the supervisor said it.
 pub(crate) fn as_recorded(
     first: Option<boxlaunch::FirstExit>,
     init_end: Option<&std::path::Path>,
 ) -> Option<boxlaunch::FirstExit> {
-    as_its_init_reported(
+    sandbox::launch_run::as_its_init_reported(
         first,
-        init_end.and_then(super::backend::read_init_end_signal),
+        init_end.and_then(sandbox::launch_run::read_init_end_signal),
     )
-}
-
-/// A signal's name, `SIGKILL`, or its number where it has none.
-fn signal_name(signal: i32) -> String {
-    nix::sys::signal::Signal::try_from(signal)
-        .map_or_else(|_| format!("signal {signal}"), |s| format!("{s:?}"))
 }
 
 /// A box launched by the box launcher: the launch, driven to its program,
@@ -554,7 +365,11 @@ pub(super) async fn launch(
                 .flatten();
             let (master, slave) = pty.into_fds();
             (
-                sandbox::BoxStreams::GivenTerminal(slave),
+                sandbox::BoxStreams::GivenTerminal {
+                    end: slave,
+                    output: None,
+                    error: None,
+                },
                 master,
                 tty_path,
                 late_notice_fd,
@@ -615,10 +430,14 @@ pub(super) async fn launch(
         reading,
         telemetry,
         net_guard,
+        // The box's directories and its leaf outlive it.
+        kept: (env, leaf_guard),
     } = start_box(
         planned_box,
         planned,
         host_address.then_some(session_id),
+        |_| Ok(()),
+        (env, leaf_guard),
         if held {
             Program::Held
         } else {
@@ -689,44 +508,27 @@ pub(crate) fn plan_error(e: sandbox::PlanError) -> io::Error {
 
 /// A box the launcher started: its launch, driven to its program or to the
 /// end it met first, and what it holds.
-pub(crate) struct Started {
+///
+/// The fields drop in this order: the box is ended and reaped before what it
+/// was planned with goes.
+pub(crate) struct Started<K = ()> {
+    pub(crate) launching: boxlaunch::Launching,
     /// The plan's sources and staging directory, held for the box's life.
     pub(crate) planned_box: sandbox::PlannedBox,
-    pub(crate) launching: boxlaunch::Launching,
     /// What the status pipe said once the launch was driven.
     pub(crate) reading: Launch,
     pub(crate) telemetry: boxlaunch::telemetry::Telemetry,
     /// The provider's wiring, when it attached.
     pub(crate) net_guard: Option<Box<dyn sandbox::NetGuard>>,
+    /// What the caller gave the launch to keep for the box's life.
+    pub(crate) kept: K,
 }
 
-/// Whether a launch leaves a held box's program at its gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Program {
-    /// The gate opens once the box is recorded, and the launch is driven to
-    /// its program.
-    Started,
-    /// The box is returned whole and recorded, held at its gate: whoever
-    /// holds it says when its program starts
-    /// ([`boxlaunch::Launching::release`]).
-    Held,
-}
+use sandbox::launch_run::Program;
 
-/// Spawns `planned_box` and drives it to its program, attaching its network
-/// through `planned` as the hakoniwa path attaches it.
-///
-/// The launch runs where blocking is allowed: `drive` blocks until the
-/// program runs or the launch fails. The launch needs no thread of its own:
-/// no parent-death signal ties the box to the thread that made it.
-///
-/// An own-address box (a plan with a tap) hands the daemon its tap before
-/// its gate. The first phase stops there; the daemon attaches the tap to the
-/// switch, which is async; the second phase says the tap is attached, which
-/// opens the gate, and drives the launch to its program. So the program
-/// never runs before its address is on the switch. Every other box goes from
-/// the first phase to the second at once, and its provider is attached after
-/// the program runs, as the hakoniwa path attaches it; a box that ended by
-/// then has nothing left to wire.
+/// Spawns `planned_box` and drives it to its program
+/// ([`sandbox::launch_run::start_box`]), with what the daemon does for a box
+/// held at its gate.
 ///
 /// `held_for`: a host-address box held at its gate (`with_held_gate`) until
 /// its PID namespace is recorded for the hostname proxy's owner lookup
@@ -735,169 +537,61 @@ pub(crate) enum Program {
 /// unlike hakoniwa's supervisor, the launcher's stays outside the box's PID
 /// namespace.
 ///
-/// `program`: with [`Program::Held`], a box held at its gate stays there
-/// once it is recorded, and its provider is attached while it waits, so its
-/// program starts on a box already wired. The reading returned is
-/// then the gate's, and [`boxlaunch::Launching::held_at_its_gate`] is true.
+/// `at_gate`: called for a box held at its gate, after that. Its error
+/// ends the box the same way.
 ///
-/// An own-address box whose tap the provider moves in
-/// ([`sandbox::PlannedBox::tap_is_moved_in`]) is held at its gate whatever
-/// `program` says, its provider is attached while it waits, and with
-/// [`Program::Started`] it is released after that. So its program never
-/// runs before its interface is in its namespace, as on the hakoniwa path.
-pub(crate) async fn start_box(
+/// `kept`: what must outlive the box; dropped only once the box is ended and
+/// reaped, also when the caller dropped this future.
+pub(crate) async fn start_box<R, G, K>(
     planned_box: sandbox::PlannedBox,
     planned: sandbox::PlannedLaunch,
     held_for: Option<boxes::SessionId>,
+    at_gate: G,
+    kept: K,
     program: Program,
-) -> io::Result<Started> {
-    let own_address = planned.plan().tap().is_some();
-    let moved_in = planned_box.tap_is_moved_in();
-    let exec_failed = |e: io::Error| io::Error::other(format!("exec failed: box launcher: {e}"));
-    let (planned_box, launching, telemetry, tap) =
-        crate::traced::spawn_blocking(move || -> io::Result<_> {
-            let span = tracing::info_span!(
-                "box.launch",
-                box.launcher = "boxlaunch",
-                otel.status_code = tracing::field::Empty,
-            );
-            let mut telemetry = boxlaunch::telemetry::Telemetry::begin(&span);
-            let mut planned_box = planned_box;
-            let mut launching = planned_box.spawn().map_err(exec_failed)?;
-            let mut tap = None;
-            if own_address {
-                while launching.step(&mut telemetry).map_err(exec_failed)? {
-                    if launching.tap_ready() {
-                        tap = launching.take_tap();
-                        break;
-                    }
-                }
-            }
-            Ok((planned_box, launching, telemetry, tap))
-        })
-        .await
-        .map_err(io::Error::other)??;
-
-    // The box's network namespace is its first process's. An own-address
-    // box's tap goes to the provider here, which relays it onto the switch;
-    // a launch that failed before its tap hands none, and its lease is given
-    // back as the plan drops.
-    let netns_pid = |launching: &boxlaunch::Launching| {
-        launching
-            .first_pid()
-            .unwrap_or_else(|| launching.pid())
-            .cast_unsigned()
-    };
-    let mut planned = Some(planned);
-    let handed_a_tap = tap.is_some();
-    let mut net_guard = None;
-    if let Some(tap) = tap {
-        let spawned = sandbox::Spawned::new(netns_pid(&launching)).with_tap_fd(tap);
-        let plan_owner = planned.take().expect("taken once, here");
-        net_guard = Some(plan_owner.attach(spawned).await.map_err(io::Error::other)?);
-    }
-
-    let (mut launching, mut reading, mut telemetry) =
-        crate::traced::spawn_blocking(move || -> io::Result<_> {
-            let mut launching = launching;
-            let mut telemetry = telemetry;
-            if handed_a_tap {
-                launching.attached(&mut telemetry);
-            }
-            let mut reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
-            if launching.held_at_its_gate() {
-                // The box exists and its program has not started. An error
-                // here drops the launch, which ends the box.
-                if let Some(session_id) = held_for {
-                    // A box the proxy could not attribute does not
-                    // run.
-                    let first = launching.first_pid().ok_or_else(|| {
-                        io::Error::other("box launcher: the box's first process is not known")
-                    })?;
-                    require_host_address_box_namespace_of(
-                        session_id,
-                        first.cast_unsigned(),
-                        launching.pid().cast_unsigned(),
-                    )?;
-                }
-                // A box whose tap is moved in waits for it below.
-                if program == Program::Started && !moved_in {
-                    launching.release(&mut telemetry);
-                    reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
-                }
-            }
-            if reading == Launch::Started
-                && let Some(pid) = launching.first_pid()
-            {
-                telemetry.confirm(pid);
-            }
-            Ok((launching, reading, telemetry))
-        })
-        .await
-        .map_err(io::Error::other)??;
-
-    // Every other box's provider is attached here, after the program runs:
-    // a none or host-address box's wires nothing. An own-address box that
-    // handed no tap is not attached at all.
-    // A launch that failed has no namespace to wire, and its failure is the
-    // result.
-    let launched = !matches!(reading, Launch::Failed { .. } | Launch::Broken { .. });
-    if !own_address
-        && launched
-        && let Some(plan_owner) = planned.take()
-    {
-        match plan_owner
-            .attach(sandbox::Spawned::new(netns_pid(&launching)))
-            .await
-        {
-            Ok(guard) => net_guard = Some(guard),
-            // A short program can end before its attach does, and its
-            // namespace with it: nothing is left to wire, and its own exit
-            // is the result (`PlannedLaunch::attach_child` on the hakoniwa
-            // path). The plan's release runs as it drops.
-            Err(e) if launching.exited_within(Duration::ZERO).unwrap_or(false) => {
-                tracing::debug!(error = %e, "the box ended before its network attach did");
-            }
-            Err(e) => return Err(io::Error::other(e)),
+) -> io::Result<Started<K>>
+where
+    G: FnOnce(&boxlaunch::Launching) -> io::Result<R> + Send + 'static,
+    R: Send + 'static,
+    K: Send + 'static,
+{
+    let at_gate = move |launching: &boxlaunch::Launching| -> io::Result<_> {
+        if let Some(session_id) = held_for {
+            // A box the proxy could not attribute does not run.
+            let first = launching.first_pid().ok_or_else(|| {
+                io::Error::other("box launcher: the box's first process is not known")
+            })?;
+            require_host_address_box_namespace_of(
+                session_id,
+                first.cast_unsigned(),
+                launching.pid().cast_unsigned(),
+            )?;
         }
-    }
-
-    // A box whose tap was moved in has it now, and its program starts.
-    if moved_in && program == Program::Started && launching.held_at_its_gate() {
-        (launching, reading, telemetry) =
-            crate::traced::spawn_blocking(move || -> io::Result<_> {
-                launching.release(&mut telemetry);
-                let reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
-                if reading == Launch::Started
-                    && let Some(pid) = launching.first_pid()
-                {
-                    telemetry.confirm(pid);
-                }
-                Ok((launching, reading, telemetry))
-            })
-            .await
-            .map_err(io::Error::other)??;
-    }
+        at_gate(launching)
+    };
+    let sandbox::launch_run::Started {
+        planned_box,
+        launching,
+        reading,
+        telemetry,
+        net_guard,
+        at_gate: _,
+        kept,
+    } = sandbox::launch_run::start_box(planned_box, planned, at_gate, kept, program).await?;
     Ok(Started {
         planned_box,
         launching,
         reading,
         telemetry,
         net_guard,
+        kept,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn exited(code: i32) -> ExitStatus {
-        ExitStatus::from_raw(code << 8)
-    }
-
-    fn signalled(signal: i32) -> ExitStatus {
-        ExitStatus::from_raw(signal)
-    }
+    use sandbox::config::BoxLauncherChoice;
 
     #[test]
     fn the_switch_reads_its_two_words_and_refuses_any_other() {
@@ -920,131 +614,6 @@ mod tests {
         let typo = BoxLauncherChoice::from_env_value(Some("boxlunch")).unwrap_err();
         assert!(typo.contains("MINIMALD_BOX_LAUNCHER"), "{typo}");
         assert_eq!(BoxLauncherChoice::default(), BoxLauncherChoice::Hakoniwa);
-    }
-
-    use boxlaunch::FirstExit;
-
-    #[test]
-    fn a_programs_own_exit_is_its_code_whatever_the_code() {
-        // 113, 116 and 117 are the supervisor's own codes too, and 137 is
-        // 128 + SIGKILL: the record tells them apart.
-        for code in [0, 1, 3, 113, 116, 117, 124, 128, 137, 255] {
-            let reason = boxlaunch_exit(
-                exited(code),
-                Launch::Started,
-                Some(FirstExit::Code(code)),
-                "/usr/bin/min",
-            );
-            assert_eq!(
-                (reason.code, reason.exit_code),
-                (code, Some(code)),
-                "{code}"
-            );
-            assert!(!reason.is_abnormal());
-        }
-    }
-
-    #[test]
-    fn a_program_a_signal_ended_is_128_plus_the_signal_with_no_inner_code() {
-        let reason = boxlaunch_exit(
-            exited(137),
-            Launch::Started,
-            Some(FirstExit::Signal(libc::SIGKILL)),
-            "/usr/bin/bash",
-        );
-        assert_eq!((reason.code, reason.exit_code), (137, None));
-        assert_eq!(
-            reason.reason,
-            "process(/usr/bin/bash) received signal SIGKILL"
-        );
-        assert!(reason.is_abnormal());
-        let term = boxlaunch_exit(
-            exited(143),
-            Launch::Started,
-            Some(FirstExit::Signal(libc::SIGTERM)),
-            "p",
-        );
-        assert_eq!((term.code, term.exit_code), (143, None));
-    }
-
-    /// An init's exit of `128 + n` with signal `n` reported is the signal's
-    /// end; with no report, or another signal's, it is the program's exit.
-    #[test]
-    fn an_inits_exit_is_the_signals_end_only_where_its_report_says_so() {
-        let exit = Some(FirstExit::Code(143));
-        assert_eq!(
-            as_its_init_reported(exit, Some(libc::SIGTERM)),
-            Some(FirstExit::Signal(libc::SIGTERM))
-        );
-        assert_eq!(as_its_init_reported(exit, None), exit);
-        assert_eq!(as_its_init_reported(exit, Some(libc::SIGKILL)), exit);
-        let killed = Some(FirstExit::Signal(libc::SIGKILL));
-        assert_eq!(as_its_init_reported(killed, Some(libc::SIGTERM)), killed);
-        assert_eq!(as_its_init_reported(None, Some(libc::SIGTERM)), None);
-    }
-
-    #[test]
-    fn the_daemons_kill_is_hakoniwas_container_sigkill() {
-        let reason = boxlaunch_exit(signalled(libc::SIGKILL), Launch::Started, None, "p");
-        assert_eq!(reason.code, CONTAINER_FAILURE_CODE);
-        assert_eq!(reason.exit_code, None);
-        assert_eq!(reason.reason, "container received signal SIGKILL");
-    }
-
-    #[test]
-    fn a_stage_that_failed_is_a_sandbox_failure() {
-        let reason = boxlaunch_exit(
-            exited(boxlaunch::protocol::EXIT_STAGE_FAILED),
-            Launch::Failed {
-                stage: Stage::Mounted,
-                errno: libc::ENOENT,
-            },
-            Some(FirstExit::Code(boxlaunch::protocol::EXIT_STAGE_FAILED)),
-            "p",
-        );
-        assert_eq!((reason.code, reason.exit_code), (125, None));
-        assert!(reason.reason.contains("mounted stage"), "{}", reason.reason);
-        assert_ne!(reason.reason, "container received signal SIGKILL");
-        for broken in [
-            Launch::Broken {
-                expecting: Some(Stage::Mapped),
-            },
-            Launch::Broken { expecting: None },
-            Launch::Expecting(Stage::Cloned),
-            Launch::Ready,
-        ] {
-            let reason = boxlaunch_exit(exited(1), broken, None, "p");
-            assert_eq!((reason.code, reason.exit_code), (125, None), "{broken:?}");
-        }
-    }
-
-    #[test]
-    fn a_failed_exec_is_127_as_on_the_hakoniwa_path() {
-        let reason = boxlaunch_exit(
-            exited(127),
-            Launch::Failed {
-                stage: Stage::Exec,
-                errno: libc::ENOENT,
-            },
-            Some(FirstExit::Code(127)),
-            "/usr/bin/nope",
-        );
-        assert_eq!((reason.code, reason.exit_code), (127, Some(127)));
-        assert!(reason.reason.contains("/usr/bin/nope"), "{}", reason.reason);
-    }
-
-    #[test]
-    fn with_no_record_the_supervisors_own_end_is_a_sandbox_failure() {
-        for code in [
-            boxlaunch::protocol::EXIT_LIFELINE_CLOSED,
-            boxlaunch::protocol::EXIT_NOBODY_ASKS,
-            boxlaunch::protocol::EXIT_WATCH_FAILED,
-            0,
-            137,
-        ] {
-            let reason = boxlaunch_exit(exited(code), Launch::Started, None, "p");
-            assert_eq!((reason.code, reason.exit_code), (125, None), "{code}");
-        }
     }
 
     #[test]

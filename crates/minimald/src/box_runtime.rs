@@ -42,13 +42,9 @@ mod launcher;
 #[cfg(test)]
 mod mock;
 mod pipes;
-mod slots;
 
 pub(crate) use backend::*;
 pub(crate) use binding::*;
-#[cfg(not(test))]
-pub(crate) use box_launcher::chosen_box_launcher;
-pub use box_launcher::{BOX_LAUNCHER_ENV, BoxLauncherChoice, init_box_launcher_from_env};
 #[cfg(test)]
 pub(crate) use box_launcher::{as_recorded, boxlaunch_exit};
 pub use enforcement::*;
@@ -61,7 +57,6 @@ pub(crate) use pipes::EntrypointIoTake;
 #[cfg(test)]
 pub(crate) use pipes::FIRST_RELAY_WAIT;
 use pipes::{HostPipes, PIPE_EXIT_POLL, PipeStream, read_ready};
-pub(crate) use slots::take_id_slot;
 
 #[derive(Debug, Clone)]
 pub(crate) struct HostExit {

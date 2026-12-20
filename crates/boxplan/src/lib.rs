@@ -112,10 +112,17 @@
 //!   box's. **D7** the
 //!   master of a box's terminal is the launch's until it is sent and the
 //!   daemon's alone from then on: the supervisor never holds it, and a
-//!   launch that still does is not exec'd. D2 to D7 are about the
+//!   launch that still does is not exec'd. **D8** the lock of a box's id
+//!   slot, where the daemon holds one, is its supervisor's for as long as
+//!   the supervisor exists, and never the program's. D2 to D8 are about the
 //!   processes of one launch: "alone" and "never" are said of its daemon,
 //!   its supervisor and its first process. What a launch born meanwhile
 //!   holds of this one is the shell's to close, and is not proved here.
+//! * [`streams`] — **R1** a box run on a caller's own three streams has a
+//!   terminal of its own exactly when the caller's input is a terminal. No
+//!   terminal of the caller's is then a stream of the box, a stream of the
+//!   caller's that is no terminal is the box's as it is, and what the box's
+//!   terminal writes is shown on a terminal of the caller's.
 //! * [`duty`] — **G1** whatever the daemon reads and does, in whatever
 //!   order, the gate is open only for a launch that has reported every stage
 //!   before its gate, and for a box with a tap only once the daemon is
@@ -145,9 +152,12 @@
 //! * [`status`] — **S1** a status record and its eight bytes correspond one
 //!   to one. **S2** a launch is read as started only after every stage
 //!   reported success, in order, and the channel then closed. **S3** a failed
-//!   or malformed launch is never read as started afterwards.
+//!   or malformed launch is never read as started afterwards. **S4** a box
+//!   that ended is read as its program's exit, or as a signal that ended its
+//!   program, only when its launch was read as started and its supervisor
+//!   recorded that end.
 //!
-//! How each is checked. `ids`, `creds`, `duty`, `fds` (D2 to D7), `net` (N2, N3, N4), `status`, the
+//! How each is checked. `ids`, `creds`, `duty`, `fds` (D2 to D8), `net` (N2, N3, N4), `status`, `streams`, the
 //! parser and the order of `path` (P1, P3, P4) and the planners of `mounts`
 //! (M2, M3, M5, M6, M7, M8) carry
 //! their theorems as Verus contracts on the functions themselves, checked
@@ -237,3 +247,4 @@ pub mod mounts;
 pub mod net;
 pub mod path;
 pub mod status;
+pub mod streams;

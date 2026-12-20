@@ -1,5 +1,5 @@
 //! What an exec and a user namespace give a process, and what they withhold:
-//! A47 to A53.
+//! A47 to A53. And one fact about a file's lock: A54.
 
 use crate::authority_sys::{self, CAP_NET_BIND_SERVICE, CAP_NET_RAW};
 use crate::exec_sys::dup2;
@@ -656,6 +656,69 @@ pub fn a53_a_process_that_is_not_dumpable_keeps_its_descriptors_from_its_own_id(
         format!(
             "a pipe of a process of the same id, opened through its /proc: dumpable: errno \
              {dumpable}; not dumpable: errno {undumpable}"
+        ),
+    ))
+}
+
+/// A54: the exclusive lock of a file is one open's at a time, and lasts as
+/// long as that open does.
+///
+/// One open of a scratch file takes the lock and another asks for it without
+/// waiting: while the first is open, while only a copy of its descriptor is,
+/// once that is closed too, while a child holds the lock through an open of
+/// its own, and once the child is killed.
+pub fn a54_a_files_lock_is_one_opens_and_ends_with_it() -> Verdict {
+    let path = format!("{SCRATCH}/boxplan-probe-lock-{}", sys::pid());
+    let text = in_child(|| {
+        let again = libc::O_RDWR | libc::O_CLOEXEC;
+        let first = sys::open_with_mode(&path, again | libc::O_CREAT, 0o600)?;
+        let asking = sys::open(&path, again)?;
+        authority_sys::lock_now(first)?;
+        let mut codes = vec![code(authority_sys::lock_now(asking)).to_string()];
+        let copy = authority_sys::dup(first)?;
+        sys::close(first);
+        codes.push(code(authority_sys::lock_now(asking)).to_string());
+        sys::close(copy);
+        codes.push(code(authority_sys::lock_now(asking)).to_string());
+        sys::close(asking);
+        let (ready_read, ready_write) = sys::pipe()?;
+        let holder = sys::fork()?;
+        if holder == 0 {
+            sys::close(ready_read);
+            let locked = sys::open(&path, again).and_then(authority_sys::lock_now);
+            sys::write(ready_write, if locked.is_ok() { b"y" } else { b"n" });
+            sys::sleep(Duration::from_secs(30));
+            sys::exit_now(0);
+        }
+        sys::close(ready_write);
+        let locked = sys::read(ready_read, 1);
+        sys::close(ready_read);
+        let asking = sys::open(&path, again);
+        if let Ok(asking) = asking {
+            codes.push(code(authority_sys::lock_now(asking)).to_string());
+        }
+        sys::kill(holder, libc::SIGKILL);
+        sys::wait(holder);
+        let asking = asking?;
+        codes.push(code(authority_sys::lock_now(asking)).to_string());
+        sys::close(asking);
+        if locked != b"y" {
+            return Err(Errno(libc::EIO));
+        }
+        Ok(codes.join(" "))
+    });
+    let _ = std::fs::remove_file(&path);
+    let [open, copied, closed, childs, killed] = numbers(&text?, 10)?[..] else {
+        return Err(Errno(libc::EIO));
+    };
+    let held = u64::from(libc::EWOULDBLOCK.unsigned_abs());
+    Ok((
+        Status::of(open == held && copied == held && closed == 0 && childs == held && killed == 0),
+        format!(
+            "another open asking for a file's lock: while the holder is open: errno {open}; \
+             while only a copy of its descriptor is: errno {copied}; once that is closed: errno \
+             {closed}; while a child's open holds it: errno {childs}; once the child is killed: \
+             errno {killed}"
         ),
     ))
 }
