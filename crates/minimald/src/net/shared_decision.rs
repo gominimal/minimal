@@ -312,12 +312,16 @@ pub fn shared_refusal(rules: &SharedRules, frame: &[u8]) -> Option<SharedRefusal
 }
 
 /// The arm the box's own rules give `proto` to `dst`, in the order `decide_row` reads them: the
-/// protocols, then the denied subnets, then the allowed subnets.
+/// protocols, then the denied subnets, then the allowed subnets. A block covers `dst` as the
+/// kernel's mask reads it, so a prefix of 32 or more matches one address.
+///
+/// `decide_row` refuses the loopback block before it reads the rules, so it cannot be asked here.
+/// The tests below hold this function to `decide_row` for destinations that reach the rules.
 fn rules_arm(rules: &RowRules, dst: u32, proto: u8) -> RowArm {
     let covers = |cidr: &Cidr| match cidr.prefix {
         0 => true,
-        1..=32 => (dst ^ cidr.addr) >> (32 - u32::from(cidr.prefix)) == 0,
-        _ => false,
+        1..=31 => (dst ^ cidr.addr) >> (32 - u32::from(cidr.prefix)) == 0,
+        _ => dst == cidr.addr,
     };
     if rules
         .allow_protocols
@@ -351,5 +355,85 @@ fn unreadable(facts: &Facts, frame: &[u8]) -> DropReason {
         Facts::Other(Reason::ArpShape) => DropReason::UndeclaredFamily(ETHERTYPE_ARP),
         Facts::Other(Reason::OtherEtherType) => DropReason::UndeclaredFamily(ethertype),
         _ => DropReason::Truncated,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every combination of protocol, deny and allow lists below, for public destinations that
+    /// `decide_row` reads the rules for, gets the same arm from `rules_arm` as from `decide_row`.
+    #[test]
+    fn host_address_caller_shared_decision_matches_verdict_in_rule_order() {
+        const PROTO_ICMP: u8 = 1;
+        let plan = Plan::new(0x0a00_0200, 24).expect("10.0.2.0/24 is an aligned /24");
+        let block = |a: [u8; 4], prefix: u8| Cidr {
+            addr: u32::from_be_bytes(a),
+            prefix,
+        };
+        let protocols = [
+            None,
+            Some(vec![PROTO_TCP]),
+            Some(vec![PROTO_UDP, PROTO_ICMP]),
+        ];
+        let denies = [
+            vec![],
+            vec![block([8, 8, 8, 0], 24)],
+            vec![block([8, 8, 8, 8], 32)],
+            vec![block([8, 8, 8, 8], 33)],
+            vec![block([0, 0, 0, 0], 0)],
+        ];
+        let allows = [
+            None,
+            Some(vec![]),
+            Some(vec![block([8, 0, 0, 0], 8)]),
+            Some(vec![block([1, 2, 3, 4], 32), block([203, 0, 113, 0], 25)]),
+            Some(vec![block([203, 0, 113, 7], 40)]),
+            Some(vec![block([0, 0, 0, 0], 0)]),
+        ];
+        let destinations = [
+            [8, 8, 8, 8],
+            [8, 8, 4, 4],
+            [1, 2, 3, 4],
+            [1, 2, 3, 5],
+            [203, 0, 113, 7],
+            [203, 0, 113, 200],
+        ];
+        let mut compared = 0;
+        for allow_protocols in &protocols {
+            for deny in &denies {
+                for allow_subnets in &allows {
+                    let rules = RowRules {
+                        allow_protocols: allow_protocols.clone(),
+                        deny: deny.clone(),
+                        allow_subnets: allow_subnets.clone(),
+                        laned: false,
+                    };
+                    for dst in destinations.map(u32::from_be_bytes) {
+                        for proto in [PROTO_TCP, PROTO_UDP, PROTO_ICMP] {
+                            let kernel = decide_row(
+                                &plan,
+                                &rules,
+                                false,
+                                Dest::V4 {
+                                    dst,
+                                    proto,
+                                    port: 443,
+                                },
+                            );
+                            assert_eq!(
+                                rules_arm(&rules, dst, proto),
+                                kernel,
+                                "protocols {allow_protocols:?}, deny {deny:?}, allow {allow_subnets:?}, to {} proto {proto}",
+                                Ipv4Addr::from(dst),
+                            );
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(compared, 3 * 5 * 6 * 6 * 3);
     }
 }
