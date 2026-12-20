@@ -3198,14 +3198,7 @@ fn canonical_control_request(verb: ControlVerb, body: &[u8]) -> Vec<u8> {
         ControlVerb::Unexpose => "/services/forwarder/unexpose",
         ControlVerb::DnsAdd => "/services/dns/add",
     };
-    let mut request = format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    request.extend_from_slice(body);
-    request
+    switch::control::request_bytes(path, body)
 }
 
 /// Built from the checked listener and the probe's own constants, so gvproxy sees exactly what

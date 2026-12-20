@@ -4250,6 +4250,7 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json_lenient",
+ "tokio",
 ]
 
 [[package]]

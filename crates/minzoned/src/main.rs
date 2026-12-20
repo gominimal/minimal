@@ -212,7 +212,7 @@ fn ask(
     control: &std::path::Path,
     request: &minimald_rpc::BoxControlRequest,
 ) -> Result<Option<String>> {
-    use std::io::{BufRead as _, Write as _};
+    use minimald_rpc::lines;
     let mut stream = match std::os::unix::net::UnixStream::connect(control) {
         Ok(stream) => stream,
         Err(error)
@@ -228,13 +228,18 @@ fn ask(
         }
     };
     stream.set_read_timeout(Some(CONTROL_REPLY_TIMEOUT))?;
-    let mut line = serde_json_lenient::to_string(request).context("encoding the request")?;
-    line.push('\n');
-    stream.write_all(line.as_bytes())?;
-    let mut reply = String::new();
-    std::io::BufReader::new(&stream)
-        .read_line(&mut reply)
-        .with_context(|| format!("reading {}'s answer", control.display()))?;
+    lines::write_json_line(&mut stream, request)?;
+    let reply = match lines::read_line(
+        &mut std::io::BufReader::new(&stream),
+        lines::MAX_REPLY_LINE_BYTES,
+    ) {
+        Ok(reply) => reply.unwrap_or_default(),
+        // A reply cut short reads as one this program does not understand.
+        Err(lines::LineError::Cut { partial }) => String::from_utf8_lossy(&partial).into_owned(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}'s answer", control.display()));
+        }
+    };
     match serde_json_lenient::from_str::<minimald_rpc::BoxControlReply>(reply.trim()) {
         Ok(minimald_rpc::BoxControlReply::AnswererRelease { acted, detail }) => {
             Ok(Some(if acted {
