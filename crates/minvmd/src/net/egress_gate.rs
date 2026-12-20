@@ -13384,16 +13384,18 @@ mod tests {
             guest_verdict(&declared, None, &table, &baseline),
             Ok(GateAdmit::Row)
         ));
-        let rules = table
-            .by_source(LEASE)
-            .expect("the published box's row is held")
-            .egress()
-            .clone();
         assert!(
-            rules
-                .allow_subnets()
-                .is_some_and(|allowed| allowed.iter().any(|cidr| cidr.contains([10, 1, 2, 3]))),
-            "the row's own rules declare the destination the gate admits"
+            table.by_source(LEASE).is_some(),
+            "the published box's row is held"
+        );
+        // The row's whole rules decide, not its subnets alone: UDP to the same declared
+        // destination falls to the row's TCP-only protocol rule.
+        let undeclared_proto = summarize(&ipv4_frame(LEASE, 17, [10, 1, 2, 3], 80));
+        assert_eq!(
+            guest_verdict(&undeclared_proto, None, &table, &baseline),
+            Err(GateDrop::Verdict(DropReason::UndeclaredProtocol {
+                proto: 17
+            }))
         );
         let undeclared = summarize(&ipv4_frame(LEASE, 6, [203, 0, 113, 7], 443));
         assert_eq!(
