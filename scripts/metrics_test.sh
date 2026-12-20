@@ -1843,6 +1843,97 @@ build = ["graph"]
 build = ["build"]
 EOF
 
+# metrics/single.toml lists the internals the workspace implements once: the
+# file that owns each one and the sites that use it. Every site must import
+# the owner's module and carry none of the item's marks, the shapes of a
+# second implementation. A site listed as an exception is skipped only when
+# its exception gives a reason.
+single_table="metrics/single.toml"
+single_findings() {   # prints each finding as path: text, over the table at $2 under the root $1
+    python3 - "$1" "$2" <<'PY'
+import pathlib, re, sys, tomllib
+root, table = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+doc = tomllib.loads(table.read_text())
+items = doc.get("item", [])
+if not items:
+    print(f"{table}: no [[item]]")
+for item in items:
+    name = item.get("name", "?")
+    owner = item.get("owner", "")
+    if not (root / owner).is_file():
+        print(f"{owner or table}: the owner of {name} is missing")
+    module = item.get("module", "")
+    head, _, last = module.rpartition("::")
+    imports = re.compile(
+        re.escape(module) + r"\b|" + re.escape(head) + r"::\{[^}]*\b" + re.escape(last) + r"\b"
+    )
+    excepted = set()
+    for exception in item.get("exception", []):
+        path = exception.get("path", "")
+        if exception.get("reason", "").strip():
+            excepted.add(path)
+        else:
+            print(f"{path}: the exception from {name} gives no reason")
+    marks = [re.compile(mark) for mark in item.get("marks", [])]
+    for site in item.get("sites", []):
+        if site in excepted:
+            continue
+        path = root / site
+        if not path.is_file():
+            print(f"{site}: the site of {name} is missing")
+            continue
+        text = path.read_text(errors="replace")
+        if not imports.search(text):
+            print(f"{site}: does not import {module}")
+        for mark in marks:
+            for found in mark.finditer(text):
+                line = text.count("\n", 0, found.start()) + 1
+                first = found.group(0).splitlines()[0].strip()
+                print(f"{site}:{line}: a second implementation of {name}: {first}")
+PY
+}
+
+listed_internals_have_one_implementation() {
+    local out
+    out="$(single_findings "$root" "$root/$single_table")"
+    [ -z "$out" ] && ok "every site in $single_table calls its item's owner and holds no copy of it" \
+        || bad "$single_table findings: $out"
+    # A site that writes its own JSON line, without the owner's import, is reported twice.
+    local fixture="$tmp/single"
+    mkdir -p "$fixture/crates/owner/src" "$fixture/crates/site/src" "$fixture/metrics"
+    : > "$fixture/crates/owner/src/lines.rs"
+    printf 'fn send(v: &V) {\n    let mut line = serde_json_lenient::to_string(v).unwrap();\n    line.push(%s);\n}\n' \
+        "'\\n'" > "$fixture/crates/site/src/main.rs"
+    cat > "$fixture/metrics/single.toml" <<'TOML'
+schema = 1
+[[item]]
+name = "line-by-line JSON"
+owner = "crates/owner/src/lines.rs"
+module = "minimald_rpc::lines"
+sites = ["crates/site/src/main.rs"]
+marks = ['''to_(string|vec)\([^;]*;\s*\w+\.push\(b?'\\n'\)''']
+TOML
+    out="$(single_findings "$fixture" "$fixture/metrics/single.toml")"
+    [ "$out" = "crates/site/src/main.rs: does not import minimald_rpc::lines
+crates/site/src/main.rs:2: a second implementation of line-by-line JSON: to_string(v).unwrap();" ] \
+        && ok "a site with its own JSON line writer is reported" || bad "own writer: '$out'"
+    # An import inside a use group counts as the owner's import.
+    printf 'use minimald_rpc::{Status, lines};\n' > "$fixture/crates/site/src/main.rs"
+    out="$(single_findings "$fixture" "$fixture/metrics/single.toml")"
+    [ -z "$out" ] && ok "an import in a use group counts as the owner's import" || bad "use group: '$out'"
+    # An exception skips its site only when it gives a reason.
+    printf 'fn send() {}\n' > "$fixture/crates/site/src/main.rs"
+    printf '[[item.exception]]\npath = "crates/site/src/main.rs"\nreason = ""\n' >> "$fixture/metrics/single.toml"
+    out="$(single_findings "$fixture" "$fixture/metrics/single.toml")"
+    [ "$out" = "crates/site/src/main.rs: the exception from line-by-line JSON gives no reason
+crates/site/src/main.rs: does not import minimald_rpc::lines" ] \
+        && ok "an exception without a reason is reported" || bad "no reason: '$out'"
+    printf 'schema = 1\n[[item]]\nname = "x"\nowner = "crates/owner/src/lines.rs"\nmodule = "minimald_rpc::lines"\nsites = ["crates/site/src/main.rs"]\n[[item.exception]]\npath = "crates/site/src/main.rs"\nreason = "a layer rule forbids the dependency"\n' \
+        > "$fixture/metrics/single.toml"
+    out="$(single_findings "$fixture" "$fixture/metrics/single.toml")"
+    [ -z "$out" ] && ok "an exception with a reason skips its site" || bad "with reason: '$out'"
+}
+
 all_cases=(
     snapshot_validates
     missing_tool_is_not_measured
@@ -1888,6 +1979,7 @@ all_cases=(
     allowed_name_rule_has_one_definition
     proof_list_names_the_crate_that_holds_each_proof
     no_mesh_build_option
+    listed_internals_have_one_implementation
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")
