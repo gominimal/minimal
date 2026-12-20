@@ -64,31 +64,20 @@ pub(super) async fn write_connection_env(home: paths::DaemonAbsPath, env: Connec
         let Some(body) = body else { continue };
         let path = home.sub_path_unchecked(rel);
 
-        // Rename a sibling over the destination instead of truncating in place. A shell sources
-        // these files before every command, and a truncated `export TERM='xterm-256co` is a
-        // syntax error. `rename(2)` is atomic within a directory.
-        let tmp = home.sub_path_unchecked(&format!(
-            "{rel}.{}.{}.tmp",
-            std::process::id(),
-            ATTACH_ENV_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        if let Err(e) = tokio::fs::write(tmp.as_str(), body).await {
-            tracing::warn!(error = %e, path = %tmp, "writing the per-attach env file");
-            // The sibling may exist and must not accumulate.
-            let _ = tokio::fs::remove_file(tmp.as_str()).await;
-            continue;
-        }
-        if let Err(e) = tokio::fs::rename(tmp.as_str(), path.as_str()).await {
+        // Replace the file whole instead of truncating it in place. A shell sources these files
+        // before every command, and a truncated `export TERM='xterm-256co` is a syntax error.
+        let target = std::path::PathBuf::from(path.as_str());
+        let written = crate::traced::spawn_blocking(move || {
+            ::paths::replace::replace_file(&target, body.as_bytes(), 0o644)
+                .map_err(::paths::replace::ReplaceError::into_io_error)
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        if let Err(e) = written {
             tracing::warn!(error = %e, path = %path, "publishing the per-attach env file");
-            let _ = tokio::fs::remove_file(tmp.as_str()).await;
         }
     }
 }
-
-/// Keeps two concurrent attaches from picking the same temporary file in
-/// [`write_connection_env`].
-pub(super) static ATTACH_ENV_SEQ: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
 
 /// Runs a snapshotted plan and warns on any hook that failed. A failing hook never refuses an
 /// attach or blocks a detach.

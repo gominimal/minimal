@@ -1203,9 +1203,8 @@ fn install_box_credentials(
 /// over its classifier tree, or the errno that killed the closure before the program ran. Each
 /// write replaces the line wholesale, so a failure after a cover line is the line the daemon logs.
 ///
-/// The line appears whole or not at all: `fs::write` creates the report empty before it fills it,
-/// so a temp file beside it is renamed over it, and `rename(2)` is atomic. Best effort: a box that
-/// cannot report still runs.
+/// The line appears whole or not at all, because the report is replaced whole. Best effort: a box
+/// that cannot report still runs.
 #[cfg(target_os = "linux")]
 fn write_closure_report(report: Option<&Path>, line: &str) {
     replace_closure_report(report, &format!("{line}\n"));
@@ -1227,16 +1226,7 @@ fn append_closure_report(report: Option<&Path>, line: &str) {
 #[cfg(target_os = "linux")]
 fn replace_closure_report(report: Option<&Path>, content: &str) {
     let Some(report) = report else { return };
-    let name = report
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or("closure-report");
-    let temp = report.with_file_name(format!("{name}.tmp{}", std::process::id()));
-    let written = std::fs::write(&temp, content).and_then(|()| std::fs::rename(&temp, report));
-    // A failed rename leaves the line nowhere, so the temp must not linger.
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
+    let _ = paths::replace::replace_file(report, content.as_bytes(), 0o644);
 }
 
 /// Marks the cover the box took in its own environment as `MINIMAL_CLASSIFIER_COVER` (`cgroup2` or
@@ -4061,7 +4051,6 @@ fn write_resolv_conf(rootfs: &Path, resolver: &network::Resolver) -> Result<(), 
 #[cfg(target_os = "linux")]
 fn write_hosts(rootfs: &Path, hosts: &[network::HostEntry], strip_ipv6: bool) -> Result<(), Error> {
     static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     if hosts.is_empty() && !strip_ipv6 {
         return Ok(());
@@ -4094,18 +4083,8 @@ fn write_hosts(rootfs: &Path, hosts: &[network::HostEntry], strip_ipv6: bool) ->
     }
     fs::create_dir_all(rootfs.join("etc"))
         .map_err(|e| Error::IO("creating /etc", rootfs.join("etc"), e))?;
-    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp = etc_hosts.with_file_name(format!("hosts.tmp{}.{seq}", std::process::id()));
-    let written = fs::write(&temp, &body)
-        .map_err(|e| Error::IO("writing /etc/hosts temp", temp.clone(), e))
-        .and_then(|()| {
-            fs::rename(&temp, &etc_hosts)
-                .map_err(|e| Error::IO("renaming /etc/hosts into place", etc_hosts, e))
-        });
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    written
+    paths::replace::replace_file(&etc_hosts, body.as_bytes(), 0o644)
+        .map_err(|e| Error::IO("writing /etc/hosts", etc_hosts, e.into_io_error()))
 }
 
 /// Whether the daemon's own network namespace has no IPv6 address configured. The file
