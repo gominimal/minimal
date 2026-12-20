@@ -3998,9 +3998,11 @@ dependencies = [
 name = "mfile"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "args",
  "base64 0.23.1",
  "boxtypes",
+ "camino",
  "client-config",
  "common",
  "indoc",
@@ -4349,7 +4351,6 @@ dependencies = [
  "args",
  "blake3",
  "boxes",
- "camino",
  "check",
  "checkouts",
  "clap",
@@ -4380,7 +4381,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "toml",
  "tracing",
  "tracing-subscriber",
  "version",
