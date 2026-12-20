@@ -77,7 +77,7 @@ diagnostics.workspace = true
 graph.workspace = true
 mctx.workspace = true
 mfile.workspace = true
-minimald-rpc.workspace = true
+minimald-rpc = { workspace = true, features = ["tokio"] }
 orchestrator.workspace = true
 op.workspace = true
 ot.workspace = true
