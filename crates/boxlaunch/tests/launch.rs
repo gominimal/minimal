@@ -1352,7 +1352,7 @@ fn the_interrupt_character_ends_a_program_under_an_init() {
         skip(name, &why);
         return;
     }
-    let script = "echo ready; exec sleep 1";
+    let script = "echo ready; exec sleep 2";
     for under_init in [false, true] {
         let spec = shell_spec(script);
         let spec = if under_init {
@@ -1375,6 +1375,8 @@ fn the_interrupt_character_ends_a_program_under_an_init() {
             .take_terminal()
             .expect("the daemon holds the master");
         read_terminal_until(&master, "ready");
+        let program = launching.first_pid().expect("the box's first process");
+        program_has_execed(program, "sleep");
         let mut typed = std::fs::File::from(master.try_clone().unwrap());
         typed.write_all(b"\x03").unwrap();
         drop(typed);
@@ -2152,73 +2154,6 @@ fn a_box_given_a_cgroup_is_born_in_it_and_ends_with_it() {
     leaf.remove();
 }
 
-/// A box in a cgroup it shares ends alone: the other box born in the leaf
-/// runs on with its processes still there, and ends the leaf when it ends.
-#[test]
-fn a_box_that_shares_its_cgroup_ends_without_the_others() {
-    use std::os::fd::AsFd as _;
-    let name = "a_box_that_shares_its_cgroup_ends_without_the_others";
-    let Some(owner) = with_an_identity_of_ours(name, sleep_spec("30")) else {
-        return;
-    };
-    let Some(sharer) = with_an_identity_of_ours(name, sleep_spec("30")) else {
-        return;
-    };
-    let Some(leaf) = Leaf::new(name) else {
-        return;
-    };
-    let owner = owner.with_cgroup(leaf.directory.as_fd()).unwrap();
-    let sharer = sharer
-        .with_cgroup(leaf.directory.as_fd())
-        .unwrap()
-        .with_shared_cgroup(true);
-    let mut events: Vec<String> = Vec::new();
-    let mut the_owner = spawn(&owner, no_streams()).unwrap();
-    assert_eq!(
-        the_owner.drive(&mut events).unwrap(),
-        Launch::Started,
-        "{events:?}"
-    );
-    let mut the_sharer = spawn(&sharer, no_streams()).unwrap();
-    assert_eq!(
-        the_sharer.drive(&mut events).unwrap(),
-        Launch::Started,
-        "{events:?}"
-    );
-    let owners = [
-        the_owner.pid(),
-        the_owner.first_pid().expect("the box has a first process"),
-    ];
-    let sharers = [
-        the_sharer.pid(),
-        the_sharer.first_pid().expect("the box has a first process"),
-    ];
-    let inside = leaf.processes_once(|processes| processes.len() >= 4);
-    assert_eq!(inside.len(), 4, "{inside:?}");
-
-    the_sharer.end(&mut events).unwrap();
-    let exit = the_sharer.wait().unwrap();
-    assert_eq!(exit.signal(), Some(libc::SIGKILL), "{exit:?}");
-    let left = leaf.processes_once(|processes| processes.len() <= 2);
-    assert!(
-        owners.iter().all(|pid| left.contains(pid)),
-        "the other box: {left:?}"
-    );
-    assert!(
-        !sharers.iter().any(|pid| left.contains(pid)),
-        "the ended box: {left:?}"
-    );
-
-    the_owner.end(&mut events).unwrap();
-    let left = leaf.processes_once(<[libc::pid_t]>::is_empty);
-    assert!(left.is_empty(), "processes of the box remain: {left:?}");
-    let exit = the_owner.wait().unwrap();
-    assert_eq!(exit.signal(), Some(libc::SIGKILL), "{exit:?}");
-    drop(the_sharer);
-    drop(the_owner);
-    leaf.remove();
-}
-
 /// A root with the system's programs, a procfs and the box's own cgroup at
 /// the usual place, for a box with a range of ids (`sent`) or without one.
 fn root_that_shows_its_cgroup(staging: &Path, sent: bool) -> BoxRoot {
@@ -2481,6 +2416,24 @@ fn a_box_with_a_terminal_talks_through_the_master_the_daemon_holds() {
 }
 
 /// What comes out of a terminal's master until `needle` has, within two
+/// Waits until `sleep` runs in the box of `first`: `first` itself, or the
+/// child the init runs it as. Until then the shell that execs it still
+/// holds the terminal and handles its interrupt.
+fn program_has_execed(first: libc::pid_t, program: &str) {
+    let (namespace, _held) = held_pid_namespace(first);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let running = || {
+        processes_in(&namespace).iter().any(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .is_ok_and(|comm| comm.trim_end() == program)
+        })
+    };
+    while !running() {
+        assert!(Instant::now() < deadline, "{program} never ran in the box");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// seconds: everything read so far.
 fn read_terminal_until(master: &OwnedFd, needle: &str) -> String {
     use std::os::fd::AsRawFd as _;

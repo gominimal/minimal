@@ -7,8 +7,8 @@
 //! `sandbox::launch_plan`): an argv entrypoint on pipes, or the login shell
 //! or an argv on the terminal the daemon opens for the box (the launch takes
 //! its slave; the daemon keeps its master and writes its notices onto the
-//! slave, as for hakoniwa), any network, no lifecycle-hook launch, on a
-//! daemon whose own ids the kernel's planner maps a box onto
+//! slave, as for hakoniwa), any network, a box minted for lifecycle hooks (its shell waits for the
+//! first attach, as on the hakoniwa path), on a daemon whose own ids the kernel's planner maps a box onto
 //! (`sandbox::launch_plan::Refusal::Ids`). A `host_ip` box's program waits at the launcher's held gate until
 //! the box's PID namespace is recorded for the hostname proxy, as
 //! the hakoniwa path's namespace gate holds it, and a box the host placed in
@@ -408,8 +408,6 @@ pub(super) async fn launch(
         .unwrap_or_else(|| program.clone());
     let host_address = network_mode == NetworkMode::HostNet;
     let held = hold_program || hold_shell;
-    // A box's classifier leaf is made for it and holds nothing else.
-    let planned_box = planned_box.owning_its_leaf();
     let planned_box = if host_address || held {
         planned_box.with_held_gate()
     } else {
