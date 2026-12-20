@@ -1662,7 +1662,7 @@ impl BoxLauncher for SandboxLauncher {
         }
         // The box launcher: the env built from the arguments
         // above, then a launch of our own. The refusals above admit a box on
-        // pipes, not for hooks, on a native daemon, on any network; a
+        // pipes or a terminal, a lifecycle hook's too, on a native daemon, on any network; a
         // `host_ip` box's namespace gate is the launcher's held gate, and a
         // box the host placed is born in its leaf, whose guard the launch
         // takes over.

@@ -640,15 +640,6 @@ impl PlannedBox {
         self
     }
 
-    /// The same box, whose classifier leaf holds no process but its own:
-    /// ending the box ends every process in the leaf at once
-    /// (`LaunchSpec::with_shared_cgroup`).
-    #[must_use]
-    pub fn owning_its_leaf(mut self) -> Self {
-        self.spec = self.spec.with_shared_cgroup(false);
-        self
-    }
-
     /// The same box, with its program run under an init
     /// (`LaunchSpec::with_init`), as the hakoniwa path's
     /// [`crate::Container::run_program_under_init`] runs it. The init
@@ -927,15 +918,6 @@ impl<C: Channel> Sandbox<C> {
         }
         check_mount_points(&translation.mounts)?;
 
-        // The files the box reads from its read-only `/etc`, written as
-        // `new_container` writes them.
-        let rootfs = self.rootfs();
-        if let Some(name) = &translation.hostname {
-            crate::write_etc_hostname(&rootfs, name)?;
-        }
-        crate::write_resolv_conf(&rootfs, plan.resolver())?;
-        crate::write_hosts(&rootfs, plan.hosts(), crate::ipv6_disabled())?;
-
         tracing::info!(
             uid = config::BOX_UID,
             gid = config::BOX_GID,
@@ -1081,16 +1063,10 @@ impl<C: Channel> Sandbox<C> {
             spec = spec.with_id_range(base, len);
         }
         // Every process of the box is born in its classifier leaf,
-        // the supervisor first, so none of them is ever outside it. The
-        // leaf is another box's too until the caller says otherwise
-        // ([`PlannedBox::owning_its_leaf`]): a task's box is born in the
-        // leaf of the box that started it.
+        // the supervisor first, so none of them is ever outside it.
         if let Some(leaf) = &translation.leaf {
             let opened = open_cgroup(leaf)?;
-            spec = spec
-                .with_cgroup(opened.as_fd())
-                .map_err(planning)?
-                .with_shared_cgroup(true);
+            spec = spec.with_cgroup(opened.as_fd()).map_err(planning)?;
         }
 
         let tap_moved_in = translation.network == BoxNetwork::MovedIn;
@@ -1133,6 +1109,16 @@ impl<C: Channel> Sandbox<C> {
             }
             BoxStreams::Terminal => return Err(Refusal::Terminal.into()),
         };
+
+        // The files the box reads from its read-only `/etc`, written as
+        // `new_container` writes them, once nothing above can fail: the
+        // rootfs's `/etc` is bound whole, so the box sees them.
+        let rootfs = self.rootfs();
+        if let Some(name) = &translation.hostname {
+            crate::write_etc_hostname(&rootfs, name)?;
+        }
+        crate::write_resolv_conf(&rootfs, plan.resolver())?;
+        crate::write_hosts(&rootfs, plan.hosts(), crate::ipv6_disabled())?;
 
         Ok(PlannedBox {
             spec,
@@ -1324,9 +1310,21 @@ impl<C: Channel> Sandbox<C> {
         })?;
         let mut staged = BTreeMap::new();
         for (mapping, target) in &split.by_path {
-            if target.starts_with(session_bind::STAGE) {
+            // A stage is a place `session_bind::plan` chose for a source
+            // outside the trees; a mapping of the user's keeps its own target.
+            if *target != mapping.path_in_sandbox() {
                 staged.insert(target.clone(), PathBuf::from(&mapping.host_path));
                 continue;
+            }
+            if Path::new("/").join(target).starts_with(session_bind::STAGE) {
+                return Err(Refusal::AttachmentPath {
+                    target: target.clone(),
+                    why: format!(
+                        "lies in {}, where the session stages its attachments",
+                        session_bind::STAGE
+                    ),
+                }
+                .into());
             }
             let target = if target.starts_with('/') {
                 target.clone()
@@ -1677,8 +1675,8 @@ fn place_tree_attachments(
                 (open_source(host, attachment.is_file, true)?, host.clone())
             }
         };
-        if is_directory(source.as_fd()).map_err(|e| failed(attachment, Step::Source, e))?
-            == attachment.is_file
+        if !is_kind(source.as_fd(), attachment.is_file)
+            .map_err(|e| failed(attachment, Step::Source, e))?
         {
             return Err(Refusal::AttachmentSource {
                 host: host.display().to_string(),
@@ -1910,13 +1908,24 @@ fn lies_below(path: &str, above: &str) -> bool {
 
 /// Whether what `fd` names is a directory.
 fn is_directory(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    Ok(kind_of(fd)? == libc::S_IFDIR)
+}
+
+/// Whether `fd` names a regular file when `file` is set and a directory
+/// when it is not, as [`open_source`] requires of a host source.
+fn is_kind(fd: BorrowedFd<'_>, file: bool) -> io::Result<bool> {
+    Ok(kind_of(fd)? == if file { libc::S_IFREG } else { libc::S_IFDIR })
+}
+
+/// The file type bits of what `fd` names.
+fn kind_of(fd: BorrowedFd<'_>) -> io::Result<libc::mode_t> {
     let mut found = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: fstat writes one `stat` into memory of that size on this stack.
     if unsafe { libc::fstat(fd.as_raw_fd(), found.as_mut_ptr()) } == -1 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: fstat succeeded, so it filled the structure.
-    Ok(unsafe { found.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFDIR)
+    Ok(unsafe { found.assume_init() }.st_mode & libc::S_IFMT)
 }
 
 /// The path the kernel gives for what `fd` names: no component of it is a
@@ -3353,6 +3362,42 @@ mod tests {
         assert!(matches!(
             refusal(translate(&sandbox, &NetPlan::none())),
             Refusal::AttachmentSource { .. }
+        ));
+    }
+
+    /// A tree's source mapped as a file is a regular file, as a host
+    /// source is: a pipe there is refused.
+    #[test]
+    fn a_pipe_in_the_home_mapped_as_a_file_is_refused() {
+        let (_dirs, _tmp, sandbox, _home) = session(
+            "plan-attachment-pipe",
+            |home| {
+                let pipe = CString::new(home.join("pipe").as_os_str().as_bytes()).unwrap();
+                // SAFETY: mkfifo with a NUL-terminated path that outlives the call.
+                assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+                fs::write(home.join("app.conf"), "").unwrap();
+            },
+            |home| vec![mapping(&home.join("pipe"), "/home/app.conf", true)],
+        );
+        assert!(matches!(
+            attachment_refusal(placed(&sandbox)),
+            Refusal::AttachmentSource { .. }
+        ));
+    }
+
+    /// A mapping of the user's into the place the session stages its
+    /// attachments is refused, and not taken for a stage.
+    #[test]
+    fn an_attachment_in_the_stage_is_refused() {
+        let source = tempfile::TempDir::new().unwrap();
+        let (_dirs, config) = session_config(
+            "plan-attachment-stage",
+            vec![mapping(source.path(), "/.minimal-patch/0", false)],
+        );
+        let (_tmp, sandbox) = make_sandbox(config, |_| {});
+        assert!(matches!(
+            refusal(translate(&sandbox, &NetPlan::none())),
+            Refusal::AttachmentPath { target, .. } if target == "/.minimal-patch/0"
         ));
     }
 
