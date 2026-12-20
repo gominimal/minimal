@@ -1886,6 +1886,56 @@ finalize-install" "$(cat "$HF10/finalize.calls")" \
     want_err "darwin: no replace line while waiting" grep -qF "$fi_stale_named" "$OUT"
 }
 
+case_installer_offers_finalize_install_for_out_of_date_box_rules() {
+    # An upgrade on a machine whose box network rules an older release
+    # installed: the probe reports the rules item as missing with the reason.
+    # The card says the box network rules need an update, keeps the probe's
+    # reason, and offers `min finalize-install`, which Enter runs.
+    fi_rules_line="deny-all egress enforcement for boxes that share this machine's address (--network host_ip with --deny-all-egress)"
+    fi_rules_fact="the box network rules on this machine are missing their 0.9 version, so a box that shares this machine's address can still reach link-local and 100.64.0.0/10 addresses. Run min finalize-install to update them."
+    fi_rules_named="  Box network rules (--network host_ip) need an update."
+    # fi_rules_summary <home> <today> — a probe summary with the rules item
+    # missing for <today>.
+    fi_rules_summary() {
+        printf '%s:\n  ✗ %s\n      today: %s\n      this step: %s\n' "$fi_status" \
+            "$fi_rules_line" "$2" \
+            "installs the cgroup tree and packet filter that enforce deny-all egress" \
+            >"$1/finalize.summary"
+        printf '#!/bin/sh\nnft -f /usr/local/lib/minimal/classifier.nft\n' >"$1/finalize.script"
+    }
+    HF16="$root/hf16"; mkdir -p "$HF16"
+    fi_rules_summary "$HF16" "$fi_rules_fact"
+    TTY_FILE="$root/tty-enter"
+    printf '\n' >"$TTY_FILE"
+    run fi_old_rules "$HF16"
+    TTY_FILE=
+    check 0 "$rc" "an install over out-of-date box network rules exits 0"
+    want_ok "the card names the box network rules" grep -qxF "$fi_rules_named" "$OUT"
+    want_err "the rules item is not called a setup" grep -qF "Needs setup: $fi_rules_line" "$OUT"
+    want_ok "the probe's reason follows" grep -qF "today: $fi_rules_fact" "$OUT"
+    want_ok "the installer offers the step, by name" \
+        grep -qF "  Run $(fi_min "$HF16") $fi_prompt" "$OUT"
+    check "$fi_probe
+finalize-install" "$(cat "$HF16/finalize.calls")" \
+        "the probe runs once and Enter runs the step that updates the rules"
+    want_card_last "the card follows the offer over out-of-date rules"
+
+    # Rules made for DNS servers that changed are out of date too.
+    HF17="$root/hf17"; mkdir -p "$HF17"
+    fi_rules_summary "$HF17" "the DNS servers in /etc/resolv.conf changed after the box network rules were installed, so the rules admit DNS to the old servers. Run min finalize-install to update them."
+    run fi_dns_rules "$HF17"
+    check 0 "$rc" "an install over rules for old DNS servers exits 0"
+    want_ok "rules for old DNS servers are named as an update" grep -qxF "$fi_rules_named" "$OUT"
+
+    # The same item missing for another reason is a setup, not an update.
+    HF18="$root/hf18"; mkdir -p "$HF18"
+    fi_rules_summary "$HF18" "deny-all egress is not enforced for boxes that share this machine's address: the step that enforces it is not installed, or did not finish"
+    run fi_no_rules "$HF18"
+    check 0 "$rc" "an install with no rules installed exits 0"
+    want_err "missing rules are not called an update" grep -qF "$fi_rules_named" "$OUT"
+    want_ok "missing rules are a setup" grep -qxF "  Needs setup: $fi_rules_line" "$OUT"
+}
+
 case_checksum_mismatch() {
     # --- Unit 5: checksum mismatch (R5.3) --------------------------------------
     # Point the manifest's minimal hash at a wrong value; artifact stays as-is.
@@ -6693,6 +6743,8 @@ case_for() {
         installer_does_not_prompt_on_a_finished_host) case_installer_does_not_prompt_on_a_finished_host ;;
         installer_offers_finalize_install_for_a_stale_answerer)
             case_installer_offers_finalize_install_for_a_stale_answerer ;;
+        installer_offers_finalize_install_for_out_of_date_box_rules)
+            case_installer_offers_finalize_install_for_out_of_date_box_rules ;;
         checksum_mismatch)                  case_checksum_mismatch ;;
         target_validation)                  case_target_validation ;;
         help_and_usage_errors)              case_help_and_usage_errors ;;
@@ -6740,7 +6792,8 @@ case "${1:-}" in
             installer_offers_finalize_install_on_a_tty \
             installer_prints_the_pointer_when_declined_or_without_tty \
             installer_does_not_prompt_on_a_finished_host \
-            installer_offers_finalize_install_for_a_stale_answerer checksum_mismatch \
+            installer_offers_finalize_install_for_a_stale_answerer \
+            installer_offers_finalize_install_for_out_of_date_box_rules checksum_mismatch \
             target_validation help_and_usage_errors prefix_resolution install_record \
             origin_line_is_written_to_the_install_record \
             bad_origin_is_not_written \
