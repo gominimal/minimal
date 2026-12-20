@@ -66,11 +66,11 @@ re-serialises every header in its canonical form."""
 [[item]]
 name = "safe replacement of a file"
 owner = "crates/paths/src/replace.rs"
-# A public replace function, a function named for an atomic write, or a
-# staging file that is written and then renamed over its target.
+# A public replace function, or a staging file that is written and then
+# renamed over its target. A function is not matched by its name, because a
+# wrapper named for an atomic write that calls the owner is not a copy.
 markers = [
     'pub fn replace_file\(',
-    'fn \w*atomic\w*\s*[<(]',
     '(?:tmp|temp|staging|staged)\w*\b[^\n]*\n(?:[^\n]*\n){0,15}?[^\n]*(?:write_all|fs::write|\.write)\([^\n]*\n(?:[^\n]*\n){0,15}?[^\n]*(?:fs::rename|renameat2?|\.persist)\(',
 ]
 
@@ -80,12 +80,6 @@ reason = """\
 The helper directory is one the box can write. The helper is written \
 through an open descriptor of that directory, with O_EXCL and O_NOFOLLOW, \
 so a link the box put there is not followed. paths::replace takes a path."""
-
-[[item.copy]]
-path = "crates/minimal/src/cmd/boxes/exports.rs"
-reason = """\
-An export streams the file from the box, so its size is not bounded by \
-memory. paths::replace::replace_file takes the whole contents as bytes."""
 
 [[item.copy]]
 path = "crates/mfile/src/lib.rs"
