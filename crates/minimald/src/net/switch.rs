@@ -39,9 +39,7 @@ use super::{DEFAULT_MTU, PtaskLease, SwitchSubnet};
 #[cfg(test)]
 use boxes::core::bep::Quic443;
 use boxes::core::bep::{SecretGrant, Steering};
-use boxes::core::egress::{
-    self, DropReason, FrameSummary, FrameVerdict, IngressRules, ListenVerdict,
-};
+use boxes::core::egress::{self, DropReason, FrameSummary, IngressRules, ListenVerdict};
 use boxes::core::zone_answer;
 use switch::refusal;
 
@@ -2963,22 +2961,28 @@ pub fn direct_connection_refusal(
     shared_refusal(rules, &tcp_syn_frame(rules.lease(), dst, dst_port))
 }
 
-/// The refusal a host-address box's direct TCP connection to `dst:port` meets in its compiled
-/// `rules`. A host-address box has no relay of its own, so the shared decision for a box with its
-/// own address does not apply to it.
-fn host_address_refusal(
-    rules: &egress::EgressRules,
+/// The shared rules for a caller with no relay of its own: a host-address box, decided at the
+/// address its connections come from.
+#[must_use]
+pub fn host_address_rules(caller: &crate::net::dns::Caller) -> SharedRules {
+    SharedRules::for_host_address(Some(caller.policy()), caller.subnet(), caller.lease())
+        .expect("a switch subnet is an aligned block from /8 to /29, which the kernel's plan holds")
+        .with_hostname_proxy_port(caller.hostname_proxy_port())
+}
+
+/// The refusal a host-address box's direct TCP connection to `dst:port` meets in the shared
+/// decision, named by the relay's drop reason as the daemon logs it for this box.
+pub(crate) fn host_address_refusal(
+    caller: &crate::net::dns::Caller,
     dst: Ipv4Addr,
     dst_port: u16,
 ) -> Option<SharedRefusal> {
-    let summary = tcp_frame_summary(Ipv4Addr::from(rules.lease()), dst, dst_port);
-    match egress::verdict(&summary, rules) {
-        FrameVerdict::Admit => None,
-        FrameVerdict::Drop(reason) => Some(SharedRefusal {
-            reason,
-            rule: reason.rule(),
-        }),
-    }
+    direct_connection_refusal(&host_address_rules(caller), dst, dst_port).map(|refusal| {
+        SharedRefusal {
+            reason: refusal.reason,
+            rule: refusal.reason.rule(),
+        }
+    })
 }
 
 const SYNTH_TCP_HDR: usize = 20;
@@ -3014,29 +3018,6 @@ fn tcp_syn_frame(
 
 const SYNTH_ETH_HDR: usize = 14;
 const SYNTH_IPV4_HDR: usize = 20;
-const SYNTH_L4_HDR: usize = 4;
-
-/// The frame summary the egress verdict reads for a TCP connection from `src` to `dst:port`. Only
-/// the fields `egress::summarize` extracts are written.
-#[must_use]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "constant offsets into a fixed-size array sized for exactly these fields"
-)]
-fn tcp_frame_summary(src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16) -> FrameSummary {
-    let mut frame = [0u8; SYNTH_ETH_HDR + SYNTH_IPV4_HDR + SYNTH_L4_HDR];
-    frame[12..14].copy_from_slice(&[0x08, 0x00]);
-    let ip = &mut frame[SYNTH_ETH_HDR..];
-    ip[0] = 0x45; // IPv4, IHL 5 (the 20-byte header below).
-    ip[9] = IPPROTO_TCP;
-    ip[12..16].copy_from_slice(&src.octets());
-    ip[16..20].copy_from_slice(&dst.octets());
-    // The L4 destination port sits after the 20-byte IPv4 header, not in the source-port slot
-    // inside it.
-    ip[SYNTH_IPV4_HDR + 2..SYNTH_IPV4_HDR + 4].copy_from_slice(&dst_port.to_be_bytes());
-    egress::summarize(&frame)
-}
-
 /// The decision for one proxied request: the caller's egress rules for the target first, then the
 /// target's declared ingress ports, as a direct connection would meet them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3072,10 +3053,10 @@ pub fn proxied_request_verdict(
 ) -> ProxiedRequest {
     let target = route.address();
     // A caller with its own address is decided by the shared decision its relay uses. A
-    // host-address caller has no relay, so its compiled rules decide.
+    // host-address caller has no relay, so the shared decision is asked with its own rules.
     let refusal = caller.and_then(|caller| match live_gate(caller.lease()) {
         Some(gate) => direct_connection_refusal(&gate.shared, target, port),
-        None => host_address_refusal(caller.egress(), target, port),
+        None => host_address_refusal(caller, target, port),
     });
     if let Some(caller) = caller
         && let Some(SharedRefusal { reason, rule }) = refusal
@@ -4039,27 +4020,6 @@ pub(crate) mod tests {
             None,
         );
         assert!(empty.allowed.is_empty() && empty.udp_allowed.is_empty());
-    }
-
-    /// The synthesized frame names the connection's destination port at the offset
-    /// `egress::summarize` reads it from, not the L4 source-port slot, and its source is the lease
-    /// the rules carry.
-    #[test]
-    fn tcp_frame_summary_names_the_destination_port() {
-        let lease = Ipv4Addr::new(100, 64, 0, 9);
-        let dst = Ipv4Addr::new(100, 64, 0, 5);
-        for port in [1u16, 53, 1024, 8080, u16::MAX] {
-            assert_eq!(
-                tcp_frame_summary(lease, dst, port).destination_port(),
-                port,
-                "the summary must carry destination port {port}"
-            );
-        }
-        let summary = tcp_frame_summary(lease, dst, 8080);
-        assert_eq!(summary.source(), Some(lease.octets()));
-        assert_eq!(summary.destination(), Some(dst.octets()));
-        assert_eq!(summary.protocol(), Some(IPPROTO_TCP));
-        assert_eq!(tcp_frame_summary(lease, dst, 0).destination_port(), 0);
     }
 
     /// Builds an Ethernet II + IPv4 + UDP frame for the conntrack tests.

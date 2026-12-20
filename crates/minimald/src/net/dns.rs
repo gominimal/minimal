@@ -8,8 +8,8 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 #[cfg(target_os = "linux")]
 use std::path::Path;
+use std::sync::Arc;
 
-use boxes::core::egress::EgressRules;
 #[cfg(target_os = "linux")]
 use boxes::core::loopback::LoopbackAllocator;
 use boxes::{BoxId, BoxPolicy};
@@ -581,23 +581,27 @@ pub struct InterimPublish {
     pub hand: Option<Ipv4Addr>,
 }
 
-/// Who a proxied request came from: the live session at a switch lease, with the compiled egress
-/// rules its own outbound frames are decided by, so a request from it gets the verdict a direct
-/// connection would. Named by [`HostnameRegistry::by_lease`] for a box on the switch and
-/// [`HostnameRegistry::caller_owning`] for a host-address box. A host-side client is no caller.
+/// Who a proxied request came from: the live session at a switch lease, or a host-address box at
+/// the node's address, with the policy and switch its own outbound connections are decided by, so
+/// a request from it gets the decision a direct connection would. Named by
+/// [`HostnameRegistry::caller_at`] for a box on the switch and [`HostnameRegistry::caller_owning`]
+/// for a host-address box. A host-side client is no caller.
 #[derive(Debug, Clone)]
 pub struct Caller {
     /// The address its proxied connections come from: the switch lease, or the node's address for a
     /// host-address box.
     lease: Ipv4Addr,
     name: String,
-    /// Compiled at the join with this lease, so the verdict's source check reads a request as the
-    /// box's own frame.
-    egress: EgressRules,
+    /// The caller's policy as launch recorded it.
+    policy: Arc<BoxPolicy>,
+    /// The switch whose address plan the caller's rules are compiled against.
+    subnet: SwitchSubnet,
+    /// The hostname proxy's port the switch's boxes are compiled with.
+    hostname_proxy_port: Option<u16>,
 }
 
 impl Caller {
-    /// The switch lease the caller's box holds.
+    /// The address the caller's proxied connections come from.
     #[must_use]
     pub fn lease(&self) -> Ipv4Addr {
         self.lease
@@ -609,22 +613,33 @@ impl Caller {
         &self.name
     }
 
-    /// The caller's compiled egress rules.
+    /// The caller's policy as launch recorded it.
     #[must_use]
-    pub fn egress(&self) -> &EgressRules {
-        &self.egress
+    pub fn policy(&self) -> &BoxPolicy {
+        &self.policy
+    }
+
+    /// The switch whose address plan the caller's rules are compiled against.
+    #[must_use]
+    pub fn subnet(&self) -> SwitchSubnet {
+        self.subnet
+    }
+
+    /// The hostname proxy's port the caller's switch is compiled with.
+    #[must_use]
+    pub fn hostname_proxy_port(&self) -> Option<u16> {
+        self.hostname_proxy_port
     }
 }
 
-/// The name and egress declaration of a live box, kept by stable id until its lease joins them.
-/// The rules are compiled at the join ([`HostnameRegistry::caller_at`]), because the lease arrives
-/// by a different path than the registration. They use [`super::switch::compiled_egress`], so both
-/// surfaces agree whose frame a request stands for.
+/// The name and egress declaration of a live box, kept by stable id until its lease joins them
+/// into a [`Caller`] ([`HostnameRegistry::caller_at`]), because the lease arrives by a different
+/// path than the registration.
 #[derive(Debug, Clone)]
 struct CallerFacts {
     name: String,
     /// The caller's policy as launch recorded it. Only the egress half is read here.
-    policy: BoxPolicy,
+    policy: Arc<BoxPolicy>,
     /// The switch the box's relay is attached to, whose resolver its egress carve-out is keyed to.
     subnet: SwitchSubnet,
     /// The hostname proxy's port the switch's boxes are compiled with, so the caller check compiles
@@ -1083,16 +1098,15 @@ impl HostnameRegistry {
             box_id,
             CallerFacts {
                 name: box_name.to_string(),
-                policy: policy.clone(),
+                policy: Arc::new(policy.clone()),
                 subnet,
                 hostname_proxy_port,
             },
         );
     }
 
-    /// The live caller at `lease`, with its egress rules compiled from the recorded declaration and
-    /// `lease` by the relay's own compilation ([`super::switch::compiled_egress`]), so both
-    /// surfaces decide by one rule set. `None` when the lease names no session, as for a host-side
+    /// The live caller at `lease`, with the recorded declaration its connections are decided by.
+    /// `None` when the lease names no session, as for a host-side
     /// client or a host-address session, which has no box on the switch. A host-address box is
     /// named by its socket ([`Self::caller_owning`]).
     #[must_use]
@@ -1102,18 +1116,15 @@ impl HostnameRegistry {
         Some(Caller {
             lease,
             name: facts.name.clone(),
-            egress: super::switch::compiled_egress(
-                Some(&facts.policy),
-                facts.subnet,
-                lease,
-                facts.hostname_proxy_port,
-            ),
+            policy: Arc::clone(&facts.policy),
+            subnet: facts.subnet,
+            hostname_proxy_port: facts.hostname_proxy_port,
         })
     }
 
     /// The caller a connection from the node's address stands for: the live host-address box
-    /// `owner` that owns the connecting socket ([`connecting_box`]), with its egress rules compiled
-    /// with `from` as their source. [`Self::caller_at`] cannot name it because it holds no lease.
+    /// `owner` that owns the connecting socket ([`connecting_box`]), with `from` as the source its
+    /// connections are decided for. [`Self::caller_at`] cannot name it because it holds no lease.
     /// `None` when `owner` has no caller facts or is an own-address box, whose connections come
     /// from its lease. The proxy refuses that, because the kernel named a box, so the connection is
     /// not a host-side client's.
@@ -1126,12 +1137,9 @@ impl HostnameRegistry {
         Some(Caller {
             lease: from,
             name: facts.name.clone(),
-            egress: super::switch::compiled_egress(
-                Some(&facts.policy),
-                facts.subnet,
-                from,
-                facts.hostname_proxy_port,
-            ),
+            policy: Arc::clone(&facts.policy),
+            subnet: facts.subnet,
+            hostname_proxy_port: facts.hostname_proxy_port,
         })
     }
 
