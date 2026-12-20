@@ -54,8 +54,14 @@ fn load_or_create_daemon_identity(identity_dir: &DaemonAbsPath) -> std::io::Resu
         std::fs::create_dir_all(parent)?;
     }
     // A crash never leaves a truncated identity behind.
-    ::paths::replace::replace_file(&path, identity.as_bytes(), 0o644)
+    ::paths::replace::StagedFile::write(&path, identity.as_bytes(), 0o644)
+        .and_then(::paths::replace::StagedFile::rename)
         .map_err(::paths::replace::ReplaceError::into_io_error)?;
+    // Best effort: the identity is already in place for this start, and a
+    // failed directory sync only risks a new identity after a crash.
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
+    }
     Ok(identity)
 }
 

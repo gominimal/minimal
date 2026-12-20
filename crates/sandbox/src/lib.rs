@@ -1226,7 +1226,19 @@ fn append_closure_report(report: Option<&Path>, line: &str) {
 #[cfg(target_os = "linux")]
 fn replace_closure_report(report: Option<&Path>, content: &str) {
     let Some(report) = report else { return };
-    let _ = paths::replace::replace_file(report, content.as_bytes(), 0o644);
+    // This runs in the forked child on every box start, and the daemon reads the report while the
+    // box runs. `paths::replace` would add a file sync, a directory sync and a directory scan to
+    // each line, for durability across a crash that the report does not need.
+    let name = report
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("closure-report");
+    let temp = report.with_file_name(format!("{name}.tmp{}", std::process::id()));
+    let written = std::fs::write(&temp, content).and_then(|()| std::fs::rename(&temp, report));
+    // A failed rename leaves the line nowhere, so the temp must not linger.
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
 }
 
 /// Marks the cover the box took in its own environment as `MINIMAL_CLASSIFIER_COVER` (`cgroup2` or
