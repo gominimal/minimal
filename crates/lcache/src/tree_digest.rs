@@ -1,29 +1,42 @@
 //! A content digest of a directory tree, recorded with each cache entry.
 //!
-//! The digest identifies what a box sees when it mounts the entry: the names, types, permission
-//! bits, file contents and symlink targets of everything under the root. Two trees with the same
-//! digest present the same content to a build.
+//! The digest identifies what a box sees when it mounts the entry: the names, types, file
+//! contents, executable bits, symlink targets and device numbers of everything under the root.
+//! It covers only what survives the cache archive, so an entry has the same digest where it is
+//! built and where it is fetched. Two trees with the same digest present the same content to a
+//! build, apart from what the "Not included" list below names.
 //!
 //! The encoding (version `v1`) walks the tree without following symlinks and visits the
 //! children of each directory sorted by the bytes of their names. For each entry it feeds a keyed
 //! BLAKE3 hasher the entry's path relative to the root (components joined by `/`, prefixed by
 //! its length as a little-endian u64), then a type tag and that type's fields:
 //!
-//! - `f`, a regular file: permission bits (`mode & 0o7777`, u32 LE), size (u64 LE) and the
-//!   BLAKE3 hash of its contents.
-//! - `d`, a directory: permission bits (u32 LE), then its children, then `e` to close it, so a
-//!   directory's contents are delimited and an empty directory still counts.
+//! - `f`, a regular file: one byte, `1` if the owner execute bit is set and `0` if not, then
+//!   its size (u64 LE) and the BLAKE3 hash of its contents.
+//! - `d`, a directory: its children, then `e` to close it, so a directory's contents are
+//!   delimited and an empty directory still counts.
 //! - `l`, a symlink: its target, length-prefixed. The link's own mode is left out, since Linux
 //!   ignores it.
-//! - `o`, anything else (a fifo, socket or device node): permission bits and file-type bits.
+//! - `o`, anything else (a fifo, socket or device node): its file-type bits (`mode & 0o170000`,
+//!   u32 LE) and its device number (`rdev`, u64 LE), so two device nodes that read different
+//!   bytes differ.
 //!
 //! The root directory contributes only its contents. The result is `v1:` followed by the hex
 //! hash.
 //!
-//! Not included: modification times, which are not part of the content a build sees and differ
-//! between a build and a fetch of the same output; owner and group; inode numbers. Hardlinks are
-//! hashed as independent files, so two trees that differ only in which files share an inode have
-//! the same digest. That is a known limitation of v1.
+//! Not included:
+//!
+//! - Permission bits other than a file's owner execute bit. The cache archive is written with
+//!   deterministic modes (`0o755` for a directory or an executable file, `0o644` for any other
+//!   file), so a fetched entry does not keep them. A `0o444` file and a `0o644` file with the
+//!   same contents have the same digest, as do a setuid binary and the same binary without the
+//!   bit. Git tree hashes record only the execute bit for the same reason.
+//! - Extended attributes, which carry file capabilities. The cache archive does not keep them
+//!   either.
+//! - Modification times, which are not part of the content a build sees and differ between a
+//!   build and a fetch of the same output; owner and group; inode numbers.
+//! - Which files are hardlinks of each other. Hardlinks are hashed as independent files, so two
+//!   trees that differ only in which files share an inode have the same digest.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -75,31 +88,33 @@ fn hash_dir_contents(hasher: &mut blake3::Hasher, dir: &Path, rel: &[u8]) -> io:
 
         let meta = fs::symlink_metadata(&path)?;
         let ft = meta.file_type();
-        let perm = meta.mode() & 0o7777;
-
         put_bytes(hasher, &child_rel);
         if ft.is_file() {
             hasher.update(b"f");
-            hasher.update(&perm.to_le_bytes());
+            hasher.update(&[u8::from(meta.mode() & 0o100 != 0)]);
             hasher.update(&meta.len().to_le_bytes());
             let mut content = blake3::Hasher::new();
-            io::copy(&mut File::open(&path)?, &mut content)?;
+            content.update_reader(File::open(&path)?)?;
             hasher.update(content.finalize().as_bytes());
         } else if ft.is_dir() {
             hasher.update(b"d");
-            hasher.update(&perm.to_le_bytes());
             hash_dir_contents(hasher, &path, &child_rel)?;
             hasher.update(b"e");
         } else if ft.is_symlink() {
             hasher.update(b"l");
             put_bytes(hasher, fs::read_link(&path)?.as_os_str().as_bytes());
         } else {
-            hasher.update(b"o");
-            hasher.update(&perm.to_le_bytes());
-            hasher.update(&(meta.mode() & 0o170000).to_le_bytes());
+            hash_other(hasher, &meta);
         }
     }
     Ok(())
+}
+
+/// The `o` record of a fifo, socket or device node: its file-type bits and its device number.
+fn hash_other(hasher: &mut blake3::Hasher, meta: &fs::Metadata) {
+    hasher.update(b"o");
+    hasher.update(&(meta.mode() & 0o170000).to_le_bytes());
+    hasher.update(&meta.rdev().to_le_bytes());
 }
 
 #[cfg(test)]
@@ -262,6 +277,78 @@ mod tests {
         fs::set_permissions(a.path(), fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(b.path(), fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(digest(&a), digest(&b));
+    }
+
+    #[test]
+    fn other_permission_bits_do_not_change_it() {
+        // The cache archive keeps only the owner execute bit of a file and no directory mode.
+        let a = sample();
+        let b = sample();
+        fs::set_permissions(
+            b.path().join("share/doc/README"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        fs::set_permissions(
+            b.path().join("bin/tool"),
+            fs::Permissions::from_mode(0o4711),
+        )
+        .unwrap();
+        fs::set_permissions(
+            b.path().join("share/doc"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert_eq!(digest(&a), digest(&b));
+    }
+
+    #[test]
+    fn the_cache_archive_keeps_the_digest() {
+        // A built entry and the same entry fetched from the remote cache have one digest. The
+        // tree uses the modes the archive does not keep.
+        let built = sample();
+        fs::set_permissions(
+            built.path().join("share/doc/README"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        fs::set_permissions(
+            built.path().join("bin/tool"),
+            fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        fs::set_permissions(built.path().join("lib"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(built.path().join("empty")).unwrap();
+
+        let (archive, _) = common::archive::compress_dir(built.path(), None, &None).unwrap();
+        let fetched = TempDir::new().unwrap();
+        common::archive::extract_compressed_tar(
+            archive,
+            common::archive::Compression::Zstd,
+            fetched.path(),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(digest(&built), digest(&fetched));
+    }
+
+    #[test]
+    fn device_number_changes_it() {
+        // Making a device node needs privilege, so this feeds the `o` record two character
+        // devices the system already has, which differ in their device numbers only.
+        let (Ok(null), Ok(zero)) = (
+            fs::symlink_metadata("/dev/null"),
+            fs::symlink_metadata("/dev/zero"),
+        ) else {
+            return;
+        };
+        assert_ne!(null.rdev(), zero.rdev());
+        let mut a = blake3::Hasher::new_derive_key(DERIVE_KEY_CONTEXT);
+        let mut b = blake3::Hasher::new_derive_key(DERIVE_KEY_CONTEXT);
+        hash_other(&mut a, &null);
+        hash_other(&mut b, &zero);
+        assert_ne!(a.finalize(), b.finalize());
     }
 
     #[test]

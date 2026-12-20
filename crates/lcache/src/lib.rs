@@ -541,6 +541,48 @@ mod tests {
     }
 
     #[test]
+    fn finalize_stores_the_entry_without_a_digest_when_the_walk_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Root reads a mode 0o000 file, so the walk would not fail there.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: running as root, which can read a mode 0o000 file");
+            return;
+        }
+        let tmp_dir = TempDir::new().unwrap();
+        let cache = Cache::at_dir(tmp_dir.path()).unwrap();
+        let key = SpecHash(blake3::hash(b"unreadable"));
+
+        let w = pending_with_file(&cache, &key);
+        std::fs::set_permissions(
+            w.path().join("file_name"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        w.finalize_with(EntryMeta::default(), true).unwrap();
+
+        let meta = EntryMeta::read(&cache.inner().fs, &key).unwrap();
+        assert_eq!(meta.tree_digest, None);
+        assert!(
+            cache
+                .read_dir(&key)
+                .unwrap()
+                .path()
+                .join("file_name")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn a_failed_walk_leaves_the_meta_without_a_digest() {
+        // The same branch as above, reached as any user: the root to walk is missing.
+        let tmp_dir = TempDir::new().unwrap();
+        let mut meta = EntryMeta::default();
+        fill_tree_digest(&mut meta, &tmp_dir.path().join("absent"));
+        assert_eq!(meta.tree_digest, None);
+    }
+
+    #[test]
     fn an_io_error_prints_once_in_the_chain() {
         let err = CacheErr::IO(std::io::Error::from_raw_os_error(13));
         let mut printed = err.to_string();
