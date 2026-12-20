@@ -29,6 +29,8 @@ const BOX_PORT: u16 = 40000;
 struct Table {
     about: String,
     network: String,
+    #[serde(rename = "requirements")]
+    _requirements: Vec<String>,
     lease: Ipv4Addr,
     cases: Vec<Case>,
 }

@@ -1,6 +1,7 @@
 {
-  "about": "What each kind of connection gets, on a native Linux host and in a VM. Every case is one box with the rules shown, at the lease below on the switch network below. A connect case is a connection the box opens: a TCP SYN, or a UDP datagram. A reply case is the answer to a UDP datagram the box sent first. A listen case is a TCP connection to a port that a process in the box started listening on while the box runs. The answer is admit or refuse. The reason is the name the host logs for a refusal. A refusal with no reason is one the two hosts log under different names. The tests minimald every_decision_case_holds_in_the_daemon and minvmd every_decision_case_holds_outside_the_vm run every case.",
+  "about": "What each kind of connection gets, on a native Linux host and in a VM. Every case is one box with the rules shown, at the lease below on the switch network below. A connect case is a connection the box opens: a TCP SYN, or a UDP datagram. A reply case is the answer to a UDP datagram the box sent first. A listen case is a TCP connection to a port that a process in the box started listening on while the box runs. The answer is admit or refuse. The reason is the name the host logs for a refusal. Every requirement in the requirements list has at least one case that names it, and no case names a requirement outside the list. A refusal with no reason is one the two hosts log under different names. The tests minimald every_decision_case_holds_in_the_daemon and minvmd every_decision_case_holds_outside_the_vm run every case.",
   "network": "100.64.0.0/16",
+  "requirements": ["NET-016", "NET-067", "NET-081", "NET-084", "NET-134"],
   "lease": "100.64.0.9",
   "cases": [
     {

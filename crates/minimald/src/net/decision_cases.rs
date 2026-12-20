@@ -18,11 +18,9 @@ use super::switch::tests::{
     LEASE, RelayHarness, SYN, arp_frame, egress_tcp_segment, read_framed, spawn_test_relay,
 };
 use super::{DEFAULT_SUBNET, SwitchSubnet};
+use crate::test_harness::CaptureWriter;
 
 const TABLE: &str = include_str!("../../../boxes/testdata/network-decisions.json");
-
-const SPEC: &str =
-    include_str!("../../../../docs/specs/34-spec-one-rule-one-place/34-spec-one-rule-one-place.md");
 
 /// The source port of every connection and datagram a case's box sends.
 const BOX_PORT: u16 = 40000;
@@ -35,6 +33,7 @@ const DEADLINE: Duration = Duration::from_secs(5);
 struct Table {
     about: String,
     network: String,
+    requirements: Vec<String>,
     lease: Ipv4Addr,
     cases: Vec<Case>,
 }
@@ -267,13 +266,21 @@ async fn daemon_answer(case: &Case) -> Answer {
 }
 
 /// The text the relay logged while it decided one case.
-fn logged_since(log: &crate::test_harness::CaptureWriter, start: usize) -> String {
+fn logged_since(log: &CaptureWriter, start: usize) -> String {
     log.contents().get(start..).unwrap_or_default().to_owned()
 }
 
 #[tokio::test]
 async fn every_decision_case_holds_in_the_daemon() {
-    let log = crate::test_harness::captured_log();
+    // The relay's tasks run on this test's current-thread runtime, so a subscriber set for this
+    // thread captures their logs and no other test's.
+    let log = CaptureWriter::default();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish(),
+    );
     let mut failures = Vec::new();
     for case in table().cases {
         let start = log.contents().len();
@@ -311,34 +318,23 @@ async fn every_decision_case_holds_in_the_daemon() {
 #[test]
 fn decision_cases_cover_the_listed_requirements() {
     let table = table();
-    let line = SPEC
-        .lines()
-        .find(|line| line.contains("THE SYSTEM SHALL include in the table"))
-        .expect("the spec lists what the table of network decisions must include");
-    let listed: Vec<&str> = line
-        .split('(')
-        .skip(1)
-        .filter_map(|part| part.split(')').next())
-        .collect();
-    assert!(
-        !listed.is_empty(),
-        "the spec's list names no requirement: {line}"
-    );
-    for id in &listed {
+    let listed = &table.requirements;
+    assert!(!listed.is_empty(), "the table lists no requirement");
+    for id in listed {
         let named = table
             .cases
             .iter()
-            .any(|case| case.requirement.as_deref() == Some(*id));
+            .any(|case| case.requirement.as_ref() == Some(id));
         assert!(
             named,
-            "no case of the table names {id}, which the spec lists: {line}"
+            "no case of the table names {id}, which the table lists"
         );
     }
     for case in &table.cases {
         if let Some(id) = &case.requirement {
             assert!(
-                listed.contains(&id.as_str()),
-                "case {:?} names {id}, which the spec's list does not hold: {line}",
+                listed.contains(id),
+                "case {:?} names {id}, which the table's list does not hold: {listed:?}",
                 case.case
             );
         }
