@@ -553,12 +553,11 @@ fn exchange_switch_forwarder(
     use std::io::{Read as _, Write as _};
     switch.set_read_timeout(Some(MIRROR_SWITCH_TIMEOUT))?;
     switch.set_write_timeout(Some(MIRROR_SWITCH_TIMEOUT))?;
-    let request = format!(
-        "POST /services/forwarder/{verb} HTTP/1.1\r\nHost: localhost\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+    let request = switch::control::closing_request_bytes(
+        &format!("/services/forwarder/{verb}"),
+        body.as_bytes(),
     );
-    switch.write_all(request.as_bytes())?;
+    switch.write_all(&request)?;
     let mut answer = Vec::with_capacity(256);
     let mut chunk = [0u8; 1024];
     loop {
