@@ -27,8 +27,9 @@ connection, whatever the box's allow list says.
 | Any IPv6 connection that leaves the box | own-address | none |
 | To an IPv6 link-local address in `fe80::/10` | host-address | none |
 | To the IPv6 cloud metadata addresses `fd00:ec2::254`, `fd20:ce::254` and `fd00:c1::a9fe:a9fe` | host-address | none |
+| To the node address of the box network, `100.64.255.253`, except TCP to the hostname proxy port that `min ls` prints | own-address | none |
 | To a name in `allow_dns_hosts` whose address is in one of the rows above | own-address and host-address | none |
-| To a private address in `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16` that no listed subnet covers, when the allow list names only subnets | a box whose allow list names only subnets | `allow_subnets` with a range that covers the address, such as `allow_subnets = ["10.20.0.0/16"]` under `network.egress` in `minimal.toml`, or `--allow-subnets 10.20.0.0/16` |
+| To a private address in `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16` that no listed subnet covers. A name in `allow_dns_hosts` that resolves to the address does not permit it | own-address and host-address, when `allow_subnets` is set, with or without `allow_dns_hosts` | `allow_subnets` with a range that covers the address, such as `allow_subnets = ["10.20.0.0/16"]` under `network.egress` in `minimal.toml`, or `--allow-subnets 10.20.0.0/16` |
 
 A name in `allow_dns_hosts` does not permit an address that a row with none
 refuses. The connection fails the same way as a connection to that address.

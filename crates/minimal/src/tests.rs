@@ -36165,6 +36165,7 @@ fn upgrade_guide_lists_refused_connections() {
         ("`fd00:ec2::254`", "none"),
         ("`fd20:ce::254`", "none"),
         ("`fd00:c1::a9fe:a9fe`", "none"),
+        ("node address of the box network", "none"),
         ("`allow_dns_hosts`", "none"),
         ("`10.0.0.0/8`", "`allow_subnets`"),
         ("`172.16.0.0/12`", "`allow_subnets`"),
@@ -36181,6 +36182,16 @@ fn upgrade_guide_lists_refused_connections() {
             row[2]
         );
     }
+    let private = rows
+        .iter()
+        .find(|cells| cells.len() == 3 && cells[0].contains("`10.0.0.0/8`"))
+        .unwrap_or_else(|| panic!("{page} must have a row for private addresses"));
+    assert!(
+        private[1].contains("`allow_subnets` is set") && private[1].contains("`allow_dns_hosts`"),
+        "the private address row in {page} must apply to every box that sets allow_subnets, \
+         names included, got {:?}",
+        private[1]
+    );
     assert!(
         section.contains("`--allow-subnets 10.20.0.0/16`"),
         "{page} must give the flag form of the subnet entry"
