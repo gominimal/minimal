@@ -3299,7 +3299,7 @@ fn differing_by_pair(
         }
     }
     // A stable sort keeps the first-found order among equal counts.
-    pairs.sort_by(|a, b| b.count.cmp(&a.count));
+    pairs.sort_by_key(|p| std::cmp::Reverse(p.count));
     pairs
 }
 
