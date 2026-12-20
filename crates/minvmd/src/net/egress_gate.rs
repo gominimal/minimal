@@ -7036,7 +7036,7 @@ mod tests {
     use tracing::Instrument as _;
 
     use boxes::EgressPolicy;
-    use boxes::core::egress::{DropReason, FrameVerdict, Ipv4Cidr};
+    use boxes::core::egress::{DropReason, Ipv4Cidr};
     use switch::SwitchSubnet;
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -13384,17 +13384,18 @@ mod tests {
             guest_verdict(&declared, None, &table, &baseline),
             Ok(GateAdmit::Row)
         ));
-        let rules = table
-            .by_source(LEASE)
-            .expect("the published box's row is held")
-            .egress()
-            .clone();
         assert!(
-            matches!(
-                boxes::core::egress::verdict(&boxes::core::egress::summarize(&declared), &rules),
-                FrameVerdict::Admit
-            ),
-            "the shared verdict admits what the gate admits"
+            table.by_source(LEASE).is_some(),
+            "the published box's row is held"
+        );
+        // The row's whole rules decide, not its subnets alone: UDP to the same declared
+        // destination falls to the row's TCP-only protocol rule.
+        let undeclared_proto = summarize(&ipv4_frame(LEASE, 17, [10, 1, 2, 3], 80));
+        assert_eq!(
+            guest_verdict(&undeclared_proto, None, &table, &baseline),
+            Err(GateDrop::Verdict(DropReason::UndeclaredProtocol {
+                proto: 17
+            }))
         );
         let undeclared = summarize(&ipv4_frame(LEASE, 6, [203, 0, 113, 7], 443));
         assert_eq!(
@@ -13565,17 +13566,25 @@ mod tests {
             }
         }
 
-        let registry = BoxRegistry::new(SUBNET);
-        tcp_box(&registry, "web", LEASE, vec!["10.0.0.0/8".to_string()]);
         // db's subnet is TEST-NET-1, outside RFC 1918, so the infrastructure rule never decides a
         // spoof aimed at it before the row's rules.
-        tcp_box(
-            &registry,
-            "db",
-            [100, 64, 0, 10],
-            vec!["192.0.2.0/24".to_string()],
-        );
-        tcp_box(&registry, "locked", [100, 64, 0, 11], vec![]);
+        let declarations: [(&str, [u8; 4], &[&str]); 3] = [
+            ("web", LEASE, &["10.0.0.0/8"]),
+            ("db", [100, 64, 0, 10], &["192.0.2.0/24"]),
+            ("locked", [100, 64, 0, 11], &[]),
+        ];
+        let declare = |registry: &BoxRegistry, (name, lease, subnets): (&str, [u8; 4], &[&str])| {
+            tcp_box(
+                registry,
+                name,
+                lease,
+                subnets.iter().map(|s| (*s).to_string()).collect(),
+            );
+        };
+        let registry = BoxRegistry::new(SUBNET);
+        for declaration in declarations {
+            declare(&registry, declaration);
+        }
         registry.register_node_namespace(7654);
         let table = registry.table();
         let baseline = NodePlaneBaseline::built_in(SUBNET);
@@ -13794,7 +13803,15 @@ mod tests {
                         Ipv4Addr::from(attempt.src),
                     )
                 });
-                let summary = sent(&ipv4_frame(
+                // A registry holding the source's row alone: an admit there is that row's own.
+                let own = BoxRegistry::new(SUBNET);
+                for declaration in declarations
+                    .iter()
+                    .filter(|(_, lease, _)| *lease == attempt.src)
+                {
+                    declare(&own, *declaration);
+                }
+                let frame = sent(&ipv4_frame(
                     attempt.src,
                     attempt.proto,
                     attempt.dst,
@@ -13802,11 +13819,8 @@ mod tests {
                 ));
                 assert!(
                     matches!(
-                        boxes::core::egress::verdict(
-                            &boxes::core::egress::summarize(&summary),
-                            record.egress()
-                        ),
-                        FrameVerdict::Admit
+                        guest_verdict(&frame, None, &own.table(), &baseline),
+                        Ok(GateAdmit::Row)
                     ),
                     "the admit of {}:{} from {} is not the source's own row's \
                      decision: {}'s row does not admit it",
