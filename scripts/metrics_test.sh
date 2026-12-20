@@ -32,6 +32,7 @@ schema="$here/metrics/schema.py"
 prune="$here/metrics/prune.py"
 dashboard="$here/metrics/dashboard.py"
 parts="$here/metrics/parts.py"
+single="$here/metrics/single.py"
 command -v python3 >/dev/null 2>&1 || { echo "python3 required" >&2; exit 1; }
 
 tmp="$(mktemp -d 2>/dev/null || mktemp -d -t minimal-metrics)"
@@ -1843,6 +1844,55 @@ build = ["graph"]
 build = ["build"]
 EOF
 
+# metrics/single.toml lists internals that have one owner file. The check
+# passes on the real tree, reports a copy outside the owner with its place,
+# accepts a kept copy only in a crate that layers.toml forbids from depending
+# on the owner's crate, and does not read test code.
+listed_internals_have_one_implementation() {
+    local out
+    out="$(python3 "$single" --root "$root")" \
+        && ok "every listed internal has one implementation: $(echo "$out" | tr '\n' ' ')" \
+        || bad "a listed internal has more than one implementation: $out"
+    local fixture="$tmp/single"
+    mkdir -p "$fixture/metrics" "$fixture/crates/owner/src" "$fixture/crates/user/src" "$fixture/crates/low/src"
+    printf 'schema = 1\n[layers]\nleaf = ["owner", "low"]\nproduct = ["user"]\n[allowed]\nleaf = []\nproduct = ["leaf"]\n' \
+        > "$fixture/metrics/layers.toml"
+    cat > "$fixture/metrics/single.toml" <<'TOML'
+schema = 1
+[[item]]
+name = "head"
+owner = "crates/owner/src/lib.rs"
+pattern = 'POST [^\s"]* HTTP/1\.1\\r\\nHost: localhost'
+sites = ["crates"]
+TOML
+    local name
+    for name in owner user low; do
+        printf '[package]\nname = "%s"\nversion = "0.0.0"\n' "$name" > "$fixture/crates/$name/Cargo.toml"
+    done
+    printf 'pub fn head() -> &%sstatic str {\n    "POST /p HTTP/1.1\\r\\nHost: localhost\\r\\n"\n}\n' "'" \
+        > "$fixture/crates/owner/src/lib.rs"
+    printf 'fn run() {}\n\n#[cfg(test)]\nmod tests {\n    const R: &str = "POST /p HTTP/1.1\\r\\nHost: localhost\\r\\n";\n}\n' \
+        > "$fixture/crates/user/src/lib.rs"
+    out="$(python3 "$single" --root "$fixture")" \
+        && [ "$out" = "pass head" ] && ok "a copy in test code is not an implementation" || bad "test code: '$out'"
+    printf '// "POST /p HTTP/1.1\\r\\nHost: localhost"\nfn send() {\n    let _ = "POST /q HTTP/1.1\\r\\nHost: localhost\\r\\n";\n}\n' \
+        >> "$fixture/crates/user/src/lib.rs"
+    out="$(python3 "$single" --root "$fixture")" || true
+    [ "$out" = 'FAIL head
+head: crates/user/src/lib.rs:9: let _ = "POST /q HTTP/1.1\r\nHost: localhost\r\n";' ] \
+        && ok "a second implementation is reported with its place" || bad "second implementation: '$out'"
+    printf '[[item.kept]]\npath = "crates/user/src/lib.rs"\nreason = "kept"\n' >> "$fixture/metrics/single.toml"
+    out="$(python3 "$single" --root "$fixture" | grep "kept copy")" || true
+    [ "$out" = "head: the kept copy in crates/user/src/lib.rs is in a crate that may depend on owner, so it should call crates/owner/src/lib.rs" ] \
+        && ok "a kept copy in a crate that may depend on the owner is reported" || bad "kept in a permitted crate: '$out'"
+    sed -i.bak 's#crates/user/src/lib.rs#crates/low/src/lib.rs#' "$fixture/metrics/single.toml"
+    mv "$fixture/crates/user/src/lib.rs" "$fixture/crates/low/src/lib.rs"
+    printf 'fn run() {}\n' > "$fixture/crates/user/src/lib.rs"
+    out="$(python3 "$single" --root "$fixture")" \
+        && [ "$out" = "pass head" ] && ok "a kept copy with a reason in a crate that may not depend on the owner passes" \
+        || bad "kept in a forbidden crate: '$out'"
+}
+
 all_cases=(
     snapshot_validates
     missing_tool_is_not_measured
@@ -1888,6 +1938,7 @@ all_cases=(
     allowed_name_rule_has_one_definition
     proof_list_names_the_crate_that_holds_each_proof
     no_mesh_build_option
+    listed_internals_have_one_implementation
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")
