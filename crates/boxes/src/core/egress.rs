@@ -1612,7 +1612,10 @@ mod tests {
             })
         );
         assert_eq!(
-            foreign_source(&summarize(&ipv4_frame(IPPROTO_TCP, [10, 1, 2, 3], 443)), LEASE),
+            foreign_source(
+                &summarize(&ipv4_frame(IPPROTO_TCP, [10, 1, 2, 3], 443)),
+                LEASE
+            ),
             None
         );
 
