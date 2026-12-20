@@ -9492,12 +9492,12 @@ mod tests {
     use std::time::Duration;
 
     use boxes::IpProto;
-    use boxes::core::egress::FrameVerdict;
     use switch::SwitchSubnet;
     use tokio::io::AsyncWriteExt;
 
     use crate::net::egress_gate::test_support::{
-        DEADLINE, arp_frame, expect_frame, expect_silence, gate_over, ipv4_frame, send_frame,
+        DEADLINE, arp_frame, expect_frame, expect_silence, gate_decides, gate_over, ipv4_frame,
+        send_frame,
     };
 
     use super::*;
@@ -9636,6 +9636,13 @@ mod tests {
 
         // Re-registering an address replaces the row with the newest declaration, even a wider one:
         // whether a re-declaration may widen is the registering side's contract, not the table's.
+        let outside = ipv4_frame(
+            Ipv4Addr::new(100, 64, 0, 9).octets(),
+            6,
+            [203, 0, 113, 7],
+            443,
+        );
+        assert!(gate_decides(&registry, &outside).is_err());
         let restated = registry.register(BoxRegistration::new(
             "web",
             Ipv4Addr::new(100, 64, 0, 9),
@@ -9651,21 +9658,8 @@ mod tests {
             restated_row.egress() != web.egress(),
             "the re-registration replaced the row the gate resolves"
         );
-        let outside = boxes::core::egress::summarize(&ipv4_frame(
-            Ipv4Addr::new(100, 64, 0, 9).octets(),
-            6,
-            [203, 0, 113, 7],
-            443,
-        ));
-        assert!(matches!(
-            boxes::core::egress::verdict(&outside, web.egress()),
-            FrameVerdict::Drop(_)
-        ));
         assert!(
-            matches!(
-                boxes::core::egress::verdict(&outside, restated_row.egress()),
-                FrameVerdict::Admit
-            ),
+            gate_decides(&registry, &outside).is_ok(),
             "the re-registration's reach is what the gate now decides by"
         );
     }
@@ -9691,16 +9685,8 @@ mod tests {
                     dynamic_allowed_range: None,
                 })
                 .expect("the default plan hands out a client box");
-            let outside = boxes::core::egress::summarize(&ipv4_frame(
-                row.switch_addr().octets(),
-                6,
-                dest,
-                443,
-            ));
-            matches!(
-                boxes::core::egress::verdict(&outside, row.egress()),
-                FrameVerdict::Admit
-            )
+            let outside = ipv4_frame(row.switch_addr().octets(), 6, dest, 443);
+            gate_decides(&registry, &outside).is_ok()
         };
         let reach = |phase, opt_out, egress| reach_to(phase, opt_out, egress, [203, 0, 113, 7]);
 
