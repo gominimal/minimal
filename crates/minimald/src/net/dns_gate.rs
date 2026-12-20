@@ -22,11 +22,17 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use super::policy::PolicyWarnLimiter;
 use super::switch::L4Packet;
 use boxes::core::dns_name;
-use boxes::core::egress::{self, EgressRules, InfrastructureDenySet};
+use boxes::core::egress::{self, EgressRules, InfrastructureDenySet, RebindingRefusal};
+
+use super::shared_decision::SharedRules;
 
 const DNS_PORT: u16 = 53;
 
 const COMPONENT: &str = "dns-gate";
+
+/// The destination port a refused answer's address is asked about, as a TCP connection. It is not the
+/// DNS port, which the shared decision opens at the box's resolver.
+const REFUSAL_PROBE_PORT: u16 = 443;
 
 /// A fixed window, because the upstream zone controls an answer's TTL. It bounds staleness only. The rebinding
 /// intersection is the defense. The box's libc holds no DNS cache, so every `getaddrinfo` re-admits. An established
@@ -104,6 +110,10 @@ pub(crate) struct DnsGate {
     /// The record `min box show <box> --network` reads. `None` when there is no box id to keep it under.
     refused_log: Option<Arc<super::refused_names::RefusedNameLog>>,
     steering: Option<Steered>,
+    /// The box's rules in the shared decision's terms. A refused answer is logged with the reason
+    /// the shared decision gives a connection to the same address. `None` logs the rebinding
+    /// intersection's own reason.
+    shared: Option<SharedRules>,
 }
 
 struct Steered {
@@ -277,7 +287,32 @@ impl DnsGate {
             refused: Mutex::new(RefusedNames::new(label, Instant::now())),
             refused_log: None,
             steering: None,
+            shared: None,
         }
+    }
+
+    /// Names each refused answer with the reason `rules` gives a direct connection to its address,
+    /// so a box that connects by name and a box that connects by address log one reason.
+    #[must_use]
+    pub(crate) fn with_shared_rules(mut self, rules: SharedRules) -> Self {
+        self.shared = Some(rules);
+        self
+    }
+
+    /// The reason a refused answer is logged under: the shared decision's reason for a TCP
+    /// connection to `address` at [`REFUSAL_PROBE_PORT`], or the rebinding intersection's reason
+    /// when there are no shared rules or they admit the address.
+    fn refusal_rule(&self, address: [u8; 4], refusal: RebindingRefusal) -> &'static str {
+        self.shared
+            .as_ref()
+            .and_then(|rules| {
+                super::switch::direct_connection_refusal(
+                    rules,
+                    Ipv4Addr::from(address),
+                    REFUSAL_PROBE_PORT,
+                )
+            })
+            .map_or_else(|| refusal.rule(), |shared| shared.rule)
     }
 
     /// Steers lookups of the credentialed names to the Box Egress Proxy when the policy's steering is `dns` or `both`.
@@ -658,7 +693,7 @@ impl DnsGate {
                 &self.label,
                 &asked,
                 Ipv4Addr::from(address),
-                refusal.rule(),
+                self.refusal_rule(address, refusal),
             );
         }
     }
@@ -871,7 +906,10 @@ pub(crate) mod tests {
                 allow_protocols: Some(vec![boxes::IpProto::Tcp]),
                 allow_subnets: Some(Vec::new()),
                 allow_dns_hosts: Some(vec!["example.com".to_string(), "other.example".to_string()]),
-                deny_subnets: Some(vec!["10.9.9.0/24".to_string()]),
+                deny_subnets: Some(vec![
+                    "10.9.9.0/24".to_string(),
+                    "203.0.113.0/24".to_string(),
+                ]),
             }),
             ingress: None,
             credentialed_upstream: None,
@@ -1741,7 +1779,7 @@ pub(crate) mod tests {
         let logged = capture.contents();
         for expected in [
             "an allowed name resolved into a refused range",
-            "rule_matched=\"dns-rebinding-infrastructure\"",
+            "rule_matched=\"egress-undeclared-subnet\"",
             "name=\"example.com\"",
             "answer=0.0.0.0",
             "name=\"other.example\"",
@@ -2035,7 +2073,7 @@ pub(crate) mod tests {
         let response = dns_response(
             "example.com.",
             &[
-                Ipv4Addr::new(10, 9, 9, 9),
+                Ipv4Addr::new(203, 0, 113, 9),
                 Ipv4Addr::new(169, 254, 169, 254),
             ],
         );
@@ -2053,10 +2091,10 @@ pub(crate) mod tests {
         for expected in [
             "an allowed name resolved into a refused range",
             "name=\"example.com\"",
-            "answer=10.9.9.9",
-            "rule_matched=\"dns-rebinding-denied-subnet\"",
+            "answer=203.0.113.9",
+            "rule_matched=\"egress-denied-subnet\"",
             "answer=169.254.169.254",
-            "rule_matched=\"dns-rebinding-infrastructure\"",
+            "rule_matched=\"egress-infrastructure-destination\"",
             "session_id=\"100.64.0.9\"",
         ] {
             assert!(
@@ -2109,6 +2147,67 @@ pub(crate) mod tests {
         assert!(
             logged.contains("name=\"other.example\"") && logged.contains("answer=10.9.9.10"),
             "the second name's line carries its own name and answer: {logged}"
+        );
+    }
+
+    /// The `rule_matched` value of the first captured line that contains `marker`.
+    fn rule_on(logged: &str, marker: &str) -> String {
+        let line = logged
+            .lines()
+            .find(|line| line.contains(marker))
+            .unwrap_or_else(|| panic!("no line carries {marker:?}: {logged}"));
+        let (_, rest) = line
+            .split_once("rule_matched=\"")
+            .unwrap_or_else(|| panic!("the line carries no rule_matched: {line}"));
+        rest.split('"').next().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn refused_by_name_and_by_address_share_a_reason() {
+        let capture = captured_log();
+        let mut harness = spawn_test_relay(&denied_range_egress());
+        let loopback = Ipv4Addr::LOCALHOST;
+
+        let by_address = egress_tcp_frame(LEASE, loopback, 443);
+        let sentinel = arp_frame(LEASE);
+        harness.box_end.write_all(&by_address).unwrap();
+        harness.box_end.write_all(&sentinel).unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(5), read_framed(&mut harness.switch))
+            .await
+            .expect("the relay keeps deciding")
+            .expect("the switch side stays open");
+        assert_eq!(next, sentinel, "the connection by address is refused");
+
+        let query = udp_payload_frame(
+            LEASE,
+            40000,
+            RESOLVER,
+            53,
+            &dns_query("example.com.", RecordType::A),
+        );
+        harness.box_end.write_all(&query).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), read_framed(&mut harness.switch))
+            .await
+            .expect("the query is forwarded")
+            .expect("the switch side stays open");
+        let reply = udp_payload_frame(
+            RESOLVER,
+            53,
+            LEASE,
+            40000,
+            &dns_response("example.com.", &[loopback]),
+        );
+        harness.switch.write_all(&wire_frame(&reply)).await.unwrap();
+        let _ = read_box_frame(&harness)
+            .await
+            .expect("the reply itself passes through");
+
+        let logged = capture.contents();
+        let by_address = rule_on(&logged, "remote_addr=127.0.0.1:443");
+        let by_name = rule_on(&logged, "answer=127.0.0.1");
+        assert_eq!(
+            by_name, by_address,
+            "a name that resolves to 127.0.0.1 is refused with the address's own reason: {logged}"
         );
     }
 

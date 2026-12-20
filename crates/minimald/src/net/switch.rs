@@ -1654,7 +1654,8 @@ impl BoxGate {
             &steered_hosts(policy),
             subnet.box_egress_proxy_address(),
             listener,
-        );
+        )
+        .with_shared_rules(shared_rules(policy, subnet, lease, hostname_proxy_port));
         // The receiving halves leave the gate when the relay's spawn takes them. Both channels are
         // bounded (see the field docs).
         let (resets, resets_rx) = mpsc::channel(RESET_CHANNEL_CAPACITY);
