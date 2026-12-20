@@ -4,7 +4,7 @@ plan aee37ba756f506eda549bcf24bfc6ac36c2b275d73cf692bed73a5c019c2cbf2
 ==== the crate's files
 whole a9673accec2019d87f3e10e3212b909dea7921d53cca3c1d34766ff4494252f4 Cargo.toml
 whole 5c47634aea89d43540188f85dca2b9d040ba405f132bdbb2491796a12c963312 README.md
-whole 136d3c7913b5dd838b3c7782949c26efea4a64526fc59ae0f613d59acb366544 axioms/AXIOMS.md
+whole 8660e36e2ccf0b4fc5a05d9dd43a06577d77dc44f51487fa6c8a18dee1fe80c3 axioms/AXIOMS.md
 whole 61fd0f3cb8352025e518561b089458a644e127eaed8342af5e64b4bb700bddfc axioms/proto/launch_proto.c
 whole 208c808edf05356ae611cce5f5205f2f12fcdab46bdfecb5beb66e27ba45bd90 axioms/proto/traces/lifeline-daemon-ends.log
 whole b8f73e0e0734ceb806c7500eab97b4b67f4f3453c4522c311bcc3839f653bce6 axioms/proto/traces/lifeline-exec-fails.log
@@ -10292,14 +10292,14 @@ whole aa20eeae96f499b2f3194fad34f6736d8d3fc310f40f710e86e1fbe8873c4f37 ../boxpla
 whole 7cba7ff664e5df05430da7fc86bd334201a1b7285896f70f888bae163a00d4e1 ../boxplan-probe/src/groups_sys.rs
 whole e259a9c1637b1bb5c6e72ce42e5d3ca6541ded50b8b891264c3b96b5ffb13808 ../boxplan-probe/src/handover.rs
 whole ec555a86b674fd6d89ea60e8cd36ad9066424a6343cd2f8ee3ea8cb849e8fbe5 ../boxplan-probe/src/lifetime.rs
-whole 07c33ac72391d83f1fde8c7b4b6044c10c5ed88ab0eb79ef36e522ae7530eb3e ../boxplan-probe/src/main.rs
+whole 88319b826e0dafb2ad128cad98e864e913ac3d4766988f62486a38c1d5b71e07 ../boxplan-probe/src/main.rs
 whole ef53bac2331d1ae843df921a4e9fe9a325feed1bbed3b351bd00753f88a4fdc4 ../boxplan-probe/src/mounts.rs
 whole 8801e2e6149d3fcebe2ba8350aa26fbf62a48595997ddc712207f953af203fa9 ../boxplan-probe/src/mounts_sys.rs
 whole aed47e596cf287a3f0b3cd61eebf6539dec5ebefe644c61eaad18d65c0b22a4d ../boxplan-probe/src/network.rs
 whole 3e54ef5321ddcdb4b2c01eaf5a594340f95dc709c27a7397662d8089d290ad32 ../boxplan-probe/src/network_sys.rs
 whole f930c7d07fee91621d037c99a837957de8ce6e2aa94f99b381b0387a8883925b ../boxplan-probe/src/orphan.rs
 whole bbd56ef1b295b5d73fef974ae852927bbea8e615b4e35a11bceea14a7bd82f97 ../boxplan-probe/src/shared.rs
-whole 4fdd8c64318108d6b5919c98bb1ef4f6523f3db8b1796114429135ef9a8e5ef8 ../boxplan-probe/src/sys.rs
+whole 7d315a89fd2b279cbc5e628ce3f1d1103e9c3abd149dc8f038224e35dff4bf8b ../boxplan-probe/src/sys.rs
 whole ebbd7f00c174c25e4ffdada3cbaf695e71a73d698b61f28ef5520d895838a131 ../boxplan-probe/Cargo.toml
 whole b782388a8aaa351cfd4848142d07691dc6cf7ba0ff7e6ec5052440ce8bce5667 ../fv-boxplan/Cargo.toml
 whole a1f6b32bc62151ce1975cef2e68b5cbb4fe188af1d078bf118ba5f792040b55e ../fv-model/Cargo.toml
@@ -10394,7 +10394,7 @@ absent ../fv-cert/build.rs
 absent ../fv-certfile/build.rs
 absent ../fv-recheck/build.rs
 whole 1c0cb3fde483d76b6b820d80a02d5e310d5abb57478400287c33c047361851bf ../../.github/workflows/ci-kani.yml
-whole 3c1712e95da33177ad8f2fc984e8a3138f1aa05649f0e385ddb02431e8eb36c9 ../../scripts/kani.sh
+whole 660c50b031eba608960073eb65480bea0d6b667989d8d75fb2a7a09933e24618 ../../scripts/kani.sh
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::no_order_of_steps_execs_before_the_full_drop
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::the_planned_drop_reaches_the_exec
 row ../../scripts/kani-harnesses.txt: boxplan cover duty::kani_proofs::a_good_launch_is_owed_each_thing_once
