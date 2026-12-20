@@ -9472,7 +9472,9 @@ fi
 # The answer is the refusal line: a lane passes a connection only when a new
 # line with its reason name appears in that lane's logs after the box opens
 # it. A native lane reads minimald's file log. A VM lane reads minvmd's file
-# log and the boot log, which carries the guest daemon's lines.
+# log and the boot log, which carries the guest daemon's lines. A file log
+# writes the reason as "rule_matched":"<reason>", the boot console as
+# rule_matched="<reason>", and the case accepts either form.
 SCSA_CONNECTIONS="203.0.113.7:443:egress-undeclared-subnet 10.1.2.3:443:egress-denied-subnet 169.254.169.254:80:egress-infrastructure-destination"
 scsa_cleanup() {
   [ -n "$SCSA_SID" ] && { mnl box rm --force "$SCSA_SID" >/dev/null 2>&1 || true; }
@@ -9483,31 +9485,26 @@ scsa_cleanup() {
 scsa_host() {
   if [ -n "$E2E_VM" ]; then echo "a VM (minvmd)"; else echo "native Linux (minimald)"; fi
 }
-# Every log line on this lane that carries rule_matched="$1".
-scsa_reason_lines() {
-  local needle="rule_matched=\"$1\""
+# Every log line on this lane that names a refusal reason, ANSI stripped.
+# A file log is JSON and writes the field as "rule_matched":"<reason>". The
+# boot console writes rule_matched="<reason>" with colour codes around it.
+scsa_lane_lines() {
   if [ -n "$E2E_VM" ]; then
-    minvmd_log_lines "$needle"
-    grep -h -- "$needle" \
-      "${MINVMD_BOOT_LOG:-$XDG_STATE_HOME/minimal/providers/local-minvmd0/boot.log}" 2>/dev/null
+    find "$XDG_STATE_HOME/minimal/logs" -name 'minvmd.log.*' -type f \
+      -exec cat {} + 2>/dev/null
+    cat "${MINVMD_BOOT_LOG:-$XDG_STATE_HOME/minimal/providers/local-minvmd0/boot.log}" 2>/dev/null
   else
     find "$XDG_STATE_HOME/minimal/logs" -name 'minimald.log.*' -type f \
-      -exec grep -h -- "$needle" {} + 2>/dev/null
-  fi
-  return 0
+      -exec cat {} + 2>/dev/null
+  fi | sed 's/\x1b\[[0-9;]*m//g' | grep -F 'rule_matched' || true
 }
-# Every log line on this lane that names a refusal, for the failure output.
+# Every log line on this lane that carries the refusal reason $1, in either form.
+scsa_reason_lines() {
+  scsa_lane_lines | grep -E -- "rule_matched(\":|=)\"$1\"" || true
+}
+# The newest refusal lines on this lane, for the failure output.
 scsa_refusal_lines() {
-  if [ -n "$E2E_VM" ]; then
-    minvmd_log_lines 'rule_matched=' | tail -n 20
-    grep -h -- 'rule_matched=' \
-      "${MINVMD_BOOT_LOG:-$XDG_STATE_HOME/minimal/providers/local-minvmd0/boot.log}" 2>/dev/null \
-      | tail -n 20
-  else
-    find "$XDG_STATE_HOME/minimal/logs" -name 'minimald.log.*' -type f \
-      -exec grep -h -- 'rule_matched=' {} + 2>/dev/null | tail -n 20
-  fi
-  return 0
+  scsa_lane_lines | tail -n 20
 }
 proof_same_connection_same_answer() {
 if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
@@ -9562,7 +9559,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
       echo "tcp $addr:$port refused on $(scsa_host) with reason $reason:"
       scsa_reason_lines "$reason" | tail -n "$((after - before))" | sed 's/^/  /'
     else
-      echo "::error::host $(scsa_host), connection tcp $addr:$port from box $SCSA_SID: no new log line names rule_matched=\"$reason\", the reason the table of network decisions gives this connection"
+      echo "::error::host $(scsa_host), connection tcp $addr:$port from box $SCSA_SID: no new log line names the refusal reason $reason, the reason the table of network decisions gives this connection"
       echo "--- curl stderr ---"; cat "$WORK/scsa-$addr.err" 2>/dev/null || true
       echo "--- the refusal lines on this lane, newest last ---"
       scsa_refusal_lines
