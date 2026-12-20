@@ -16,7 +16,7 @@ use netcore::plan::{Plan, PlanError};
 use netcore::policy::{self, Abilities, Declared, Enforced, Net, Rules, Section};
 use netcore::report::{self, Reported};
 use netcore::route::{Said, frame_of};
-use netcore::row::{Cidr, Dest, PROTO_TCP, PROTO_UDP, RowArm, decide_row};
+use netcore::row::{Cidr, Dest, PROTO_TCP, PROTO_UDP, RowArm, RowRules, decide_row};
 use netcore::split::Arm;
 
 use super::SwitchSubnet;
@@ -51,6 +51,10 @@ pub struct SharedRules {
     /// `allow_subnets` that does not cover the alias does not refuse them, because the VM host
     /// daemon's gate decides them against the current `[host-exposures]` table.
     host_alias_passed_on: bool,
+    /// The box runs at the host's address, so a frame to the host's loopback block is a
+    /// connection on the host itself and is decided by the box's rules, not refused as
+    /// infrastructure.
+    host_address: bool,
 }
 
 impl SharedRules {
@@ -69,8 +73,37 @@ impl SharedRules {
         lease: Ipv4Addr,
         alias_open: bool,
     ) -> Result<Self, PlanError> {
+        Self::compile(policy, subnet, lease, alias_open, false)
+    }
+
+    /// Compiles `policy` for a box at the host's address, whose connections leave from `source`
+    /// and cross no relay. It is [`Self::new`] with the host alias closed, except that TCP and UDP
+    /// to the host's loopback block `127.0.0.0/8` are decided by the box's protocol, deny and
+    /// allow rules, because the box's own listeners and the hostname proxy's loopback targets are
+    /// there.
+    ///
+    /// # Errors
+    ///
+    /// Returns the kernel's [`PlanError`] when `subnet` is too small to hold the switch's reserved
+    /// addresses and a lease.
+    pub fn for_host_address(
+        policy: Option<&boxes::BoxPolicy>,
+        subnet: SwitchSubnet,
+        source: Ipv4Addr,
+    ) -> Result<Self, PlanError> {
+        Self::compile(policy, subnet, source, false, true)
+    }
+
+    fn compile(
+        policy: Option<&boxes::BoxPolicy>,
+        subnet: SwitchSubnet,
+        lease: Ipv4Addr,
+        alias_open: bool,
+        host_address: bool,
+    ) -> Result<Self, PlanError> {
         let plan = Plan::new(u32::from(subnet.network()), subnet.prefix())?;
-        let declared = declared(policy);
+        let mut declared = declared(policy);
+        declared.host_address = host_address;
         let effective = match policy::effective(&declared, &HOST).enforced() {
             Enforced::Whole(effective) => effective,
             Enforced::Part(part) => part.accept(),
@@ -82,6 +115,7 @@ impl SharedRules {
             alias_open,
             hostname_proxy_port: None,
             host_alias_passed_on: false,
+            host_address,
         })
     }
 
@@ -233,12 +267,18 @@ pub fn shared_refusal(rules: &SharedRules, frame: &[u8]) -> Option<SharedRefusal
     let passed_on = rules.host_alias_passed_on
         && dst == rules.plan.host_alias()
         && (proto == PROTO_TCP || proto == PROTO_UDP);
-    let arm = decide_row(
-        &rules.plan,
-        rules.rules.get(),
-        rules.alias_open || passed_on,
-        dest,
-    );
+    let host_loopback =
+        rules.host_address && dst >> 24 == 127 && (proto == PROTO_TCP || proto == PROTO_UDP);
+    let arm = if host_loopback {
+        rules_arm(rules.rules.get(), dst, proto)
+    } else {
+        decide_row(
+            &rules.plan,
+            rules.rules.get(),
+            rules.alias_open || passed_on,
+            dest,
+        )
+    };
     let infrastructure = DropReason::InfrastructureDestination {
         dst: dst.to_be_bytes(),
         proto,
@@ -269,6 +309,34 @@ pub fn shared_refusal(rules: &SharedRules, frame: &[u8]) -> Option<SharedRefusal
         Reported::Internal => report::INFRASTRUCTURE,
     };
     Some(SharedRefusal::named(reason, rule))
+}
+
+/// The arm the box's own rules give `proto` to `dst`, in the order `decide_row` reads them: the
+/// protocols, then the denied subnets, then the allowed subnets.
+fn rules_arm(rules: &RowRules, dst: u32, proto: u8) -> RowArm {
+    let covers = |cidr: &Cidr| match cidr.prefix {
+        0 => true,
+        1..=32 => (dst ^ cidr.addr) >> (32 - u32::from(cidr.prefix)) == 0,
+        _ => false,
+    };
+    if rules
+        .allow_protocols
+        .as_ref()
+        .is_some_and(|list| !list.contains(&proto))
+    {
+        return RowArm::UndeclaredProtocol;
+    }
+    if rules.deny.iter().any(covers) {
+        return RowArm::DeniedSubnet;
+    }
+    if rules
+        .allow_subnets
+        .as_ref()
+        .is_some_and(|list| !list.iter().any(covers))
+    {
+        return RowArm::UndeclaredSubnet;
+    }
+    RowArm::Rules
 }
 
 /// The relay's drop reason for a frame the kernel reads as neither IPv4 nor ARP.

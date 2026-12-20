@@ -744,3 +744,91 @@ fn comparison_covers_recorded_and_generated_connections() {
         );
     }
 }
+
+/// A host-address caller's proxied requests, sent as direct TCP connections from the node's
+/// loopback address to the addresses a route can name: the node's own loopback address, a handed
+/// loopback address, and a box's lease on the switch. The shared decision must give each the
+/// answer and the reason the caller's compiled egress rules give it.
+#[test]
+fn host_address_caller_shared_decision_matches_verdict() {
+    use super::dns::{DEFAULT_HOST_ID, HostnameRegistry};
+    use super::switch::host_address_refusal;
+
+    let node = Ipv4Addr::LOCALHOST;
+    let targets = [
+        node,
+        Ipv4Addr::new(127, 0, 0, 9),
+        Ipv4Addr::from(u32::from(SUBNET.network()) + 20),
+    ];
+    let ports = [22u16, 53, 80, 443, 3000, 8080, 8118];
+    let mut rules = box_rules();
+    rules.extend([
+        BoxRules {
+            name: "loopback only",
+            policy: with_egress(egress_policy(Some(&["127.0.0.0/8"]), None, None)),
+        },
+        BoxRules {
+            name: "deny the node",
+            policy: with_egress(egress_policy(None, Some(&["127.0.0.1/32"]), None)),
+        },
+        BoxRules {
+            name: "udp only",
+            policy: with_egress(egress_policy(None, None, Some(&[IpProto::Udp]))),
+        },
+    ]);
+    let mut compared = 0;
+    let mut refused = BTreeSet::new();
+    let mut mismatches = Vec::new();
+    for case in &rules {
+        let policy = case
+            .policy
+            .clone()
+            .unwrap_or_else(|| boxes::BoxPolicy::new(None, None));
+        for hostname_proxy_port in [None, Some(8080)] {
+            let owner = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000002")
+                .expect("a literal UUID");
+            let mut registry = HostnameRegistry::new(DEFAULT_HOST_ID, false);
+            registry.register_caller(owner, "client", &policy, SUBNET, hostname_proxy_port);
+            let caller = registry
+                .caller_owning(owner, node)
+                .expect("a box with caller facts and no lease is a host-address caller");
+            let today = compiled_egress(Some(&policy), SUBNET, node, hostname_proxy_port);
+            for target in targets {
+                for port in ports {
+                    let frame = ipv4_frame(node, target, PROTO_TCP, port);
+                    let old = answer(egress::verdict(&egress::summarize(&frame), &today));
+                    let new = host_address_refusal(&caller, target, port).map_or_else(
+                        || "admit".to_owned(),
+                        |refusal| format!("drop {}", refusal.rule),
+                    );
+                    compared += 1;
+                    if new != "admit" {
+                        refused.insert(new.clone());
+                    }
+                    if old != new {
+                        mismatches.push(format!(
+                            "box rules {:?}, hostname proxy port {hostname_proxy_port:?}, tcp {target}:{port}: today {old}, shared {new}",
+                            case.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "the shared decision answers a host-address caller differently:\n{}",
+        mismatches.join("\n")
+    );
+    assert!(compared > 0);
+    for rule in [
+        "drop egress-undeclared-subnet",
+        "drop egress-undeclared-protocol",
+        "drop egress-denied-subnet",
+    ] {
+        assert!(
+            refused.contains(rule),
+            "no compared request was refused as {rule}: {refused:?}"
+        );
+    }
+}
