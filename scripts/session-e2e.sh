@@ -673,6 +673,7 @@ BBF_SEED_DIR="" # the build-box fetch proof's seed; removed on teardown
 EBR_LISTENER_PID="" # its host listener; killed on teardown
 EBR_LISTEN_PORT="" # the port the listener binds, beside the escape-union band
 HRF_SEED_DIR="" # the host_ip rules proof's seed; removed on teardown
+TP_HOST_DIR="" # the task run parity proof's host attachment dir; removed on teardown
 EBR_EXPECTED="" # the record the leg in progress expects; printed on failure
 NET080_SEED_DIR="" # seeded by the daemon-fetch proof below; removed on teardown
 # The classifier tree+table the daemon-fetch proof installs when the lane has
@@ -1645,6 +1646,7 @@ teardown() {
   [ -n "$EBR_SEED_DIR" ] && rm -rf "$EBR_SEED_DIR"
   [ -n "$BBF_SEED_DIR" ] && rm -rf "$BBF_SEED_DIR"
   [ -n "$HRF_SEED_DIR" ] && rm -rf "$HRF_SEED_DIR"
+  [ -n "$TP_HOST_DIR" ] && rm -rf "$TP_HOST_DIR"
   if [ -n "$EBR_LISTENER_PID" ]; then
     kill "$EBR_LISTENER_PID" 2>/dev/null || true
   fi
@@ -8723,14 +8725,84 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
   # A task's `~/` attachment names the box's own home, not the invoking user's:
   # a read-write file attachment is created there for the task's command.
   tp_expect 0 "ATTACHED" e2e-p-attachment
-  # An attachment entry that is not under `~/` refuses the run with exit 3.
+  # An attachment entry that is not under `~/` names a path on this machine,
+  # so the user's `[patches]` policy decides it. No rule decides this one and
+  # the run has no terminal to ask on, so it is refused with no box created.
+  # A box of a native daemon could mount it once approved, so that refusal
+  # offers the rule. A box in a VM could not, so that one says so instead.
+  tp_native=""
+  if [ -z "$E2E_VM" ] && [ "$(uname -s)" = Linux ]; then tp_native=1; fi
+  tp_why="would require approval"
+  [ -n "$tp_native" ] || tp_why="would run in a VM"
   tp_run "$TP_DIR" e2e-p-attachment-out
+  { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
+    && grep -qF "$tp_why" "$WORK/tp.err" \
+    && grep -qF "/etc/hostname" "$WORK/tp.err" \
+    && grep -qF "No box was created." "$WORK/tp.err"; } \
+    || tp_fail "an undecided task attachment outside ~/ was not refused with exit 3 before the create ($tp_why)"
+  echo "task run parity e2e-p-attachment-out: an undecided attachment outside ~/ refused OK"
+  # An entry the policy allows is mounted in a box of a native daemon, at
+  # the path it names: the host reads what the task wrote. A box in a VM
+  # does not see this machine's paths, so the run is refused before the
+  # create.
+  # The directory is this run's own, so the teardown removes only what the
+  # test made; hook_mktemp prints it with no symbolic link on the way. The
+  # user makes the parent, and the entry names a directory in it that does
+  # not exist yet, which the read-write mapping creates.
+  TP_HOST_DIR="$(hook_mktemp /var/tmp/mnl-e2e-p-host.XXXXXX)"
+  tp_host_entry="$TP_HOST_DIR/cache"
+  printf '\n[tasks.e2e-p-attachment-host]\nattachments.dir."%s" = "read-write"\nbash = "echo FROM_THE_BOX > %s/mark && echo WROTE"\n' \
+    "$tp_host_entry" "$tp_host_entry" >> "$TP_DIR/minimal.toml"
+  e2e_policy "[patches]
+allow = [\"$tp_host_entry\"]"
+  if [ -n "$tp_native" ]; then
+    tp_expect 0 "WROTE" e2e-p-attachment-host
+    [ "$(cat "$tp_host_entry/mark" 2>/dev/null)" = FROM_THE_BOX ] \
+      || tp_fail "the host did not see the file the task wrote in its approved attachment, which the mapping created"
+    echo "task run parity e2e-p-attachment-host: an approved attachment outside ~/ mounted OK"
+  else
+    tp_run "$TP_DIR" e2e-p-attachment-host
+    { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
+      && grep -qF "would run in a VM" "$WORK/tp.err" \
+      && grep -qF "No box was created." "$WORK/tp.err"; } \
+      || tp_fail "an approved task attachment outside ~/ was not refused before the create for a box in a VM"
+    echo "task run parity e2e-p-attachment-host: refused for a box in a VM OK"
+  fi
+  # A `deny` rule wins over the `allow` that names the same path: the run is
+  # refused with exit 3 before the create, on every lane, and writes nothing.
+  e2e_policy "[patches]
+allow = [\"$tp_host_entry\"]
+deny = [\"$tp_host_entry\"]"
+  rm -f "$tp_host_entry/mark"
+  tp_run "$TP_DIR" e2e-p-attachment-host
   # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
-  { [ "$tp_rc" = 3 ] \
-    && grep -qF "refused task 'e2e-p-attachment-out'" "$WORK/tp.err" \
-    && grep -qF 'its `attachments.file` entry `/etc/hostname` is not under `~/`' "$WORK/tp.err"; } \
-    || tp_fail "a task attachment outside ~/ was not refused with exit 3 and the refusal text"
-  echo "task run parity e2e-p-attachment-out: an attachment outside ~/ refused OK"
+  { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
+    && grep -qF 'The rule is in `[patches]`' "$WORK/tp.err" \
+    && grep -qF "No box was created." "$WORK/tp.err" \
+    && [ ! -e "$tp_host_entry/mark" ]; } \
+    || tp_fail "a task attachment the policy denies was not refused with exit 3 before the create"
+  echo "task run parity e2e-p-attachment-host: a denied attachment outside ~/ refused OK"
+  # An allowed entry inside another allowed entry that is read-write is
+  # refused with exit 3 before the create, naming both. For a box in a VM
+  # the run is refused before that, as any entry to be mounted is.
+  printf '\n[tasks.e2e-p-attachment-nested]\n%s\n%s\nbash = "echo NESTED > %s/mark"\n' \
+    "attachments.dir.\"$TP_HOST_DIR\" = \"read-write\"" \
+    "attachments.dir.\"$tp_host_entry\" = \"read-only\"" \
+    "$TP_HOST_DIR" >> "$TP_DIR/minimal.toml"
+  e2e_policy "[patches]
+allow = [\"$TP_HOST_DIR\", \"$tp_host_entry\"]"
+  tp_run "$TP_DIR" e2e-p-attachment-nested
+  tp_why="\"$tp_host_entry\" inside the read-write"
+  [ -n "$tp_native" ] || tp_why="would run in a VM"
+  { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
+    && grep -qF "$tp_why" "$WORK/tp.err" \
+    && grep -qF "No box was created." "$WORK/tp.err" \
+    && [ ! -e "$TP_HOST_DIR/mark" ]; } \
+    || tp_fail "an attachment inside a read-write attachment was not refused with exit 3 before the create"
+  echo "task run parity e2e-p-attachment-nested: an entry inside a read-write entry refused OK"
+  e2e_policy
+  rm -rf "$TP_HOST_DIR"
+  TP_HOST_DIR=""
 
   rm -rf "$TP_DIR/out"
   tp_expect 0 "" e2e-p-export
@@ -15890,11 +15962,9 @@ while True:
 #     not answer ARP for 100.64.255.252; the host stack peer does.
 #
 # And the delivery those two cases set up, read back out of the box: the
-# proxy's own acceptor is a later task, so the case that reads a delivered
-# connection's identity runs against the stand-in acceptor the daemon binds
-# when its environment carries MINVMD_BEP_STUB — a test/e2e surface that
-# presents the token and credential refusals the proxy is promised and answers
-# one line naming the source it was presented from.
+# case that reads a delivered connection's identity runs against the real
+# proxy the VM host daemon starts beside gvproxy, so it passes bep_live_gate
+# first, and reads the proxy's answer and its audit record for the box.
 proof_switch_steers_proxy_mac_frames_to_the_host_stack() {
   echo "::group::switch steers proxy-MAC frames to the host stack peer (NET-132)"
   if [ -z "${MINVMD_GVPROXY_BIN:-}" ]; then
@@ -15911,47 +15981,34 @@ proof_switch_steers_proxy_mac_frames_to_the_host_stack() {
   # host stack peer and its answer returned to this box only. NET-134 narrowed
   # the credentialed lane to the peer's one listener — every other frame to the
   # proxy's address is dropped at the gate by design, so no other port there can
-  # answer, let alone reset — and NET-132 left the listener's real acceptor to a
-  # later task: without MINVMD_BEP_STUB nothing binds the acceptor's socket and
-  # the pool resets the connection it just accepted, the acceptor-down answer, a
-  # race no case can read. So this case runs its daemon under the stand-in,
-  # whose one answer line names the source it was presented from, exactly as
-  # the proxy-source case below does, and reads two facts: the answer line —
-  # the frame reached the peer's pool and the delivery came back to this box —
-  # and the ARP entry the resolution left, which must name the peer's MAC, not
-  # the gateway's.
-  local bep_sid bep_ip proxy_ip proxy_mac proxy_port bep_sock sock_wait bep_mac_seen
+  # answer, let alone reset. Without a proxy behind the listener the pool resets
+  # the connection it just accepted, a race no case can read, so this case
+  # needs the real proxy, and reads two facts: the proxy's answer to a CONNECT
+  # and its audit record under this box's id — the frame reached the peer's
+  # pool and the delivery came back to this box — and the ARP entry the
+  # resolution left, which must name the peer's MAC, not the gateway's.
+  local bep_sid bep_ip proxy_ip proxy_mac proxy_port bep_sock sock_wait bep_mac_seen bep_mac_auth
   proxy_ip="100.64.255.252"
   proxy_mac="52:54:00:40:ff:fc"
   proxy_port="8118"
+  # The audit log outlives the run, so the host asked for carries this run's
+  # own name.
+  bep_mac_auth="e2e-bep-mac-$(date +%s)-$$.invalid:443"
 
-  # The stand-in is a daemon-side flag: the daemon this case's activation
-  # autospawns must inherit it, so stop whatever daemon an earlier case left
-  # on this host — both of the pair, the session daemon `mnl host stop` reaches
-  # and, on a VM lane, the host daemon `minvmd stop`, the one whose
-  # environment the flag must reach — and let the activation below spawn one
-  # carrying it, the same discipline the proxy-source and credentialed-lane
-  # cases use. Every exit drops the flag again (bep_mac_fail below and the OK
-  # tail), so no later case's autospawn inherits it; the daemon this case
-  # leaves does carry it, and of the cases that reuse that daemon the ARP
-  # one probes this address on a port its missing lane drops at the gate,
-  # before the pool the stand-in stands behind, while the github-only case's
-  # fetches never touch the listener.
-  mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true
-  if [ -n "$E2E_VM" ]; then
-    minvmd stop >/dev/null 2>&1 || true
+  # The proxy runs beside gvproxy in the VM host daemon. bep_live_gate
+  # restarts the daemon pair unless the running pair already has the proxy,
+  # and records the case as NOT RUN where no proxy can run.
+  if ! bep_live_gate switch_steers_proxy_mac_frames_to_the_host_stack no_sign_in; then
+    echo "::endgroup::"
+    return 0
   fi
-  export MINVMD_BEP_STUB=1
-  BEP_LIVE_DAEMON=""
 
   BEP_SEED_DIR="$(hook_mktemp /tmp/mnlbep.XXXXXX)"
   hook_seed_preamble > "$BEP_SEED_DIR/minimal.toml"
   mkdir "$BEP_SEED_DIR/.git"
 
-  # Every failure path below: drop the flag this case exported, then the
-  # seed dir, then the global diagnostics.
+  # Every failure path below: drop the seed dir, then the global diagnostics.
   bep_mac_fail() {
-    unset MINVMD_BEP_STUB
     rm -rf "$BEP_SEED_DIR"
     BEP_SEED_DIR=""
     fail
@@ -16012,59 +16069,57 @@ proof_switch_steers_proxy_mac_frames_to_the_host_stack() {
     bep_mac_fail
   }
 
-  # The stand-in's socket, the flag's receipt on the filesystem: assert it
-  # before the probe, so a daemon that came up without the flag fails here
-  # naming the cause instead of in a blank probe answer below.
+  # The proxy's socket: assert it before the probe, so a daemon whose proxy
+  # did not start fails here naming the cause instead of in a blank probe
+  # answer below.
   bep_sock="$XDG_STATE_HOME/minimal/providers/local-minvmd0/gvproxy-bep.sock"
   sock_wait=0
   until [ -S "$bep_sock" ]; do
     sock_wait=$((sock_wait + 1))
     if [ "$sock_wait" -gt 15 ]; then
-      echo "::error::the host daemon bound no stand-in socket at $bep_sock — this case's activation autospawned a daemon that did not carry MINVMD_BEP_STUB"
+      echo "::error::nothing bound the proxy's socket at $bep_sock — the VM host daemon did not start 'bep serve' there"
       bep_mac_fail
     fi
     sleep 1
   done
 
-  # The probe: the connection to the listener is accepted by the peer's pool,
-  # dialled through to the stand-in with this boot's token, and the acceptor's
-  # one answer line travels back to this box — so the probe must print that
-  # line on the box's stdout, where the greps below read it: socat's left
-  # address is an empty pipe and `-t 10` holds the connection open for the
-  # answer, the same shape the proxy-source case's probes use. The ARP entry
-  # the resolution left is read from the same box in the same exec, one more
-  # fact on the same stdout.
-  mnl box exec "$bep_sid" -- \
-    bash -c "printf '' | /usr/bin/socat -t 10 - TCP:$proxy_ip:$proxy_port,connect-timeout=15; cat /proc/net/arp" \
-    >"$WORK/bep-mac-answer.out" 2>"$WORK/bep-mac-probe.err" || true
-  if ! grep -q -- "source=$bep_ip:" "$WORK/bep-mac-answer.out"; then
-    echo "::error::the peer's listener did not answer a line naming the box's own switch address ($bep_ip) — the proxy-MAC frame did not complete a delivered connection to the host stack peer"
+  # The probe: the connection to the listener is accepted by the peer's pool
+  # and dialled through to the proxy with this boot's token. The box sends one
+  # CONNECT for a host no credentialed module names, and the proxy's 403
+  # travels back to this box. The proxy's audit record for that host must
+  # name this box's id. The ARP entry the resolution left is read from the
+  # same box after the probe.
+  if ! bep_connect_probe "$bep_sid" "$bep_mac_auth" "$proxy_ip:$proxy_port" \
+    "$WORK/bep-mac-answer.out" "$WORK/bep-mac-probe.err"; then
+    echo "::error::the box's connection to the proxy's address $proxy_ip:$proxy_port did not complete — the proxy-MAC frame did not complete a delivered connection to the host stack peer"
     echo "--- answer ---"; cat "$WORK/bep-mac-answer.out" 2>/dev/null || true
     echo "--- stderr ---"; cat "$WORK/bep-mac-probe.err" 2>/dev/null || true
     bep_mac_fail
   fi
-  if ! grep -q -- "destination=$proxy_ip:$proxy_port" "$WORK/bep-mac-answer.out"; then
-    echo "::error::the answer does not name the proxy's address $proxy_ip:$proxy_port as the destination"
-    echo "--- answer ---"; cat "$WORK/bep-mac-answer.out" 2>/dev/null || true
+  bep_probe_attributed switch_steers_proxy_mac_frames_to_the_host_stack "the box ($bep_ip)" \
+    "$bep_sid" "$bep_mac_auth" "$WORK/bep-mac-answer.out" || bep_mac_fail
+  mnl box exec "$bep_sid" -- sh -c 'cat /proc/net/arp' \
+    >"$WORK/bep-mac-arp.out" 2>"$WORK/bep-mac-arp.err" || {
+    echo "::error::could not read /proc/net/arp from the own-IP box"
+    cat "$WORK/bep-mac-arp.err" 2>/dev/null || true
     bep_mac_fail
-  fi
+  }
   # The answer alone does not prove the steer: an answer relayed from the
   # gateway's own stack would read the same. The ARP entry the connection's
   # resolution left names the MAC the frame went to, so the proof reads it
   # from the same box after the probe and requires the peer's MAC, not the
   # gateway's.
-  bep_mac_seen="$(awk -v ip="$proxy_ip" '$1 == ip { print $4; exit }' "$WORK/bep-mac-answer.out")"
+  bep_mac_seen="$(awk -v ip="$proxy_ip" '$1 == ip { print $4; exit }' "$WORK/bep-mac-arp.out")"
   if [ "$bep_mac_seen" != "$proxy_mac" ]; then
     echo "::error::the proxy's address resolved to '${bep_mac_seen:-<no entry>}' not the peer's $proxy_mac; the frame went to another stack, or the switch answered resolution itself"
-    cat "$WORK/bep-mac-answer.out" 2>/dev/null || true
+    cat "$WORK/bep-mac-arp.out" 2>/dev/null || true
     bep_mac_fail
   fi
 
   mnl box rm --force "$bep_sid" >/dev/null 2>&1 || true
   rm -rf "$BEP_SEED_DIR"
   BEP_SEED_DIR=""
-  unset MINVMD_BEP_STUB
-  echo "BEP MAC test OK: TCP from $bep_ip to $proxy_ip:$proxy_port resolved to $proxy_mac, reached the host stack peer and its answer came back"
+  echo "BEP MAC test OK: TCP from $bep_ip to $proxy_ip:$proxy_port resolved to $proxy_mac, reached the proxy, which audited the request under the box's id, and its answer came back"
   echo "::endgroup::"
 }
 
@@ -16341,10 +16396,11 @@ proof_published_proxy_routes_from_host() {
 # Secret Service on Linux, so on a Linux host where Secret Service does not
 # answer that case, or that leg of a case, is NOT RUN.
 #
-# A daemon an earlier case started under MINVMD_BEP_STUB runs the stand-in
-# in place of the proxy, so the first live case restarts the daemon pair
-# without the flag; BEP_LIVE_DAEMON records that the running pair has the
-# proxy, and every case that exports MINVMD_BEP_STUB clears it.
+# A daemon pair an earlier case started can lack the proxy or carry that
+# case's log filter, so the first live case restarts the pair.
+# BEP_LIVE_DAEMON records that the running pair has the proxy and this
+# gate's filter, and every case that restarts the pair on its own terms
+# clears it.
 BEP_LIVE_DAEMON=""
 bep_control_live() {
   python3 -c 'import socket, sys
@@ -16456,7 +16512,6 @@ bep_live_gate() {
     *) export RUST_LOG="${RUST_LOG:+$RUST_LOG,}bep=info" ;;
   esac
   if [ "$BEP_LIVE_DAEMON" != 1 ]; then
-    unset MINVMD_BEP_STUB
     mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true
     minvmd stop >/dev/null 2>&1 || true
     if ! mnl ls -o wide >/dev/null 2>"$WORK/bep-live-up.err"; then
@@ -16480,8 +16535,7 @@ bep_live_gate() {
 # Ordered late in the whole-lane run on purpose: it restarts the daemon (see
 # the RUST_LOG note inside) and nothing after it depends on the one before.
 # The proxy_sees_each_vm_box_by_its_switch_address case, which the dispatch
-# runs after this one, stops and respawns both daemons for its own filter
-# and stand-in.
+# runs after this one, stops and respawns both daemons for its own filter.
 # ---------------------------------------------------------------------------
 # GitHub grant proof (BEP-003, BEP-005): with a sign-in held and the Box
 # Egress Proxy running, two boxes that declare a GitHub grant start one after
@@ -18447,10 +18501,9 @@ proof_bep_dns_steering_fails_closed_end_to_end() {
     return 0
   fi
 
-  # A fresh pair: without MINVMD_BEP_STUB (the stand-in is not the proxy) and
-  # with the switch's debug records, which the UDP 443 rejection writes. The
-  # guest daemon takes its filter from the RUST_LOG minvmd starts with.
-  unset MINVMD_BEP_STUB
+  # A fresh pair with the switch's debug records, which the UDP 443
+  # rejection writes. The guest daemon takes its filter from the RUST_LOG
+  # minvmd starts with.
   BEP_LIVE_DAEMON=""
   mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true
   minvmd stop >/dev/null 2>&1 || true
@@ -23434,21 +23487,18 @@ proof_unpublished_port_refused_on_vm_host() {
 # The proxy sees each VM box by its own switch address (NET-132): a box's
 # connection to the proxy's address is delivered to the proxy's unix socket
 # carrying the box's own switch address in the delivery header, so the proxy
-# tells every box from every other — and from every host process. The real
-# proxy's acceptor is a later task, so this case reads the delivery's identity
-# from the stand-in acceptor the daemon binds when MINVMD_BEP_STUB is in its
-# environment: it takes this boot's token, refuses a connection that is not
-# the host daemon's own, and answers one line naming the source it was
-# presented from — the line this case reads back inside the box. Two boxes are
-# live at once, and each answer must name its own box's address, never the
-# other's. Gated on MINVMD_GVPROXY_BIN like the cases above: without a switch
-# there is no delivery to observe.
+# tells every box from every other — and from every host process. This case
+# reads the delivery's identity from the real proxy's audit log: each box
+# sends one CONNECT for a host of its own, and the proxy's audit record for
+# that host must name the box's own id, never the other box's. Two boxes are
+# live at once. Gated on MINVMD_GVPROXY_BIN like the cases above, because
+# without a switch there is no delivery to observe, and on bep_live_gate,
+# because without a proxy there is no audit record.
 #
-# It stops the daemon (so its own activations autospawn one carrying the
-# stand-in's flag) and leaves that daemon running behind it; the
-# credentialed-lane cases that follow stop the daemon again before each of
-# their own activations, so nothing after it depends on a daemon it did not
-# spawn.
+# It restarts the daemon pair under its own log filter and leaves that pair
+# running behind it. The credentialed-lane cases that follow stop the daemon
+# again before each of their own activations, so nothing after it depends on
+# a daemon it did not spawn.
 proof_proxy_sees_each_vm_box_by_its_switch_address() {
   echo "::group::proxy sees each VM box by its switch address (NET-132)"
   if [ -z "${MINVMD_GVPROXY_BIN:-}" ]; then
@@ -23457,22 +23507,17 @@ proof_proxy_sees_each_vm_box_by_its_switch_address() {
     return 0
   fi
 
-  # The stand-in acceptor is a daemon-side flag: the daemon this case's
-  # activations autospawn must inherit it, so stop whatever daemon an
-  # earlier case left on this host and let the activation below spawn one
-  # carrying it. "Whatever daemon" is both, the pair teardown stops: the
-  # session daemon `min host stop` reaches — and, on a VM lane, the host daemon
-  # `minvmd stop` does, which is the one whose environment the flag must
-  # reach. The MAC, ARP and github_only_allowlist cases above leave a minvmd
-  # running — the MAC case's carrying the stand-in flag its own probes read,
-  # the others carrying none — so an autospawn that finds whichever is there
-  # serves this case's boxes with a leftover's wiring; stop both, and the
-  # activation below spawns this case's own carrying the flag.
+  # The log filter below is a daemon-side setting: the daemon this case
+  # reads must inherit it, so stop whatever daemon an earlier case left on
+  # this host and let bep_live_gate below start one carrying it. "Whatever
+  # daemon" is both, the pair teardown stops: the session daemon
+  # `min host stop` reaches — and, on a VM lane, the host daemon
+  # `minvmd stop` does, which is the one whose environment the filter must
+  # reach.
   mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true
   if [ -n "$E2E_VM" ]; then
     minvmd stop >/dev/null 2>&1 || true
   fi
-  export MINVMD_BEP_STUB=1
   BEP_LIVE_DAEMON=""
 
   # The filter the daemon this case autospawns will read its log at. The
@@ -23486,7 +23531,7 @@ proof_proxy_sees_each_vm_box_by_its_switch_address() {
   # filter for this case's daemon only — it is spawned after this point —
   # keeping the CLI's modules at warn so the session-id extraction every
   # proof uses is untouched, and restore it on every exit (bep_fail and
-  # the OK tail below) so no later case inherits it. The stand-in's
+  # the OK tail below) so no later case inherits it. The proxy's
   # refusals and the pool's cap resets are WARN and surface either way;
   # it is the peer-up line and the delivered line that need this. The
   # widened value rides the guest's kernel boot line too, where it only
@@ -23530,10 +23575,9 @@ proof_proxy_sees_each_vm_box_by_its_switch_address() {
       echo "--- minvmd log: none (no minvmd.log* under $XDG_STATE_HOME/minimal/logs) ---"
     fi
   }
-  # Every failure path below: drop the flag and the widened filter this
-  # case exported, name the daemon's log, then the global diagnostics.
+  # Every failure path below: drop the widened filter this case exported,
+  # name the daemon's log, then the global diagnostics.
   bep_fail() {
-    unset MINVMD_BEP_STUB
     if [ -n "${bep_rust_log0:-}" ]; then
       export RUST_LOG="$bep_rust_log0"
     else
@@ -23551,6 +23595,20 @@ proof_proxy_sees_each_vm_box_by_its_switch_address() {
   if [ -n "$bep_log0" ]; then
     bep_log0_lines="$(wc -l <"$bep_log0" 2>/dev/null)" || bep_log0_lines=0
   fi
+
+  # The real proxy runs beside gvproxy in the VM host daemon. bep_live_gate
+  # starts the daemon pair under this case's filter, waits for the proxy to
+  # serve, and records the case as NOT RUN where no proxy can run.
+  if ! bep_live_gate proxy_sees_each_vm_box_by_its_switch_address no_sign_in; then
+    if [ -n "${bep_rust_log0:-}" ]; then
+      export RUST_LOG="$bep_rust_log0"
+    else
+      unset RUST_LOG
+    fi
+    echo "::endgroup::"
+    return 0
+  fi
+  bep_run="$(date +%s)-$$"
 
   # The probe's failure annotations: the facts that decide which leg of
   # the chain failed, each on its own `::error::` line — plain-text
@@ -23588,14 +23646,14 @@ proof_proxy_sees_each_vm_box_by_its_switch_address() {
       cross="$(tr '\n' ' ' <"$WORK/bep-box-$box-cross.err" 2>/dev/null | tail -c 300)"
       echo "::error::box $label's cross-probe to $proxy_ip:444 (unlistened) completed instead of being reset — unexpected; stderr: ${cross:-<empty>}"
     elif grep -q 'Connection refused' "$WORK/bep-box-$box-cross.err" 2>/dev/null; then
-      echo "::error::box $label's cross-probe to $proxy_ip:444 got the peer's RST — the box-to-peer path answers; the failure is at the pool's :$proxy_port listener or the delivery's dial to the stand-in"
+      echo "::error::box $label's cross-probe to $proxy_ip:444 got the peer's RST — the box-to-peer path answers; the failure is at the pool's :$proxy_port listener or the delivery's dial to the proxy"
     else
       cross="$(tr '\n' ' ' <"$WORK/bep-box-$box-cross.err" 2>/dev/null | tail -c 300)"
       echo "::error::box $label's cross-probe to $proxy_ip:444 was not reset either — the box-to-peer path itself is down in this daemon; stderr: ${cross:-<empty>}"
     fi
   }
 
-  local proxy_ip proxy_port bepb_sid_a bepb_sid_b bepb_ip_a bepb_ip_b bep_sock bep_wait
+  local proxy_ip proxy_port bepb_sid_a bepb_sid_b bepb_ip_a bepb_ip_b bep_sock bep_wait bep_auth
   proxy_ip="100.64.255.252"
   proxy_port="8118"
 
@@ -23630,48 +23688,32 @@ proof_proxy_sees_each_vm_box_by_its_switch_address() {
   }
   bepb_sid_b="$(printf '%s\n' "$bepb_sid_b" | tail -n1 | tr -d '\r')"
 
-  # The stand-in's socket is the one host-side fact the flag buys: the
-  # daemon binds it at boot — only under MINVMD_BEP_STUB — at the path
-  # beside the switch socket. Assert it exists before any box probes the
-  # proxy's address: a daemon that came up without the flag binds none,
-  # and failing here names the cause and the daemon's own log, instead of
-  # a box's blank answer far below. Activation above waited out the
-  # daemon's boot, so the socket should be there at once; the wait bounds
-  # only a slow bind.
+  # The proxy's socket: bep_live_gate saw the proxy's control socket, and
+  # this is the listener the delivery dials. Assert it exists before any box
+  # probes the proxy's address, so a proxy that did not bind it fails here
+  # naming the cause and the daemon's own log, instead of a box's blank
+  # answer far below.
   bep_sock="$XDG_STATE_HOME/minimal/providers/local-minvmd0/gvproxy-bep.sock"
   bep_wait=0
   until [ -S "$bep_sock" ]; do
     bep_wait=$((bep_wait + 1))
     if [ "$bep_wait" -gt 15 ]; then
-      echo "::error::the host daemon bound no stand-in socket at $bep_sock — the daemon this case's activation autospawned did not carry MINVMD_BEP_STUB, or died before the wiring that binds one"
+      echo "::error::nothing bound the proxy's socket at $bep_sock — the VM host daemon did not start 'bep serve' there"
       bep_fail
     fi
     sleep 1
   done
 
-  # The socket only says the daemon bound the stand-in — the stand-in is
-  # bound before the switch is even spawned, so a daemon whose switch
-  # never came up looks identical to a healthy one to the wait above, and
-  # every probe below would fail in terms of a peer that is not there.
-  # (A switch that will not come up under this case's flag fails the
-  # daemon's boot outright, and so does a stand-in that will not bind, so
-  # an activation that got this far means a daemon that started both —
-  # but assert it from the daemon's own log rather than trust the bind;
-  # if a line never appears, the tail below names the spawn that failed.
-  # A stand-in bind failure no longer boots on degraded — it fails the
-  # boot where the bind happens, so it never reaches this gate as a
-  # booted daemon at all: the activation above dies waiting on a daemon
-  # that never came up, its own words in the supervisor's run.log on the
-  # stderr the detached supervisor keeps.) Both lines the gate waits for are
-  # this case's daemon's own records: the stand-in's is written only under
-  # MINVMD_BEP_STUB — the flag's receipt in the daemon's voice, not just
-  # the socket file the wait above saw — and the switch's proves the peer
-  # came up behind it; bep_case_log scopes out every earlier daemon's
-  # identical lines.
+  # The socket only says the proxy bound its listener, so a daemon whose
+  # switch never came up looks identical to a healthy one to the wait above,
+  # and every probe below would fail in terms of a peer that is not there.
+  # Both lines the gate waits for are this case's daemon's own records: the
+  # proxy's start and the switch's peer. bep_case_log scopes out every
+  # earlier daemon's identical lines.
   bep_peer_seen=0
   bep_wait=0
   while [ "$bep_wait" -le 15 ]; do
-    if bep_case_log | grep -q 'box egress proxy stand-in acceptor up' \
+    if bep_case_log | grep -q 'box egress proxy started' \
       && bep_case_log | grep -q 'host gvproxy switch up; box egress proxy peer started'; then
       bep_peer_seen=1
       break
@@ -23687,7 +23729,7 @@ proof_proxy_sees_each_vm_box_by_its_switch_address() {
     sleep 1
   done
   if [ "$bep_peer_seen" -ne 1 ]; then
-    echo "::error::the daemon's log never named its box egress proxy surface (waited ${bep_wait}s among this case's lines for 'box egress proxy stand-in acceptor up' and 'host gvproxy switch up; box egress proxy peer started')"
+    echo "::error::the daemon's log never named its box egress proxy surface (waited ${bep_wait}s among this case's lines for 'box egress proxy started' and 'host gvproxy switch up; box egress proxy peer started')"
     bep_fail
   fi
 
@@ -23756,82 +23798,56 @@ proof_proxy_sees_each_vm_box_by_its_switch_address() {
 
   # socat carries the probe, as in the cases above (a launcher baseline
   # package every box ships at /usr/bin). The connection to the proxy's
-  # address on its listener port is accepted by the delivery's pool, dialled
-  # through to the stand-in acceptor with this boot's token and the fixed
-  # header, and the acceptor's one answer line travels back through the
-  # delivery to this box — so the probe must print that line on the box's
-  # stdout, where the greps below read it: socat's left address is an empty
-  # pipe and `-t 10` holds the connection open for the answer once that pipe
-  # reaches EOF, the same shape the hostname-proxy case's bogus-head probe
-  # uses. A `/dev/null` left address — the shape the ARP case above uses,
-  # which reads only the ARP entry its connect leaves behind — would hand the
-  # answer to /dev/null and leave this case's greps with nothing to read.
+  # address on its listener port is accepted by the delivery's pool and
+  # dialled through to the proxy with this boot's token and the box's
+  # header. Each box sends one CONNECT for a host of its own, which no
+  # credentialed module names, so the proxy answers 403 and audits the
+  # request under the box id the delivery gave it.
   mnl box exec "$bepb_sid_a" -- bash -c 'test -x /usr/bin/socat' >/dev/null 2>&1 || {
     echo "::error::box A has no socat at /usr/bin/socat (a launcher baseline package — every box ships one)"
     bep_fail
   }
-  mnl box exec "$bepb_sid_a" -- \
-    bash -c "printf '' | /usr/bin/socat -t 10 - TCP:$proxy_ip:$proxy_port,connect-timeout=15" \
-    >"$WORK/bep-box-a-answer.out" 2>"$WORK/bep-box-a-answer.err" || {
-    echo "::error::box A's connection to the proxy's address did not complete"
-    cat "$WORK/bep-box-a-answer.err" 2>/dev/null || true
-    bep_probe_diagnostics a "$bepb_sid_a"
-    bep_fail
-  }
-  mnl box exec "$bepb_sid_b" -- \
-    bash -c "printf '' | /usr/bin/socat -t 10 - TCP:$proxy_ip:$proxy_port,connect-timeout=15" \
-    >"$WORK/bep-box-b-answer.out" 2>"$WORK/bep-box-b-answer.err" || {
-    echo "::error::box B's connection to the proxy's address did not complete"
-    cat "$WORK/bep-box-b-answer.err" 2>/dev/null || true
-    bep_probe_diagnostics b "$bepb_sid_b"
-    bep_fail
-  }
-
-  # Each answer names its own box's lease address as the source and the
-  # proxy's address as the destination — and never the other box's address,
-  # which is what makes the delivery's identity worth having.
   for box in a b; do
-    ip_var="bepb_ip_$box"
-    box_ip="${!ip_var}"
-    if ! grep -q -- "source=$box_ip:" "$WORK/bep-box-$box-answer.out"; then
-      echo "::error::the proxy did not see box $box's connection from its own switch address ($box_ip)"
-      echo "--- answer ---"; cat "$WORK/bep-box-$box-answer.out" 2>/dev/null || true
-      echo "--- stderr ---"; cat "$WORK/bep-box-$box-answer.err" 2>/dev/null || true
-      sid_var="bepb_sid_$box"
+    sid_var="bepb_sid_$box"
+    bep_auth="e2e-bep-box-$box-$bep_run.invalid:443"
+    bep_connect_probe "${!sid_var}" "$bep_auth" "$proxy_ip:$proxy_port" \
+      "$WORK/bep-box-$box-answer.out" "$WORK/bep-box-$box-answer.err" || {
+      echo "::error::box $box's connection to the proxy's address did not complete"
+      cat "$WORK/bep-box-$box-answer.err" 2>/dev/null || true
       bep_probe_diagnostics "$box" "${!sid_var}"
       bep_fail
-    fi
-    if ! grep -q -- "destination=$proxy_ip:$proxy_port" "$WORK/bep-box-$box-answer.out"; then
-      echo "::error::box $box's answer does not name the proxy's address as the destination"
-      echo "--- answer ---"; cat "$WORK/bep-box-$box-answer.out" 2>/dev/null || true
-      sid_var="bepb_sid_$box"
-      bep_probe_diagnostics "$box" "${!sid_var}"
-      bep_fail
-    fi
+    }
   done
-  if grep -q -- "source=$bepb_ip_b:" "$WORK/bep-box-a-answer.out"; then
-    echo "::error::box A's connection was presented from box B's address ($bepb_ip_b)"
-    cat "$WORK/bep-box-a-answer.out" 2>/dev/null || true
-    bep_fail
-  fi
-  if grep -q -- "source=$bepb_ip_a:" "$WORK/bep-box-b-answer.out"; then
-    echo "::error::box B's connection was presented from box A's address ($bepb_ip_a)"
-    cat "$WORK/bep-box-b-answer.out" 2>/dev/null || true
-    bep_fail
-  fi
+
+  # Each request is recorded under its own box's id, and never the other
+  # box's, which is what makes the delivery's identity worth having. Each
+  # box asked for its own host, so a record under the other box's id shows
+  # as a wrong subject.
+  for box in a b; do
+    sid_var="bepb_sid_$box"
+    ip_var="bepb_ip_$box"
+    bep_auth="e2e-bep-box-$box-$bep_run.invalid:443"
+    bep_probe_attributed proxy_sees_each_vm_box_by_its_switch_address "box $box (${!ip_var})" \
+      "${!sid_var}" "$bep_auth" "$WORK/bep-box-$box-answer.out" || {
+      bep_probe_diagnostics "$box" "${!sid_var}"
+      bep_fail
+    }
+  done
 
   mnl box rm --force "$bepb_sid_a" >/dev/null 2>&1 || true
   mnl box rm --force "$bepb_sid_b" >/dev/null 2>&1 || true
   rm -rf "$BEPB_SEED_DIR_A" "$BEPB_SEED_DIR_B"
   BEPB_SEED_DIR_A=""
   BEPB_SEED_DIR_B=""
-  unset MINVMD_BEP_STUB
   if [ -n "${bep_rust_log0:-}" ]; then
     export RUST_LOG="$bep_rust_log0"
   else
     unset RUST_LOG
   fi
-  echo "proxy sees each VM box by its switch address OK (box A from $bepb_ip_a, box B from $bepb_ip_b)"
+  # The running daemon carries this case's log filter, so a later live case
+  # restarts the pair with its own.
+  BEP_LIVE_DAEMON=""
+  echo "proxy sees each VM box by its switch address OK (box A's request from $bepb_ip_a and box B's from $bepb_ip_b, each audited under its own box's id)"
   echo "::endgroup::"
 }
 
@@ -23914,9 +23930,6 @@ cred_begin() {
   fi
 }
 cred_restore() {
-  if [ -n "${CRED_STUB:-}" ]; then
-    unset MINVMD_BEP_STUB CRED_STUB
-  fi
   if [ -n "$cred_rust_log0" ]; then
     export RUST_LOG="$cred_rust_log0"
   else
@@ -23963,8 +23976,71 @@ cred_box_ip() {
        /\/32 host LOCAL/ && addr !~ /^127\./ { print addr; exit }' "$out"
 }
 
+# The cases below read the real Box Egress Proxy. A box sends one CONNECT
+# for a host no credentialed module names. The proxy answers 403 and writes
+# one audit record for it, whose subject is the box id the proxy's listener
+# was given for the connection and whose upstream is the host asked for.
+# The box id is the box's id without its dashes, as ahm_subject prints it.
+#
+# bep_connect_probe <sid> <authority> <proxy ip:port> <out> <err>: sends
+# the CONNECT for <authority> from inside box <sid>, and leaves the proxy's
+# answer in <out> and socat's stderr in <err>. Returns socat's status.
+bep_connect_probe() {
+  mnl box exec "$1" -- \
+    bash -c "printf 'CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n' '$2' '$2' | /usr/bin/socat -t 10 - TCP:$3,connect-timeout=15" \
+    >"$4" 2>"$5"
+}
+# bep_audit_subjects <authority>: prints the subject of each record in the
+# proxy's audit log whose upstream is <authority>, one per line. Waits up
+# to 10 s for the first, and prints nothing if none comes.
+bep_audit_subjects() {
+  # This reads the real home, which no earlier subshell export changes.
+  # shellcheck disable=SC2031
+  local as_dir="$HOME/.minimal/bep/audit" as_out as_wait=0
+  while [ "$as_wait" -le 10 ]; do
+    as_out="$(cat "$as_dir"/audit-*.jsonl 2>/dev/null | python3 -c '
+import json, sys
+want = sys.argv[1]
+for line in sys.stdin:
+    try:
+        record = json.loads(line)
+    except ValueError:
+        continue
+    if record.get("upstream") == want:
+        print(record.get("subject", ""))
+' "$1" || true)"
+    if [ -n "$as_out" ]; then
+      printf '%s\n' "$as_out"
+      return 0
+    fi
+    as_wait=$((as_wait + 1))
+    sleep 1
+  done
+}
+# bep_probe_attributed <case> <box label> <sid> <authority> <answer file>:
+# asserts that the proxy answered the box's CONNECT with 403 and that the
+# proxy's audit log holds exactly one record for <authority>, under the
+# box's own id. Prints the record's subject, or the error and returns 1.
+bep_probe_attributed() {
+  local pa_case="$1" pa_box="$2" pa_sid="$3" pa_auth="$4" pa_answer="$5" pa_want pa_got
+  if [[ "$(head -n1 "$pa_answer" 2>/dev/null | tr -d '\r')" != "HTTP/1.1 403"* ]]; then
+    echo "::error::$pa_case: the proxy did not answer $pa_box's CONNECT for $pa_auth with 403"
+    echo "--- answer ---"; cat "$pa_answer" 2>/dev/null || true
+    return 1
+  fi
+  pa_want="$(ahm_subject "$pa_sid")"
+  pa_got="$(bep_audit_subjects "$pa_auth")"
+  if [ "$pa_got" != "$pa_want" ]; then
+    echo "::error::$pa_case: the proxy's audit log does not hold one record for $pa_auth under $pa_box's id $pa_want (subjects found: ${pa_got:-none})"
+    # shellcheck disable=SC2031
+    tail -n5 "$HOME/.minimal/bep/audit"/audit-*.jsonl 2>/dev/null | sed 's/^/  /'
+    return 1
+  fi
+  echo "proxy audit: $pa_box's CONNECT for $pa_auth is recorded under its own id $pa_got"
+}
+
 # The lane's half: a box that declared a credentialed upstream reaches the
-# proxy's acceptor — the listener, the one destination and port its rules
+# proxy — the listener, the one destination and port its rules
 # never decide — under rules that deny everything, and no other host
 # address or port answers it, and nothing else at the proxy's own address
 # does either.
@@ -23973,11 +24049,9 @@ cred_box_ip() {
 # before the frame ever reaches the shared switch, and the VM host's gate
 # on the far side — NET-134's "whatever its egress rules" binds both, or
 # the connection dies inside the guest and the gate's lane arm is never
-# even reached. The acceptor is the stand-in the daemon binds under
-# MINVMD_BEP_STUB (the proxy document is a later task; NET-132 set the
-# stand-in up to answer one line naming the source it was presented from),
-# so this case restarts the daemon carrying the flag, exactly as the
-# proxy-source case does.
+# even reached. The listener is the real proxy's, so the case passes
+# bep_live_gate, sends one CONNECT for a host of its own and reads the
+# proxy's 403 and its audit record under the box's id.
 proof_deny_all_box_reaches_proxy_and_no_other_host_port() {
   echo "::group::a deny-all box on a credentialed lane reaches the proxy and no other host port (NET-134)"
   if [ -z "${MINVMD_GVPROXY_BIN:-}" ]; then
@@ -23988,11 +24062,17 @@ proof_deny_all_box_reaches_proxy_and_no_other_host_port() {
 
   local probe_start_ms probe_ms
   cred_begin
-  export MINVMD_BEP_STUB=1
   BEP_LIVE_DAEMON=""
-  CRED_STUB=1
+  if ! bep_live_gate deny_all_box_reaches_proxy_and_no_other_host_port no_sign_in; then
+    cred_restore
+    echo "::endgroup::"
+    return 0
+  fi
 
-  local proxy_ip proxy_port host_alias lane_sid lane_ip sock sock_wait
+  local proxy_ip proxy_port host_alias lane_sid lane_ip sock sock_wait lane_auth
+  # The audit log outlives the run, so the host asked for carries this run's
+  # own name.
+  lane_auth="e2e-cred-lane-$(date +%s)-$$.invalid:443"
   proxy_ip="100.64.255.252"
   proxy_port="8118"
   host_alias="100.64.255.254"
@@ -24018,15 +24098,15 @@ proof_deny_all_box_reaches_proxy_and_no_other_host_port() {
   lane_sid="$(printf '%s\n' "$lane_sid" | tail -n1 | tr -d '\r')"
   cred_wait_registered "the deny-all lane box" "e2e-cred-lane"
 
-  # The stand-in's socket, the flag's receipt on the filesystem: assert it
-  # before any probe, so a daemon that came up without the flag fails here
-  # naming the cause instead of in a blank probe answer below.
+  # The proxy's socket: assert it before any probe, so a daemon whose proxy
+  # did not start fails here naming the cause instead of in a blank probe
+  # answer below.
   sock="$XDG_STATE_HOME/minimal/providers/local-minvmd0/gvproxy-bep.sock"
   sock_wait=0
   until [ -S "$sock" ]; do
     sock_wait=$((sock_wait + 1))
     if [ "$sock_wait" -gt 15 ]; then
-      echo "::error::the host daemon bound no stand-in socket at $sock — this case's activation autospawned a daemon that did not carry MINVMD_BEP_STUB"
+      echo "::error::nothing bound the proxy's socket at $sock — the VM host daemon did not start 'bep serve' there"
       cred_fail
     fi
     sleep 1
@@ -24046,29 +24126,20 @@ proof_deny_all_box_reaches_proxy_and_no_other_host_port() {
 
   # The positive probe first, so the negatives below are read against a
   # fabric it just proved alive: the connection to the proxy's address on
-  # its listener port is delivered to the stand-in, whose one answer line
-  # travels back to the box naming the source it was presented from (the
-  # same probe shape the proxy-source case reads). socat's left address is
-  # an empty pipe and `-t 10` holds the connection open for the answer.
-  mnl box exec "$lane_sid" -- \
-    bash -c "printf '' | /usr/bin/socat -t 10 - TCP:$proxy_ip:$proxy_port,connect-timeout=15" \
-    >"$WORK/cred-lane-answer.out" 2>"$WORK/cred-lane-answer.err" || {
+  # its listener port is delivered to the proxy. The box sends one CONNECT
+  # for a host no credentialed module names, and the proxy's 403 travels
+  # back to the box. The proxy's audit record for that host names the box
+  # it attributed the connection to (the same probe the proxy-source case
+  # reads).
+  bep_connect_probe "$lane_sid" "$lane_auth" "$proxy_ip:$proxy_port" \
+    "$WORK/cred-lane-answer.out" "$WORK/cred-lane-answer.err" || {
     echo "::error::the deny-all lane box's connection to the proxy's address did not complete"
     echo "the demand crosses both legs: the box's in-VM relay must admit the proxy's address as the lane's infrastructure under the box's own deny (NET-134 over NET-062), and the VM host's gate must admit it under the row's declared lane — a drop on either leg ends the connect here"
     cat "$WORK/cred-lane-answer.err" 2>/dev/null || true
     cred_fail
   }
-  if ! grep -q -- "source=$lane_ip:" "$WORK/cred-lane-answer.out"; then
-    echo "::error::the acceptor did not see the deny-all lane box's connection from its own switch address ($lane_ip)"
-    echo "--- answer ---"; cat "$WORK/cred-lane-answer.out" 2>/dev/null || true
-    echo "--- stderr ---"; cat "$WORK/cred-lane-answer.err" 2>/dev/null || true
-    cred_fail
-  fi
-  if ! grep -q -- "destination=$proxy_ip:$proxy_port" "$WORK/cred-lane-answer.out"; then
-    echo "::error::the acceptor's answer does not name the proxy's address as the destination"
-    echo "--- answer ---"; cat "$WORK/cred-lane-answer.out" 2>/dev/null || true
-    cred_fail
-  fi
+  bep_probe_attributed deny_all_box_reaches_proxy_and_no_other_host_port "the deny-all lane box ($lane_ip)" \
+    "$lane_sid" "$lane_auth" "$WORK/cred-lane-answer.out" || cred_fail
 
   # And no other host port: the same box, the same socat, at the host alias
   # — the host's exposure address on the switch, the one a configured host
@@ -24140,6 +24211,9 @@ proof_deny_all_box_reaches_proxy_and_no_other_host_port() {
   rm -rf "$CRED_LANE_SEED_DIR"
   CRED_LANE_SEED_DIR=""
   cred_restore
+  # The running daemon carries this case's log filter, so a later live case
+  # restarts the pair with its own.
+  BEP_LIVE_DAEMON=""
   echo "a deny-all box on a credentialed lane reaches the proxy and no other host port OK (from $lane_ip to $proxy_ip:$proxy_port; silence at the address's other ports)"
   echo "::endgroup::"
 }
@@ -24333,43 +24407,43 @@ proof_box_without_credentialed_lane_cannot_reach_proxy() {
 # process's absence, each named in the VM host daemon's own log.
 #
 #   * the delivery's identity (NET-132): two deny-all boxes on credentialed
-#     lanes connect at once, and the stand-in acceptor's answer names each
-#     one's own switch address as its connection's source, never the other
-#     box's — the case prints each answer, the source as the acceptor saw
-#     it;
+#     lanes each send the real proxy a CONNECT for a host of their own, and
+#     the proxy's audit log records each request under its own box's id,
+#     never the other box's. The pool's delivery record names each box's
+#     own switch address as the source it dialled the proxy from. The case
+#     prints each audit subject and each delivery record;
 #   * the attachment's lifecycle (NET-133): the host daemon's log holds one
 #     attachment issued per live box, from the host-side registration that
 #     published the row — the credentialed lane travelling with the lane
 #     boxes' attachment and absent from the laneless box's — each issued
 #     ahead of the box's first delivered connection, and the ended box's
-#     withdrawn with its row while its sibling's second connection is
-#     still answered from its own address;
+#     withdrawn with its row while its sibling's second request is still
+#     recorded under its own id;
 #   * the lane's necessity (NET-134): a third box with no lane — rules open
 #     to every address, so only the lane's absence can refuse — gets silence at the
 #     proxy's address while its control probe to the node's own address is
 #     reset through the same fabric, the host gate's log says nothing, and
 #     no delivery is ever recorded for its address;
 #   * the host process's (NET-132's IF-clause): a process outside every
-#     box — this script — connects straight to the acceptor's own unix
-#     socket, which only the same user may hold, and is refused before it
-#     is presented: on Linux the kernel names the unix peer's process and
-#     this script's is not the host daemon's; off Linux no pid comes with
-#     the credentials, so the per-boot token is the whole of what a host
-#     process must hold, and this one holds none. Either way the acceptor
-#     answers with no bytes and audits the refusal.
+#     box — this script — connects straight to the proxy's own unix
+#     socket, which only the same user may hold, and presents nothing. The
+#     per-boot token is what a host process must hold, and this one holds
+#     none, so the proxy answers with no bytes and its log names the
+#     refusal as short_presentation.
 #
 # The daemon's log is the diagnostics this run owes: the case asserts and
 # prints each attachment (issue and withdrawal) and each delivery, scoped
-# by cred_case_log to the lines this case's own daemon wrote. Every
-# surface it reads is the VM host daemon's — the stand-in acceptor
-# MINVMD_BEP_STUB binds, the attachment table the host-side registration
-# issues into, the box-egress pool that dials the delivery — so a native
-# target skips the whole case (the unpublished-port case's native
-# reasoning, the same shape here), and the KVM and gvproxy gates follow.
+# by cred_case_log to the lines this case's own daemon wrote, and each
+# audit record the proxy wrote for a box's request. Every surface it reads
+# is the VM host daemon's — the proxy it starts beside gvproxy, the
+# attachment table the host-side registration issues into, the box-egress
+# pool that dials the delivery — so a native target skips the whole case
+# (the unpublished-port case's native reasoning, the same shape here), and
+# the KVM, gvproxy and proxy gates follow.
 proof_proxy_sees_boxes_by_address() {
   echo "::group::the Box Egress Proxy sees each box by its own address, end to end (NET-132, NET-133, NET-134)"
   if [ -z "$E2E_VM" ]; then
-    echo "proxy_sees_boxes_by_address SKIPPED (native target: the stand-in acceptor, the per-box attachments and the box-egress pool are the VM host daemon's, and a native host runs none of them)"
+    echo "proxy_sees_boxes_by_address SKIPPED (native target: the Box Egress Proxy, the per-box attachments and the box-egress pool are the VM host daemon's, and a native host runs none of them)"
     echo "::endgroup::"
     return 0
   fi
@@ -24386,14 +24460,18 @@ proof_proxy_sees_boxes_by_address() {
 
   local probe_start_ms probe_ms
   cred_begin
-  export MINVMD_BEP_STUB=1
-  BEP_LIVE_DAEMON=""
-  CRED_STUB=1
   # One directive wider than cred_begin's: the pool's per-delivery record is
   # a DEBUG one, and the delivery assertions below read it, so widen the
-  # filter before the first activation autospawns this case's daemon.
-  # cred_restore puts the lane's own filter back on every exit.
+  # filter before bep_live_gate starts this case's daemon. bep_live_gate
+  # adds bep=info, for the proxy's refusal line in bep.log. cred_restore
+  # puts the lane's own filter back on every exit.
   export RUST_LOG="warn,minimald::exec=info,minvmd=info,zoneanswerer=info,switch::bep_host=debug"
+  BEP_LIVE_DAEMON=""
+  if ! bep_live_gate proxy_sees_boxes_by_address no_sign_in; then
+    cred_restore
+    echo "::endgroup::"
+    return 0
+  fi
 
   local proxy_ip proxy_port sock sock_wait
   local psba_sid_a psba_sid_b psba_sid_c
@@ -24402,18 +24480,20 @@ proof_proxy_sees_boxes_by_address() {
   local psba_reason psba_wait psba_seen psba_line
   local psba_pos_issue psba_pos_delivered
   local psba_box psba_want_lane psba_ip_var psba_sid_var
+  local psba_run psba_auth_a psba_auth_b psba_auth_b2 psba_bep_log psba_bep_lines
   proxy_ip="100.64.255.252"
   proxy_port="8118"
   psba_sibling_port="18090"
-  # The refusal reason a same-uid host process earns at the acceptor, per
-  # OS: on Linux the kernel names the unix peer's process and this script's
-  # is not the host daemon's; off Linux no pid comes with the credentials,
-  # so the per-boot token is the whole of what a host process must hold —
-  # and the one below holds none, presenting nothing.
-  psba_reason="short"
-  if [ "$(uname -s)" = Linux ]; then
-    psba_reason="pid"
-  fi
+  # The refusal reason the proxy's listener gives a same-uid host process
+  # that presents nothing.
+  psba_reason="short_presentation"
+  # The audit log outlives the run, so each host asked for carries this
+  # run's own name and an earlier run's records cannot match it.
+  psba_run="$(date +%s)-$$"
+  psba_auth_a="e2e-psba-a-$psba_run.invalid:443"
+  psba_auth_b="e2e-psba-b-$psba_run.invalid:443"
+  psba_auth_b2="e2e-psba-b2-$psba_run.invalid:443"
+  psba_bep_log="$XDG_STATE_HOME/minimal/providers/local-minvmd0/bep.log"
 
   # The host daemon's own receipt of one box's attachment, newest naming
   # $1's switch address: one info line per box, written by the host-side
@@ -24487,18 +24567,18 @@ proof_proxy_sees_boxes_by_address() {
   psba_sid_c="$(printf '%s\n' "$psba_sid_c" | tail -n1 | tr -d '\r')"
   cred_wait_registered "the proxy-views case's laneless box" "e2e-psba-nolane"
 
-  # The stand-in's socket, the flag's receipt on the filesystem, then the
-  # daemon's own records of both halves of the proxy's host surface: the
-  # acceptor's and the pool's peer on the switch. Assert them before any
-  # probe, so a daemon that came up without the flag — or a switch that
-  # never started — fails here naming the cause instead of in a blank
-  # probe answer far below.
+  # The proxy's socket, then the daemon's own records of both halves of the
+  # proxy's host surface: the proxy's start and the pool's peer on the
+  # switch. Assert them before any probe, so a daemon whose proxy did not
+  # start — or a switch that never started — fails here naming the cause
+  # instead of in a blank probe answer far below.
   sock="$XDG_STATE_HOME/minimal/providers/local-minvmd0/gvproxy-bep.sock"
   sock_wait=0
   until [ -S "$sock" ]; do
     sock_wait=$((sock_wait + 1))
     if [ "$sock_wait" -gt 15 ]; then
-      echo "::error::the host daemon bound no stand-in socket at $sock — this case's activation autospawned a daemon that did not carry MINVMD_BEP_STUB"
+      echo "::error::nothing bound the proxy's socket at $sock — the daemon this case started did not start 'bep serve' there"
+      echo "--- $psba_bep_log (tail) ---"; tail -20 "$psba_bep_log" 2>/dev/null || echo "(absent)"
       cred_fail
     fi
     sleep 1
@@ -24506,7 +24586,7 @@ proof_proxy_sees_boxes_by_address() {
   psba_seen=0
   psba_wait=0
   while [ "$psba_wait" -le 15 ]; do
-    if cred_case_log | grep -q 'box egress proxy stand-in acceptor up' \
+    if cred_case_log | grep -q 'box egress proxy started' \
       && cred_case_log | grep -q 'host gvproxy switch up; box egress proxy peer started'; then
       psba_seen=1
       break
@@ -24520,7 +24600,7 @@ proof_proxy_sees_boxes_by_address() {
     sleep 1
   done
   if [ "$psba_seen" -ne 1 ]; then
-    echo "::error::the daemon's log never named its box egress proxy surface (waited ${psba_wait}s among this case's lines for the stand-in's and the peer's own records)"
+    echo "::error::the daemon's log never named its box egress proxy surface (waited ${psba_wait}s among this case's lines for the proxy's start and the peer's own records)"
     cred_fail
   fi
 
@@ -24591,58 +24671,34 @@ proof_proxy_sees_boxes_by_address() {
   done
 
   # The two lane boxes connect, each through the fabric the peer-up gate
-  # just proved, and each answer is read back inside the box: socat's left
-  # address is an empty pipe and -t 10 holds the connection open for the
-  # stand-in's one answer line — the source the acceptor was presented
-  # from, which is what this case exists to see.
-  mnl box exec "$psba_sid_a" -- \
-    bash -c "printf '' | /usr/bin/socat -t 10 - TCP:$proxy_ip:$proxy_port,connect-timeout=15" \
-    >"$WORK/psba-box-a-answer.out" 2>"$WORK/psba-box-a-answer.err" || {
+  # just proved, and each sends one CONNECT for a host of its own. The
+  # proxy's 403 is read back inside the box, and the proxy's audit record
+  # for that host names the box it attributed the connection to, which is
+  # what this case exists to see.
+  bep_connect_probe "$psba_sid_a" "$psba_auth_a" "$proxy_ip:$proxy_port" \
+    "$WORK/psba-box-a-answer.out" "$WORK/psba-box-a-answer.err" || {
     echo "::error::box A's connection to the proxy's address did not complete — the demand crosses both gates: the box's own relay must admit the proxy's address as the lane's infrastructure under the box's own 0.0.0.0/0, and the VM host's gate under the row's declared lane"
     cat "$WORK/psba-box-a-answer.err" 2>/dev/null || true
     cred_fail
   }
-  mnl box exec "$psba_sid_b" -- \
-    bash -c "printf '' | /usr/bin/socat -t 10 - TCP:$proxy_ip:$proxy_port,connect-timeout=15" \
-    >"$WORK/psba-box-b-answer.out" 2>"$WORK/psba-box-b-answer.err" || {
+  bep_connect_probe "$psba_sid_b" "$psba_auth_b" "$proxy_ip:$proxy_port" \
+    "$WORK/psba-box-b-answer.out" "$WORK/psba-box-b-answer.err" || {
     echo "::error::box B's connection to the proxy's address did not complete — the demand crosses both gates: the box's own relay must admit the proxy's address as the lane's infrastructure under the box's own 0.0.0.0/0, and the VM host's gate under the row's declared lane"
     cat "$WORK/psba-box-b-answer.err" 2>/dev/null || true
     cred_fail
   }
 
-  # Each answer names its own box's switch address as the source and the
-  # proxy's address as the destination — and never the other box's
-  # address, which is what makes the delivery's identity worth having.
-  for psba_box in a b; do
-    psba_ip_var="psba_ip_$psba_box"
-    if ! grep -q -- "source=${!psba_ip_var}:" "$WORK/psba-box-$psba_box-answer.out"; then
-      echo "::error::the acceptor did not see box $psba_box's connection from its own switch address (${!psba_ip_var})"
-      echo "--- answer ---"; cat "$WORK/psba-box-$psba_box-answer.out" 2>/dev/null || true
-      echo "--- stderr ---"; cat "$WORK/psba-box-$psba_box-answer.err" 2>/dev/null || true
-      cred_fail
-    fi
-    if ! grep -q -- "destination=$proxy_ip:$proxy_port" "$WORK/psba-box-$psba_box-answer.out"; then
-      echo "::error::box $psba_box's answer does not name the proxy's address as the destination"
-      echo "--- answer ---"; cat "$WORK/psba-box-$psba_box-answer.out" 2>/dev/null || true
-      cred_fail
-    fi
-  done
-  if grep -q -- "source=$psba_ip_b:" "$WORK/psba-box-a-answer.out"; then
-    echo "::error::the acceptor answered box A's connection presenting box B's address ($psba_ip_b) as its source — a box's connection must be presented from its own address, never another box's"
-    cat "$WORK/psba-box-a-answer.out" 2>/dev/null || true
-    cred_fail
-  fi
-  if grep -q -- "source=$psba_ip_a:" "$WORK/psba-box-b-answer.out"; then
-    echo "::error::the acceptor answered box B's connection presenting box A's address ($psba_ip_a) as its source — a box's connection must be presented from its own address, never another box's"
-    cat "$WORK/psba-box-b-answer.out" 2>/dev/null || true
-    cred_fail
-  fi
-  echo "the acceptor saw box A's connection as: $(tr -d '\r\n' < "$WORK/psba-box-a-answer.out")"
-  echo "the acceptor saw box B's connection as: $(tr -d '\r\n' < "$WORK/psba-box-b-answer.out")"
+  # Each request is recorded under its own box's id, and never the other
+  # box's, which is what makes the delivery's identity worth having. Each
+  # box asked for its own host, so a record under the other box's id would
+  # show here as a wrong subject.
+  bep_probe_attributed proxy_sees_boxes_by_address "box A" "$psba_sid_a" "$psba_auth_a" "$WORK/psba-box-a-answer.out" \
+    || cred_fail
+  bep_probe_attributed proxy_sees_boxes_by_address "box B" "$psba_sid_b" "$psba_auth_b" "$WORK/psba-box-b-answer.out" \
+    || cred_fail
 
   # The pool's own record of each delivery, one per connection, naming the
-  # source it dialled the acceptor from — the box's own address again, this
-  # time as the delivery's own trace. And the ordering NET-133 states is
+  # source it dialled the proxy from — the box's own switch address. And the ordering NET-133 states is
   # read off the same window: the attachment's issue line precedes even the
   # box's first delivered connection.
   for psba_box in a b; do
@@ -24682,7 +24738,7 @@ proof_proxy_sees_boxes_by_address() {
   # are the relay's own silent drops (NET-062's sub-clause, design §7.1),
   # whatever the box's rules say. Its probe to the proxy's address runs out its
   # window with no reset: the box's own relay dropped the SYN inside the
-  # guest, before the switch, exactly the no-lane refusal. The acceptor
+  # guest, before the switch, exactly the no-lane refusal. The proxy
   # never saw it, so the pool never recorded a delivery for its address,
   # and the host gate's log says nothing about the frame.
   psba_sibling_sid="$(mkdir -p "$PSBA_SEED_DIR_C/sibling/.git" \
@@ -24730,7 +24786,7 @@ proof_proxy_sees_boxes_by_address() {
     cred_fail
   fi
   if [ -n "$(psba_delivered_line "$psba_ip_c")" ]; then
-    echo "::error::the pool recorded a delivery for the laneless box's address ($psba_ip_c) — a box no lane admitted reached the acceptor"
+    echo "::error::the pool recorded a delivery for the laneless box's address ($psba_ip_c) — a box no lane admitted reached the proxy"
     cred_case_log | grep -F -- 'connection delivered' | tail -n5 | sed 's/^/  /'
     cred_fail
   fi
@@ -24763,19 +24819,18 @@ proof_proxy_sees_boxes_by_address() {
   echo "the laneless box ($psba_ip_c, open to every address, no lane) was silent at $proxy_ip:$proxy_port for ${probe_ms}ms; the host gate stayed silent, and the host audit log holds the relay's refusal"
 
   # The host process's leg: NET-132's IF-clause, end to end. A process
-  # outside every box connects straight to the acceptor's own unix socket
-  # — only the same user may hold it (a 0600 socket inside a 0700 dir), and
-  # the same user is not enough: on Linux the kernel names the peer's
-  # process too and it is not the daemon's; off Linux the per-boot token is
-  # the whole of what a host process must hold. This one presents nothing,
-  # reads its answer, and must get no bytes — refused before it is
-  # presented, audited in the daemon's own log with the reason this OS
-  # gives it. python3 is a prerequisite of this script on every host (the
+  # outside every box connects straight to the proxy's own unix socket —
+  # only the same user may hold it, and the same user is not enough: the
+  # per-boot token is what a host process must hold. This one presents
+  # nothing, reads its answer, and must get no bytes — refused before it is
+  # presented, with the refusal in the proxy's own log. Only the lines
+  # bep.log gains from here on count. python3 is a prerequisite of this script on every host (the
   # pty driver needs it), so its absence is a failure, not a skip.
   if ! command -v python3 >/dev/null 2>&1; then
     echo "::error::python3 is a prerequisite of this script on every host, and this host has none — the host-process leg below cannot run without it"
     cred_fail
   fi
+  psba_bep_lines="$(wc -l <"$psba_bep_log" 2>/dev/null || echo 0)"
   if ! python3 - "$sock" >"$WORK/psba-host-answer.out" 2>"$WORK/psba-host-answer.err" <<'PY'
 import socket
 import sys
@@ -24789,7 +24844,7 @@ while True:
     try:
         chunk = s.recv(4096)
     except socket.timeout:
-        print("the acceptor held the connection open without answering",
+        print("the proxy held the connection open without answering",
               file=sys.stderr)
         sys.exit(1)
     if not chunk:
@@ -24799,12 +24854,12 @@ print("read %d bytes" % len(answer))
 sys.stdout.write(answer.decode("utf-8", "replace"))
 PY
   then
-    echo "::error::the host process's connect to the acceptor's socket could not be driven"
+    echo "::error::the host process's connect to the proxy's socket could not be driven"
     cat "$WORK/psba-host-answer.err" 2>/dev/null || true
     cred_fail
   fi
   if ! grep -q '^read 0 bytes$' "$WORK/psba-host-answer.out"; then
-    echo "::error::the acceptor answered a host process's connection — a process outside every box must never be presented, let alone from a box address"
+    echo "::error::the proxy answered a host process's connection — a process outside every box must never be served"
     echo "--- what the host process read ---"
     cat "$WORK/psba-host-answer.out" 2>/dev/null || true
     cred_fail
@@ -24812,8 +24867,9 @@ PY
   psba_seen=0
   psba_wait=0
   while [ "$psba_wait" -le 10 ]; do
-    psba_line="$(cred_case_log | grep -F -- 'box egress proxy stand-in refused a connection' \
-      | grep -F -- "\"reason\":\"$psba_reason\"" | tail -n1 || true)"
+    psba_line="$(tail -n +"$((psba_bep_lines + 1))" "$psba_bep_log" 2>/dev/null \
+      | grep -F -- 'refused a connection at the proxy listener' \
+      | grep -F -- "$psba_reason" | tail -n1 || true)"
     if [ -n "$psba_line" ]; then
       psba_seen=1
       break
@@ -24822,8 +24878,8 @@ PY
     sleep 1
   done
   if [ "$psba_seen" -ne 1 ]; then
-    echo "::error::the acceptor's log never named the host process's refusal (wanted reason=$psba_reason, the one a same-uid host process earns on this OS)"
-    cred_case_log | grep -F -- 'stand-in refused' | tail -n5 | sed 's/^/  /'
+    echo "::error::the proxy's log $psba_bep_log never named the host process's refusal (wanted reason $psba_reason, the one a same-uid host process that presents nothing earns)"
+    tail -n +"$((psba_bep_lines + 1))" "$psba_bep_log" 2>/dev/null | tail -n5 | sed 's/^/  /'
     cred_fail
   fi
   echo "refusal: $psba_line"
@@ -24832,8 +24888,8 @@ PY
   # its attachment goes with its row, the record the withdrawal measured
   # itself by (since_box_end, the host's own observation of the box's end).
   # B's attachment is untouched by its sibling's end, and its second
-  # connection below is answered from its own address still: the
-  # per-box-ness of the whole table.
+  # request below is still recorded under its own id: the per-box-ness of
+  # the whole table.
   mnl box rm --force "$psba_sid_a" >/dev/null 2>&1 || {
     echo "::error::could not destroy box A ($psba_sid_a)"
     cred_fail
@@ -24857,19 +24913,14 @@ PY
   fi
   echo "withdrawal: $psba_line"
 
-  mnl box exec "$psba_sid_b" -- \
-    bash -c "printf '' | /usr/bin/socat -t 10 - TCP:$proxy_ip:$proxy_port,connect-timeout=15" \
-    >"$WORK/psba-box-b-answer2.out" 2>"$WORK/psba-box-b-answer2.err" || {
+  bep_connect_probe "$psba_sid_b" "$psba_auth_b2" "$proxy_ip:$proxy_port" \
+    "$WORK/psba-box-b-answer2.out" "$WORK/psba-box-b-answer2.err" || {
     echo "::error::box B's second connection to the proxy's address did not complete after box A's end"
     cat "$WORK/psba-box-b-answer2.err" 2>/dev/null || true
     cred_fail
   }
-  if ! grep -q -- "source=$psba_ip_b:" "$WORK/psba-box-b-answer2.out"; then
-    echo "::error::the acceptor did not see box B's second connection from its own switch address ($psba_ip_b) after box A's end"
-    echo "--- answer ---"; cat "$WORK/psba-box-b-answer2.out" 2>/dev/null || true
-    cred_fail
-  fi
-  echo "the acceptor saw box B's second connection, after box A's end, as: $(tr -d '\r\n' < "$WORK/psba-box-b-answer2.out")"
+  bep_probe_attributed proxy_sees_boxes_by_address "box B, after box A's end," "$psba_sid_b" "$psba_auth_b2" "$WORK/psba-box-b-answer2.out" \
+    || cred_fail
 
   mnl box rm --force "$psba_sid_b" >/dev/null 2>&1 || true
   mnl box rm --force "$psba_sid_c" >/dev/null 2>&1 || true
@@ -24879,7 +24930,10 @@ PY
   PSBA_SEED_DIR_B=""
   PSBA_SEED_DIR_C=""
   cred_restore
-  echo "the Box Egress Proxy sees each box by its own address OK (A's connection presented from $psba_ip_a, B's from $psba_ip_b — twice, the second after A's end — each the acceptor's own answer; the host process refused for '$psba_reason' and presented as nothing; the laneless $psba_ip_c silent at $proxy_ip:$proxy_port; one attachment per live box issued host-side, A's withdrawn with its end)"
+  # The running daemon carries this case's log filter, so a later live case
+  # restarts the pair with its own.
+  BEP_LIVE_DAEMON=""
+  echo "the Box Egress Proxy sees each box by its own address OK (A's request audited under A's id from $psba_ip_a, B's under B's id from $psba_ip_b — twice, the second after A's end; the host process refused for '$psba_reason' and served nothing; the laneless $psba_ip_c silent at $proxy_ip:$proxy_port; one attachment per live box issued host-side, A's withdrawn with its end)"
   echo "::endgroup::"
 }
 

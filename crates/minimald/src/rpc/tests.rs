@@ -4286,19 +4286,6 @@ async fn shutdown_with_force_tears_down_live_boxes() {
     );
 }
 
-#[tokio::test]
-async fn mesh_status_stays_unconfigured() {
-    let server = TestServer::new().await;
-    let mut client = server.connect().await;
-
-    let resp = client.call::<minimald_rpc::GetMeshStatus>(&()).await;
-
-    assert!(!resp.configured);
-    assert!(resp.own_public_key.is_none());
-    assert!(resp.advertised_subnets.is_empty());
-    assert!(resp.peers.is_empty());
-}
-
 #[test]
 fn answerer_control_admits_root_only_the_handover_verbs() {
     let own = 1000;
@@ -4524,6 +4511,35 @@ async fn list_sessions_reports_box_address_and_posture() {
     assert_eq!(box_at_fallback(false, Some(localhost)), Some(true));
     assert_eq!(box_at_fallback(false, Some(granted)), Some(false));
     assert_eq!(box_at_fallback(false, None), None);
+}
+
+/// A daemon in a VM refuses a create that carries a task attachment entry
+/// outside `~/` to be mounted with exit 3, saying no box was created, and
+/// admits one whose every such entry is ignored.
+#[test]
+fn a_vm_daemon_refuses_a_host_entry_to_be_mounted_with_exit_3() {
+    use boxes::{HostTaskAttachment, HostTaskAttachmentDecision as Decision};
+    let held = |decision: Decision| {
+        vec![HostTaskAttachment {
+            path: "/work/build-cache".to_string(),
+            file: false,
+            decision,
+        }]
+    };
+    match host_entries_in_a_vm_reply(true, &held(Decision::ReadWrite)) {
+        Some(CreateSessionReply::Err {
+            error, exit_code, ..
+        }) => {
+            assert_eq!(exit_code, Some(3), "{error}");
+            assert!(
+                error.contains("this box runs in a VM") && error.ends_with("No box was created."),
+                "{error}"
+            );
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(host_entries_in_a_vm_reply(true, &held(Decision::Ignored)).is_none());
+    assert!(host_entries_in_a_vm_reply(false, &held(Decision::ReadWrite)).is_none());
 }
 
 /// The daemon's first reply to a subsystem request on a fresh channel: `true` when it took the
