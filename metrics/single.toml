@@ -66,13 +66,24 @@ re-serialises every header in its canonical form."""
 [[item]]
 name = "safe replacement of a file"
 owner = "crates/paths/src/replace.rs"
-# A public replace function, or a staging file that is written and then
-# renamed over its target. A function is not matched by its name, because a
-# wrapper named for an atomic write that calls the owner is not a copy.
+# A public replace function, a staging file that is written and then renamed
+# over its target, or a tmp or temp path written and renamed in one
+# statement. A function is not matched by its name, because a wrapper named
+# for an atomic write that calls the owner is not a copy.
 markers = [
     'pub fn replace_file\(',
+    'fs::write\(\s*&?\s*\w*(?:tmp|temp)\w*\b[^;]*?fs::rename\(',
     '(?:tmp|temp|staging|staged)\w*\b[^\n]*\n(?:[^\n]*\n){0,15}?[^\n]*(?:write_all|fs::write|\.write)\([^\n]*\n(?:[^\n]*\n){0,15}?[^\n]*(?:fs::rename|renameat2?|\.persist)\(',
 ]
+
+[[item.copy]]
+path = "crates/minimal/src/completions.rs"
+reason = """\
+The writability probe creates the staging file before the shim is \
+rendered, so an unwritable completions directory is reported first. The \
+staging file is <target>.tmp.<pid>, the name scripts/install.sh also uses, \
+and the shim gets 0o666 less the umask. paths::replace names its own \
+staging file and sets one given mode."""
 
 [[item.copy]]
 path = "crates/minimald/src/box_actor/bep_git_helper.rs"
@@ -87,6 +98,13 @@ reason = """\
 An edit of the project file keeps the mode of the file it replaces, and a \
 new file gets 0o666 less the umask. paths::replace sets one given mode \
 whatever the umask."""
+
+[[item.copy]]
+path = "crates/sandbox/src/lib.rs"
+reason = """\
+replace_closure_report runs in the forked child on every box start. \
+paths::replace would add a file sync, a directory sync and a directory \
+scan there."""
 
 [[item.copy]]
 path = "crates/stdlib/src/lib.rs"

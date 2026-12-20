@@ -1880,6 +1880,28 @@ EOF
     [ "$status" -eq 2 ] \
         && printf '%s\n' "$out" | grep -q '  crates/other/src/main.rs: listed as a copy, and no implementation is found there' \
         && ok "a listed copy that is gone is reported" || bad "stale copy (exit $status): '$out'"
+
+    # The file replacement item as this repository lists it, without its
+    # copies, over a second crate that writes and renames in one statement.
+    local replace="$tmp/single-replace"
+    mkdir -p "$replace/crates/paths/src" "$replace/crates/other/src"
+    python3 - "$root/metrics/single.toml" > "$replace/rules.toml" <<'PY'
+import json, sys, tomllib
+with open(sys.argv[1], "rb") as fh:
+    item = next(i for i in tomllib.load(fh)["item"] if i["name"] == "safe replacement of a file")
+print("schema = 1\n[[item]]")
+print(f"name = {json.dumps(item['name'])}\nowner = {json.dumps(item['owner'])}")
+print("markers = [" + ", ".join(json.dumps(m) for m in item["markers"]) + "]")
+PY
+    printf 'pub fn replace_file(path: &Path) {}\n' > "$replace/crates/paths/src/replace.rs"
+    printf 'fn save(tmp: &Path, to: &Path) {\n    let _ = std::fs::write(&tmp, b"x").and_then(|()| std::fs::rename(&tmp, to));\n}\n' \
+        > "$replace/crates/other/src/lib.rs"
+    status=0
+    out="$(python3 "$single" --root "$replace" --rules "$replace/rules.toml" 2>&1)" || status=$?
+    [ "$status" -eq 2 ] \
+        && printf '%s\n' "$out" | grep -qx '  crates/other/src/lib.rs:2: a second implementation, with no reason listed' \
+        && ok "a write and a rename of a temp path in one statement is a file replacement" \
+        || bad "one-line file replacement (exit $status): '$out'"
 }
 
 # -------------------------------------------------------------------- run
