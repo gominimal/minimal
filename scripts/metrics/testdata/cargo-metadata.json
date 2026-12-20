@@ -621,8 +621,14 @@
     },
     {
      "kind": null,
-     "name": "boxes",
-     "path": "<root>/crates/boxes",
+     "name": "boxtypes",
+     "path": "<root>/crates/boxtypes",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "client-config",
+     "path": "<root>/crates/client-config",
      "source": null
     },
     {
@@ -1580,6 +1586,79 @@
    "id": "path+file:///workbench/minimal/crates/vmhost#0.8.0",
    "manifest_path": "<root>/crates/vmhost/Cargo.toml",
    "name": "vmhost"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "boxes",
+     "path": "<root>/crates/boxes",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "hickory-proto",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "minimald-rpc",
+     "path": "<root>/crates/minimald-rpc",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "switch",
+     "path": "<root>/crates/switch",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "vmhost",
+     "path": "<root>/crates/vmhost",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tracing-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "The host's box-name service for `*.min.internal`: the DNS answerer, the channel nodes publish their rows on, and the address book, linked without the VM program.",
+   "id": "path+file:///workbench/minimal/crates/zoneanswerer#0.8.0",
+   "manifest_path": "<root>/crates/zoneanswerer/Cargo.toml",
+   "name": "zoneanswerer"
   },
   {
    "dependencies": [
@@ -2989,6 +3068,12 @@
     },
     {
      "kind": null,
+     "name": "bep",
+     "path": "<root>/crates/bep",
+     "source": null
+    },
+    {
+     "kind": null,
      "name": "boxes",
      "path": "<root>/crates/boxes",
      "source": null
@@ -3002,6 +3087,24 @@
      "kind": null,
      "name": "clap_complete",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "client-config",
+     "path": "<root>/crates/client-config",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "common",
+     "path": "<root>/crates/common",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "diagnostics",
+     "path": "<root>/crates/diagnostics",
+     "source": null
     },
     {
      "kind": null,
@@ -3121,6 +3224,12 @@
      "source": null
     },
     {
+     "kind": null,
+     "name": "zoneanswerer",
+     "path": "<root>/crates/zoneanswerer",
+     "source": null
+    },
+    {
      "kind": "dev",
      "name": "camino",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -3165,6 +3274,12 @@
      "kind": "dev",
      "name": "tracing-opentelemetry",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "zoneanswerer",
+     "path": "<root>/crates/zoneanswerer",
+     "source": null
     }
    ],
    "description": "Host daemon that boots Linux microVMs via libkrun and bridges host UDS to in-VM vsock.",
@@ -3611,9 +3726,19 @@
     },
     {
      "kind": null,
-     "name": "minvmd",
-     "path": "<root>/crates/minvmd",
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "minimald-rpc",
+     "path": "<root>/crates/minimald-rpc",
      "source": null
+    },
+    {
+     "kind": null,
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
      "kind": null,
@@ -3631,6 +3756,17 @@
      "name": "version",
      "path": "<root>/crates/version",
      "source": null
+    },
+    {
+     "kind": null,
+     "name": "zoneanswerer",
+     "path": "<root>/crates/zoneanswerer",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
     }
    ],
    "description": "The host's box-name service (DNS and addresses for boxes), linked without libkrun, that the privileged step installs.",
@@ -3709,6 +3845,7 @@
   "path+file:///workbench/minimal/crates/boxlaunch#0.0.1",
   "path+file:///workbench/minimal/crates/version#0.8.0",
   "path+file:///workbench/minimal/crates/vmhost#0.8.0",
+  "path+file:///workbench/minimal/crates/zoneanswerer#0.8.0",
   "path+file:///workbench/minimal/crates/op#0.0.1",
   "path+file:///workbench/minimal/crates/sandbox#0.0.1",
   "path+file:///workbench/minimal/crates/diagnostics#0.0.1",

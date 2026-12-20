@@ -6,7 +6,7 @@ use super::primitives::{
     WireOrientation, WirePackageRef, WirePendingAttachment, WirePendingHook, WirePendingVar,
     WireProvenancedHook, WireSessionAttachment, WireSessionVar,
 };
-use crate::SessionId;
+use crate::BoxId;
 use crate::core::lifecyclehook::LifecycleHook;
 use crate::core::primitives::{Attachments, StrictVarName, VarValue};
 use std::collections::BTreeMap;
@@ -43,7 +43,7 @@ pub struct WireContribution {
 /// An absent (`None`) list leaves the daemon's own project list of that kind as it is. A present
 /// list, empty or not, is the project's whole list of that kind, except `packages`, which adds
 /// to the daemon's (see
-/// [`SessionComposer::compose`](crate::daemon::composer::SessionComposer::compose)).
+/// `boxes::daemon::composer::SessionComposer::compose`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WireBoxEntry {
     /// `default`, or the `<name>` of the entry's table.
@@ -83,7 +83,7 @@ impl WireBoxEntry {
 }
 
 /// Persisted snapshot of a [`Composition`](crate::core::compose::Composition), written as a
-/// sidecar to [`record.json`](crate::store) so a restart re-applies the approved composition.
+/// sidecar to `record.json` so a restart re-applies the approved composition.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WireComposition {
     /// Defaults to [`LEGACY_COMPOSITION_SNAPSHOT_VERSION`], not the current version.
@@ -124,7 +124,7 @@ impl From<&crate::core::compose::Composition> for WireComposition {
 /// Daemon to client: package- and project-sourced items that need client-side policy and prompts.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContributionResponse {
-    pub session_id: SessionId,
+    pub session_id: BoxId,
     pub vars: Vec<WirePendingVar>,
     pub attachments: Vec<WirePendingAttachment>,
     /// Project-declared hooks only. A loadout's hooks never reach the daemon-side pending set.
@@ -134,7 +134,7 @@ pub struct ContributionResponse {
 /// Client to daemon: per-item verdicts on the [`ContributionResponse`]'s pending items.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContributionVerdict {
-    pub session_id: SessionId,
+    pub session_id: BoxId,
     pub vars: Vec<WireVarVerdict>,
     pub attachments: Vec<WireAttachmentVerdict>,
     /// The daemon treats a hook with no verdict as refused, so omitting the field never approves.
@@ -145,12 +145,12 @@ pub struct ContributionVerdict {
 /// Daemon's reply to a `SubmitVerdict`: composition finalized, or a protocol-level fault.
 ///
 /// The session is attachable only after the client uploads its attachments and calls
-/// `FinalizeSession`, which promotes the record to [`Active`](crate::BoxState::Active).
+/// `FinalizeSession`, which promotes the record to `Active`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BoxStep {
-    /// The record is now [`Materializing`](crate::BoxState::Materializing).
-    Materialized { id: SessionId },
+    /// The record is now `Materializing`.
+    Materialized { id: BoxId },
     /// Protocol-level failure, distinct from a transport error.
     Fault {
         /// Nested under a field so its own `kind` discriminator does not collide with this
@@ -172,8 +172,8 @@ mod tests {
         serde_json_lenient::from_str(&json).expect("deserialize")
     }
 
-    fn session_id() -> SessionId {
-        SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap()
+    fn session_id() -> BoxId {
+        BoxId::parse_str("00000000-0000-0000-0000-000000000001").unwrap()
     }
 
     #[test]

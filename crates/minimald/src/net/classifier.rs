@@ -20,31 +20,6 @@ use sandbox::config::Verdict;
 /// The rest of loopback is not admitted, because the host's own services and its forwarding resolver listen there.
 pub const ANSWERER_ADDRESS: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
-/// The leaf a task of a box runs in, and the verdict its plan follows. A task of a host-address box shares its
-/// box's namespace, so it joins the box's existing leaf. `None` for every other mode and for a box placed in no leaf.
-pub(crate) fn task_box_leaf(
-    mode: boxes::NetworkMode,
-    box_leaf: Option<&sandbox::config::ClassifierLeaf>,
-) -> Option<(sandbox::config::ClassifierLeaf, Verdict)> {
-    if mode != boxes::NetworkMode::HostNet {
-        return None;
-    }
-    let leaf = box_leaf?.clone();
-    let verdict = if leaf.is_deny() {
-        Verdict::Deny
-    } else {
-        Verdict::Allow
-    };
-    Some((leaf, verdict))
-}
-
-/// The decision a task in `leaf` plans over. A deny leaf of a running box exists only when its launch decided per
-/// box, so the decision is decided, with the carve-out the tree records now. `None` for an allow leaf.
-pub(crate) fn task_box_decision(leaf: &sandbox::config::ClassifierLeaf) -> Option<Decision> {
-    leaf.is_deny()
-        .then(|| Decision::decided().with_carve_out(recorded_carve_out(&leaf.tree_root())))
-}
-
 /// `Deny` only for the declaration that admits nothing. An absent section is the default's to decide, not a
 /// deny-all here.
 pub(crate) fn verdict_of(declaration: Option<&boxes::EgressPolicy>) -> Verdict {

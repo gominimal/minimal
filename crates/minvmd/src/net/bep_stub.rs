@@ -940,6 +940,126 @@ mod tests {
         );
     }
 
+    /// A box's connection that the pool delivers reaches the `bep` binary's own listener and is
+    /// admitted with the box's id. A presentation that skips the token is refused by that listener,
+    /// and its warn line names the refusal.
+    #[tokio::test]
+    async fn proxy_tests_use_the_released_entry() {
+        let (log, _guard) = crate::net::egress_gate::test_support::capture_log();
+        let subnet = SwitchSubnet::default();
+        let proxy_ip = subnet.box_egress_proxy_address();
+        let attachments = Attachments::new();
+        let registry = crate::box_registry::BoxRegistry::new(subnet)
+            .feeding_proxy_attachments(attachments.clone());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let proxy_sock = dir.path().join("bep.sock");
+        let token = [0x3cu8; TOKEN_LEN];
+        let listener = crate::bep_attach::released_listener(&attachments, &proxy_sock, token)
+            .expect("the proxy's listener binds its socket");
+        let admitted: Arc<Mutex<Vec<bep::listener::Delivery>>> = Arc::default();
+        let record = Arc::clone(&admitted);
+        tokio::spawn(listener.run(move |delivery, mut stream| {
+            record
+                .lock()
+                .expect("the admitted lock is never held across a panic")
+                .push(delivery);
+            async move {
+                use tokio::io::AsyncWriteExt as _;
+                let line = format!(
+                    "source={} destination={}\n",
+                    delivery.source, delivery.destination
+                );
+                let _ = stream.write_all(line.as_bytes()).await;
+            }
+        }));
+
+        let boxes = Arc::new(crate::box_registry::RegisteredBoxes::new(
+            registry.table(),
+            attachments.clone(),
+        ));
+        let mut lane = TestLane::new(subnet, BepWire::new(proxy_sock.clone(), token), boxes);
+        let box_row = registry
+            .register_client_box(crate::box_registry::ClientBoxSpec {
+                name: "web".to_string(),
+                ingress_ports: Vec::new(),
+                egress: None,
+                credentialed_upstream: None,
+                dynamic_ingress: None,
+                dynamic_allowed_range: None,
+            })
+            .expect("the plan has a switch address to hand out");
+        drive(&mut lane, 2).await;
+        lane.add_box(box_row.switch_addr());
+        drive(&mut lane, 1).await;
+        lane.boxes_mut()[0].arp_for(proxy_ip);
+        drive(&mut lane, 3).await;
+        let flow = lane.boxes_mut()[0].connect(proxy_ip, PROXY_PORT);
+        drive(&mut lane, 40).await;
+        let answer = read_flow(&mut lane, 0, flow, 8).await;
+        assert_eq!(
+            String::from_utf8_lossy(&answer),
+            format!(
+                "source={}:{} destination={}:{}\n",
+                box_row.switch_addr(),
+                FIRST_CLIENT_PORT,
+                proxy_ip,
+                PROXY_PORT
+            ),
+            "the box's connection was not answered through the proxy's listener:\n{}",
+            log.contents()
+        );
+        let delivered = admitted
+            .lock()
+            .expect("the admitted lock is never held across a panic")
+            .clone();
+        assert_eq!(delivered.len(), 1, "{}", log.contents());
+        assert_eq!(
+            delivered[0].box_id,
+            box_row.box_id(),
+            "the listener admitted the box under its own id"
+        );
+
+        let box_id = box_row.box_id();
+        let source = box_row.switch_addr();
+        let sock = proxy_sock.clone();
+        let skipped = tokio::task::spawn_blocking(move || {
+            present(
+                &sock,
+                &[0u8; TOKEN_LEN],
+                DELIVERY_HEADER_VERSION,
+                &box_id,
+                source,
+            )
+        })
+        .await
+        .expect("the presentation thread ends");
+        assert!(
+            skipped.is_empty(),
+            "a presentation without the token was answered"
+        );
+        let mut refused = false;
+        for _ in 0..100 {
+            if log.contents().contains("token_mismatch") {
+                refused = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            refused,
+            "the proxy's listener logged no token refusal:\n{}",
+            log.contents()
+        );
+        assert_eq!(
+            admitted
+                .lock()
+                .expect("the admitted lock is never held across a panic")
+                .len(),
+            1,
+            "the listener admitted a presentation without the token"
+        );
+    }
+
     async fn drive(lane: &mut TestLane, rounds: usize) {
         for _ in 0..rounds {
             lane.step().await;

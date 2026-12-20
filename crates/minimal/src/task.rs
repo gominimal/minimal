@@ -10,7 +10,7 @@ use anyhow::{Context as _, bail};
 use tokio::io::AsyncWriteExt as _;
 use tracing::Instrument as _;
 
-use crate::{BoxRmArgs, BoxRunArgs, BoxStopArgs, GlobalArgs, TypedBoxListArgs};
+use crate::{BoxRunArgs, GlobalArgs};
 
 /// A task's non-zero exit status, carried as a typed error so `main.rs` can downcast it and exit
 /// with the task's own code instead of printing an error. The task's output has already streamed
@@ -117,7 +117,7 @@ pub(crate) fn removed_task_path_flag<'a>(typed: &[String], args: &'a [String]) -
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MisplacedFlag {
     Network,
-    RemovedPath(RunVerb),
+    RemovedPath(&'static str),
 }
 
 /// The refusal of a run with one of its own network flags among the
@@ -148,13 +148,12 @@ impl RunFlagMisplaced {
         }
     }
 
-    /// The refusal of `min task run <entry>` or `min box run <entry>`, as
-    /// `verb` says, with `arg`, `--path` alone or as `--path=<value>`, among
-    /// its arguments.
+    /// The refusal of `<command> <entry>`, a run, with `arg`, `--path`
+    /// alone or as `--path=<value>`, among its arguments.
     #[must_use]
-    pub(crate) fn removed_path(verb: RunVerb, entry: &str, arg: &str) -> Self {
+    pub(crate) fn removed_path(command: &'static str, entry: &str, arg: &str) -> Self {
         Self {
-            kind: MisplacedFlag::RemovedPath(verb),
+            kind: MisplacedFlag::RemovedPath(command),
             ..Self::new(entry, arg)
         }
     }
@@ -171,8 +170,7 @@ impl std::fmt::Display for RunFlagMisplaced {
                  {entry} to set the box's network, or put -- between {entry} and its arguments \
                  to pass it to the task."
             ),
-            MisplacedFlag::RemovedPath(verb) => {
-                let command = verb.command();
+            MisplacedFlag::RemovedPath(command) => {
                 let with_dir = command.replacen("min ", "min -C <dir> ", 1);
                 write!(
                     f,
@@ -668,28 +666,13 @@ pub(crate) fn run_start_refusal(
     }
 }
 
-/// The verb a run came from: `min task run` or `min box run`. Both share
-/// one run path ([`run_entry`]). The verb only names the command in the
-/// run's span and in its refusals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RunVerb {
-    Task,
-    Box,
-}
-
-impl RunVerb {
-    pub(crate) fn command(self) -> &'static str {
-        match self {
-            Self::Task => "min task run",
-            Self::Box => "min box run",
-        }
-    }
-}
-
 /// What a run creates its box from, whichever verb typed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RunEntry {
-    pub verb: RunVerb,
+    /// The noun the run was typed under.
+    pub filter: crate::TypeFilter,
+    /// The command as typed, such as `min task run`.
+    pub command: &'static str,
     pub entry: String,
     pub detach: bool,
     /// The override flags, as a start takes them.
@@ -745,10 +728,12 @@ impl RunEntry {
 }
 
 impl RunEntry {
-    /// The run that `verb` asks for with `args`.
-    pub(crate) fn new(verb: RunVerb, args: BoxRunArgs) -> Self {
+    /// The run that `command`, typed under the noun of `filter`, asks for
+    /// with `args`.
+    pub(crate) fn new(filter: crate::TypeFilter, command: &'static str, args: BoxRunArgs) -> Self {
         Self {
-            verb,
+            filter,
+            command,
             entry: args.entry,
             detach: args.detach,
             overrides: args.overrides,
@@ -899,12 +884,17 @@ impl std::error::Error for TaskFileInvalid {}
 /// declaration. Errors name the fix: untrimmed name → the whitespace rejection; no
 /// config → `min init`; unknown task → the declared list.
 ///
-/// `as_task` is true for `min task run`: its unknown-task list leaves out
-/// the entries that run only through `min box run`.
+/// The declaration comes back rather than being discarded because the
+/// client needs its `env_vars` to resolve them here — see
+/// [`resolve_task_env`].
+///
+/// `command` is the run as typed, under the noun of `filter`: the
+/// unknown-task list leaves out the entries the noun does not cover.
 pub(crate) fn declared_task(
     dir: &camino::Utf8Path,
     task: &str,
-    as_task: bool,
+    filter: crate::TypeFilter,
+    command: &'static str,
 ) -> Result<mfile::Task, anyhow::Error> {
     // Rejected before any lookup: the daemon trims the task name out of the
     // exec command string, so a name with leading or trailing whitespace can
@@ -932,21 +922,13 @@ pub(crate) fn declared_task(
     if let Some(error) = file.task_entry_refusal(task) {
         return Err(TaskFileInvalid { error }.into());
     }
-    let unlisted = if as_task {
-        crate::box_rooted_entries(dir)
-    } else {
-        std::collections::BTreeSet::new()
-    };
+    let unlisted = crate::excluded_entries(dir, filter);
     Err(TaskNotFound {
         message: unknown_task_message(&file, task, &unlisted),
         unknown: Some(UnknownTask {
             task: task.to_owned(),
             declared: declared_task_names(&file, &unlisted),
-            command: if as_task {
-                "min task run"
-            } else {
-                "min box run"
-            },
+            command,
         }),
     }
     .into())
@@ -1467,47 +1449,16 @@ where
     Ok(exit_status)
 }
 
-/// Run a declared task in a box of its own: create the box with the task's
-/// command as its first process, relay that process's output and exit
-/// code, and let the box end when the process returns.
-pub async fn cmd_task_run(global: &GlobalArgs, args: BoxRunArgs) -> Result<(), anyhow::Error> {
-    // macOS resolves no provider and always runs boxes on a VM host, so
-    // the host kind decides, not the flag alone.
-    crate::human_errors::note_task_run(
-        &args.entry,
-        crate::client::client_host_kind(global.use_minvmd()) == paths::HostKind::Minvmd,
-    );
-    run_entry(global, RunEntry::new(RunVerb::Task, args))
-        .await
-        .map(drop)
-}
-
-/// `min task list [--all]`: `min box list`, with
-/// only the task boxes of the current project, or of every project. The
-/// daemon keeps a task's record after the task ends, so an exited task
-/// stays in the list until `min box prune` or `min box rm` removes it.
-pub async fn cmd_task_list(
+/// `min box run <entry>`, and `min task run <entry>` under the task noun:
+/// run a declared entry in a box of its own. `command` is the run as
+/// typed, under the noun of `filter`.
+pub async fn cmd_box_run(
     global: &GlobalArgs,
-    args: TypedBoxListArgs,
+    args: BoxRunArgs,
+    filter: crate::TypeFilter,
+    command: &'static str,
 ) -> Result<(), anyhow::Error> {
-    crate::cmd::cmd_typed_box_list(global, args, boxes::TASK_BOX_TYPE, "task list").await
-}
-
-/// `min task stop <box>`: `min box stop`, filtered to task
-/// boxes.
-pub async fn cmd_task_stop(global: &GlobalArgs, args: BoxStopArgs) -> Result<(), anyhow::Error> {
-    crate::cmd::cmd_typed_box_stop(global, args, boxes::TASK_BOX_TYPE, "task stop").await
-}
-
-/// `min task rm <box>`: `min box rm`, filtered to task boxes.
-pub async fn cmd_task_rm(global: &GlobalArgs, args: BoxRmArgs) -> Result<(), anyhow::Error> {
-    crate::cmd::cmd_typed_box_rm(global, args, boxes::TASK_BOX_TYPE, "task rm").await
-}
-
-/// `min box run <entry>`: the run of [`cmd_task_run`], from an entry the
-/// project declares. Both verbs share [`run_entry`].
-pub async fn cmd_box_run(global: &GlobalArgs, args: BoxRunArgs) -> Result<(), anyhow::Error> {
-    run_entry(global, RunEntry::new(RunVerb::Box, args))
+    run_entry(global, RunEntry::new(filter, command, args))
         .await
         .map(drop)
 }
@@ -1547,7 +1498,7 @@ pub(crate) async fn run_entry_with(
     // after the entry's name parses as an argument, so the run refuses it
     // here, before any box exists.
     if let Some(arg) = removed_task_path_flag(&typed, &args.args) {
-        return Err(RunFlagMisplaced::removed_path(args.verb, &args.entry, arg).into());
+        return Err(RunFlagMisplaced::removed_path(args.command, &args.entry, arg).into());
     }
     // The project is `-C`/`--repo-dir`, else the cwd.
     let effective_path = global
@@ -1580,23 +1531,19 @@ pub(crate) async fn run_entry_with(
                 &utf8_path,
                 Some(&file),
                 &args.entry,
-                args.verb.command(),
-                args.verb == RunVerb::Task,
+                args.filter,
+                args.command,
             )?;
         }
-        Err(mfile::Error::NotFound) => crate::refuse_run_entry_verb(
-            &utf8_path,
-            None,
-            &args.entry,
-            args.verb.command(),
-            args.verb == RunVerb::Task,
-        )?,
+        Err(mfile::Error::NotFound) => {
+            crate::refuse_run_entry_verb(&utf8_path, None, &args.entry, args.filter, args.command)?;
+        }
         Err(_) => {}
     }
     // A declared task is never interactive: the load refuses one.
     // It is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose
     // type's built-in root is `task`.
-    let declared = declared_task(&utf8_path, &args.entry, args.verb == RunVerb::Task)?;
+    let declared = declared_task(&utf8_path, &args.entry, args.filter, args.command)?;
     // Read before the create because the env resolution below is gated on
     // it: a malformed policy, or a variable the policy refuses, must fail
     // with no box built.
@@ -1630,8 +1577,8 @@ pub(crate) async fn run_entry_with(
     // host's `minimal.toml` before anything is created: an argument the
     // task's `args` schema refuses, an empty `exec` or a string that does
     // not evaluate ends the run here. The load already refused `cmdcmd`.
-    let command = run_command(args.verb.command(), &args.entry, &declared, &args.args)?;
-    join_run_command_env(args.verb.command(), &args.entry, &command, &mut task_env)?;
+    let command = run_command(args.command, &args.entry, &declared, &args.args)?;
+    join_run_command_env(args.command, &args.entry, &command, &mut task_env)?;
 
     // The box is created as every box the command line starts is created.
     // Its spec has no terminal and ends with its command.
@@ -1643,7 +1590,7 @@ pub(crate) async fn run_entry_with(
     let active = match crate::activate_box(global, create).await {
         Ok(active) => active,
         Err(error) => {
-            let mut error = run_start_refusal(args.verb.command(), &args.entry, error);
+            let mut error = run_start_refusal(args.command, &args.entry, error);
             crate::read_holder_verb(global, &mut error).await;
             return Err(error);
         }
@@ -1687,7 +1634,7 @@ pub(crate) async fn run_entry_with(
 
     let span = tracing::info_span!(
         "task_run",
-        verb = args.verb.command(),
+        verb = args.command,
         box_id = %id,
         box_name = %session_name,
         task = %args.entry,
@@ -2244,8 +2191,11 @@ mod tests {
             ),
         ] {
             std::fs::write(project.join(mfile::MFILE_NAME), body).unwrap();
-            for (as_task, want) in [(false, for_box), (true, for_task)] {
-                let error = declared_task(project, "c", as_task).expect_err("no such task");
+            for (filter, command, want) in [
+                (crate::TypeFilter::ANY, "min box run", for_box),
+                (crate::TypeFilter::TASK, "min task run", for_task),
+            ] {
+                let error = declared_task(project, "c", filter, command).expect_err("no such task");
                 let not_found = error.downcast_ref::<TaskNotFound>().expect("not found");
                 assert_eq!(not_found.message, want, "{body}");
             }
@@ -2262,7 +2212,8 @@ mod tests {
         let err = declared_task(
             camino::Utf8Path::new("/nonexistent-task-test"),
             "build ",
-            true,
+            crate::TypeFilter::TASK,
+            "min task run",
         )
         .expect_err("an untrimmed name must be rejected");
         assert!(err.to_string().contains("whitespace"), "got: {err}");
@@ -2797,7 +2748,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cmd_task_run_rejects_an_undeclared_task_client_side() {
+    async fn task_run_rejects_an_undeclared_task_client_side() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
@@ -2823,7 +2774,7 @@ mod tests {
             args: vec![],
         };
 
-        let err = cmd_task_run(&global, args)
+        let err = cmd_box_run(&global, args, crate::TypeFilter::TASK, "min task run")
             .await
             .expect_err("an undeclared task must be rejected before the daemon");
         let msg = err.to_string();
@@ -2832,7 +2783,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cmd_task_run_refuses_an_unapproved_inherited_var_client_side() {
+    async fn task_run_refuses_an_unapproved_inherited_var_client_side() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
@@ -2868,7 +2819,7 @@ mod tests {
             args: vec![],
         };
 
-        let err = cmd_task_run(&global, args)
+        let err = cmd_box_run(&global, args, crate::TypeFilter::TASK, "min task run")
             .await
             .expect_err("an unapproved inherited variable must be refused before the daemon");
         let msg = err.to_string();
@@ -2884,7 +2835,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cmd_task_run_rejects_an_unset_inherited_var_client_side() {
+    async fn task_run_rejects_an_unset_inherited_var_client_side() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
@@ -2922,7 +2873,7 @@ mod tests {
             args: vec![],
         };
 
-        let err = cmd_task_run(&global, args)
+        let err = cmd_box_run(&global, args, crate::TypeFilter::TASK, "min task run")
             .await
             .expect_err("an unset inherited variable must be rejected before the daemon");
         let msg = err.to_string();
@@ -2949,13 +2900,14 @@ mod tests {
     fn run_network(
         project: &camino::Utf8Path,
         task: &str,
-        verb: RunVerb,
+        filter: crate::TypeFilter,
         network: Option<crate::CliNetworkMode>,
         flags: &crate::EgressArgs,
         kind: paths::HostKind,
     ) -> Result<crate::tests::RunNetwork, anyhow::Error> {
         let run = RunEntry {
-            verb,
+            filter,
+            command: crate::tests::run_command_of(filter),
             entry: task.to_owned(),
             detach: false,
             overrides: crate::StartOverrideArgs {
@@ -2979,7 +2931,7 @@ mod tests {
         run_network(
             project,
             task,
-            RunVerb::Task,
+            crate::TypeFilter::TASK,
             network,
             flags,
             paths::HostKind::Minimald,
@@ -2999,7 +2951,7 @@ mod tests {
         let net = run_network(
             &project,
             "build",
-            RunVerb::Box,
+            crate::TypeFilter::ANY,
             None,
             &crate::EgressArgs::default(),
             paths::HostKind::Minvmd,
@@ -3129,7 +3081,8 @@ mod tests {
              [tasks.coder.network]\nmode = \"own_ip\"\n\n\
              [tasks.coder.network.egress]\nallow_dns_hosts = [\"github.com\"]\n",
         );
-        declared_task(&project, "coder", true).expect("a task entry may declare its network");
+        declared_task(&project, "coder", crate::TypeFilter::TASK, "min task run")
+            .expect("a task entry may declare its network");
         let net = box_network(&project, "coder", None, &crate::EgressArgs::default())
             .expect("an own_ip task runs on a native host");
         assert_eq!(net.mode, boxes::NetworkMode::OwnIp);
@@ -3165,7 +3118,7 @@ mod tests {
         let refusal = run_network(
             &project,
             "coder",
-            RunVerb::Box,
+            crate::TypeFilter::ANY,
             None,
             &crate::EgressArgs::default(),
             paths::HostKind::Minvmd,
@@ -3191,7 +3144,7 @@ mod tests {
     fn task_type_entry_run_takes_its_type_network() {
         let (_dir, project) = project_with(CI_TASK_PROJECT);
         let mut specs = Vec::new();
-        for verb in [RunVerb::Task, RunVerb::Box] {
+        for verb in [crate::TypeFilter::TASK, crate::TypeFilter::ANY] {
             let net = run_network(
                 &project,
                 "check",
@@ -3272,7 +3225,8 @@ mod tests {
         assert_eq!(specs[0], specs[1], "both verbs store the same spec");
 
         let (_dir, project) = project_with("[boxes.build]\ntype = \"task\"\nexec = \"make\"\n");
-        declared_task(&project, "build", true).expect("a [boxes] task entry is a task");
+        declared_task(&project, "build", crate::TypeFilter::TASK, "min task run")
+            .expect("a [boxes] task entry is a task");
         assert!(
             crate::box_entry_expansion(
                 &project,
@@ -3322,9 +3276,14 @@ mod tests {
     fn task_type_entry_default_without_action_is_refused_for_its_command() {
         let (_dir, project) = project_with("[boxes.default]\ntype = \"task\"\n");
         let file = mfile::File::from_dir_recursive(project.as_std_path()).expect("loads");
-        let error =
-            crate::refuse_run_entry_verb(&project, Some(&file), "default", "min task run", true)
-                .expect_err("no run command");
+        let error = crate::refuse_run_entry_verb(
+            &project,
+            Some(&file),
+            "default",
+            crate::TypeFilter::TASK,
+            "min task run",
+        )
+        .expect_err("no run command");
         assert!(
             error.downcast_ref::<crate::EntryVerbRefusal>().is_some(),
             "{error:#}"
@@ -3338,9 +3297,14 @@ mod tests {
         // A project with no task named `default` keeps the terminal refusal.
         let (_dir, project) = project_with("[tasks.build]\nexec = \"true\"\n");
         let file = mfile::File::from_dir_recursive(project.as_std_path()).expect("loads");
-        let error =
-            crate::refuse_run_entry_verb(&project, Some(&file), "default", "min task run", true)
-                .expect_err("a terminal");
+        let error = crate::refuse_run_entry_verb(
+            &project,
+            Some(&file),
+            "default",
+            crate::TypeFilter::TASK,
+            "min task run",
+        )
+        .expect_err("a terminal");
         assert!(
             error.downcast_ref::<RunNeedsTerminal>().is_some(),
             "{error:#}"
@@ -3362,7 +3326,8 @@ mod tests {
         ] {
             let (_dir, project) = project_with(&toml);
             let run = RunEntry {
-                verb: RunVerb::Task,
+                filter: crate::TypeFilter::TASK,
+                command: "min task run",
                 entry: "check".to_owned(),
                 detach: false,
                 overrides: crate::StartOverrideArgs {
@@ -3419,7 +3384,7 @@ mod tests {
             ),
         ] {
             let (_dir, project) = project_with(&toml);
-            for verb in [RunVerb::Task, RunVerb::Box] {
+            for verb in [crate::TypeFilter::TASK, crate::TypeFilter::ANY] {
                 let refusal = run_network(
                     &project,
                     "check",
@@ -3485,7 +3450,8 @@ mod tests {
              `extends` so that the chain ends at a built-in type."
         );
         crate::refuse_unresolved_run_entry(&project, "build").expect("a built-in type resolves");
-        declared_task(&project, "build", true).expect("the [tasks] entry still runs");
+        declared_task(&project, "build", crate::TypeFilter::TASK, "min task run")
+            .expect("the [tasks] entry still runs");
 
         // A task entry with no run command leaves the file loading, and its run refuses it for the
         // command it lacks.
@@ -3494,16 +3460,22 @@ mod tests {
              [tasks.build]\nexec = \"true\"\n",
         );
         let file = mfile::File::from_dir_recursive(project.as_std_path()).expect("loads");
-        let error =
-            crate::refuse_run_entry_verb(&project, Some(&file), "check", "min task run", true)
-                .expect_err("no run command");
+        let error = crate::refuse_run_entry_verb(
+            &project,
+            Some(&file),
+            "check",
+            crate::TypeFilter::TASK,
+            "min task run",
+        )
+        .expect_err("no run command");
         assert_eq!(
             error.to_string(),
             "Cannot run check. `[boxes.check]` in minimal.toml sets no run command. min task \
              run runs only an entry that sets one of `exec`, `bash` or `echo`. Set one of them \
              in `[boxes.check]`."
         );
-        declared_task(&project, "build", true).expect("the other task still runs");
+        declared_task(&project, "build", crate::TypeFilter::TASK, "min task run")
+            .expect("the other task still runs");
     }
 
     /// The network flag and the egress flags reach the create request, and
@@ -3895,7 +3867,7 @@ mod tests {
         let refusal = run_network(
             &project,
             "build",
-            RunVerb::Task,
+            crate::TypeFilter::TASK,
             Some(crate::CliNetworkMode::OwnIp),
             &crate::EgressArgs::default(),
             paths::HostKind::Minvmd,

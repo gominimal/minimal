@@ -4287,7 +4287,7 @@ async fn shutdown_with_force_tears_down_live_boxes() {
 }
 
 #[tokio::test]
-async fn get_mesh_status_is_unconfigured_by_default() {
+async fn mesh_status_stays_unconfigured() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
@@ -4295,44 +4295,8 @@ async fn get_mesh_status_is_unconfigured_by_default() {
 
     assert!(!resp.configured);
     assert!(resp.own_public_key.is_none());
+    assert!(resp.advertised_subnets.is_empty());
     assert!(resp.peers.is_empty());
-}
-
-#[cfg(feature = "networking-wg")]
-#[tokio::test]
-async fn get_mesh_status_reports_own_key_and_peers() {
-    use crate::net::wg::{Keypair, MeshConfig, PeerConfig};
-
-    let server = TestServer::new().await;
-
-    let remote = Keypair::generate();
-    let cfg = MeshConfig {
-        keypair: Keypair::generate(),
-        listen_port: 0, // ephemeral; no traffic is sent in this test
-        advertised_subnets: vec!["100.64.0.0/16".parse().unwrap()],
-        peers: vec![PeerConfig {
-            name: "remote".to_string(),
-            public_key: remote.public(),
-            endpoint: None,
-            allowed_ips: vec!["100.65.0.0/16".parse().unwrap()],
-        }],
-    };
-    let (sink_tx, _sink_rx) = tokio::sync::mpsc::channel(1);
-    let mesh = std::sync::Arc::new(crate::net::wg::start(cfg, sink_tx).await.unwrap());
-    let own_pub = mesh.own_public_key().to_base64();
-    server.state.set_mesh(mesh).await;
-
-    let mut client = server.connect().await;
-    let resp = client.call::<minimald_rpc::GetMeshStatus>(&()).await;
-
-    assert!(resp.configured);
-    assert_eq!(resp.own_public_key.as_deref(), Some(own_pub.as_str()));
-    assert_eq!(resp.advertised_subnets, vec!["100.64.0.0/16".to_string()]);
-    assert_eq!(resp.peers.len(), 1);
-    assert_eq!(resp.peers[0].name, "remote");
-    assert_eq!(resp.peers[0].public_key, remote.public().to_base64());
-    // Keep the sink alive until the assertions complete.
-    drop(_sink_rx);
 }
 
 #[test]

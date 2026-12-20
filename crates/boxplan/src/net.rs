@@ -10,8 +10,7 @@
 //! against, for every sequence of steps, not only the planned one.
 //!
 //! Whether the box's own interface carries IPv6 is a parameter of the plan
-//! ([`Ipv6`]), not a constant: the architecture has it off today and says
-//! nothing may preclude turning it on.
+//! ([`Ipv6`]), not a constant: a box is planned with it or without it.
 
 // Checked by Verus against this file as compiled; see `src/ids.rs`.
 #[cfg(verus_keep_ghost)]
@@ -292,7 +291,9 @@ pub proof fn lemma_the_planned_network_is_reported(mode: Mode, ipv6: Ipv6)
 
 } // verus!
 
-/// How a box is connected. The names are the architecture's.
+/// How a box is connected. The names are the architecture's. The type
+/// mirrors `boxes::NetworkMode` (`NoNet`, `HostNet`, `OwnIp`): this crate has
+/// no dependencies, so the crate that calls it converts one to the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub enum Mode {

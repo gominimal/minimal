@@ -12,7 +12,9 @@ assumption adds a row and a probe in the same change.
 
 The program in `crates/boxplan-probe` checks every kernel axiom on the running
 kernel and prints one line each: `HOLDS`, `BROKEN`, `UNSUPPORTED` (the kernel
-or filesystem lacks the feature) or `SKIP`. It changes no system setting (A21
+or filesystem lacks the feature), `SKIP` or `NORESULT` (the probe did not
+answer in time, or ended without an answer; the run then fails, as it does
+for `BROKEN`). It changes no system setting (A21
 writes one setting of a network namespace it made for itself). Run it with
 `cargo run -p boxplan-probe`. Each probe reads the setting it needs (the
 capabilities held, the extents of the caller's own id maps, whether
@@ -189,7 +191,8 @@ one way for both: a clone from the daemon's descriptor, made by the launch.
 ## Design experiments
 
 Three subcommands of the probe answer design questions instead of checking
-axioms. They run as an ordinary user and change no setting.
+axioms. They run as an ordinary user and change no system setting (`network`
+writes one setting of a network namespace it made for itself).
 
 - `boxplan-probe experiments`: can box code reach a supervisor that shares its
   kernel uid; does a lifeline pipe follow the process where a parent-death
@@ -204,12 +207,13 @@ axioms. They run as an ordinary user and change no setting.
   daemon, in running code. It starts a launch of `proto/launch_proto.c` whose
   program runs for 30 s, kills the daemon, and requires the supervisor and the
   program gone within 2 s.
-- `spawn/`: one `clone3` that shares the daemon's memory until an exec from a
-  sealed memfd, into new namespaces and a cgroup, with a pidfd (`spawn.c`, with
-  `supervisor.c` as the stand-in it starts); and whether the kernel's newer
-  `clone3` flags do what their names say (`flags.c`). Build with `cc`, run
-  `spawn` inside a delegated cgroup:
-  `systemd-run --user --scope -p Delegate=yes ./spawn ./supervisor`.
+
+The C programs in `spawn/` answer two more, outside the probe: one `clone3` that shares the daemon's memory until an exec from a
+sealed memfd, into new namespaces and a cgroup, with a pidfd (`spawn.c`, with
+`supervisor.c` as the stand-in it starts); and whether the kernel's newer
+`clone3` flags do what their names say (`flags.c`). Build with `cc`, run
+`spawn` inside a delegated cgroup:
+`systemd-run --user --scope -p Delegate=yes ./spawn ./supervisor`.
 
 ## Language axioms
 
