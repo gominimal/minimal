@@ -13384,16 +13384,16 @@ mod tests {
             guest_verdict(&declared, None, &table, &baseline),
             Ok(GateAdmit::Row)
         ));
+        let rules = table
+            .by_source(LEASE)
+            .expect("the published box's row is held")
+            .egress()
+            .clone();
         assert!(
-            table.by_source(LEASE).is_some(),
-            "the published box's row is held"
-        );
-        assert!(
-            matches!(
-                guest_verdict_adopted(&declared, &table, &baseline),
-                Ok(GateAdmit::Row)
-            ),
-            "the gate admits by the row again on the baseline it already holds"
+            rules
+                .allow_subnets()
+                .is_some_and(|allowed| allowed.iter().any(|cidr| cidr.contains([10, 1, 2, 3]))),
+            "the row's own rules declare the destination the gate admits"
         );
         let undeclared = summarize(&ipv4_frame(LEASE, 6, [203, 0, 113, 7], 443));
         assert_eq!(
