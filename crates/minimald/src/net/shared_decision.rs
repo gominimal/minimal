@@ -220,11 +220,10 @@ pub fn shared_verdict(rules: &SharedRules, frame: &[u8]) -> FrameVerdict {
 /// The shared kernel's refusal of one frame the box sent, or `None` when it admits the frame.
 ///
 /// A frame from a source other than the lease is refused first. A frame the kernel cannot read is
-/// refused as the relay names the same family or the same short read. A frame to the node address
-/// is refused as an infrastructure destination, whatever the box's rules allow, except TCP at the
-/// hostname proxy's port. Every other frame is decided by the kernel's stateless arms, and each
-/// refusing arm is given the relay's drop reason for the same destination and the name the
-/// kernel's table gives that arm.
+/// refused as the relay names the same family or the same short read. TCP to the node address at
+/// the hostname proxy's port is decided by the box's own rules. Every other frame is decided by
+/// the kernel's stateless arms, which refuse the node address, and each refusing arm is given the
+/// relay's drop reason for the same destination and the name the kernel's table gives that arm.
 #[must_use]
 pub fn shared_refusal(rules: &SharedRules, frame: &[u8]) -> Option<SharedRefusal> {
     let facts = parse_frame(frame);
@@ -269,7 +268,12 @@ pub fn shared_refusal(rules: &SharedRules, frame: &[u8]) -> Option<SharedRefusal
         && (proto == PROTO_TCP || proto == PROTO_UDP);
     let host_loopback =
         rules.host_address && dst >> 24 == 127 && (proto == PROTO_TCP || proto == PROTO_UDP);
-    let arm = if host_loopback {
+    // The kernel refuses the node address. The opening for TCP at the hostname proxy port is
+    // interim. It is removed once the host-OS name resolution hook, the answerer and the published
+    // addresses are all deployed on the host.
+    let hostname_proxy =
+        dst == rules.plan.node() && proto == PROTO_TCP && rules.hostname_proxy_port == Some(port);
+    let arm = if host_loopback || hostname_proxy {
         rules_arm(rules.rules.get(), dst, proto)
     } else {
         decide_row(
@@ -283,13 +287,6 @@ pub fn shared_refusal(rules: &SharedRules, frame: &[u8]) -> Option<SharedRefusal
         dst: dst.to_be_bytes(),
         proto,
     };
-    // The node address is one of the switch's own addresses, and `decide_row` has no arm for it.
-    // The opening for TCP at the hostname proxy port is interim. It is removed once the host-OS
-    // name resolution hook, the answerer and the published addresses are all deployed on the host.
-    let hostname_proxy = proto == PROTO_TCP && rules.hostname_proxy_port == Some(port);
-    if dst == rules.plan.node() && !hostname_proxy {
-        return Some(SharedRefusal::named(infrastructure, report::INFRASTRUCTURE));
-    }
     let to = dst.to_be_bytes();
     let reason = match arm {
         RowArm::Arp | RowArm::LaneAdmit | RowArm::Resolver | RowArm::Rules => return None,
@@ -315,7 +312,8 @@ pub fn shared_refusal(rules: &SharedRules, frame: &[u8]) -> Option<SharedRefusal
 /// protocols, then the denied subnets, then the allowed subnets. A block covers `dst` as the
 /// kernel's mask reads it, so a prefix of 32 or more matches one address.
 ///
-/// `decide_row` refuses the loopback block before it reads the rules, so it cannot be asked here.
+/// `decide_row` refuses the loopback block and the node address before it reads the rules, so it
+/// cannot be asked for them.
 /// The tests below hold this function to `decide_row` for destinations that reach the rules.
 fn rules_arm(rules: &RowRules, dst: u32, proto: u8) -> RowArm {
     let covers = |cidr: &Cidr| match cidr.prefix {

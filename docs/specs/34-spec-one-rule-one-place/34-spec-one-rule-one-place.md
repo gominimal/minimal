@@ -50,13 +50,13 @@ After this ships, the command line, the dashboard, the daemon, the VM program, t
   verify:   cargo nextest run -p minvmd own_address_box_never_reaches_always_refused_ranges_outside_vm
   property: for every box rule set and every IPv4 destination in the always-refused ranges that is not one of the openings of ORP-003, the decision is to refuse
   proof:    crates/netcore/src/row.rs#theorem_always_refused_is_never_admitted
-  <!-- S1/AC1; unwanted; the same ranges as NET-067, applied to a connection opened by address; link-local and loopback are proved today, and the theorem adds the shared range; the node address, a switch address of the box network, is refused today by a check of the shared decision's own (crates/minimald/src/net/shared_decision.rs) because the kernel's decide_row has no arm for it, and neither the cited theorem nor either verify test covers it: the theorem's shared-range arm requires a destination outside the plan's block, and the node address is inside it, and the tests send only to always_refused(SUBNET); the node address therefore has its own sub-requirement below, whose proof and test come with #4596; a connection to the box's own localhost never leaves the box -->
+  <!-- S1/AC1; unwanted; the same ranges as NET-067, applied to a connection opened by address; link-local and loopback are proved today, and the theorem adds the shared range; the node address, a switch address of the box network, is inside the plan's block, so the cited theorem's shared-range arm does not cover it and the tests send only to always_refused(SUBNET); it has its own sub-requirement below; a connection to the box's own localhost never leaves the box -->
   - WHILE a box runs with an address of its own, IF a connection that leaves the box goes to the node address of its box network THEN THE SYSTEM SHALL refuse the connection, whatever the box's allow list says, except at the openings of ORP-003.
     tier:     T3
     verify:   cargo nextest run -p netcore node_address_is_refused
     property: for every box rule set and every plan, a connection to the node address of the plan's box network that is not one of the openings of ORP-003 is refused
     proof:    crates/netcore/src/row.rs#theorem_node_is_never_admitted
-    <!-- the row_spec arm `dst == spec_node(plan) => RowArm::InfraPlane`, the theorem and the test are planned in #4596 and are not in the tree yet -->
+    <!-- the kernel's row_spec and decide_row refuse it with the InfraPlane arm; the interim opening for TCP at the hostname proxy port (#4650) is decided by the box's rules in the shared decision's adaptor, and is not one of ORP-003's openings -->
   - WHILE a box runs with an address of its own, IF an IPv6 packet leaves the box THEN THE SYSTEM SHALL refuse it, whatever its destination.
     tier:   T0
     verify: cargo nextest run -p minimald own_address_box_sends_no_ipv6

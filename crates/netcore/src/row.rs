@@ -41,7 +41,9 @@ use vstd::prelude::*;
 
 use crate::plan::Plan;
 #[cfg(verus_keep_ghost)]
-use crate::plan::{spec_contains, spec_gateway, spec_host_alias, spec_proxy_peer, spec_shared, wf};
+use crate::plan::{
+    spec_contains, spec_gateway, spec_host_alias, spec_node, spec_proxy_peer, spec_shared, wf,
+};
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const PROTO_TCP: u8 = 6;
@@ -97,7 +99,8 @@ pub enum RowArm {
     InfraFixed,
     /// Drop: the host alias, not open to this row for this frame.
     AliasClosed,
-    /// Drop: 100.64.0.0/10 outside the switch's own block.
+    /// Drop: 100.64.0.0/10 outside the switch's own block, or the node address
+    /// inside it.
     InfraPlane,
     /// Drop: a private address the row's allowed subnets do not cover.
     InfraPrivate,
@@ -198,6 +201,8 @@ pub open spec fn row_spec(plan: Plan, rules: RowRules, alias_open: bool, d: Dest
                 RowArm::InfraFixed
             } else if alias && !alias_open {
                 RowArm::AliasClosed
+            } else if dst as int == spec_node(plan) {
+                RowArm::InfraPlane
             } else if !alias && in_plane(dst) && !spec_contains(plan, dst as int) {
                 RowArm::InfraPlane
             } else if !alias && in_private(dst) && !allow_covers(rules.allow_subnets, dst) {
@@ -324,6 +329,23 @@ pub proof fn theorem_always_refused_is_never_admitted(
     requires
         in_fixed(dst) || (in_plane(dst) && !spec_contains(plan, dst as int)),
         !(alias_open && dst as int == spec_host_alias(plan)),
+    ensures
+        !admits(row_spec(plan, rules, alias_open, Dest::V4 { dst, proto, port })),
+{
+}
+
+/// V11: a frame to the node address of the plan's block is never admitted,
+/// whatever the row's rules and whether the host alias is open.
+pub proof fn theorem_node_is_never_admitted(
+    plan: Plan,
+    rules: RowRules,
+    alias_open: bool,
+    dst: u32,
+    proto: u8,
+    port: u16,
+)
+    requires
+        dst as int == spec_node(plan),
     ensures
         !admits(row_spec(plan, rules, alias_open, Dest::V4 { dst, proto, port })),
 {
@@ -465,6 +487,9 @@ pub fn decide_row(plan: &Plan, rules: &RowRules, alias_open: bool, d: Dest) -> R
     if alias && !alias_open {
         return RowArm::AliasClosed;
     }
+    if dst == plan.node() {
+        return RowArm::InfraPlane;
+    }
     if !alias && dst >> 22 == 0x191u32 && !plan.contains(dst) {
         return RowArm::InfraPlane;
     }
@@ -504,6 +529,7 @@ mod tests {
     const NET: u32 = 0x6440_0000;
     const GW: u32 = NET + 1;
     const PROXY: u32 = NET + 252;
+    const NODE: u32 = NET + 253;
     const ALIAS: u32 = NET + 254;
     const PUBLIC: u32 = 0xcb00_7107;
 
@@ -572,6 +598,28 @@ mod tests {
             decide_row(&p, &open(), true, v4(0x7f00_0001, 6, 80)),
             RowArm::InfraFixed
         );
+    }
+
+    #[test]
+    fn node_address_is_refused() {
+        let p = plan();
+        assert_eq!(p.node(), NODE);
+        for (proto, port) in [
+            (PROTO_TCP, 80),
+            (PROTO_UDP, DNS_PORT),
+            (PROTO_TCP, DNS_PORT),
+            (PROTO_TCP, PROXY_PORT),
+            (PROTO_TCP, PROXY_TLS_PORT),
+        ] {
+            for alias_open in [false, true] {
+                let mut laned = open();
+                laned.laned = true;
+                for rules in [open(), laned] {
+                    let got = decide_row(&p, &rules, alias_open, v4(NODE, proto, port));
+                    assert_eq!(got, RowArm::InfraPlane, "{proto}/{port}");
+                }
+            }
+        }
     }
 
     #[test]
