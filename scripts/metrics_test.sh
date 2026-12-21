@@ -1438,7 +1438,7 @@ EOF
 }
 
 # Prints the networking findings of a parts.py JSON report as the text report shows them: the
-# two parts, then the file and line of each import between them.
+# parts, then the file and line of each import between them.
 networking_findings() {
     python3 - "$1" <<'PY'
 import json, sys
@@ -1450,9 +1450,14 @@ for f in s["forbidden"]:
     for site in f["sites"]:
         print(f"  {site}: `{f['from']}` imports `{f['to']}`")
 for f in s["named_in_cycle"]:
-    if f["name"] == "networking":
-        print(f"parts: `{f['part']}` (networking) is in the daemon's largest import cycle: "
-              + ", ".join(f"`{p}`" for p in f["cycle"]))
+    if f["name"] != "networking":
+        continue
+    print(f"parts: `{f['part']}` (networking) is in the daemon's largest import cycle, "
+          f"with {len(f['cycle'])} parts: " + ", ".join(f"`{p}`" for p in f["cycle"]))
+    for imp in f["imports"]:
+        more = len(imp["sites"]) - 1
+        tail = f" (and {more} more)" if more else ""
+        print(f"  {imp['sites'][0]}: `{imp['from']}` imports `{imp['to']}`{tail}")
 PY
 }
 
