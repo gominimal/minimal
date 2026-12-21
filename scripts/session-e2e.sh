@@ -9570,7 +9570,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   {
     hook_seed_preamble
     printf '\n[box_types.ccsess]\nextends = "session"\n'
-    printf '\n[box_types.ccsess.defaults]\npackages = ["base", "coreutils", "ca-certificates", "curl", "git", "nodejs", "python"]\n'
+    printf '\n[box_types.ccsess.defaults]\npackages = ["base", "coreutils", "ca-certificates", "curl", "git", "node", "python"]\n'
     printf '\n[box_types.ccsess.defaults.network]\nmode = "own_ip"\negress = { allow_dns_hosts = [%s] }\n' "$cc_allow"
     printf '\n[boxes.e2e-cc]\ntype = "ccsess"\n'
   } > "$CC_SEED_DIR/minimal.toml"
