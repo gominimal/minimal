@@ -20,6 +20,7 @@ schema = 1
 leaf = [
     "args",
     "async-dialog",
+    "boxinit",
     "boxplan",
     "client-config",
     "diagnostics",
@@ -35,6 +36,7 @@ leaf = [
 shared = ["boxtypes", "common", "mlog"]
 # The build plane: config evaluation, the graph, caches, build execution.
 build = [
+    "boxlaunch",
     "check",
     "checkouts",
     "decode",

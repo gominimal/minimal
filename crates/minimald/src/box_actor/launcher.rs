@@ -109,6 +109,8 @@ impl BoxActor {
             trust_cas: box_runtime::launch_trust_cas(record, spec.spec.as_deref()),
             system_cas: box_runtime::launch_system_cas(record),
             spec,
+            // The launcher the daemon chose at its start.
+            box_launcher: box_runtime::chosen_box_launcher(),
         })
     }
 
