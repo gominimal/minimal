@@ -22,7 +22,14 @@ bad() { fail=$((fail + 1)); printf 'FAIL - %s\n' "$*"; }
 
 repo="$root/repo"
 git init -q -b main "$repo"
-mkdir -p "$repo/crates/alpha/src" "$repo/crates/beta/tests" "$repo/crates/alpha/src/deep"
+mkdir -p "$repo/crates/alpha/src" "$repo/crates/beta/src" "$repo/crates/beta/tests" "$repo/crates/alpha/src/deep" \
+    "$repo/crates/alpha/fuzz/fuzz_targets"
+printf '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n' >"$repo/Cargo.toml"
+: >"$repo/crates/beta/src/lib.rs"
+# A fuzz crate keeps a workspace of its own, so `-p` cannot select it.
+printf '[package]\nname = "alpha-fuzz"\nversion = "0.1.0"\n[workspace]\n[[bin]]\nname = "t"\npath = "fuzz_targets/t.rs"\n' >"$repo/crates/alpha/fuzz/Cargo.toml"
+printf 'fn main() {}\nfn upol_in_fuzz() {}\nfn only_in_fuzz() {}\n' >"$repo/crates/alpha/fuzz/fuzz_targets/t.rs"
+printf '*.log\n' >"$repo/.gitignore"
 printf '[package]\nname = "alpha-pkg"\nversion = "0.1.0"\n' >"$repo/crates/alpha/Cargo.toml"
 printf '[package]\nname = "beta"\nversion = "0.1.0"\n' >"$repo/crates/beta/Cargo.toml"
 printf '#[test]\nfn upol_reads_config() {}\n' >"$repo/crates/alpha/src/lib.rs"
@@ -40,7 +47,14 @@ check() {
 check upol_reads_config "-p alpha-pkg" "a test in a package's source gives that package"
 check only_deep "-p alpha-pkg" "a test in a nested module gives the package above it"
 check upol_in_beta "-p beta" "an async test in an integration test gives its package"
-check upol_ "-p alpha-pkg -p beta" "a substring in two packages gives both, once each"
+check upol_ "-p alpha-pkg -p beta" "a substring in two packages gives both, once each, and not a fuzz crate"
+check only_in_fuzz "" "a match only in a standalone fuzz crate gives nothing, so the caller keeps its scope"
+
+# An untracked test in another package is found beside a tracked match.
+printf '#[test]\nfn upol_new_one() {}\n' >"$repo/crates/beta/src/new_file.rs"
+check upol_ "-p alpha-pkg -p beta" "an untracked test is searched too"
+check upol_new_one "-p beta" "a filter only an untracked file defines gives that package"
+
 check nothing_like_it "" "a filter no package defines gives nothing, so the caller keeps its scope"
 check "a b" "" "a filter that is not an identifier gives nothing"
 
