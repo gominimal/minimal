@@ -12,7 +12,7 @@
 
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 /// How long the relay waits for a byte before it looks at the size of the
 /// caller's window again.
@@ -28,6 +28,8 @@ pub(crate) struct Relay {
     stop: OwnedFd,
     _restore: Restore,
     _guard: Guard,
+    /// Dropped last, once the guard has given the signals back.
+    _claim: Claim,
 }
 
 impl Drop for Relay {
@@ -55,6 +57,7 @@ impl Drop for Restore {
 /// whose input is `input` and whose output is `output`, sets the caller's
 /// raw and starts the relay. Gives the box's end.
 pub(crate) fn start(input: OwnedFd, output: OwnedFd) -> io::Result<(OwnedFd, Relay)> {
+    let claim = Claim::take()?;
     let modes = modes_of(input.as_fd())?;
     let size = size_of(input.as_fd())?;
     let (master, slave) = open_terminal(&modes, &size)?;
@@ -78,8 +81,34 @@ pub(crate) fn start(input: OwnedFd, output: OwnedFd) -> io::Result<(OwnedFd, Rel
             stop,
             _restore: restore,
             _guard: guard,
+            _claim: claim,
         },
     ))
+}
+
+/// Whether a relay runs in this process. One at a time: the terminal a
+/// signal restores, and the handlers that restore it, are the process's.
+static RELAYING: AtomicBool = AtomicBool::new(false);
+
+/// The process's one relay, held from its start to its end.
+struct Claim;
+
+impl Claim {
+    fn take() -> io::Result<Self> {
+        if RELAYING.swap(true, Ordering::AcqRel) {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "a terminal relay already runs in this process",
+            ));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        RELAYING.store(false, Ordering::Release);
+    }
 }
 
 /// The signals that end a process a person or a supervisor sends it.
@@ -403,4 +432,21 @@ fn write_all(fd: BorrowedFd<'_>, mut bytes: &[u8]) -> io::Result<()> {
         bytes = &bytes[count..];
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A second relay is refused while one runs, and allowed once it ends.
+    #[test]
+    fn a_second_relay_is_refused_while_one_runs() {
+        let first = Claim::take().expect("the first relay");
+        assert_eq!(
+            Claim::take().err().map(|e| e.kind()),
+            Some(io::ErrorKind::ResourceBusy)
+        );
+        drop(first);
+        assert!(Claim::take().is_ok());
+    }
 }
