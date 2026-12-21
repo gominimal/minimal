@@ -1,5 +1,6 @@
-//! The node-plane baseline set: the built-in registry and cache categories that the in-VM daemon's
-//! own traffic may reach on a host that is un-enrolled.
+//! The VM host's node-plane baseline set: the built-in entries that
+//! [`boxes::core::baseline::BaselineEntries`] names, keyed to one switch fabric's node address,
+//! with the host alias's fetch ports and the host exposures.
 //!
 //! The registry and cache entries are named endpoints, so the set admits a name's addresses only
 //! as the node plane's own lookups resolve them, pinned by [`crate::net::dns_pins`]. An endpoint
@@ -9,167 +10,14 @@
 //! ([`crate::net::egress_gate`]).
 
 use crate::net::host_exposures::{Holder, HostExposure, HostExposures, PortRange};
+pub(crate) use boxes::core::baseline::{BaselineCategory, BaselineEntry, NodeBaselinePhase};
+use boxes::core::baseline::{BaselineEntries, NODE_BASELINE_PHASE};
+#[cfg(test)]
+pub(crate) use boxes::core::baseline::{DAEMON_CACHE_ENDPOINT, DAEMON_REGISTRY_ENDPOINT};
 #[cfg(test)]
 use boxes::core::egress::EgressRules;
-use boxes::core::egress::Ipv4Cidr;
 use std::sync::Arc;
 use switch::SwitchSubnet;
-
-/// The set never covers the switch fabric itself: a frame the node plane sends to a box is the
-/// target box's ingress rules to decide.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BaselineCategory {
-    Registry,
-    Cache,
-}
-
-impl BaselineCategory {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Registry => "registry",
-            Self::Cache => "cache",
-        }
-    }
-}
-
-/// An endpoint is a host name, whose addresses the node plane's own lookups pin, or a subnet
-/// (`a.b.c.d/n`) admitted as it stands.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BaselineEntry {
-    category: BaselineCategory,
-    endpoints: Vec<String>,
-}
-
-impl BaselineEntry {
-    #[must_use]
-    pub fn category(&self) -> BaselineCategory {
-        self.category
-    }
-
-    #[must_use]
-    pub fn endpoints(&self) -> &[String] {
-        &self.endpoints
-    }
-
-    /// An endpoint that does not parse as a subnet is a host name, carried by [`Self::names`].
-    fn cidrs(&self) -> Vec<Ipv4Cidr> {
-        self.endpoints
-            .iter()
-            .filter_map(|cidr| Ipv4Cidr::parse(cidr))
-            .collect()
-    }
-
-    /// Normalized to the form DNS names are matched in: ASCII-lowercased, root dot stripped.
-    pub(crate) fn names(&self) -> impl Iterator<Item = String> + '_ {
-        self.endpoints
-            .iter()
-            .filter(|endpoint| Ipv4Cidr::parse(endpoint).is_none())
-            .map(|name| {
-                let lowered = name.trim().to_ascii_lowercase();
-                lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
-            })
-            .filter(|name| !name.is_empty())
-    }
-}
-
-/// Whether the gate decides a frame from the in-VM daemon's address by the enumeration, or leaves
-/// it to the run path's interim node row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NodeBaselinePhase {
-    /// Only tests construct it ([`NodePlaneBaseline::announced`]), but the gate's decision reads
-    /// the arm by path, so the variant is live.
-    Announced,
-    InForce,
-}
-
-impl NodeBaselinePhase {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Announced => "announced (node row's allow-all interim)",
-            Self::InForce => "in force",
-        }
-    }
-}
-
-pub(crate) const NODE_BASELINE_PHASE: NodeBaselinePhase = NodeBaselinePhase::InForce;
-
-/// The host of the package source repository that `[upstream]` names by default, which the in-VM
-/// daemon git-fetches before a box launches. A deployment re-points the category with
-/// [`BASELINE_REGISTRY_ENV`].
-pub const DAEMON_REGISTRY_ENDPOINT: &str = "github.com";
-
-/// The host of the daemon's default remote cache read location (`mctx`'s
-/// `DEFAULT_REMOTE_CACHE_READ_URL`). A deployment re-points the category with
-/// [`BASELINE_CACHE_ENV`].
-pub const DAEMON_CACHE_ENDPOINT: &str = "cache.minimal.dev";
-
-/// A comma-separated list of host names (`pkgs.example.com`) and subnets (`a.b.c.d/n`). Absent,
-/// the category keeps [`DAEMON_REGISTRY_ENDPOINT`]. Set and empty, the category admits nothing.
-pub(crate) const BASELINE_REGISTRY_ENV: &str = "MINVMD_BASELINE_REGISTRY";
-
-/// Spelled like [`BASELINE_REGISTRY_ENV`]. Absent, the category keeps [`DAEMON_CACHE_ENDPOINT`].
-pub(crate) const BASELINE_CACHE_ENV: &str = "MINVMD_BASELINE_CACHE";
-
-/// A value that is not Unicode keeps the built-in endpoints and logs a warning that names the
-/// variable.
-fn baseline_endpoints_from_env(var: &str) -> Option<Vec<String>> {
-    match std::env::var(var) {
-        Ok(raw) => Some(baseline_endpoints_from_raw(var, &raw)),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            tracing::warn!(
-                variable = var,
-                "the node-plane baseline entry's variable is not valid Unicode; the built-in \
-                 endpoints stay in force",
-            );
-            None
-        }
-    }
-}
-
-/// A term with a `/` must be an IPv4 subnet, and any other term must be a host name of letters,
-/// digits, `-` and `.`. A term that is neither is skipped with a warning that names it, so a typo
-/// narrows the set and never widens it. A bare IPv4 address is skipped with a warning that names
-/// its `/32` subnet form.
-fn baseline_endpoints_from_raw(var: &str, raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|term| !term.is_empty())
-        .filter(|term| {
-            if term.parse::<std::net::Ipv4Addr>().is_ok() {
-                tracing::warn!(
-                    variable = var,
-                    term = %term,
-                    "skipped a node-plane baseline endpoint that is a bare IPv4 address; \
-                     write it as the subnet {term}/32",
-                );
-                return false;
-            }
-            let valid = if term.contains('/') {
-                Ipv4Cidr::parse(term).is_some()
-            } else {
-                term.trim_end_matches('.').split('.').all(|label| {
-                    !label.is_empty()
-                        && label.len() <= 63
-                        && label
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                })
-            };
-            if !valid {
-                tracing::warn!(
-                    variable = var,
-                    term = %term,
-                    "skipped a node-plane baseline endpoint that is neither a host name nor an \
-                     IPv4 subnet",
-                );
-            }
-            valid
-        })
-        .map(str::to_string)
-        .collect()
-}
 
 pub(crate) const HOST_ALIAS_NAME: &str = "host.min.internal";
 
@@ -183,7 +31,7 @@ pub struct NodePlaneBaseline {
     node_addr: [u8; 4],
     #[cfg(test)]
     resolver: [u8; 4],
-    entries: Vec<BaselineEntry>,
+    entries: BaselineEntries,
     /// A named endpoint is not in it: its addresses are the node plane's own pins.
     #[cfg(test)]
     rules: EgressRules,
@@ -196,11 +44,7 @@ pub struct NodePlaneBaseline {
 }
 
 impl NodePlaneBaseline {
-    /// The built-in enumeration for one switch fabric: the registry at
-    /// [`DAEMON_REGISTRY_ENDPOINT`] and the cache at [`DAEMON_CACHE_ENDPOINT`], each replaced by
-    /// [`BASELINE_REGISTRY_ENV`] or [`BASELINE_CACHE_ENV`] when set. The VM host daemon reads them
-    /// at VM start and the policy display reads them from its own environment, so the two show
-    /// one set only when both run with the same environment.
+    /// The built-in entries ([`BaselineEntries::built_in`]) applied to one switch fabric.
     ///
     /// The set carries no row for the switch fabric itself. A node-plane frame aimed at a box's
     /// lease is the target box's ingress to decide, and the gate's in-force arm passes it on to
@@ -211,26 +55,7 @@ impl NodePlaneBaseline {
     /// resolving, which is how its named endpoints get pinned.
     #[must_use]
     pub fn built_in(subnet: SwitchSubnet) -> Self {
-        let mut baseline = Self::from_entries(
-            subnet,
-            vec![
-                BaselineEntry {
-                    category: BaselineCategory::Registry,
-                    endpoints: vec![DAEMON_REGISTRY_ENDPOINT.to_string()],
-                },
-                BaselineEntry {
-                    category: BaselineCategory::Cache,
-                    endpoints: vec![DAEMON_CACHE_ENDPOINT.to_string()],
-                },
-            ],
-        );
-        if let Some(endpoints) = baseline_endpoints_from_env(BASELINE_REGISTRY_ENV) {
-            baseline = baseline.with_registry(endpoints);
-        }
-        if let Some(endpoints) = baseline_endpoints_from_env(BASELINE_CACHE_ENV) {
-            baseline = baseline.with_cache(endpoints);
-        }
-        baseline
+        Self::from_entries(subnet, BaselineEntries::built_in())
     }
 
     #[must_use]
@@ -240,7 +65,7 @@ impl NodePlaneBaseline {
 
     #[must_use]
     pub fn entries(&self) -> &[BaselineEntry] {
-        &self.entries
+        self.entries.entries()
     }
 
     #[cfg(test)]
@@ -258,14 +83,14 @@ impl NodePlaneBaseline {
     #[must_use]
     pub(crate) fn named_endpoints(&self) -> Vec<(String, Vec<BaselineCategory>)> {
         let mut named: Vec<(String, Vec<BaselineCategory>)> = Vec::new();
-        for entry in &self.entries {
+        for entry in self.entries() {
             for name in entry.names() {
                 match named.iter_mut().find(|(known, _)| *known == name) {
-                    Some((_, categories)) if !categories.contains(&entry.category) => {
-                        categories.push(entry.category);
+                    Some((_, categories)) if !categories.contains(&entry.category()) => {
+                        categories.push(entry.category());
                     }
                     Some(_) => {}
-                    None => named.push((name, vec![entry.category])),
+                    None => named.push((name, vec![entry.category()])),
                 }
             }
         }
@@ -303,24 +128,8 @@ impl NodePlaneBaseline {
     }
 
     #[must_use]
-    pub fn display_endpoints(&self, entry: &BaselineEntry) -> Vec<String> {
-        entry.endpoints.clone()
-    }
-
-    #[must_use]
     pub(crate) fn render(&self) -> String {
-        self.entries
-            .iter()
-            .map(|entry| {
-                let endpoints = if entry.endpoints.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    entry.endpoints.join(",")
-                };
-                format!("{}={endpoints}", entry.category.as_str())
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+        self.entries.render()
     }
 
     /// An empty list is a registry that admits nothing, not an absent one, so the category stays
@@ -343,38 +152,17 @@ impl NodePlaneBaseline {
         self
     }
 
-    /// A category the enumeration does not carry is added rather than skipped, so configuring a
-    /// category can never make it absent.
     fn replace(&mut self, category: BaselineCategory, endpoints: Vec<String>) {
-        let previous = match self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.category == category)
-        {
-            Some(entry) => std::mem::replace(&mut entry.endpoints, endpoints.clone()),
-            None => {
-                self.entries.push(BaselineEntry {
-                    category,
-                    endpoints: endpoints.clone(),
-                });
-                Vec::new()
-            }
-        };
-        tracing::info!(
-            entry = category.as_str(),
-            previous = %previous.join(","),
-            endpoints = %endpoints.join(","),
-            "re-pointed a node-plane baseline entry",
-        );
+        self.entries.replace(category, endpoints);
         #[cfg(test)]
         {
-            self.rules = Self::compile_rules(&self.entries, self.resolver, self.node_addr);
+            self.rules = Self::compile_rules(self.entries.entries(), self.resolver, self.node_addr);
         }
-        self.alias_ports = Self::compile_alias_ports(&self.entries, self.alias);
+        self.alias_ports = Self::compile_alias_ports(self.entries.entries(), self.alias);
     }
 
     /// The host exposures start empty, the alias closed. The run path hands the live table in.
-    fn from_entries(subnet: SwitchSubnet, entries: Vec<BaselineEntry>) -> Self {
+    fn from_entries(subnet: SwitchSubnet, entries: BaselineEntries) -> Self {
         let node_addr = subnet.daemon_ip().octets();
         let alias = subnet.host_alias().octets();
         Self {
@@ -382,9 +170,9 @@ impl NodePlaneBaseline {
             #[cfg(test)]
             resolver: subnet.dns_server().octets(),
             #[cfg(test)]
-            rules: Self::compile_rules(&entries, subnet.dns_server().octets(), node_addr),
+            rules: Self::compile_rules(entries.entries(), subnet.dns_server().octets(), node_addr),
             alias,
-            alias_ports: Self::compile_alias_ports(&entries, alias),
+            alias_ports: Self::compile_alias_ports(entries.entries(), alias),
             entries,
             phase: NODE_BASELINE_PHASE,
             host_exposure: HostExposures::fixed(Vec::new()),
@@ -421,10 +209,10 @@ impl NodePlaneBaseline {
 mod tests {
     use super::HostExposure;
     use super::{
-        BASELINE_CACHE_ENV, BASELINE_REGISTRY_ENV, BaselineCategory, BaselineEntry,
-        DAEMON_CACHE_ENDPOINT, DAEMON_REGISTRY_ENDPOINT, NodeBaselinePhase, NodePlaneBaseline,
-        baseline_endpoints_from_env, baseline_endpoints_from_raw,
+        BaselineCategory, BaselineEntry, DAEMON_CACHE_ENDPOINT, DAEMON_REGISTRY_ENDPOINT,
+        NodeBaselinePhase, NodePlaneBaseline,
     };
+    use boxes::core::baseline::BaselineEntries;
     use std::net::Ipv4Addr;
     use std::str::FromStr;
     use switch::SwitchSubnet;
@@ -452,13 +240,12 @@ mod tests {
             .expect("an endpoint's address parses")
             .octets()
     }
-
     #[test]
-    fn baseline_enumeration_always_carries_registry_and_cache() {
+    fn vm_host_applies_the_built_in_entries() {
         let (log, _guard) = crate::net::egress_gate::test_support::capture_log();
         let baseline = NodePlaneBaseline::built_in(SUBNET);
 
-        assert_eq!(baseline.entries().len(), 2);
+        assert_eq!(baseline.entries(), BaselineEntries::built_in().entries());
         assert_eq!(
             entry(&baseline, BaselineCategory::Registry).endpoints(),
             &[DAEMON_REGISTRY_ENDPOINT.to_string()]
@@ -479,28 +266,6 @@ mod tests {
         );
         assert_eq!(baseline.node_addr(), SUBNET.daemon_ip().octets());
         assert_eq!(baseline.phase(), NodeBaselinePhase::InForce);
-        assert_eq!(baseline.phase().as_str(), "in force");
-
-        assert_eq!(
-            baseline_endpoints_from_raw(
-                BASELINE_REGISTRY_ENV,
-                " pkgs.example.com , 203.0.113.0/24,,bad name,10.0.0.0/99,a..b,203.0.113.9 "
-            ),
-            vec!["pkgs.example.com".to_string(), "203.0.113.0/24".to_string()]
-        );
-        assert!(baseline_endpoints_from_raw(BASELINE_CACHE_ENV, "").is_empty());
-        let emptied = baseline
-            .clone()
-            .with_cache(baseline_endpoints_from_raw(BASELINE_CACHE_ENV, " "));
-        assert!(
-            entry(&emptied, BaselineCategory::Cache)
-                .endpoints()
-                .is_empty(),
-            "an emptied cache is carried and admits nothing, never absent"
-        );
-        // This run sets neither variable, so the built-in endpoints stand.
-        assert_eq!(baseline_endpoints_from_env(BASELINE_REGISTRY_ENV), None);
-        assert_eq!(baseline_endpoints_from_env(BASELINE_CACHE_ENV), None);
 
         let cache_endpoints = entry(&baseline, BaselineCategory::Cache)
             .endpoints()
@@ -513,6 +278,15 @@ mod tests {
         assert_eq!(
             entry(&re_registered, BaselineCategory::Cache).endpoints(),
             cache_endpoints,
+        );
+        assert!(
+            re_registered
+                .rules()
+                .allow_subnets()
+                .unwrap_or_default()
+                .iter()
+                .any(|cidr| cidr.contains([10, 9, 0, 1])),
+            "a re-pointed subnet is compiled into the rules"
         );
 
         let registry_endpoints = entry(&re_registered, BaselineCategory::Registry)
@@ -701,20 +475,6 @@ mod tests {
         assert!(
             cleared.host_exposure_ports(&[]).is_empty(),
             "a cleared list is carried empty"
-        );
-    }
-
-    #[test]
-    fn display_endpoints_spell_the_entries() {
-        let baseline =
-            NodePlaneBaseline::built_in(SUBNET).with_cache(vec!["198.51.100.0/24".to_owned()]);
-        assert_eq!(
-            baseline.display_endpoints(entry(&baseline, BaselineCategory::Registry)),
-            vec!["github.com".to_owned()]
-        );
-        assert_eq!(
-            baseline.display_endpoints(entry(&baseline, BaselineCategory::Cache)),
-            vec!["198.51.100.0/24".to_owned()]
         );
     }
 }
