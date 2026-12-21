@@ -109,6 +109,73 @@ const STEERED_TTL: u32 = 30;
 
 const STEERED_SERVFAIL_RULE: &str = "bep-steered-servfail";
 
+/// The reason a query whose question uses a compression pointer is refused under.
+const COMPRESSED_QUESTION_RULE: &str = "dns-compressed-question";
+
+/// The DNS header's length, before the question section.
+const DNS_HEADER_LEN: usize = 12;
+
+/// A question whose name reaches a compression pointer: the labels before the pointer and the query type after it,
+/// when the datagram holds one.
+#[derive(Debug, PartialEq, Eq)]
+struct CompressedQuestion {
+    labels: String,
+    query_type: Option<u16>,
+}
+
+/// The first question of a query datagram whose name uses a compression pointer, or `None` when no question does.
+/// It walks the raw labels and never follows a pointer, so the name a pointer leads to is never read. A response,
+/// a truncated question section or a label of a reserved type gives `None`, and the parser decides those.
+fn compressed_question(datagram: &[u8]) -> Option<CompressedQuestion> {
+    let header = datagram.get(..DNS_HEADER_LEN)?;
+    if header[2] & 0x80 != 0 {
+        return None;
+    }
+    let count = u16::from_be_bytes([header[4], header[5]]);
+    let mut pos = DNS_HEADER_LEN;
+    for _ in 0..count {
+        let mut labels: Vec<String> = Vec::new();
+        loop {
+            let len = *datagram.get(pos)?;
+            match len & 0xC0 {
+                0xC0 => {
+                    let query_type = datagram
+                        .get(pos + 2..pos + 4)
+                        .map(|t| u16::from_be_bytes([t[0], t[1]]));
+                    return Some(CompressedQuestion {
+                        labels: labels.join("."),
+                        query_type,
+                    });
+                }
+                0 => {}
+                _ => return None,
+            }
+            pos += 1;
+            if len == 0 {
+                break;
+            }
+            let label = datagram.get(pos..pos + usize::from(len))?;
+            labels.push(label.escape_ascii().to_string());
+            pos += usize::from(len);
+        }
+        // The question's type and class.
+        pos += 4;
+    }
+    None
+}
+
+/// A FORMERR reply to the query whose header is `query`, with no question echoed. It keeps the id, the opcode and
+/// the RD bit.
+fn format_error_reply(query: &[u8]) -> Vec<u8> {
+    let mut reply = vec![0u8; DNS_HEADER_LEN];
+    reply[..2].copy_from_slice(&query[..2]);
+    // QR set, the opcode and RD kept.
+    reply[2] = 0x80 | (query[2] & 0x79);
+    // RA set, and rcode 1, FORMERR.
+    reply[3] = 0x81;
+    reply
+}
+
 const UNMATCHED_REFUSED_WINDOW: Duration = Duration::from_secs(60);
 
 /// The box chooses the names, so the logged set is bounded. A name past the bound is counted, and the count is
@@ -429,6 +496,10 @@ impl DnsGate {
             );
             return None;
         }
+        if let Some(question) = compressed_question(datagram) {
+            self.warn_compressed(&question);
+            return Some(format_error_reply(datagram));
+        }
         let query = match Message::from_vec(datagram) {
             Ok(query) => query,
             Err(error) => {
@@ -549,6 +620,30 @@ impl DnsGate {
                 ) || (rtype != RecordType::A && in_zone(q))
             })
             .map(|q| (q.clone(), ResponseCode::NoError))
+    }
+
+    /// Logs one rate-limited line under [`COMPRESSED_QUESTION_RULE`] for a refused question that uses a compression
+    /// pointer.
+    fn warn_compressed(&self, question: &CompressedQuestion) {
+        if !self
+            .limiter
+            .should_warn_at(&self.label, COMPRESSED_QUESTION_RULE, Instant::now())
+        {
+            return;
+        }
+        let query_type = question
+            .query_type
+            .map_or_else(|| "none".to_string(), |t| RecordType::from(t).to_string());
+        tracing::warn!(
+            component = COMPONENT,
+            session_id = %self.label,
+            labels_before_pointer = %question.labels,
+            query_type = %query_type,
+            answer = "FORMERR",
+            rule_matched = COMPRESSED_QUESTION_RULE,
+            "answered FORMERR for a DNS query whose question name uses compression; \
+             the query was not forwarded"
+        );
     }
 
     /// Logs one rate-limited line for a name the allow list does not match, once per name per window
@@ -2558,6 +2653,91 @@ pub(crate) mod tests {
             .await
             .expect("a forwarded query's reply returns to the box");
         assert_eq!(passed, reply_frame, "a forwarded query opens a window");
+    }
+
+    /// A query with the id `0x4d21` and RD set whose questions are `github.com A` and `evil` followed by a pointer
+    /// to the first question's name, as a box that writes its own datagram can send.
+    fn compressed_query() -> Vec<u8> {
+        let mut query = vec![0x4d, 0x21, 0x01, 0x00, 0x00, 0x02, 0, 0, 0, 0, 0, 0];
+        query.extend_from_slice(b"\x06github\x03com\x00\x00\x01\x00\x01");
+        query.extend_from_slice(b"\x04evil\xc0\x0c\x00\x01\x00\x01");
+        query
+    }
+
+    #[test]
+    fn compressed_question_is_refused() {
+        let capture = captured_log();
+        let gate = test_gate();
+        let resolver = SocketAddrV4::new(RESOLVER, 53);
+
+        let reply = gate.intercept_query(&resolver, &compressed_query()).expect(
+            "a query whose question uses compression is answered at the relay, not forwarded",
+        );
+        let message = Message::from_vec(&reply).expect("the refusal parses");
+        assert_eq!(
+            message.metadata.id, 0x4d21,
+            "the refusal keeps the query's id"
+        );
+        assert_eq!(message.metadata.message_type, MessageType::Response);
+        assert!(message.metadata.recursion_desired, "the refusal keeps RD");
+        assert_eq!(message.metadata.response_code, ResponseCode::FormErr);
+        assert!(
+            message.queries.is_empty(),
+            "the compressed name is not echoed"
+        );
+        assert!(message.answers.is_empty());
+
+        // A pointer as the whole name, pointing at itself, is refused before anything follows it.
+        let mut looped = vec![0x00, 0x07, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        looped.extend_from_slice(b"\xc0\x0c\x00\x01\x00\x01");
+        let reply = gate
+            .intercept_query(&resolver, &looped)
+            .expect("a pointer that loops is refused");
+        assert_eq!(
+            Message::from_vec(&reply).unwrap().metadata.response_code,
+            ResponseCode::FormErr
+        );
+
+        let logged = capture.contents();
+        let line = logged
+            .lines()
+            .find(|line| line.contains("question name uses compression"))
+            .unwrap_or_else(|| panic!("the refusal is logged: {logged}"));
+        for expected in [
+            "rule_matched=\"dns-compressed-question\"",
+            "labels_before_pointer=evil",
+            "query_type=A",
+        ] {
+            assert!(line.contains(expected), "{expected} in {line}");
+        }
+
+        // Ordinary lookups are decided as before.
+        assert!(
+            gate.intercept_query(&resolver, &dns_query("github.com.", RecordType::A))
+                .is_none(),
+            "an uncompressed A query for an allowed name is forwarded"
+        );
+        let nodata = gate
+            .intercept_query(&resolver, &dns_query("github.com.", RecordType::HTTPS))
+            .expect("an HTTPS query is answered at the relay");
+        assert_eq!(
+            Message::from_vec(&nodata).unwrap().metadata.response_code,
+            ResponseCode::NoError
+        );
+        let refused = gate
+            .intercept_query(&resolver, &dns_query("example.com.", RecordType::A))
+            .expect("a name off the allow list is answered at the relay");
+        assert_eq!(
+            Message::from_vec(&refused).unwrap().metadata.response_code,
+            ResponseCode::NXDomain
+        );
+        let mut response = compressed_query();
+        response[2] |= 0x80;
+        assert_eq!(
+            compressed_question(&response),
+            None,
+            "a response is not read as a query"
+        );
     }
 
     #[test]
