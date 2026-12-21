@@ -5928,9 +5928,9 @@ fn project_lifecycle_hook_count_detects_declared_hooks() {
 #[test]
 fn host_stop_waits_for_the_alive_lock_not_the_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
-    let state_dir = minvmd::state::StateDir::new(dir.path().to_path_buf()).expect("open state dir");
+    let state_dir = vmhost::state::StateDir::new(dir.path().to_path_buf()).expect("open state dir");
     state_dir
-        .write_state(&minvmd::state::State::stopped())
+        .write_state(&vmhost::state::State::stopped())
         .unwrap();
     let lock = state_dir
         .try_acquire_alive_lock()
@@ -7514,17 +7514,8 @@ mod mint_tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let dir = tempfile::TempDir::new().unwrap();
-            let host_dir = dir.path().join("providers").join("local-minvmd0");
-            std::fs::create_dir_all(&host_dir).unwrap();
-            let sock_path = host_dir.join("control.sock");
-            let registry = minvmd::box_registry::BoxRegistry::new(switch::SwitchSubnet::default());
-            let _server = minvmd::control::spawn(
-                sock_path.clone(),
-                registry.clone(),
-                zoneanswerer::answerer::AnswererStatus::allocating_for_tests("run-mint-node"),
-                minvmd::control::ProxyPublishStatus::default(),
-            )
-            .expect("the control server binds its socket");
+            let host = crate::test_vm_host::StandInVmHost::in_minimal_dir(dir.path());
+            let sock_path = host.sock().to_path_buf();
             let key = crate::host_ip_registration_key(&request, Some("ci"))
                 .expect("random bytes")
                 .expect("a fresh host_ip grant box registers under a key");
@@ -7536,13 +7527,13 @@ mod mint_tests {
                 &request.config.policy,
             )
             .await
-            .expect("the control server answers the registration")
+            .expect("the stand-in VM host answers the registration")
             .expect("a host_ip grant box on a VM-backed host registers");
             if let Some(lease) = registered.lease.take() {
                 lease.commit().await;
             }
             let id = registered.box_id.expect("the host minted an id");
-            assert_eq!(registry.host_ip_id_for(&key), Some(id.to_bytes()));
+            assert_eq!(host.host_ip_id_for(&key), Some(id));
 
             let registration = crate::mint_into_request(
                 &mut request,
@@ -7583,7 +7574,7 @@ mod mint_tests {
             )
             .await;
             assert_eq!(
-                registry.host_ip_id_for(&key),
+                host.host_ip_id_for(&key),
                 None,
                 "the removed run's registration is withdrawn"
             );
@@ -7625,17 +7616,8 @@ mod mint_tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let dir = tempfile::TempDir::new().unwrap();
-            let host_dir = dir.path().join("providers").join("local-minvmd0");
-            std::fs::create_dir_all(&host_dir).unwrap();
-            let sock_path = host_dir.join("control.sock");
-            let registry = minvmd::box_registry::BoxRegistry::new(switch::SwitchSubnet::default());
-            let _server = minvmd::control::spawn(
-                sock_path.clone(),
-                registry.clone(),
-                zoneanswerer::answerer::AnswererStatus::allocating_for_tests("run-mint-fails"),
-                minvmd::control::ProxyPublishStatus::default(),
-            )
-            .expect("the control server binds its socket");
+            let host = crate::test_vm_host::StandInVmHost::in_minimal_dir(dir.path());
+            let sock_path = host.sock().to_path_buf();
             let key = crate::host_ip_registration_key(&request, Some("ci"))
                 .expect("random bytes")
                 .expect("a fresh host_ip grant box registers under a key");
@@ -7647,13 +7629,13 @@ mod mint_tests {
                 &request.config.policy,
             )
             .await
-            .expect("the control server answers the registration")
+            .expect("the stand-in VM host answers the registration")
             .expect("a host_ip grant box on a VM-backed host registers");
             if let Some(lease) = registered.lease.take() {
                 lease.commit().await;
             }
             let id = registered.box_id.expect("the host minted an id");
-            assert_eq!(registry.host_ip_id_for(&key), Some(id.to_bytes()));
+            assert_eq!(host.host_ip_id_for(&key), Some(id));
 
             crate::mint_into_request(
                 &mut request,
@@ -7669,7 +7651,7 @@ mod mint_tests {
             .await
             .expect_err("no identity, so the mint fails");
             assert_eq!(
-                registry.host_ip_id_for(&key),
+                host.host_ip_id_for(&key),
                 None,
                 "the failed mint withdrew the run's registration"
             );
@@ -8705,19 +8687,8 @@ async fn box_id_is_a_csprng_uuidv7_per_creation() {
         quic443: None,
     };
     let dir = tempfile::TempDir::new().unwrap();
-    let host_dir = dir.path().join("providers").join("local-minvmd0");
-    std::fs::create_dir_all(&host_dir).unwrap();
-    let sock_path = host_dir.join("control.sock");
-    let attachments = minvmd::bep_attach::Attachments::new();
-    let registry = minvmd::box_registry::BoxRegistry::new(switch::SwitchSubnet::default())
-        .feeding_proxy_attachments(attachments.clone());
-    let _server = minvmd::control::spawn(
-        sock_path.clone(),
-        registry.clone(),
-        zoneanswerer::answerer::AnswererStatus::allocating_for_tests("box-id-test-node"),
-        minvmd::control::ProxyPublishStatus::default(),
-    )
-    .expect("the control server binds its socket");
+    let host = crate::test_vm_host::StandInVmHost::in_minimal_dir(dir.path());
+    let sock_path = host.sock().to_path_buf();
 
     let mut ids: Vec<[u8; 16]> = Vec::with_capacity(CREATIONS);
     for creation in 0..CREATIONS {
@@ -8732,7 +8703,7 @@ async fn box_id_is_a_csprng_uuidv7_per_creation() {
         .await
         .unwrap_or_else(|error| {
             panic!(
-                "creation {creation}: the real control server answers the registration, \
+                "creation {creation}: the stand-in VM host answers the registration, \
                  after ids {ids:02x?}: {error:#}"
             )
         })
@@ -8751,22 +8722,12 @@ async fn box_id_is_a_csprng_uuidv7_per_creation() {
             .expect("the reply returns the id the host minted for this creation");
         let bytes = id.to_bytes();
 
-        let row = registry
-            .table()
-            .by_source(registered.addresses.switch_address.octets())
-            .expect("the registration published the box's row");
+        let row = host
+            .row_by_source(registered.addresses.switch_address)
+            .unwrap_or_else(|| panic!("the registration made a row\n{}", host.transcript()));
         assert_eq!(
-            row.box_id(),
-            bytes,
+            row.box_id, id,
             "creation {creation}: the CLI holds the id the host's row holds"
-        );
-        let attachment = attachments
-            .by_source(registered.addresses.switch_address.octets())
-            .expect("the registration issued the box's attachment");
-        assert_eq!(
-            attachment.box_id(),
-            bytes,
-            "creation {creation}: the CLI holds the id the host's attachment holds"
         );
 
         assert_eq!(
@@ -8802,8 +8763,9 @@ async fn box_id_is_a_csprng_uuidv7_per_creation() {
         )
         .await;
         assert!(
-            !attachments.holds_id(bytes),
-            "creation {creation}: the destroyed box's id is held by no attachment"
+            !host.holds_row_id(id),
+            "creation {creation}: the destroyed box's id is held by no row\n{}",
+            host.transcript()
         );
     }
 
@@ -8879,12 +8841,10 @@ async fn colliding_box_id_refuses_creation() {
     std::fs::create_dir_all(&host_dir).unwrap();
     let listener = tokio::net::UnixListener::bind(host_dir.join("control.sock")).unwrap();
 
-    let held = minvmd::bep_attach::mint_box_id();
-    let refusal = minvmd::box_registry::AllocationError::CollidingBoxId { id: held }.to_string();
-    let held_text = minimald_rpc::BoxId::from_bytes(held).to_string();
-    assert!(
-        refusal.contains(&held_text),
-        "the host's refusal names the colliding id {held_text}, got {refusal:?}"
+    let held_text = minimald_rpc::BoxId::mint().to_string();
+    let refusal = format!(
+        "box id {held_text} is already in use. A running box, a stopped box that can resume, or \
+         a revocation record of the Box Egress Proxy holds it"
     );
 
     let host = tokio::spawn(async move {
@@ -9127,7 +9087,7 @@ fn stopped_vm_with_boxes(state: &std::path::Path, vm: &str, boxes: &[(&str, boxe
         })
         .collect();
     std::fs::write(
-        dir.join(minvmd::box_registry::REGISTRY_FILE),
+        dir.join(vmhost::names::REGISTRY_FILE),
         serde_json_lenient::to_vec(&serde_json_lenient::json!({
             "version": 1,
             "boxes": records,
@@ -9651,14 +9611,20 @@ async fn box_list_lists_exited_box_on_stopped_vm() {
     let dir = state.path().join("providers/local-minvmd0/alpha");
     std::fs::create_dir_all(&dir).expect("the stopped VM's dir");
     let beta = boxes::SessionId::mint();
-    {
-        let registry = minvmd::box_registry::BoxRegistry::new(switch::SwitchSubnet::default())
-            .persisting_to(dir.join(minvmd::box_registry::REGISTRY_FILE));
-        registry.hold_box_name("beta", Some(beta));
-        // The box exited: no verb reaches the host. Its name hold may go,
-        // as an unconfirmed hold does after a restart.
-        registry.release_held_name("beta", Some(beta));
-    }
+    // The VM host daemon keeps a box it held a name for, by id with that name, after the hold
+    // goes. The box exited, so no verb reaches the host.
+    std::fs::write(
+        dir.join(vmhost::names::KEPT_BOXES_FILE),
+        serde_json_lenient::to_vec(&vmhost::names::KeptBoxesFile {
+            version: vmhost::names::KEPT_BOXES_FILE_VERSION,
+            boxes: vec![vmhost::names::KeptBoxEntry {
+                box_id: beta,
+                name: Some("beta".to_string()),
+            }],
+        })
+        .expect("the kept boxes serialize"),
+    )
+    .expect("write the stopped VM's kept boxes");
     drop(std::os::unix::net::UnixListener::bind(dir.join("ssh.sock")).expect("a stale socket"));
     let global = vm_globals(state.path(), None);
 
@@ -10875,7 +10841,7 @@ async fn hosts_and_providers_end_to_end() {
         vm_host.state.box_manager().await.is_shutting_down(),
         "the VM host's daemon is shutting down\n{transcript}"
     );
-    let vm_state = minvmd::state::StateDir::new(vm_dir)
+    let vm_state = vmhost::state::StateDir::new(vm_dir)
         .and_then(|dir| dir.effective_state())
         .expect("the VM state reads");
     assert!(
