@@ -425,29 +425,11 @@ mod tests {
         DAEMON_CACHE_ENDPOINT, DAEMON_REGISTRY_ENDPOINT, NodeBaselinePhase, NodePlaneBaseline,
         baseline_endpoints_from_env, baseline_endpoints_from_raw,
     };
-    use boxes::core::egress::{FrameVerdict, summarize, verdict};
     use std::net::Ipv4Addr;
     use std::str::FromStr;
     use switch::SwitchSubnet;
 
     const SUBNET: SwitchSubnet = switch::DEFAULT_SUBNET;
-
-    fn tcp_frame(src: [u8; 4], dst: [u8; 4], port: u16) -> Vec<u8> {
-        let mut frame = Vec::with_capacity(14 + 24);
-        frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x00, 0x01]); // dst MAC
-        frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x00, 0x02]); // src MAC
-        frame.extend_from_slice(&0x0800u16.to_be_bytes()); // EtherType: IPv4
-        frame.extend_from_slice(&[0x45, 0, 0, 0]); // version 4, IHL 5, TOS, length
-        frame.extend_from_slice(&[0; 4]); // id, flags+offset: 0
-        frame.push(64); // TTL
-        frame.push(6); // protocol: TCP
-        frame.extend_from_slice(&[0; 2]); // checksum (unchecked)
-        frame.extend_from_slice(&src);
-        frame.extend_from_slice(&dst);
-        frame.extend_from_slice(&40000u16.to_be_bytes()); // source port
-        frame.extend_from_slice(&port.to_be_bytes()); // destination port
-        frame
-    }
 
     fn entry(baseline: &NodePlaneBaseline, category: BaselineCategory) -> &BaselineEntry {
         baseline
@@ -565,38 +547,15 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(emptied.render(), "registry=(none), cache=10.8.0.0/16");
-
-        let node_addr = re_cached.node_addr();
-        for admitted in [
-            first_endpoint(&re_cached, BaselineCategory::Registry),
-            first_endpoint(&re_cached, BaselineCategory::Cache),
-        ] {
-            let summary = summarize(&tcp_frame(node_addr, admitted, 443));
-            assert!(
-                matches!(verdict(&summary, re_cached.rules()), FrameVerdict::Admit),
-                "the re-pointed registry's and the surviving cache's endpoints are admitted"
-            );
-        }
-        let summary = summarize(&tcp_frame(node_addr, [8, 8, 8, 8], 443));
-        assert!(
-            matches!(verdict(&summary, re_cached.rules()), FrameVerdict::Drop(_)),
-            "a destination no category names is not admitted"
-        );
     }
 
     #[test]
     fn baseline_rules_admit_the_enumerated_categories_alone() {
         let baseline = NodePlaneBaseline::built_in(SUBNET);
-        let node_addr = baseline.node_addr();
         let alias = SUBNET.host_alias().octets();
         assert!(
             baseline.alias_ports().is_empty(),
             "the built-in categories name no endpoint at the host alias"
-        );
-        let summary = summarize(&tcp_frame(node_addr, alias, 443));
-        assert!(
-            matches!(verdict(&summary, baseline.rules()), FrameVerdict::Drop(_)),
-            "the compiled set admits nothing at the host alias"
         );
         let at_alias = baseline
             .clone()
@@ -617,20 +576,112 @@ mod tests {
             elsewhere.alias_ports().is_empty(),
             "a subnet that does not cover the alias opens nothing there"
         );
+    }
 
-        let summary = summarize(&tcp_frame(node_addr, [8, 8, 8, 8], 443));
-        match verdict(&summary, baseline.rules()) {
-            FrameVerdict::Drop(reason) => {
-                assert_eq!(reason.rule(), "egress-undeclared-subnet")
+    /// What the gate outside the VM does with one frame the node address sends under `baseline`:
+    /// `Ok(())` when the frame reaches the switch, or the rule the gate logged for its refusal.
+    /// A DNS query from the node, which the gate always passes, marks the end of the decision.
+    async fn gate_answer(baseline: NodePlaneBaseline, frame: Vec<u8>) -> Result<(), String> {
+        use crate::box_registry::BoxRegistry;
+        use crate::net::egress_gate::UNREGISTERED_SOURCE_PHASE;
+        use crate::net::egress_gate::test_support::{
+            expect_frame, gate_over_with_node_baseline, send_frame,
+        };
+
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register_node_namespace(7654);
+        let node = Ipv4Addr::from(baseline.node_addr());
+        let mut h =
+            gate_over_with_node_baseline(registry, UNREGISTERED_SOURCE_PHASE, baseline).await;
+        let marker = crate::net::dns_pins::tests::udp_payload_frame(
+            node,
+            40001,
+            SUBNET.dns_server(),
+            53,
+            &crate::net::dns_pins::tests::dns_query_of(&[(
+                crate::net::dns_pins::tests::qname("cache.minimal.dev."),
+                hickory_proto::rr::RecordType::A,
+            )]),
+        );
+        send_frame(&mut h.guest, &frame).await;
+        send_frame(&mut h.guest, &marker).await;
+        let first = expect_frame(&mut h.switch).await;
+        if first == frame {
+            assert_eq!(
+                expect_frame(&mut h.switch).await,
+                marker,
+                "the marker follows the admitted frame"
+            );
+            return Ok(());
+        }
+        assert_eq!(first, marker, "the gate passed a frame that was never sent");
+        let logged = h.log.contents();
+        let rule = logged
+            .split("rule_matched=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(|rule| rule.trim_matches('"').to_string());
+        Err(rule.unwrap_or_else(|| format!("no rule logged: {logged}")))
+    }
+
+    /// The baseline's entries, built in and re-pointed, are decided by the gate outside the VM
+    /// through the shared decision: the node reaches each category's endpoint, and nothing else.
+    #[tokio::test]
+    async fn baseline_entries_hold_under_the_shared_decision() {
+        use crate::net::egress_gate::test_support::ipv4_frame;
+        const TCP: u8 = 6;
+
+        let baseline = NodePlaneBaseline::built_in(SUBNET);
+        let node = baseline.node_addr();
+        let re_cached = baseline
+            .clone()
+            .with_registry(vec!["10.9.0.0/16".to_string()])
+            .with_cache(vec!["10.8.0.0/16".to_string()]);
+        for category in [BaselineCategory::Registry, BaselineCategory::Cache] {
+            let endpoint = first_endpoint(&re_cached, category);
+            assert_eq!(
+                gate_answer(re_cached.clone(), ipv4_frame(node, TCP, endpoint, 443)).await,
+                Ok(()),
+                "the re-pointed {} endpoint is admitted",
+                category.as_str()
+            );
+        }
+        let cases = [
+            (
+                "a destination no category names",
+                re_cached.clone(),
+                ipv4_frame(node, TCP, [8, 8, 8, 8], 443),
+                "egress-node-plane-unpinned",
+            ),
+            (
+                "the host alias, which no built-in category names",
+                baseline.clone(),
+                ipv4_frame(node, TCP, SUBNET.host_alias().octets(), 443),
+                "host-alias",
+            ),
+            (
+                "a public address under the built-in set",
+                baseline.clone(),
+                ipv4_frame(node, TCP, [8, 8, 8, 8], 443),
+                "egress-node-plane-unpinned",
+            ),
+            (
+                "a source that is not the node address",
+                baseline.clone(),
+                ipv4_frame([100, 64, 0, 9], TCP, [8, 8, 8, 8], 443),
+                "egress-unregistered-source",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (what, baseline, frame, rule) in cases {
+            let answer = gate_answer(baseline, frame).await;
+            if answer != Err(rule.to_string()) {
+                failures.push(format!(
+                    "{what}: expected refusal as {rule}, got {answer:?}"
+                ));
             }
-            FrameVerdict::Admit => panic!("the compiled set admits no address of its own"),
         }
-
-        let summary = summarize(&tcp_frame([100, 64, 0, 9], [8, 8, 8, 8], 443));
-        match verdict(&summary, baseline.rules()) {
-            FrameVerdict::Drop(reason) => assert_eq!(reason.rule(), "egress-foreign-source"),
-            FrameVerdict::Admit => panic!("a foreign source is not admitted by the set"),
-        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

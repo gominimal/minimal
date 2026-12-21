@@ -454,7 +454,7 @@ Steering and the interception CA
     <!-- unwanted; the BEP-029 refusal applied to the path with no CONNECT line: the SNI is the only authority the connection names -->
   - WHILE a box declares a credentialed upstream THE SYSTEM SHALL admit its TCP connections to the proxy's address on port 443 and on the listener's port, and on no other port or protocol.
     tier:   T0
-    verify: cargo nextest run -p boxes proxy_lane_admits_tls_443_and_listener_port_only
+    verify: cargo nextest run -p netcore the_proxy_admits_only_a_laned_row_on_tcp_at_its_two_ports
     <!-- NET-134 widened by one (address, port, protocol) triple; UDP 443 toward the steered address stays rejected (BEP-018) -->
 
 - **BEP-081** WHERE the host runs its boxes in a VM THE SYSTEM SHALL admit `dns` and `both` steering for `own_ip` and `host_ip` boxes.
