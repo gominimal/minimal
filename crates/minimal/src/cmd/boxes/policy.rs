@@ -1213,6 +1213,15 @@ mod tests {
 
     #[test]
     fn policy_listing_names_the_built_in_entries() {
+        for var in [
+            boxes::core::baseline::BASELINE_REGISTRY_ENV,
+            boxes::core::baseline::BASELINE_CACHE_ENV,
+        ] {
+            assert!(
+                std::env::var_os(var).is_none(),
+                "{var} is set, and it replaces the built-in entries this test checks; unset it"
+            );
+        }
         let policy = EffectiveBoxPolicy {
             egress: EffectiveEgress::AllowAll,
             ingress: None,
