@@ -188,6 +188,22 @@ fn dispatch(command: Command, root: tracing::Span) -> Result<i32> {
     }
 }
 
+/// Let libkrun's records through at the level `MINVMD_KRUN_LOG` names (see
+/// [`minvmd::krun::log_directive`]); with it unset, `RUST_LOG` alone decides.
+#[cfg(minvmd_libkrun)]
+fn krun_log_filter(filter: EnvFilter) -> EnvFilter {
+    match minvmd::krun::log_directive().and_then(|d| d.parse().ok()) {
+        Some(directive) => filter.add_directive(directive),
+        None => filter,
+    }
+}
+
+/// The stub runs no VM, so there are no libkrun records to let through.
+#[cfg(not(minvmd_libkrun))]
+fn krun_log_filter(filter: EnvFilter) -> EnvFilter {
+    filter
+}
+
 /// Foreground processes log to stdout. Detached supervisors ([`minvmd::DETACHED_ENV`]) write to
 /// `<state_dir>/logs/minvmd.log`. Dropping the returned guard flushes pending records.
 ///
@@ -195,7 +211,7 @@ fn dispatch(command: Command, root: tracing::Span) -> Result<i32> {
 /// OTel layers, which carry their own `MINIMAL_OTEL_FILTER` (default `info`).
 fn init_tracing(telemetry: bool) -> Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let filter = mlog::otel::quiet(filter);
+    let filter = mlog::otel::quiet(krun_log_filter(filter));
     if telemetry {
         mlog::otel::init("minvmd");
     }

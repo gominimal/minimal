@@ -9,4 +9,4 @@
 mod ctx;
 
 pub use ::krun::{DiskFormat, KernelFormat, SyncMode};
-pub use ctx::{Context, KRUN_LOG_ENV};
+pub use ctx::{Context, KRUN_LOG_ENV, log_directive};

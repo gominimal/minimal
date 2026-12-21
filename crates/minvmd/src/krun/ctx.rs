@@ -335,6 +335,22 @@ fn configure_logging() -> Result<(), VmError> {
     Ok(())
 }
 
+/// The filter directive that lets libkrun's records through minvmd's tracing filter at the level
+/// [`KRUN_LOG_ENV`] names, so `MINVMD_KRUN_LOG=debug` shows libkrun's debug records with no
+/// `RUST_LOG` of its own: the filter's default (`info`) would drop them. libkrun's crates are
+/// `krun` and `krun_*`, and a directive's target matches as a prefix, so `krun` covers them all.
+///
+/// `None` when the variable is unset, empty or not a level: then `RUST_LOG` alone decides, and
+/// a bad value is reported when the VM is configured.
+pub fn log_directive() -> Option<String> {
+    directive_for(std::env::var_os(KRUN_LOG_ENV).as_deref())
+}
+
+fn directive_for(value: Option<&OsStr>) -> Option<String> {
+    let level = parse_log_level(&value?.to_string_lossy())?;
+    Some(format!("krun={}", level.to_string().to_ascii_lowercase()))
+}
+
 /// Resolve the log level from a [`KRUN_LOG_ENV`] value: error level when unset or empty,
 /// otherwise the named level.
 fn log_level(value: Option<&OsStr>) -> Result<log::LevelFilter, VmError> {
@@ -460,6 +476,27 @@ mod tests {
         assert_eq!(parse_log_level("  info  "), Some(LevelFilter::Info));
         assert_eq!(parse_log_level("debug"), Some(LevelFilter::Debug));
         assert_eq!(parse_log_level("trace"), Some(LevelFilter::Trace));
+    }
+
+    #[test]
+    fn the_log_directive_names_libkrun_at_the_requested_level() {
+        let directive = |v: &str| directive_for(Some(OsStr::new(v)));
+        assert_eq!(directive("debug").as_deref(), Some("krun=debug"));
+        assert_eq!(directive("TRACE").as_deref(), Some("krun=trace"));
+        assert_eq!(directive("0").as_deref(), Some("krun=off"));
+        assert_eq!(directive_for(None), None);
+        assert_eq!(directive(""), None);
+        assert_eq!(directive("loud"), None);
+    }
+
+    #[test]
+    fn every_log_directive_parses_as_a_tracing_filter_directive() {
+        for value in ["off", "error", "warn", "info", "debug", "trace"] {
+            let directive = directive_for(Some(OsStr::new(value))).expect("a level");
+            directive
+                .parse::<tracing_subscriber::filter::Directive>()
+                .unwrap_or_else(|e| panic!("{directive:?} does not parse: {e}"));
+        }
     }
 
     #[test]
