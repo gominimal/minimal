@@ -142,7 +142,7 @@ fn resolve_images_in(
 ///   decompress (about 77 ms, over half of boot-to-READY). The aarch64 loader implements only RAW
 ///   and PE_GZ.
 /// - `x86_64`: the kernel is a `bzImage`, a PE container that embeds the `vmlinux` ELF as a gzip
-///   member. `ImageGz` inflates that member and ELF-loads it. `Elf` fails in `krun_start_enter`
+///   member. `ImageGz` inflates that member and ELF-loads it. `Elf` fails when the VM starts
 ///   with EINVAL because the ELF loader is handed the PE container.
 #[cfg(minvmd_libkrun)]
 pub fn kernel_format() -> crate::krun::KernelFormat {

@@ -1,8 +1,7 @@
 //! Helper for `tests/krun_smoke_integration.rs`.
 //!
-//! Runs in its own process because `krun_start_enter` calls `exit()` with the guest's exit code
-//! on success. Exit code 2 means `start_enter` returned an error. 125, 126 and 127 are libkrun
-//! init errors. On Linux it does nothing.
+//! Runs in its own process because a started VM ends the process with the guest's exit status.
+//! Exit code 2 means `start_enter` returned an error. On Linux it does nothing.
 
 fn main() -> Result<(), minvmd::VmError> {
     #[cfg(target_os = "macos")]
@@ -21,23 +20,20 @@ fn run_macos() -> Result<(), minvmd::VmError> {
 
     eprintln!("STAGE: create_ctx");
     let mut ctx = Context::create()?;
-    eprintln!("STAGE: create_ctx ok ctx_id={}", ctx.id());
+    eprintln!("STAGE: create_ctx ok");
 
     eprintln!("STAGE: set_vm_config");
     ctx.set_vm_config(1, 512)?;
     eprintln!("STAGE: set_vm_config ok");
 
-    eprintln!("STAGE: set_exec");
-    ctx.set_exec("/bin/true", &[] as &[&str], None::<&[&str]>)?;
-    eprintln!("STAGE: set_exec ok");
-
     let kernel = std::env::var("MINVMD_KERNEL_PATH").ok();
     let rootfs = std::env::var("MINVMD_ROOTFS_PATH").ok();
-    // libkrun aborts the process inside `start_enter` when the kernel or rootfs is missing.
+    // The guest runs the root's own init: libkrun 2.x configures a guest command through its
+    // separate init library, which minvmd does not use.
     let Some((kernel, rootfs)) = kernel.zip(rootfs) else {
         eprintln!(
             "STAGE: skip_start_enter \
-             (MINVMD_KERNEL_PATH or MINVMD_ROOTFS_PATH unset; FFI bring-up verified, \
+             (MINVMD_KERNEL_PATH or MINVMD_ROOTFS_PATH unset; bring-up verified, \
              start_enter requires a configured kernel + rootfs)"
         );
         drop(ctx);

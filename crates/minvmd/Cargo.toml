@@ -9,11 +9,10 @@ license.workspace = true
 
 [features]
 default = ["libkrun"]
-# Compile the real VM backend (the `krun` module's `#[link(name = "krun")]` +
-# build.rs link/rpath wiring). On by default; the `minimal` CLI opts out with
-# default-features = false so libkrun's load command isn't stamped into a binary
-# that calls no krun code.
-libkrun = []
+# Compile the real VM backend (the `krun` module over the libkrun crate). On by
+# default; the `minimal` CLI opts out with default-features = false so a VMM is
+# not compiled into a binary that runs none.
+libkrun = ["dep:libkrun", "dep:log"]
 # Exposes `AnswererStatus::allocating_for_tests` so external crates — the
 # `minimal` CLI's tests — can serve a real control socket whose registrations
 # get an address without a running zone answerer. No production code should
@@ -101,6 +100,17 @@ vmhost.workspace = true
 # supervisor starts the Box Egress Proxy from. `min secret` names the same
 # program in a keychain item's access control, so the rule has one owner.
 bep = { path = "../bep", default-features = false }
+
+# The VMM, as a library: libkrun 2.x has a native Rust API, so the VM backend is
+# safe Rust with no C boundary. Declared only for the hosts libkrun runs on;
+# build.rs sets `minvmd_libkrun` for the same list. `blk` is the virtio-blk
+# device the root image and the data volume attach through. The crate's library
+# is named `krun`.
+[target.'cfg(any(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+libkrun = { version = "=2.0.0", optional = true, features = ["blk"] }
+# libkrun logs through `log`; the backend sets the level it logs at
+# (`MINVMD_KRUN_LOG`).
+log = { version = "0.4", optional = true }
 
 [dev-dependencies]
 # The answerer's address hand-out without a running name service, for the

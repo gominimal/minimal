@@ -285,7 +285,7 @@ pub fn effective_bep_per_box_cap() -> (usize, CapSource) {
 /// Verifies the host hypervisor backend is accessible before booting a VM.
 ///
 /// On Linux, libkrun drives KVM, so this probes `/dev/kvm` with an `O_RDONLY` open to fail fast
-/// with an actionable message instead of an opaque libkrun error from `krun_start_enter`.
+/// with an actionable message instead of an opaque libkrun error when the VM starts.
 ///
 /// On macOS, libkrun drives Hypervisor.framework, which a Mac that is itself a virtual machine
 /// without nested virtualization lacks. libkrun only finds that out in the VMM child, after the

@@ -1,4 +1,4 @@
-//! libkrun FFI bring-up smoke test, run through the `krun_smoke_child` helper binary.
+//! libkrun bring-up smoke test, run through the `krun_smoke_child` helper binary.
 //!
 //! Runs only on macOS with `--include-ignored` and `MINVMD_E2E=1`. Setting both
 //! `MINVMD_KERNEL_PATH` and `MINVMD_ROOTFS_PATH` also makes the child call `start_enter`.
@@ -10,11 +10,7 @@ mod common;
 use std::process::Command;
 
 /// Markers the helper must print before any branch.
-const BRING_UP_MARKERS: &[&str] = &[
-    "STAGE: create_ctx ok",
-    "STAGE: set_vm_config ok",
-    "STAGE: set_exec ok",
-];
+const BRING_UP_MARKERS: &[&str] = &["STAGE: create_ctx ok", "STAGE: set_vm_config ok"];
 
 #[test]
 #[ignore = "gated MINVMD_E2E=1; requires Mac with libkrun"]
@@ -58,8 +54,8 @@ fn krun_smoke_bring_up() {
             "missing start_enter marker (full path)\n--- stderr ---\n{stderr}",
         );
         assert!(
-            matches!(code, 0 | 2 | 125 | 126 | 127),
-            "unexpected child exit code {code} on full path; expected 0 | 2 | 125 | 126 | 127",
+            matches!(code, 0 | 2),
+            "unexpected child exit code {code} on full path; expected 0 | 2",
         );
     } else {
         assert!(
