@@ -140,7 +140,9 @@ case "$lane" in
             echo "FATAL: only takes one or more of: $CRATES" >&2
             exit 2
         }
+        named=0
         for crate in $harness; do
+            named=$((named + 1))
             case " $CRATES " in
                 *" $crate "*) ;;
                 *)
@@ -149,6 +151,11 @@ case "$lane" in
                     ;;
             esac
         done
+        # A list of blanks names no crate and would prove nothing.
+        [ "$named" -gt 0 ] || {
+            echo "FATAL: only takes one or more of: $CRATES" >&2
+            exit 2
+        }
         CRATES="$harness"
         ;;
     netcore-heavy)

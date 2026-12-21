@@ -125,7 +125,7 @@ jobs:
                 crates:
                     - boxes
                     - boxplan-model
-                    - bep boxplan rcache mlog minvmd boxinit
+                    - bep boxplan rcache mlog minvmd boxinit boxtypes
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
               with:
