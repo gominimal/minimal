@@ -5,12 +5,15 @@
 //! passes through to the box. A pin lifts only the undeclared-destination drop, and a denied range stays refused.
 //! A box-zone answer is validated by the rebinding intersection and never pinned.
 //!
+//! A reply admits addresses only when it carries the name, the id and the port of a question the box sent that has
+//! had no answer. The relay records each question as it leaves ([`DnsGate::record_question`]).
+//!
 //! A box that declared no `allow_dns_hosts` (`None`) pins nothing: a name grant can lift another dimension's declared
 //! deny, so only an entry earns it.
 //!
 //! DNS over TCP is not carried, so a deny-all box cannot retry a `TC=1` answer over TCP and that resolution fails.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,7 +27,9 @@ use super::switch::L4Packet;
 use boxes::core::dns_name;
 use boxes::core::egress::{self, EgressRules, InfrastructureDenySet, RebindingRefusal};
 
-use super::shared_decision::SharedRules;
+use netcore::pins::{Asked, Egress, Transport};
+
+use super::shared_decision::{BoxPins, SharedRules};
 
 const DNS_PORT: u16 = 53;
 
@@ -47,39 +52,14 @@ pub(crate) const ADMISSION_WINDOW: Duration = boxes::core::egress::DNS_ADMISSION
 /// Read from [`boxes::core::egress::DNS_MAX_ADDRESSES_PER_NAME`], which the host-side admission table shares.
 const MAX_ADDRESSES_PER_NAME: usize = boxes::core::egress::DNS_MAX_ADDRESSES_PER_NAME;
 
-/// Sweep expired admissions once the table crosses this many entries, which bounds memory without a timer.
-const ADMISSION_SWEEP_AT: usize = 4096;
-
-const TCP_FIN: u8 = 0x01;
-const TCP_RST: u8 = 0x04;
-
 /// How long an established flow keeps its pin with no frame riding it, checked at every lookup. It is the only
 /// release a UDP flow gets, since UDP has no close signal.
 ///
 /// Read from [`boxes::core::egress::DNS_FLOW_IDLE_CAP`], which the host-side admission table shares.
 const FLOW_IDLE_CAP: Duration = boxes::core::egress::DNS_FLOW_IDLE_CAP;
 
-/// Sweep idle flows once the table crosses this many entries. It only bounds memory. The idle cap is checked at lookup.
-const FLOW_SWEEP_AT: usize = 4096;
-
 /// Larger datagrams are ignored rather than buffered.
 const MAX_DATAGRAM: usize = 4096;
-
-struct Admission {
-    name: Arc<str>,
-    expires: Instant,
-}
-
-/// The source address is the box's own lease, so the ports tell flows to one destination apart.
-#[derive(Hash, PartialEq, Eq)]
-struct FlowKey {
-    proto: u8,
-    /// `0` when the transport has none.
-    src_port: u16,
-    dst: [u8; 4],
-    /// `0` when the transport has none.
-    dst_port: u16,
-}
 
 pub(crate) struct DnsGate {
     /// Normalized declared names. `None` when the box declared none, which pins nothing.
@@ -92,12 +72,13 @@ pub(crate) struct DnsGate {
     /// The subnet's host-alias address, the answer of `host.min.internal`. The deny set names it, so a reply carrying
     /// only it skips the intersection ([`Self::observe_response`]).
     host_alias: [u8; 4],
-    admitted: Mutex<HashMap<[u8; 4], Admission>>,
-    /// The flows opened through a pin, each with the instant its last frame rode it.
-    flows: Mutex<HashMap<FlowKey, Instant>>,
+    /// The questions the box sent, the addresses the answers to them admitted, and the flows
+    /// opened through those admissions.
+    pins: Mutex<BoxPins>,
     /// [`ADMISSION_WINDOW`] in production, shrinkable in tests.
     window: Duration,
-    /// [`FLOW_IDLE_CAP`] in production, shrinkable in tests.
+    /// [`FLOW_IDLE_CAP`], shrinkable in tests. The tables hold the cap in use.
+    #[cfg(test)]
     flow_idle_cap: Duration,
     /// The box's switch IP: the `switch_addr` and `box_id` of log lines and the limiter's key.
     label: String,
@@ -252,6 +233,27 @@ pub(crate) fn answered_on_the_switch(name: &Name) -> bool {
 
 /// Whether `question` names the box zone in any case, the apex included. The match is on parsed labels, as
 /// [`answered_on_the_switch`]'s is.
+/// Empty admission tables for a box at `lease` that declared `names`. Zone names are never pinned,
+/// so they get no row.
+fn pins_for(
+    names: Option<&HashSet<String>>,
+    lease: [u8; 4],
+    window: Duration,
+    idle: Duration,
+) -> BoxPins {
+    BoxPins::new(
+        Ipv4Addr::from(lease),
+        names
+            .into_iter()
+            .flatten()
+            .filter(|name| !super::dns::is_zone_name(name))
+            .map(String::as_str),
+        MAX_ADDRESSES_PER_NAME,
+        window,
+        idle,
+    )
+}
+
 fn in_zone(question: &Query) -> bool {
     Name::from_ascii(super::dns::HOSTNAME_SUFFIX).is_ok_and(|zone| zone.zone_of(question.name()))
 }
@@ -265,22 +267,29 @@ impl DnsGate {
         host_alias: [u8; 4],
         limiter: Arc<PolicyWarnLimiter>,
     ) -> Self {
+        let names: Option<HashSet<String>> = policy
+            .and_then(|policy| policy.allow_dns_hosts.as_ref())
+            .map(|hosts| {
+                hosts
+                    .iter()
+                    .map(|host| dns_name::ascii_form_of(host))
+                    .collect()
+            });
+        let pins = Mutex::new(pins_for(
+            names.as_ref(),
+            rules.lease(),
+            ADMISSION_WINDOW,
+            FLOW_IDLE_CAP,
+        ));
         Self {
-            names: policy
-                .and_then(|policy| policy.allow_dns_hosts.as_ref())
-                .map(|hosts| {
-                    hosts
-                        .iter()
-                        .map(|host| dns_name::ascii_form_of(host))
-                        .collect()
-                }),
+            names,
             deny_all: policy.is_some_and(boxes::EgressPolicy::admits_nothing),
             rules,
             infrastructure,
             host_alias,
-            admitted: Mutex::new(HashMap::new()),
-            flows: Mutex::new(HashMap::new()),
+            pins,
             window: ADMISSION_WINDOW,
+            #[cfg(test)]
             flow_idle_cap: FLOW_IDLE_CAP,
             label: label.to_string(),
             limiter,
@@ -354,11 +363,23 @@ impl DnsGate {
     #[cfg(test)]
     pub(crate) fn shrink_window(&mut self, window: Duration) {
         self.window = window;
+        self.renew_pins();
     }
 
     #[cfg(test)]
     pub(crate) fn shrink_flow_idle_cap(&mut self, cap: Duration) {
         self.flow_idle_cap = cap;
+        self.renew_pins();
+    }
+
+    #[cfg(test)]
+    fn renew_pins(&mut self) {
+        self.pins = Mutex::new(pins_for(
+            self.names.as_ref(),
+            self.rules.lease(),
+            self.window,
+            self.flow_idle_cap,
+        ));
     }
 
     /// Whether replies for `name` are processed: a declared name or a box-zone name. Zone answers are validated but
@@ -602,15 +623,63 @@ impl DnsGate {
         reply.to_vec().ok()
     }
 
-    /// Observes a datagram from `src`. A reply from this box's resolver for an allowed name has its A answers split
-    /// by the rebinding intersection: an ordinary name's survivors are admitted for the window, each refusal is
-    /// logged through the limiter, and a box-zone answer is validated and pins nothing. A datagram that is not from
-    /// the resolver, not a reply, not parseable or without a question pins nothing.
+    /// Records the question of a query the box sent from `port` to `dst` as it leaves for the resolver, so the
+    /// answer to it can admit addresses ([`Self::observe_response`]). Only the first question of a query for a
+    /// declared name is recorded. A query to another destination, or one that does not parse, records nothing.
+    pub(crate) fn record_question(
+        &self,
+        dst: &SocketAddrV4,
+        port: u16,
+        datagram: &[u8],
+        now: Instant,
+    ) {
+        if dst.ip().octets() != self.rules.resolver() || dst.port() != DNS_PORT {
+            return;
+        }
+        if datagram.len() > MAX_DATAGRAM {
+            return;
+        }
+        let Ok(query) = Message::from_vec(datagram) else {
+            return;
+        };
+        if query.metadata.message_type != MessageType::Query {
+            return;
+        }
+        let Some(question) = query.queries.first() else {
+            return;
+        };
+        let name = asked_name(question.name());
+        let asked = self
+            .pins
+            .lock()
+            .expect("DNS admission table mutex poisoned")
+            .ask(&name, query.metadata.id, port, now);
+        if let Some(asked @ (Asked::NameAtQuota | Asked::Full)) = asked {
+            tracing::debug!(
+                component = COMPONENT,
+                switch_addr = %self.label,
+                name,
+                ?asked,
+                "did not record a DNS question, so its answer will admit nothing"
+            );
+        }
+    }
+
+    /// Observes a datagram from `src` to the box's `port`. A reply from this box's resolver for an allowed name has
+    /// its A answers split by the rebinding intersection, and a box-zone answer is validated and pins nothing. An
+    /// ordinary name's survivors are admitted for the window only when the reply carries the name, the id and the
+    /// port of a question the box sent that has had no answer, and each refusal is then logged through the limiter.
+    /// A datagram that is not from the resolver, not a reply, not parseable or without a question pins nothing.
     ///
-    /// A reply is matched by its first question's name alone, not by id, type or whether the box asked. A forged
-    /// reply from the resolver's address could pin an address, so this relies on the relay to stop other sources
-    /// imitating the resolver.
-    pub(crate) fn observe_response(&self, src: &SocketAddrV4, datagram: &[u8], now: Instant) {
+    /// The question is the reply's first question. A second answer to one question, or an answer no question asked
+    /// for, admits nothing and is logged at debug level with the reason.
+    pub(crate) fn observe_response(
+        &self,
+        src: &SocketAddrV4,
+        port: u16,
+        datagram: &[u8],
+        now: Instant,
+    ) {
         if src.ip().octets() != self.rules.resolver() || src.port() != DNS_PORT {
             return;
         }
@@ -685,8 +754,8 @@ impl DnsGate {
                     "validated a box-zone answer; it pins nothing, reach is decided at connect"
                 );
             }
-        } else {
-            self.admit(&asked, &split.admitted, now);
+        } else if !self.admit(&asked, message.metadata.id, port, &split.admitted, now) {
+            return;
         }
         for (address, refusal) in split.refused {
             self.limiter.warn_dns_refusal(
@@ -698,81 +767,65 @@ impl DnsGate {
         }
     }
 
-    /// Admits one name's surviving answers until `now` plus the window. A name holds at most
+    /// Admits one name's surviving answers until `now` plus the window, when the answer's `name`, `txid` and
+    /// `port` match a question the box sent that has had no answer. A name holds at most
     /// [`MAX_ADDRESSES_PER_NAME`] live addresses, and answers past the cap are refused. An address another allowed
-    /// name already admitted keeps its first owner, so a second name's burst cannot evict the first's.
-    fn admit(&self, name: &str, addresses: &[[u8; 4]], now: Instant) {
-        if addresses.is_empty() {
-            return;
-        }
-        let expires = now + self.window;
-        let mut admitted = self
-            .admitted
+    /// name already admitted keeps its first owner, so a second name's burst cannot evict the first's. Returns
+    /// whether a question matched.
+    fn admit(&self, name: &str, txid: u16, port: u16, addresses: &[[u8; 4]], now: Instant) -> bool {
+        let resolved = self
+            .pins
             .lock()
-            .expect("DNS admission table mutex poisoned");
-        // Release this name's expired admissions before the cap is counted. Otherwise a name whose address set
-        // rotates fills its cap with unreachable addresses and refuses every later answer, on a table too small to
-        // ever sweep.
-        admitted.retain(|_, admission| &*admission.name != name || now < admission.expires);
-        let mut held = admitted
-            .values()
-            .filter(|admission| &*admission.name == name)
-            .count();
-        let mut admitted_now = Vec::new();
-        let mut over_cap = Vec::new();
-        for address in addresses {
-            if let Some(existing) = admitted.get_mut(address) {
-                existing.expires = expires;
-                admitted_now.push(*address);
-                continue;
+            .expect("DNS admission table mutex poisoned")
+            .resolve(name, txid, port, addresses, now);
+        let admits = match resolved {
+            Ok(admits) => admits,
+            Err(ignored) => {
+                tracing::debug!(
+                    component = COMPONENT,
+                    switch_addr = %self.label,
+                    name,
+                    txid,
+                    port,
+                    reason = ignored.reason(),
+                    "ignored a DNS answer; it admits no address"
+                );
+                return false;
             }
-            if held >= MAX_ADDRESSES_PER_NAME {
-                over_cap.push(Ipv4Addr::from(*address));
-                continue;
-            }
-            held += 1;
-            admitted.insert(
-                *address,
-                Admission {
-                    name: Arc::from(name),
-                    expires,
-                },
-            );
-            admitted_now.push(*address);
+        };
+        if addresses.is_empty() {
+            return true;
         }
-        if admitted.len() > ADMISSION_SWEEP_AT {
-            admitted.retain(|_, admission| now < admission.expires);
-        }
-        if !over_cap.is_empty() {
+        if admits.refused > 0 {
             tracing::debug!(
                 component = COMPONENT,
                 switch_addr = %self.label,
                 name,
-                ?over_cap,
+                refused = admits.refused,
                 cap = MAX_ADDRESSES_PER_NAME,
                 "refused a resolved name's answers past the per-name cap"
             );
         }
-        let addresses: Vec<Ipv4Addr> = admitted_now.iter().copied().map(Ipv4Addr::from).collect();
+        let addresses: Vec<Ipv4Addr> = addresses.iter().copied().map(Ipv4Addr::from).collect();
         tracing::debug!(
             component = COMPONENT,
             switch_addr = %self.label,
             name,
             ?addresses,
+            admitted = admits.admitted,
             window_secs = self.window.as_secs(),
             "admitted a resolved name's addresses for the window"
         );
+        true
     }
 
     /// Whether `dst` was resolved from an allowed name and its window holds at `now`.
+    #[cfg(test)]
     pub(crate) fn admits_destination(&self, dst: [u8; 4], now: Instant) -> bool {
-        let admitted = self
-            .admitted
+        self.pins
             .lock()
-            .expect("DNS admission table mutex poisoned");
-        admitted
-            .get(&dst)
-            .is_some_and(|admission| now < admission.expires)
+            .expect("DNS admission table mutex poisoned")
+            .admits(dst, now)
     }
 
     /// Whether the egress leg may lift an undeclared-destination drop for a frame to `dst`: the destination is inside
@@ -781,48 +834,19 @@ impl DnsGate {
     /// admitted as the last frame. [`FLOW_IDLE_CAP`] reclaims a flow at the lookup of the first frame after a day
     /// idle. `pkt` is `None` for a frame with no L4 header, which only the window can admit.
     pub(crate) fn admits_flow(&self, dst: [u8; 4], pkt: Option<&L4Packet>, now: Instant) -> bool {
-        let Some(pkt) = pkt else {
-            return self.admits_destination(dst, now);
-        };
-        let key = FlowKey {
-            proto: pkt.proto,
-            src_port: pkt.src.port(),
-            dst,
-            dst_port: pkt.dst.port(),
-        };
         // The flags byte is TCP's only, `parse_ipv4_l4` zeroes it for other transports.
-        let ends = pkt.tcp_flags & (TCP_FIN | TCP_RST) != 0;
-        {
-            let mut flows = self.flows.lock().expect("DNS flow table mutex poisoned");
-            match flows.get(&key).copied() {
-                Some(seen) if now.duration_since(seen) < self.flow_idle_cap => {
-                    if ends {
-                        flows.remove(&key);
-                    } else {
-                        flows.insert(key, now);
-                    }
-                    return true;
-                }
-                // Idle past the cap: reclaimed here, not by the sweep alone, which never runs under 4096 entries.
-                // The frame falls through to the window.
-                Some(_) => {
-                    flows.remove(&key);
-                }
-                None => {}
-            }
-        }
-        if !self.admits_destination(dst, now) {
-            return false;
-        }
-        if ends {
-            return true;
-        }
-        let mut flows = self.flows.lock().expect("DNS flow table mutex poisoned");
-        flows.insert(key, now);
-        if flows.len() > FLOW_SWEEP_AT {
-            flows.retain(|_, seen| now.duration_since(*seen) < self.flow_idle_cap);
-        }
-        true
+        let transport = pkt.map(|pkt| Transport {
+            proto: pkt.proto,
+            sport: pkt.src.port(),
+            dport: pkt.dst.port(),
+            flags: pkt.tcp_flags,
+        });
+        let decided = self
+            .pins
+            .lock()
+            .expect("DNS admission table mutex poisoned")
+            .egress(dst, transport, now);
+        decided != Egress::Refused
     }
 }
 
@@ -835,6 +859,7 @@ pub(crate) mod tests {
     };
     use crate::net::switch::udp_datagram;
     use crate::test_harness::captured_log;
+    use boxes::core::egress::TCP_RST;
 
     use hickory_proto::op::{Message, MessageType, OpCode, Query};
     use hickory_proto::rr::rdata::A;
@@ -952,13 +977,25 @@ pub(crate) mod tests {
         0x08, 0x00, // EtherType: IPv4
     ];
 
+    /// The transaction id of every query [`dns_query`] encodes and every reply [`dns_response`] encodes.
+    pub(crate) const QUERY_ID: u16 = 0x522a;
+
+    /// The source port the unit tests below send their questions from.
+    const QUERY_PORT: u16 = 40000;
+
     pub(crate) fn dns_query(name: &str, rtype: RecordType) -> Vec<u8> {
-        crate::net::answerer::encode_query(name, rtype)
+        let mut query = crate::net::answerer::encode_query(name, rtype);
+        query[..2].copy_from_slice(&QUERY_ID.to_be_bytes());
+        query
     }
 
     pub(crate) fn dns_response(name: &str, answers: &[Ipv4Addr]) -> Vec<u8> {
+        dns_response_with_id(name, QUERY_ID, answers)
+    }
+
+    fn dns_response_with_id(name: &str, id: u16, answers: &[Ipv4Addr]) -> Vec<u8> {
         let qname = Name::from_utf8(name).expect("the query name parses");
-        let mut response = Message::response(0x522a, OpCode::Query);
+        let mut response = Message::response(id, OpCode::Query);
         response.metadata.message_type = MessageType::Response;
         response.add_query(Query::query(qname.clone(), RecordType::A));
         for address in answers {
@@ -1014,6 +1051,25 @@ pub(crate) mod tests {
         gate_for(&github_only_egress())
     }
 
+    /// Records the A question for `name` that the box sends from [`QUERY_PORT`].
+    fn ask(gate: &DnsGate, name: &str, now: Instant) {
+        gate.record_question(
+            &SocketAddrV4::new(RESOLVER, 53),
+            QUERY_PORT,
+            &dns_query(name, RecordType::A),
+            now,
+        );
+    }
+
+    /// Asks for `name` and admits `addresses` as the answer to that question.
+    fn pin(gate: &DnsGate, name: &str, addresses: &[[u8; 4]], now: Instant) {
+        ask(gate, name, now);
+        assert!(
+            gate.admit(name, QUERY_ID, QUERY_PORT, addresses, now),
+            "the answer matches the question just asked"
+        );
+    }
+
     #[test]
     fn admitted_addresses_are_capped_per_name() {
         let two_names = boxes::BoxPolicy {
@@ -1033,7 +1089,7 @@ pub(crate) mod tests {
         let burst: Vec<[u8; 4]> = (0..MAX_ADDRESSES_PER_NAME + 4)
             .map(|host| [198, 51, 100, host as u8])
             .collect();
-        gate.admit("github.com", &burst, now);
+        pin(&gate, "github.com", &burst, now);
         for (index, address) in burst.iter().enumerate() {
             assert_eq!(
                 gate.admits_destination(*address, now),
@@ -1043,7 +1099,7 @@ pub(crate) mod tests {
         }
 
         let later = now + Duration::from_secs(1);
-        gate.admit("github.com", &burst, later);
+        pin(&gate, "github.com", &burst, later);
         assert!(
             gate.admits_destination(burst[0], later),
             "an address the table already holds is refreshed, not re-counted"
@@ -1054,7 +1110,7 @@ pub(crate) mod tests {
         );
 
         let second: Vec<[u8; 4]> = (0u8..4).map(|host| [203, 0, 113, host]).collect();
-        gate.admit("second.example", &second, later);
+        pin(&gate, "second.example", &second, later);
         for address in &second {
             assert!(
                 gate.admits_destination(*address, later),
@@ -1071,7 +1127,7 @@ pub(crate) mod tests {
         let first: Vec<[u8; 4]> = (0u8..MAX_ADDRESSES_PER_NAME as u8)
             .map(|host| [140, 82, 121, host])
             .collect();
-        gate.admit("github.com", &first, now);
+        pin(&gate, "github.com", &first, now);
         for address in &first {
             assert!(
                 gate.admits_destination(*address, now),
@@ -1090,7 +1146,7 @@ pub(crate) mod tests {
         let second: Vec<[u8; 4]> = (0u8..MAX_ADDRESSES_PER_NAME as u8)
             .map(|host| [192, 30, 252, host])
             .collect();
-        gate.admit("github.com", &second, later);
+        pin(&gate, "github.com", &second, later);
         for address in &second {
             assert!(
                 gate.admits_destination(*address, later),
@@ -1101,6 +1157,166 @@ pub(crate) mod tests {
             assert!(
                 !gate.admits_destination(*address, later),
                 "the expired set stays refused"
+            );
+        }
+    }
+
+    #[test]
+    fn answer_admits_only_for_its_own_question() {
+        // Read at DEBUG: the harness's global capture reads at INFO and would not see the lines.
+        let capture = crate::test_harness::CaptureWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let two_names = boxes::BoxPolicy {
+            egress: Some(boxes::EgressPolicy {
+                allow_protocols: Some(vec![boxes::IpProto::Tcp]),
+                allow_subnets: Some(Vec::new()),
+                allow_dns_hosts: Some(vec!["github.com".to_string(), "second.example".to_string()]),
+                deny_subnets: None,
+            }),
+            ingress: None,
+            credentialed_upstream: None,
+            quic443: None,
+        };
+        let gate = gate_for(&two_names);
+        let resolver = SocketAddrV4::new(RESOLVER, 53);
+        let now = Instant::now();
+        let forged = Ipv4Addr::new(198, 51, 100, 9);
+        let refused = |reply: &[u8], port: u16| {
+            gate.observe_response(&resolver, port, reply, now);
+            !gate.admits_destination(forged.octets(), now)
+        };
+
+        assert!(
+            refused(&dns_response("github.com.", &[forged]), QUERY_PORT),
+            "an answer the box never asked for admits nothing"
+        );
+
+        ask(&gate, "github.com.", now);
+        assert!(
+            refused(
+                &dns_response_with_id("github.com.", QUERY_ID ^ 1, &[forged]),
+                QUERY_PORT
+            ),
+            "an answer with another id admits nothing"
+        );
+        assert!(
+            refused(&dns_response("github.com.", &[forged]), QUERY_PORT + 1),
+            "an answer to another port admits nothing"
+        );
+        assert!(
+            refused(&dns_response("second.example.", &[forged]), QUERY_PORT),
+            "an answer for another declared name admits nothing"
+        );
+
+        let answered = Ipv4Addr::new(140, 82, 121, 3);
+        gate.observe_response(
+            &resolver,
+            QUERY_PORT,
+            &dns_response("github.com.", &[answered]),
+            now,
+        );
+        assert!(
+            gate.admits_destination(answered.octets(), now),
+            "the answer to the question admits its address"
+        );
+        assert!(
+            refused(&dns_response("github.com.", &[forged]), QUERY_PORT),
+            "a second answer to the same question admits nothing"
+        );
+
+        let ignored = |reason: &str| {
+            capture
+                .contents()
+                .lines()
+                .filter(|line| line.contains("ignored a DNS answer") && line.contains(reason))
+                .count()
+        };
+        assert_eq!(
+            ignored("no matching question"),
+            4,
+            "each answer no question asked for is logged with its reason"
+        );
+        assert_eq!(
+            ignored("already answered"),
+            1,
+            "the second answer is logged as already answered"
+        );
+        assert!(
+            capture
+                .contents()
+                .lines()
+                .filter(|line| line.contains("ignored a DNS answer"))
+                .all(|line| line.contains("github.com") || line.contains("second.example")),
+            "each ignored answer is logged with its name"
+        );
+    }
+
+    #[tokio::test]
+    async fn answer_admits_only_for_its_own_question_at_the_relay() {
+        const FORGED: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
+        const ANSWERED: Ipv4Addr = Ipv4Addr::new(140, 82, 121, 3);
+        const SECOND: Ipv4Addr = Ipv4Addr::new(140, 82, 121, 4);
+        let mut harness = spawn_test_relay(&github_only_egress());
+        let sentinel = arp_frame(LEASE);
+
+        let query = udp_payload_frame(
+            LEASE,
+            40000,
+            RESOLVER,
+            53,
+            &dns_query("github.com.", RecordType::A),
+        );
+        harness.box_end.write_all(&query).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), read_framed(&mut harness.switch))
+            .await
+            .expect("the query is forwarded")
+            .expect("the switch side stays open");
+
+        let replies = [
+            dns_response_with_id("github.com.", QUERY_ID ^ 1, &[FORGED]),
+            dns_response("github.com.", &[ANSWERED]),
+            dns_response("github.com.", &[SECOND]),
+        ];
+        for reply in &replies {
+            let frame = udp_payload_frame(RESOLVER, 53, LEASE, 40000, reply);
+            harness.switch.write_all(&wire_frame(&frame)).await.unwrap();
+            let passed = read_box_frame(&harness)
+                .await
+                .expect("every reply passes through to the box");
+            assert_eq!(passed, frame, "a reply is never kept from the box");
+        }
+
+        let opened = egress_tcp_frame(LEASE, ANSWERED, 443);
+        harness.box_end.write_all(&opened).unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(5), read_framed(&mut harness.switch))
+            .await
+            .expect("the relay keeps deciding")
+            .expect("the switch side stays open");
+        assert_eq!(
+            out, opened,
+            "the answer to the box's question opens its address"
+        );
+
+        for refused in [FORGED, SECOND] {
+            harness
+                .box_end
+                .write_all(&egress_tcp_frame(LEASE, refused, 443))
+                .unwrap();
+            harness.box_end.write_all(&sentinel).unwrap();
+            let next =
+                tokio::time::timeout(Duration::from_secs(5), read_framed(&mut harness.switch))
+                    .await
+                    .expect("the relay keeps deciding")
+                    .expect("the switch side stays open");
+            assert_eq!(
+                next, sentinel,
+                "{refused} came in a forged or second answer and is not opened"
             );
         }
     }
@@ -1171,13 +1387,13 @@ pub(crate) mod tests {
 
         let gate = test_gate();
         let t0 = Instant::now();
-        gate.admit("github.com", &[[140, 82, 121, 3]], t0);
+        pin(&gate, "github.com", &[[140, 82, 121, 3]], t0);
         assert!(
             gate.admits_destination(
                 [140, 82, 121, 3],
-                t0 + ADMISSION_WINDOW.saturating_sub(Duration::from_nanos(1))
+                t0 + ADMISSION_WINDOW.saturating_sub(Duration::from_millis(1))
             ),
-            "the admission holds through the window"
+            "the admission holds through the window, counted in milliseconds"
         );
         assert!(
             !gate.admits_destination([140, 82, 121, 3], t0 + ADMISSION_WINDOW),
@@ -1420,7 +1636,7 @@ pub(crate) mod tests {
     /// `pkt` is the transport being proved, because the bound is the flow's, not the transport's.
     fn assert_released_at_the_idle_cap(gate: &DnsGate, pkt: &L4Packet, pinned: [u8; 4]) {
         let t0 = Instant::now();
-        gate.admit("github.com", &[pinned], t0);
+        pin(gate, "github.com", &[pinned], t0);
         assert!(
             gate.admits_flow(pinned, Some(pkt), t0),
             "the pin admits the flow's first frame"
@@ -1857,6 +2073,7 @@ pub(crate) mod tests {
         let now = Instant::now();
         gate.observe_response(
             &SocketAddrV4::new(RESOLVER, 53),
+            QUERY_PORT,
             &dns_response("box-b.min.internal.", &[sibling]),
             now,
         );
@@ -1866,8 +2083,10 @@ pub(crate) mod tests {
         );
 
         let pinned = Ipv4Addr::new(140, 82, 121, 3);
+        ask(&gate, "github.com.", now);
         gate.observe_response(
             &SocketAddrV4::new(RESOLVER, 53),
+            QUERY_PORT,
             &dns_response("github.com.", &[pinned]),
             now,
         );
@@ -3221,6 +3440,7 @@ pub(crate) mod tests {
         let now = Instant::now();
         gate.observe_response(
             &SocketAddrV4::new(RESOLVER, 53),
+            QUERY_PORT,
             &dns_response("not-declared.example.", &[Ipv4Addr::new(198, 51, 100, 9)]),
             now,
         );
@@ -3294,8 +3514,10 @@ pub(crate) mod tests {
                 "the allowed xn-- name is forwarded"
             );
             let now = Instant::now();
+            ask(&gate, host, now);
             gate.observe_response(
                 &SocketAddrV4::new(RESOLVER, 53),
+                QUERY_PORT,
                 &dns_response(host, &[address]),
                 now,
             );
@@ -3342,10 +3564,12 @@ pub(crate) mod tests {
     fn only_the_resolver_and_only_named_replies_pin() {
         let gate = test_gate();
         let now = Instant::now();
+        ask(&gate, "github.com.", now);
 
         let response = dns_response("github.com.", &[Ipv4Addr::new(198, 51, 100, 9)]);
         gate.observe_response(
             &SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53),
+            QUERY_PORT,
             &response,
             now,
         );
@@ -3362,7 +3586,7 @@ pub(crate) mod tests {
             RData::A(A(Ipv4Addr::new(198, 51, 100, 9))),
         ));
         let bytes = questionless.to_vec().expect("the reply encodes");
-        gate.observe_response(&SocketAddrV4::new(RESOLVER, 53), &bytes, now);
+        gate.observe_response(&SocketAddrV4::new(RESOLVER, 53), QUERY_PORT, &bytes, now);
         assert!(
             !gate.admits_destination([198, 51, 100, 9], now),
             "a reply with no question to match pins nothing"
