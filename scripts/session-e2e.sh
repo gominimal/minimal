@@ -569,6 +569,8 @@ XN_SEED_DIR="" # seeded by the allowed xn-- name proof below; removed on teardow
 XN_SID="" # the box the allowed xn-- name proof started; removed on teardown
 SCSA_SEED_DIR="" # seeded by the same-connection proof below; removed on teardown
 SCSA_SID="" # the box the same-connection proof started; removed on teardown
+SCSA_NAME="e2e-scsa" # the name that box is started with
+SCSA_LEASE="" # that box's switch address, read from inside it
 PK_SEED_DIR="" # seeded by the project task Box Type proof below; removed on teardown
 TN_LISTENER_PID="" # the task-network proof's host-side http.server; killed on teardown
 HOOK_SEED_DIR="" # seeded by the lifecycle-hooks proof below; removed on teardown
@@ -9478,7 +9480,7 @@ fi
 SCSA_CONNECTIONS="203.0.113.7:443:egress-undeclared-subnet 10.1.2.3:443:egress-denied-subnet 169.254.169.254:80:egress-infrastructure-destination"
 scsa_cleanup() {
   [ -n "$SCSA_SID" ] && { mnl box rm --force "$SCSA_SID" >/dev/null 2>&1 || true; }
-  SCSA_SID=""
+  SCSA_SID=""; SCSA_LEASE=""
   rm -rf "$SCSA_SEED_DIR"; SCSA_SEED_DIR=""
 }
 # The host this lane runs boxes on, as the failure lines name it.
@@ -9498,11 +9500,27 @@ scsa_lane_lines() {
       -exec cat {} + 2>/dev/null
   fi | sed 's/\x1b\[[0-9;]*m//g' | grep -F 'rule_matched' || true
 }
-# Every log line on this lane that carries the refusal reason $1, in either
-# form, and names the box $SCSA_SID. Lines from other boxes never change the
-# count, and a rotated or pruned file drops only lines older than this box.
+# scsa_reason_lines <reason> <addr> <port>: every log line on this lane that
+# carries the refusal reason, the connection's destination and the box, in
+# either log form. minimald writes the destination as remote_addr=<addr>:<port>
+# and names the box by box=<name> and session_id=<lease>. minvmd writes
+# destination=<addr> and port=<port>, and names the box by box=<name> or by
+# source=<lease>. Lines from other boxes never change the count, and a rotated
+# or pruned file drops only lines older than this box.
 scsa_reason_lines() {
-  scsa_lane_lines | grep -E -- "rule_matched(\":|=)\"$1\"" | grep -F -- "$SCSA_SID" || true
+  scsa_lane_lines | SCSA_R="$1" SCSA_D="$2" SCSA_P="$3" SCSA_N="$SCSA_NAME" SCSA_L="$SCSA_LEASE" awk '
+    BEGIN {
+      r = ENVIRON["SCSA_R"]; d = ENVIRON["SCSA_D"]; p = ENVIRON["SCSA_P"]
+      n = ENVIRON["SCSA_N"]; l = ENVIRON["SCSA_L"]
+      gsub(/\./, "[.]", d); gsub(/\./, "[.]", l)
+      end = "([\",} ]|$)"
+    }
+    $0 !~ ("rule_matched(\":|=)\"" r "\"") { next }
+    !($0 ~ ("remote_addr(\":|=)\"?" d ":" p end) ||
+      ($0 ~ ("destination(\":|=)\"?" d end) && $0 ~ ("[\" ]port(\":|=)\"?" p end))) { next }
+    $0 ~ ("[\" ]box(\":|=)\"" n "\"") { print; next }
+    l != "" && ($0 ~ ("session_id(\":|=)\"?" l end) || $0 ~ ("source(\":|=)\"?" l end)) { print }
+  ' || true
 }
 # The newest refusal lines on this lane, for the failure output.
 scsa_refusal_lines() {
@@ -9524,7 +9542,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   } > "$SCSA_SEED_DIR/minimal.toml"
   mkdir "$SCSA_SEED_DIR/.git"
 
-  SCSA_SID="$(cd "$SCSA_SEED_DIR" && mnl box start e2e-scsa --detach --no-input --name e2e-scsa \
+  SCSA_SID="$(cd "$SCSA_SEED_DIR" && mnl box start e2e-scsa --detach --no-input --name "$SCSA_NAME" \
     2>"$WORK/scsa-start.err")" || {
     echo "::error::'min box start e2e-scsa' did not start a box on $(scsa_host)"
     echo "--- stderr ---"; cat "$WORK/scsa-start.err" 2>/dev/null || true
@@ -9541,27 +9559,33 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     scsa_cleanup
     fail
   fi
+  # A session rootfs has no iproute2, so the address is read from fib_trie.
+  if mnl box exec "$SCSA_SID" -- sh -c 'cat /proc/net/fib_trie' >"$WORK/scsa-fib.out" 2>"$WORK/scsa-fib.err"; then
+    SCSA_LEASE="$(awk '/\|--/ { addr = $2 }
+      /\/32 host LOCAL/ && addr !~ /^127\./ { print addr; exit }' "$WORK/scsa-fib.out")"
+  fi
+  echo "box $SCSA_SID: name $SCSA_NAME, switch address ${SCSA_LEASE:-unknown}"
 
   local conn addr port reason before after i scsa_failed=""
   for conn in $SCSA_CONNECTIONS; do
     addr="${conn%%:*}"
     port="${conn#*:}"; port="${port%%:*}"
     reason="${conn##*:}"
-    before="$(scsa_reason_lines "$reason" | wc -l)"
+    before="$(scsa_reason_lines "$reason" "$addr" "$port" | wc -l)"
     mnl box exec "$SCSA_SID" -- curl -sS --max-time 5 -o /dev/null "http://$addr:$port/" \
       >/dev/null 2>"$WORK/scsa-$addr.err"
     echo "exec: min box exec $SCSA_SID -- curl http://$addr:$port/ -> exit $?"
     after="$before"
     for i in 1 2 3 4 5 6 7 8 9 10; do
-      after="$(scsa_reason_lines "$reason" | wc -l)"
+      after="$(scsa_reason_lines "$reason" "$addr" "$port" | wc -l)"
       [ "$after" -gt "$before" ] && break
       sleep 1
     done
     if [ "$after" -gt "$before" ]; then
       echo "tcp $addr:$port refused on $(scsa_host) with reason $reason:"
-      scsa_reason_lines "$reason" | tail -n "$((after - before))" | sed 's/^/  /'
+      scsa_reason_lines "$reason" "$addr" "$port" | tail -n "$((after - before))" | sed 's/^/  /'
     else
-      echo "::error::host $(scsa_host), connection tcp $addr:$port from box $SCSA_SID: no new log line names box $SCSA_SID and the refusal reason $reason, the reason the table of network decisions gives this connection"
+      echo "::error::host $(scsa_host), connection tcp $addr:$port from box $SCSA_SID: no new log line has rule_matched=$reason (the reason the table of network decisions gives this connection), remote_addr=$addr:$port or destination=$addr with port=$port, and box=$SCSA_NAME or session_id/source=${SCSA_LEASE:-<address not read>}"
       echo "--- curl stderr ---"; cat "$WORK/scsa-$addr.err" 2>/dev/null || true
       echo "--- the refusal lines on this lane, newest last ---"
       scsa_refusal_lines
