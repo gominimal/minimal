@@ -815,7 +815,7 @@ impl DnsGate {
             admitted = admits.admitted,
             refused = admits.refused,
             window_secs = self.window.as_secs(),
-            "admitted addresses from a resolved name's answer for the window"
+            "admitted a resolved name's answer for the window"
         );
         true
     }
