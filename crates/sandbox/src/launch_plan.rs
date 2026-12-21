@@ -1112,13 +1112,15 @@ impl<C: Channel> Sandbox<C> {
 
         // The files the box reads from its read-only `/etc`, written as
         // `new_container` writes them, once nothing above can fail: the
-        // rootfs's `/etc` is bound whole, so the box sees them.
+        // rootfs's `/etc` is bound whole, so the box sees them. The resolver
+        // is written last: named servers replace the file, and a later plan
+        // on the host's resolver keeps a file it finds.
         let rootfs = self.rootfs();
         if let Some(name) = &translation.hostname {
             crate::write_etc_hostname(&rootfs, name)?;
         }
-        crate::write_resolv_conf(&rootfs, plan.resolver())?;
         crate::write_hosts(&rootfs, plan.hosts(), crate::ipv6_disabled())?;
+        crate::write_resolv_conf(&rootfs, plan.resolver())?;
 
         Ok(PlannedBox {
             spec,
@@ -2678,6 +2680,47 @@ mod tests {
         );
     }
 
+    /// A plan that fails at the rootfs's `/etc/hosts` leaves the resolver
+    /// file as it found it.
+    #[test]
+    fn a_plan_that_fails_at_its_hosts_file_leaves_the_resolver() {
+        let (_tmp, sandbox) = make_sandbox(Config::new("plan-etc-order"), |_| {});
+        let etc = sandbox.rootfs().join("etc");
+        fs::create_dir_all(etc.join("hosts")).unwrap();
+        fs::write(etc.join("resolv.conf"), "nameserver 192.0.2.1\n").unwrap();
+        let plan = NetPlan::none()
+            .with_resolver(crate::network::Resolver::Nameservers(vec![
+                "198.51.100.7".parse().unwrap(),
+            ]))
+            .with_hosts_entry("peer", "192.0.2.9".parse().unwrap());
+        let result = sandbox.boxlaunch_spec(
+            &plan,
+            "probe",
+            [""; 0],
+            [("", ""); 0],
+            None,
+            BoxStreams::Null,
+        );
+        if let Some(refused) = ids_refused() {
+            assert!(
+                matches!(result, Err(PlanError::Refused(Refusal::Ids(error))) if error == refused),
+                "a daemon whose ids the planner refuses is refused first"
+            );
+            return;
+        }
+        assert!(
+            matches!(
+                result,
+                Err(PlanError::Sandbox(Error::IO("reading /etc/hosts", ..)))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(etc.join("resolv.conf")).unwrap(),
+            "nameserver 192.0.2.1\n"
+        );
+    }
+
     /// The box end of a terminal the daemon made is planned as the box's
     /// streams; the master end, the daemon's own, is refused by the launcher.
     #[test]
@@ -3861,11 +3904,11 @@ int main(int argc, char **argv) {
         })
     }
 
-    /// Spawns `planned` and drives it to its program; `None` after saying
-    /// why this host refused the launch.
-    fn launched(name: &str, planned: &mut PlannedBox) -> Option<Launching> {
-        let mut launching = match planned.spawn() {
-            Ok(launching) => launching,
+    /// Spawns `planned`; `None` after saying why this host refused the
+    /// launch. Any other failure of the spawn fails the test.
+    fn spawned(name: &str, planned: &mut PlannedBox) -> Option<Launching> {
+        match planned.spawn() {
+            Ok(launching) => Some(launching),
             Err(e)
                 if matches!(
                     e.raw_os_error(),
@@ -3876,10 +3919,16 @@ int main(int argc, char **argv) {
                     name,
                     &format!("this host refuses clone3 with a new user namespace: {e}"),
                 );
-                return None;
+                None
             }
             Err(e) => panic!("spawning the box: {e}"),
-        };
+        }
+    }
+
+    /// Spawns `planned` and drives it to its program; `None` after saying
+    /// why this host refused the launch.
+    fn launched(name: &str, planned: &mut PlannedBox) -> Option<Launching> {
+        let mut launching = spawned(name, planned)?;
         let mut events: Vec<String> = Vec::new();
         let reading = launching.drive(&mut events).expect("driving the launch");
         assert_eq!(reading, boxplan::status::Launch::Started, "{events:?}");
@@ -4364,12 +4413,8 @@ int main(int argc, char **argv) {
             Ok(planned) => planned,
         };
         let ends = planned.take_pipe_ends().expect("the pipe ends");
-        let mut launching = match planned.spawn() {
-            Ok(launching) => launching,
-            Err(e) => {
-                skip(name, &format!("this host refuses the spawn: {e}"));
-                return;
-            }
+        let Some(mut launching) = spawned(name, &mut planned) else {
+            return;
         };
         let mut events: Vec<String> = Vec::new();
         let reading = launching.drive(&mut events).expect("driving the launch");
@@ -4415,12 +4460,8 @@ int main(int argc, char **argv) {
         fs::create_dir(&source).unwrap();
         fs::copy(secret.join("key"), source.join("key")).unwrap();
         let ends = planned.take_pipe_ends().expect("the pipe ends");
-        let mut launching = match planned.spawn() {
-            Ok(launching) => launching,
-            Err(e) => {
-                skip(name, &format!("this host refuses the spawn: {e}"));
-                return;
-            }
+        let Some(mut launching) = spawned(name, &mut planned) else {
+            return;
         };
         let mut events: Vec<String> = Vec::new();
         let reading = launching.drive(&mut events).expect("driving the launch");
@@ -4497,12 +4538,8 @@ int main(int argc, char **argv) {
         fs::remove_file(home.join("at")).unwrap();
         std::os::unix::fs::symlink(&outside, home.join("at")).unwrap();
         let ends = planned.take_pipe_ends().expect("the pipe ends");
-        let mut launching = match planned.spawn() {
-            Ok(launching) => launching,
-            Err(e) => {
-                skip(name, &format!("this host refuses the spawn: {e}"));
-                return;
-            }
+        let Some(mut launching) = spawned(name, &mut planned) else {
+            return;
         };
         let mut events: Vec<String> = Vec::new();
         let reading = launching.drive(&mut events).expect("driving the launch");
