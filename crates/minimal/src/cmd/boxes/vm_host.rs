@@ -1465,7 +1465,7 @@ mod tests {
         let _server = minvmd::control::spawn(
             sock_path.clone(),
             registry.clone(),
-            minvmd::net::answerer::AnswererStatus::allocating_for_tests("session-test-node"),
+            zoneanswerer::answerer::AnswererStatus::allocating_for_tests("session-test-node"),
             minvmd::control::ProxyPublishStatus::default(),
         )
         .expect("the control server binds its socket");
@@ -1648,7 +1648,7 @@ mod tests {
         let _server = minvmd::control::spawn(
             sock_path,
             registry.clone(),
-            minvmd::net::answerer::AnswererStatus::allocating_for_tests("session-test-node"),
+            zoneanswerer::answerer::AnswererStatus::allocating_for_tests("session-test-node"),
             minvmd::control::ProxyPublishStatus::default(),
         )
         .expect("the control server binds its socket");
@@ -1699,7 +1699,7 @@ mod tests {
         let _server = minvmd::control::spawn(
             sock_path,
             registry.clone(),
-            minvmd::net::answerer::AnswererStatus::allocating_for_tests("session-test-node"),
+            zoneanswerer::answerer::AnswererStatus::allocating_for_tests("session-test-node"),
             minvmd::control::ProxyPublishStatus::default(),
         )
         .expect("the control server binds its socket");

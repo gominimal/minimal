@@ -1323,7 +1323,7 @@ mod host_warning_tests {
         }
     }
 
-    const PORT: u16 = minvmd::net::answerer::DEFAULT_ANSWERER_PORT;
+    const PORT: u16 = zoneanswerer::answerer::DEFAULT_ANSWERER_PORT;
 
     #[test]
     fn healthy_host_warns_of_nothing() {

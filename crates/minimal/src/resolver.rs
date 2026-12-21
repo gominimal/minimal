@@ -309,8 +309,8 @@ const ANSWERER_UNIT_PATHS: &[&str] = &[ANSWERER_UNIT_SOCKET_PATH, ANSWERER_UNIT_
 /// and the answerer's peer uid check stays the gate on who may publish. `StandardOutPath` and
 /// `StandardErrorPath` send output to [`MACOS_ANSWERER_LOG_PATH`], because launchd otherwise drops it
 /// and a service that exits at start leaves no record. The socket names must equal
-/// [`minvmd::cmd::answerer::LISTENER_SOCKET_NAME`] and
-/// [`minvmd::cmd::answerer::CHANNEL_SOCKET_NAME`].
+/// [`zoneanswerer::answerer::LISTENER_SOCKET_NAME`] and
+/// [`zoneanswerer::answerer::CHANNEL_SOCKET_NAME`].
 #[cfg(any(test, target_os = "macos"))]
 const ANSWERER_PLIST_TEMPLATE: &str = "\
 <?xml version=\"1.0\" encoding=\"UTF-8\"?>
@@ -1106,7 +1106,7 @@ fn unit_program_argument(text: &str) -> Option<&str> {
 }
 
 /// The answerer step the facts decide, where `daemon` is the channel protocol version this daemon
-/// speaks ([`minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION`]). Absent when neither the program
+/// speaks ([`zoneanswerer::answerer::CHANNEL_PROTOCOL_VERSION`]). Absent when neither the program
 /// copy nor any unit file is installed. Installed when every custody check holds (every directory
 /// component, the copy and unit files root-owned with no group or other write, the unit naming the
 /// copy, the channel socket owner-only and the operator's when it exists) and the copy answers the
@@ -1186,7 +1186,7 @@ fn answerer_step_over_with_log(
     {
         checks.push(format!(
             "its channel socket at {} is connectable by others, not owner-only",
-            minvmd::net::answerer::resolve_channel_sock().display()
+            zoneanswerer::answerer::resolve_channel_sock().display()
         ));
     }
     if let Some(owner) = facts.channel_owner
@@ -1194,7 +1194,7 @@ fn answerer_step_over_with_log(
     {
         checks.push(format!(
             "its channel socket at {} is owned by uid {owner}, not the operator's",
-            minvmd::net::answerer::resolve_channel_sock().display()
+            zoneanswerer::answerer::resolve_channel_sock().display()
         ));
     }
     match facts.unit_program.as_deref() {
@@ -1556,10 +1556,10 @@ pub(crate) fn set_handover_controls(controls: Vec<String>) {
 }
 
 /// [`AnswererInstall`] for this machine and the verified copy source. `None` when a value it would
-/// carry cannot be quoted. The channel path is [`minvmd::net::answerer::resolve_channel_sock`], so
+/// carry cannot be quoted. The channel path is [`zoneanswerer::answerer::resolve_channel_sock`], so
 /// the socket the unit holds and the one the daemons connect to share one definition.
 pub(crate) fn answerer_install(verified: &VerifiedSource) -> Option<AnswererInstall> {
-    let channel = minvmd::net::answerer::resolve_channel_sock();
+    let channel = zoneanswerer::answerer::resolve_channel_sock();
     let operator = operator_name();
     // An account gone since the detection is left out, never owned by a stand-in uid.
     let Some(operator_uid) = account_uid(&operator) else {
@@ -1839,7 +1839,7 @@ pub(crate) async fn read_answerer_step_with_job(job: AnswererJob) -> AnswererSte
         unit_text.as_deref().and_then(unit_log_path),
     ));
     let channel = file_custody(
-        &minvmd::net::answerer::resolve_channel_sock()
+        &zoneanswerer::answerer::resolve_channel_sock()
             .display()
             .to_string(),
     )
@@ -1883,7 +1883,7 @@ pub(crate) async fn read_answerer_step_with_job(job: AnswererJob) -> AnswererSte
         shipped_sha256,
         job,
     };
-    let step = answerer_step_over(&facts, minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION);
+    let step = answerer_step_over(&facts, zoneanswerer::answerer::CHANNEL_PROTOCOL_VERSION);
     // The unit owns the channel socket by the operator's uid, so an
     // operator whose name resolves to no account leaves the step nothing
     // to offer.
@@ -3583,7 +3583,7 @@ fn linux_undo_command_under(root: &str, channel: &str) -> String {
 #[cfg(target_os = "macos")]
 pub(crate) fn undo_command() -> String {
     macos_undo_command(
-        &minvmd::net::answerer::resolve_channel_sock()
+        &zoneanswerer::answerer::resolve_channel_sock()
             .display()
             .to_string(),
     )
@@ -3592,7 +3592,7 @@ pub(crate) fn undo_command() -> String {
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn undo_command() -> String {
     linux_undo_command(
-        &minvmd::net::answerer::resolve_channel_sock()
+        &zoneanswerer::answerer::resolve_channel_sock()
             .display()
             .to_string(),
     )
@@ -3651,7 +3651,7 @@ pub(crate) async fn answerer_command_for_this_host() -> anyhow::Result<String> {
     }
     .ok_or_else(|| anyhow::anyhow!("the answerer service step cannot be carried: {step:?}"))?;
     Ok(command(
-        minvmd::net::answerer::DEFAULT_ANSWERER_PORT,
+        zoneanswerer::answerer::DEFAULT_ANSWERER_PORT,
         Some(&install),
     ))
 }
@@ -4137,7 +4137,8 @@ fn answerer_bound_blocking(port: u16) -> bool {
 const MAX_ANSWERER_DATAGRAM: usize = 512;
 
 fn host_row_query() -> Vec<u8> {
-    let name = Name::from_utf8(minvmd::net::answerer::HOST_NAME).expect("the host row name parses");
+    let name =
+        Name::from_utf8(zoneanswerer::answerer::HOST_NAME).expect("the host row name parses");
     let mut query = Message::query();
     query.add_query(Query::query(name, RecordType::A));
     query.to_vec().expect("the liveness query encodes")
@@ -4192,7 +4193,7 @@ pub fn vm_host_answerer_line_beside(
     match status {
         ZoneAnswererStatus::PortHeldNoChannel { port }
             if service.job == AnswererJob::NotRunning
-                && port == minvmd::net::answerer::DEFAULT_ANSWERER_PORT =>
+                && port == zoneanswerer::answerer::DEFAULT_ANSWERER_PORT =>
         {
             Some(failing_dns_service_line(port, service.reinstall_offered))
         }
@@ -4204,7 +4205,7 @@ pub(crate) fn port_held_by_service_job(status: &ZoneAnswererStatus) -> bool {
     matches!(
         status,
         ZoneAnswererStatus::PortHeldNoChannel { port }
-            if *port == minvmd::net::answerer::DEFAULT_ANSWERER_PORT
+            if *port == zoneanswerer::answerer::DEFAULT_ANSWERER_PORT
     )
 }
 
@@ -4707,7 +4708,7 @@ pub(crate) mod tests {
     }
 
     fn test_install() -> AnswererInstall {
-        let channel = minvmd::net::answerer::resolve_channel_sock();
+        let channel = zoneanswerer::answerer::resolve_channel_sock();
         AnswererInstall {
             operator: "operator".to_string(),
             operator_uid: 1000,
@@ -8579,7 +8580,7 @@ resolvectl domain minzone0 '~min.internal'
     #[test]
     fn advisory_installs_manager_held_answerer() {
         let install = test_install();
-        let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
+        let daemon = zoneanswerer::answerer::CHANNEL_PROTOCOL_VERSION;
 
         let mac = macos_command(15353, Some(&install));
         let copy = format!(
@@ -8724,10 +8725,10 @@ resolvectl domain minzone0 '~min.internal'
         );
         assert!(sh_parses(&linux), "the Linux command parses: {linux}");
         #[cfg(target_os = "macos")]
-        assert_eq!(minvmd::net::answerer::INSTALL_MARKER, ANSWERER_PLIST_PATH);
+        assert_eq!(zoneanswerer::answerer::INSTALL_MARKER, ANSWERER_PLIST_PATH);
         #[cfg(not(target_os = "macos"))]
         assert_eq!(
-            minvmd::net::answerer::INSTALL_MARKER,
+            zoneanswerer::answerer::INSTALL_MARKER,
             ANSWERER_UNIT_SOCKET_PATH
         );
 
@@ -8858,7 +8859,7 @@ resolvectl domain minzone0 '~min.internal'
 
     #[test]
     fn hook_probe_resurfaces_advisory_on_protocol_mismatch() {
-        let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
+        let daemon = zoneanswerer::answerer::CHANNEL_PROTOCOL_VERSION;
         let port = 15353;
         let configured = Hook::configured("test", Some(port), "routes the zone");
         let advise = |step: &AnswererStep| {
@@ -8919,7 +8920,7 @@ resolvectl domain minzone0 '~min.internal'
 
     #[test]
     fn answerer_step_over_reinstalls_a_copy_that_differs_from_the_shipped_minzoned() {
-        let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
+        let daemon = zoneanswerer::answerer::CHANNEL_PROTOCOL_VERSION;
         let port = 15353;
         let stale = AnswererFacts {
             installed_sha256: Some("a".repeat(64)),
@@ -8968,7 +8969,7 @@ resolvectl domain minzone0 '~min.internal'
 
     #[test]
     fn a_stale_copy_outranks_a_unit_from_before_the_log() {
-        let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
+        let daemon = zoneanswerer::answerer::CHANNEL_PROTOCOL_VERSION;
         let no_log = answerer_log_check(None).expect("a unit with no log fails the check");
         assert_eq!(
             no_log,
@@ -9060,7 +9061,7 @@ resolvectl domain minzone0 '~min.internal'
 
     #[test]
     fn answerer_step_over_reinstalls_a_job_that_keeps_exiting() {
-        let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
+        let daemon = zoneanswerer::answerer::CHANNEL_PROTOCOL_VERSION;
         let exiting = AnswererFacts {
             job: AnswererJob::NotRunning,
             ..root_owned_answerer_facts(Some(daemon))
@@ -9123,7 +9124,7 @@ resolvectl domain minzone0 '~min.internal'
 
     #[test]
     fn vm_host_answerer_line_names_a_failing_dns_service() {
-        let port = minvmd::net::answerer::DEFAULT_ANSWERER_PORT;
+        let port = zoneanswerer::answerer::DEFAULT_ANSWERER_PORT;
         let held = ZoneAnswererStatus::PortHeldNoChannel { port };
         let failing = |reinstall_offered| DnsServiceState {
             job: AnswererJob::NotRunning,
@@ -9851,7 +9852,7 @@ resolvectl domain minzone0 '~min.internal'
 
     #[test]
     fn advisory_resurfaces_when_service_binary_is_older() {
-        let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
+        let daemon = zoneanswerer::answerer::CHANNEL_PROTOCOL_VERSION;
         let port = 15353;
         let configured = Hook::configured("test", Some(port), "routes the zone");
 
@@ -10458,7 +10459,7 @@ resolvectl domain minzone0 '~min.internal'
 
     #[test]
     fn a_service_installed_before_the_bundle_resurfaces_the_step() {
-        let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
+        let daemon = zoneanswerer::answerer::CHANNEL_PROTOCOL_VERSION;
         let facts = AnswererFacts {
             components: path_components(LEGACY_MACOS_ANSWERER_PROGRAM_PATH)
                 .into_iter()

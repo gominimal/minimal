@@ -109,9 +109,11 @@ zeroize.workspace = true
 vmhost.workspace = true
 # default-features = false drops minvmd's `libkrun` feature: the CLI calls no
 # krun code, so it must not inherit libkrun's `#[link]` load command (would
-# make it unloadable without libkrun). The CLI still reads the box-name
-# service's constants and the name-collision mirror from it.
+# make it unloadable without libkrun). The CLI still reads the
+# name-collision mirror from it.
 minvmd = { path = "../minvmd", default-features = false }
+# The box-name service's constants, channel path and status.
+zoneanswerer.workspace = true
 ot.workspace = true
 inquire.workspace = true
 
@@ -131,6 +133,8 @@ unicode-width.workspace = true
 insta.workspace = true
 nix = { workspace = true, features = ["term"] }
 minvmd = { path = "../minvmd", default-features = false, features = ["test-support"] }
+# `AnswererStatus::allocating_for_tests` for the tests that hand out box addresses.
+zoneanswerer = { workspace = true, features = ["test-support"] }
 # The property test that no output mode writes a secret's value (BCLI-063).
 proptest.workspace = true
 # Minted CA certificates for the `trusted_cas` tests.
