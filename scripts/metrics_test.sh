@@ -2053,6 +2053,113 @@ EOF
         || ok "only the test that names a box start is reported"
 }
 
+vm_program_paths() {   # prints each dependency path from the CLI or the name service to the VM program
+    # Reads `cargo metadata --no-deps` JSON and walks the workspace path dependencies of
+    # `minimal` and `minzoned`: every kind from the crate itself, because building and testing
+    # it compiles its normal, build and dev dependencies, and normal and build dependencies
+    # below that. Prints one line per path that reaches `minvmd` and exits 2 on any.
+    python3 - "$1" <<'CHECK'
+import json, sys
+
+ROOTS = ["minimal", "minzoned"]
+TARGET = "minvmd"
+meta = json.load(open(sys.argv[1]))
+members = {p["name"]: p for p in meta["packages"] if p["id"] in meta["workspace_members"]}
+
+def internal(dep):
+    return dep["name"] in members and dep.get("source") is None
+
+found = 0
+for root in ROOTS:
+    seen = {root}
+    queue = [(root, [root])]
+    while queue:
+        name, path = queue.pop(0)
+        for dep in members[name]["dependencies"]:
+            if not internal(dep) or (name != root and dep["kind"] == "dev"):
+                continue
+            step = dep["name"] if dep["kind"] is None else f"{dep['name']} ({dep['kind']})"
+            if dep["name"] == TARGET:
+                found += 1
+                print(f"{' -> '.join(path + [step])}: {path[-1]} brings in {TARGET}")
+            elif dep["name"] not in seen:
+                seen.add(dep["name"])
+                queue.append((dep["name"], path + [step]))
+if found:
+    sys.exit(2)
+CHECK
+}
+
+cli_and_name_service_build_without_the_vm_program() {
+    local status=0 out
+    out="$(vm_program_paths "$data/cargo-metadata.json" 2>&1)" || status=$?
+    [ "$status" -eq 0 ] && ok "minimal and minzoned reach minvmd through no dependency" \
+        || bad "the VM program is compiled with the CLI or the name service (exit $status): $out"
+
+    python3 - "$data/cargo-metadata.json" "$tmp/vm-meta.json" <<'SEED'
+import json, sys
+m = json.load(open(sys.argv[1]))
+by = {p["name"]: p for p in m["packages"]}
+vm = {"name": "minvmd", "path": "<root>/crates/minvmd", "source": None}
+by["vmhost"]["dependencies"].append(dict(vm, kind="build"))
+by["minzoned"]["dependencies"].append({"name": "boxes", "kind": "dev", "path": "<root>/crates/boxes", "source": None})
+by["boxes"]["dependencies"].append(dict(vm, kind="dev"))
+json.dump(m, open(sys.argv[2], "w"))
+SEED
+    status=0
+    out="$(vm_program_paths "$tmp/vm-meta.json" 2>&1)" || status=$?
+    [ "$status" -eq 2 ] && ok "a path to minvmd exits 2" || bad "seeded exit $status: $out"
+    grep -qxF "minimal -> vmhost -> minvmd (build): vmhost brings in minvmd" <<<"$out" \
+        && ok "the report names the dependency that brings minvmd in" || bad "path not named: $out"
+    grep -qF 'minvmd (dev)' <<<"$out" \
+        && bad "a dev-dependency of a dependency was followed: $out" \
+        || ok "a dependency's own dev-dependencies are not followed"
+}
+
+layer_exceptions() {   # prints each [[exception]] in a layers table as `from -> to` and exits 2 on any
+    python3 - "$1" <<'CHECK'
+import sys, tomllib
+
+rules = tomllib.load(open(sys.argv[1], "rb"))
+listed = rules.get("exception", [])
+for e in listed:
+    print(f"{sys.argv[1]}: exception {e['from']} -> {e['to']}")
+if listed:
+    sys.exit(2)
+CHECK
+}
+
+layer_report_has_no_exceptions() {
+    local status=0 out
+    out="$(layer_exceptions "$root/metrics/layers.toml" 2>&1)" || status=$?
+    [ "$status" -eq 0 ] && ok "metrics/layers.toml lists no exception" \
+        || bad "metrics/layers.toml lists exceptions (exit $status): $out"
+    status=0
+    out="$(cd "$root" && python3 "$layers" --metadata "$data/cargo-metadata.json" --json)" || status=$?
+    [ "$status" -eq 0 ] && ok "the layer report passes on the committed metadata" || bad "layers exit $status: $out"
+    [ "$(python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["exceptions"], s["unexcepted"], len(s["stale_exceptions"]))' <<<"$out")" = "0 0 0" ] \
+        && ok "the layer report counts no exception" || bad "exception counts: $out"
+
+    cat > "$tmp/one-exception.toml" <<'EOF'
+schema = 1
+[layers]
+leaf = ["common"]
+[allowed]
+leaf = []
+[[exception]]
+from = "common"
+to = "graph"
+reason = "fixture"
+since = "2026-10-14"
+issue = "fixture#1"
+EOF
+    status=0
+    out="$(layer_exceptions "$tmp/one-exception.toml" 2>&1)" || status=$?
+    [ "$status" -eq 2 ] && ok "a table with an exception exits 2" || bad "exception table exit $status: $out"
+    grep -qxF "$tmp/one-exception.toml: exception common -> graph" <<<"$out" \
+        && ok "the report names the exception" || bad "exception not named: $out"
+}
+
 # -------------------------------------------------------------------- run
 
 # The hotspot cases share a tiny layers file.
@@ -2112,6 +2219,8 @@ all_cases=(
     no_mesh_build_option
     listed_internals_have_one_implementation
     network_rule_tests_start_no_box
+    cli_and_name_service_build_without_the_vm_program
+    layer_report_has_no_exceptions
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")
