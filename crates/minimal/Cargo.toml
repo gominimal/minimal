@@ -126,9 +126,6 @@ unicode-width.workspace = true
 # stands in for the user's terminal in the attach tests.
 insta.workspace = true
 nix = { workspace = true, features = ["term"] }
-minvmd = { path = "../minvmd", default-features = false, features = ["test-support"] }
-# `AnswererStatus::allocating_for_tests` for the tests that hand out box addresses.
-zoneanswerer = { workspace = true, features = ["test-support"] }
 # The property test that no output mode writes a secret's value (BCLI-063).
 proptest.workspace = true
 # Minted CA certificates for the `trusted_cas` tests.

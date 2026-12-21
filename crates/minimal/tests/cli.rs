@@ -4078,11 +4078,11 @@ async fn activate_own_ip_on_vm_host<G>(
 ) -> std::process::Output {
     let state = tempfile::TempDir::new().unwrap();
     let host_dir = state.path().join("providers").join("local-minvmd0");
-    let state_dir = minvmd::state::StateDir::new(host_dir.clone()).unwrap();
+    let state_dir = vmhost::state::StateDir::new(host_dir.clone()).unwrap();
     state_dir
-        .write_state(&minvmd::state::State {
-            lifecycle: minvmd::lifecycle::Lifecycle::Running,
-            ..minvmd::state::State::stopped()
+        .write_state(&vmhost::state::State {
+            lifecycle: vmhost::lifecycle::Lifecycle::Running,
+            ..vmhost::state::State::stopped()
         })
         .unwrap();
     let _alive = state_dir.try_acquire_alive_lock().unwrap();

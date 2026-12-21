@@ -4098,7 +4098,6 @@ dependencies = [
  "minimal-client",
  "minimald",
  "minimald-rpc",
- "minvmd",
  "mlog",
  "nix 0.32.0",
  "op",
