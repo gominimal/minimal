@@ -2322,6 +2322,12 @@ pub(crate) mod tests {
             );
         }
 
+        // A repeated reply admits and logs nothing, so each reply below answers its own question.
+        harness.box_end.write_all(&query).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), read_framed(&mut harness.switch))
+            .await
+            .expect("the query asked again is forwarded")
+            .expect("the switch side stays open");
         harness
             .switch
             .write_all(&wire_frame(&response_frame))
@@ -2340,6 +2346,18 @@ pub(crate) mod tests {
             capture.contents()
         );
 
+        let other = udp_payload_frame(
+            LEASE,
+            40000,
+            RESOLVER,
+            53,
+            &dns_query("other.example.", RecordType::A),
+        );
+        harness.box_end.write_all(&other).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), read_framed(&mut harness.switch))
+            .await
+            .expect("the second name's query is forwarded")
+            .expect("the switch side stays open");
         let second = udp_payload_frame(
             RESOLVER,
             53,
