@@ -2,10 +2,12 @@
 //! `cargo metadata`, and fails with its report on a forbidden edge, an unassigned crate or a
 //! stale exception in `metrics/layers.toml`.
 //!
-//! A second test fails if `minimal` or `minzoned` reaches `minvmd` through normal dependencies.
-//! An `[[exception]]` in `metrics/layers.toml` can quiet the layer check, but not this test.
+//! A second test fails if `minimal` or `minzoned` reaches `minvmd`. From `minimal` and
+//! `minzoned` the walk follows normal, build and dev dependencies, because building and testing
+//! them compiles all three. Below them it follows normal and build dependencies only. An
+//! `[[exception]]` in `metrics/layers.toml` can quiet the layer check, but not this test.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -66,8 +68,15 @@ fn workspace_passes_the_layer_check() {
     );
 }
 
-/// Each workspace member's normal dependencies on other members.
-fn member_edges(meta: &Value) -> BTreeMap<String, BTreeSet<String>> {
+/// One dependency of a workspace member on another member.
+struct Edge {
+    to: String,
+    /// `None` for a normal dependency, else `build` or `dev`.
+    kind: Option<String>,
+}
+
+/// Each workspace member's path dependencies on other members, of every kind.
+fn member_edges(meta: &Value) -> BTreeMap<String, Vec<Edge>> {
     let packages = meta["packages"].as_array().expect("metadata has packages");
     let names: BTreeSet<&str> = packages.iter().filter_map(|p| p["name"].as_str()).collect();
     packages
@@ -77,10 +86,14 @@ fn member_edges(meta: &Value) -> BTreeMap<String, BTreeSet<String>> {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|d| d["kind"].is_null() && d["source"].is_null())
-                .filter_map(|d| d["name"].as_str())
-                .filter(|n| names.contains(n))
-                .map(str::to_owned)
+                .filter(|d| d["source"].is_null())
+                .filter_map(|d| {
+                    let name = d["name"].as_str().filter(|n| names.contains(n))?;
+                    Some(Edge {
+                        to: name.to_owned(),
+                        kind: d["kind"].as_str().map(str::to_owned),
+                    })
+                })
                 .collect();
             (
                 p["name"].as_str().expect("package has a name").to_owned(),
@@ -90,33 +103,33 @@ fn member_edges(meta: &Value) -> BTreeMap<String, BTreeSet<String>> {
         .collect()
 }
 
-/// The dependency path from `from` to `to`, if `to` is reachable.
-fn path_to(
-    edges: &BTreeMap<String, BTreeSet<String>>,
-    from: &str,
-    to: &str,
-) -> Option<Vec<String>> {
-    let mut parent: BTreeMap<&str, &str> = BTreeMap::new();
-    let mut queue = std::collections::VecDeque::from([from]);
-    while let Some(node) = queue.pop_front() {
-        if node == to {
-            let mut path = vec![to.to_owned()];
-            let mut at = to;
-            while let Some(&p) = parent.get(at) {
-                path.push(p.to_owned());
-                at = p;
+/// Every dependency path from `root` that reaches `target`, as `a -> b (build) -> target`.
+///
+/// The walk follows every kind of dependency from `root`, and normal and build dependencies
+/// below it. A step that is not a normal dependency carries its kind in parentheses.
+fn paths_to(edges: &BTreeMap<String, Vec<Edge>>, root: &str, target: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::from([root.to_owned()]);
+    let mut queue = VecDeque::from([(root.to_owned(), vec![root.to_owned()])]);
+    while let Some((name, path)) = queue.pop_front() {
+        for edge in edges.get(&name).into_iter().flatten() {
+            if name != root && edge.kind.as_deref() == Some("dev") {
+                continue;
             }
-            path.reverse();
-            return Some(path);
-        }
-        for next in edges.get(node).into_iter().flatten() {
-            if next != from && !parent.contains_key(next.as_str()) {
-                parent.insert(next, node);
-                queue.push_back(next);
+            let step = match &edge.kind {
+                None => edge.to.clone(),
+                Some(kind) => format!("{} ({kind})", edge.to),
+            };
+            let mut next = path.clone();
+            next.push(step);
+            if edge.to == target {
+                found.push(next.join(" -> "));
+            } else if seen.insert(edge.to.clone()) {
+                queue.push_back((edge.to.clone(), next));
             }
         }
     }
-    None
+    found
 }
 
 #[test]
@@ -128,13 +141,41 @@ fn command_line_and_name_service_do_not_reach_minvmd() {
         edges.contains_key("minvmd"),
         "minvmd is not a workspace member"
     );
-    for from in ["minimal", "minzoned"] {
-        assert!(edges.contains_key(from), "{from} is not a workspace member");
-        if let Some(path) = path_to(&edges, from, "minvmd") {
-            panic!(
-                "{from} depends on minvmd through {}; it must build without minvmd",
-                path.join(" -> ")
-            );
-        }
+    let mut found = Vec::new();
+    for root in ["minimal", "minzoned"] {
+        assert!(edges.contains_key(root), "{root} is not a workspace member");
+        found.extend(paths_to(&edges, root, "minvmd"));
     }
+    assert!(
+        found.is_empty(),
+        "minimal and minzoned must build and test without minvmd, but they reach it through:\n{}",
+        found.join("\n")
+    );
+}
+
+#[test]
+fn walk_follows_root_dev_and_lower_build_dependencies_only() {
+    let meta: Value = serde_json_lenient::from_str(
+        r#"{"packages": [
+            {"name": "app", "dependencies": [
+                {"name": "target", "kind": "dev", "source": null},
+                {"name": "mid", "kind": null, "source": null},
+                {"name": "helper", "kind": null, "source": null}
+            ]},
+            {"name": "mid", "dependencies": [
+                {"name": "target", "kind": "build", "source": null}
+            ]},
+            {"name": "helper", "dependencies": [
+                {"name": "target", "kind": "dev", "source": null}
+            ]},
+            {"name": "target", "dependencies": []}
+        ]}"#,
+    )
+    .expect("parse the test graph");
+    let found = paths_to(&member_edges(&meta), "app", "target");
+    assert_eq!(
+        found,
+        ["app -> target (dev)", "app -> mid -> target (build)"],
+        "the walk found the wrong paths"
+    );
 }
