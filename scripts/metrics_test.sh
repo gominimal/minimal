@@ -1904,6 +1904,78 @@ PY
         || bad "one-line file replacement (exit $status): '$out'"
 }
 
+network_rule_tests_start_no_box() {   # the proxy and answerer tests over values
+    # Lists each line in a file's `mod tests` block that names a box start, as `<file>:<line>:
+    # <function> names <name>, which needs a daemon that can start a box`, and exits 2 on any.
+    local check="$tmp/box-start-names.py"
+    cat > "$check" <<'CHECK'
+import re, sys
+
+STARTS = ["TestServer", "ServerStateHandle::new", "CreateSession", "create_session_req",
+          "open_shell"]
+found = 0
+for path in sys.argv[1:]:
+    inside, function = False, None
+    for number, line in enumerate(open(path, encoding="utf-8"), 1):
+        if re.match(r"mod tests \{", line):
+            inside = True
+            continue
+        if not inside:
+            continue
+        if line.startswith("}"):
+            break
+        named = re.match(r"    (?:pub(?:\([a-z]+\))? )?(?:async )?fn (\w+)", line)
+        if named:
+            function = named.group(1)
+        for name in STARTS:
+            if name in line:
+                found += 1
+                print(f"{path}:{number}: {function or 'the module'} names {name}, "
+                      "which needs a daemon that can start a box")
+if found:
+    sys.exit(2)
+CHECK
+    local status=0 out
+    local net=crates/minimald/src/net
+    out="$(cd "$root" && python3 "$check" "$net/proxy.rs" "$net/answerer.rs" 2>&1)" || status=$?
+    [ "$status" -eq 0 ] && ok "the proxy and answerer tests name no box start" \
+        || bad "a network rule test needs a running box (exit $status): $out"
+
+    local sample="$tmp/box-start-sample.rs"
+    cat > "$sample" <<'EOF'
+pub fn serve() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn answers_over_values() {
+        serve();
+    }
+
+    #[tokio::test]
+    async fn answers_a_started_box() {
+        let server = crate::test_harness::TestServer::new().await;
+        server.connect().await;
+    }
+}
+
+fn outside_the_tests() {
+    let _ = TestServer::new();
+}
+EOF
+    status=0
+    out="$(python3 "$check" "$sample" 2>&1)" || status=$?
+    [ "$status" -eq 2 ] && ok "a test that names a box start exits 2" || bad "sample exit $status: $out"
+    local wanted="$sample:14: answers_a_started_box names TestServer, which needs a daemon that can start a box"
+    grep -qxF "$wanted" <<<"$out" \
+        && ok "the report names the test that needs a running box" || bad "test not named: $out"
+    grep -q 'answers_over_values\|outside_the_tests' <<<"$out" \
+        && bad "a line outside the box-starting test was reported: $out" \
+        || ok "only the test that names a box start is reported"
+}
+
 # -------------------------------------------------------------------- run
 
 # The hotspot cases share a tiny layers file.
@@ -1961,6 +2033,7 @@ all_cases=(
     proof_list_names_the_crate_that_holds_each_proof
     no_mesh_build_option
     listed_internals_have_one_implementation
+    network_rule_tests_start_no_box
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")

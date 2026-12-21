@@ -2598,7 +2598,7 @@ mod tests {
     /// capture in `buf` sees every line. A task migrating between runtime workers would log on threads
     /// the capture does not cover.
     fn drive(
-        state: crate::server::ServerStateHandle,
+        inputs: AnswererInputs<GivenDaemon>,
         hook_port: u16,
         status: AnswererStatus,
         paths: AnswererPaths,
@@ -2606,7 +2606,7 @@ mod tests {
         buf: CaptureWriter,
     ) -> std::thread::JoinHandle<()> {
         drive_stalled(
-            state,
+            inputs,
             hook_port,
             status,
             paths,
@@ -2619,7 +2619,7 @@ mod tests {
     /// [`drive`] with every carve-out re-check stalled by `stall`, as a host that probes its table per
     /// box would stall it.
     fn drive_stalled(
-        state: crate::server::ServerStateHandle,
+        inputs: AnswererInputs<GivenDaemon>,
         hook_port: u16,
         status: AnswererStatus,
         paths: AnswererPaths,
@@ -2642,7 +2642,6 @@ mod tests {
                     .expect("the acquisition's own runtime builds");
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&runtime, async move {
-                    let inputs = crate::server::answerer_inputs(&state).await;
                     acquire_at(inputs, hook_port, status, paths, shutdown).await
                 });
             })
@@ -2692,33 +2691,6 @@ mod tests {
     }
 
     use super::stand_in::{FakeServiceHandle, fake_manager_held_service};
-
-    async fn ask_control(
-        sock: &std::path::Path,
-        request: minimald_rpc::BoxControlRequest,
-    ) -> (bool, String) {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        let mut stream = tokio::net::UnixStream::connect(sock)
-            .await
-            .expect("the control socket accepts");
-        let line = serde_json_lenient::to_string(&request).expect("the request serializes");
-        stream
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .expect("the request is sent");
-        let mut buf = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf))
-            .await
-            .expect("the control socket answers within 5 s")
-            .expect("the reply reads to its end");
-        let reply: minimald_rpc::BoxControlReply = serde_json_lenient::from_slice(&buf)
-            .unwrap_or_else(|error| panic!("the control reply decodes: {error}: {buf:?}"));
-        match reply {
-            minimald_rpc::BoxControlReply::AnswererRelease { acted, detail } => (acted, detail),
-            other => panic!("the control reply was a release answer, got {other:?}"),
-        }
-    }
 
     /// The labels need liveness, not an address match. A foreign holder at the interim's bind after the
     /// interim died, or at the service's bind while its channel does not answer, is non-Minimal.
@@ -2846,12 +2818,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unreadable_service_unit_leaves_the_cell_unset() {
         let buf = CaptureWriter::default();
-        let server = crate::test_harness::TestServer::new().await;
-        server
-            .state
-            .box_manager()
-            .await
-            .hostnames()
+        let given = Given::new();
+        given
+            .registry
             .write()
             .expect("the registry lock is held")
             .register_host_net(BoxId::nil(), "web");
@@ -2865,7 +2834,7 @@ mod tests {
         let status = AnswererStatus::starting();
         let shutdown = CancellationToken::new();
         let task = drive(
-            server.state.clone(),
+            given.inputs(),
             free_udp_port(),
             status.clone(),
             AnswererPaths {
@@ -2900,7 +2869,7 @@ mod tests {
             "the status claims no port"
         );
         assert_eq!(
-            server.state.zone_answerer_port().await,
+            given.daemon.answerer_port(),
             None,
             "no answerer port is reported"
         );
@@ -2921,7 +2890,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_unit_on_another_port_moves_the_cell() {
         let buf = CaptureWriter::default();
-        let server = crate::test_harness::TestServer::new().await;
+        let given = Given::new();
         let dir = tempfile::tempdir().expect("a tempdir for the channel and the marker");
         let channel = dir.path().join("answerer.sock");
         let marker = dir.path().join("minzoned.socket");
@@ -2937,7 +2906,7 @@ mod tests {
             "the pinned hook port differs from the unit's"
         );
         let task = drive(
-            server.state.clone(),
+            given.inputs(),
             hook_port,
             status.clone(),
             AnswererPaths {
@@ -2956,13 +2925,13 @@ mod tests {
         .await;
         // The port and the cell are written just after the status: poll.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while server.state.zone_answerer_port().await != Some(17999)
+        while given.daemon.answerer_port() != Some(17999)
             || crate::net::classifier::live_answerer().is_none()
         {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "the reported port never took the service's recorded one: {:?}",
-                server.state.zone_answerer_port().await
+                given.daemon.answerer_port()
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -2985,12 +2954,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_daemon_publishes_into_the_held_answerer() {
         let buf = CaptureWriter::default();
-        let server = crate::test_harness::TestServer::new().await;
-        server
-            .state
-            .box_manager()
-            .await
-            .hostnames()
+        let given = Given::new();
+        given
+            .registry
             .write()
             .expect("the registry lock is held")
             .register_host_net(BoxId::nil(), "web");
@@ -3006,7 +2972,7 @@ mod tests {
         let shutdown = CancellationToken::new();
         let hook_port = free_udp_port();
         let task = drive(
-            server.state.clone(),
+            given.inputs(),
             hook_port,
             status.clone(),
             AnswererPaths {
@@ -3058,11 +3024,8 @@ mod tests {
             "the start line names the channel path, got: {log}"
         );
 
-        server
-            .state
-            .box_manager()
-            .await
-            .hostnames()
+        given
+            .registry
             .write()
             .expect("the registry lock is held")
             .register_host_net(BoxId::nil(), "api");
@@ -3092,12 +3055,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_withdrawal_clears_the_live_answerer_cell() {
         let buf = CaptureWriter::default();
-        let server = crate::test_harness::TestServer::new().await;
-        server
-            .state
-            .box_manager()
-            .await
-            .hostnames()
+        let given = Given::new();
+        given
+            .registry
             .write()
             .expect("the registry lock is held")
             .register_host_net(BoxId::nil(), "web");
@@ -3113,7 +3073,7 @@ mod tests {
         let shutdown = CancellationToken::new();
         let hook_port = free_udp_port();
         let task = drive(
-            server.state.clone(),
+            given.inputs(),
             hook_port,
             status.clone(),
             AnswererPaths {
@@ -3159,7 +3119,7 @@ mod tests {
         .await;
         probe_udp_port(hook_port).expect("the hook port stays free through the withdrawal");
         assert_eq!(
-            server.state.zone_answerer_port().await,
+            given.daemon.answerer_port(),
             None,
             "the replies stop naming the service's port once the status says no channel \
              answers"
@@ -3171,74 +3131,19 @@ mod tests {
     /// A bind change or clear names each live deny-all box whose carve-out it leaves stale, once per
     /// stale state. The return to a matching bind logs one info line. The test pins the recorded
     /// carve-out so every arm of the comparison is reached.
-    // The guard is held across the awaited creates and re-checks because the fact is process-global,
-    // so another test's create or launch in the window would answer over it.
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "the fact is process-global, so the guard must span the awaited \
-                  creates and re-checks it is set for"
-    )]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn native_recheck_names_each_stale_carve_out_state_once() {
-        use minimald_rpc::{
-            ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, FinalizeSession,
-            FinalizeSessionRequest,
-        };
-
-        // The fact is process-global: hold the window every fact-writing
-        // test holds, and put it back before the test ends.
-        let _fact_window = crate::box_runtime::PROBE_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let capture = crate::test_harness::captured_log();
-        crate::box_runtime::set_host_ip_enforcement_fact(
-            &crate::net::classifier::Decision::decided(),
-        );
-
-        let server = crate::test_harness::TestServer::new().await;
-        let mut client = server.connect().await;
-
-        let mut deny_all = crate::test_harness::create_session_req("carve-out-box", "/uwu");
-        deny_all.config.policy =
-            minimald_rpc::BoxPolicy::new(Some(minimald_rpc::EgressPolicy::deny_all()), None);
-        let id = client.call::<CreateSession>(&deny_all).await.unwrap().id;
-        crate::test_harness::unwrap_ready(
-            client
-                .call::<ConfigureLoadout>(&ConfigureLoadoutRequest {
-                    session_id: id,
-                    contribution: Default::default(),
-                })
-                .await
-                .unwrap(),
-        );
-        client
-            .call::<FinalizeSession>(&FinalizeSessionRequest {
-                session_id: id,
-                report_shared_port_collisions: false,
-            })
-            .await
-            .unwrap();
-
-        // The mock launcher records the fact's per-box placement on attach, and only a running box has
-        // the attrs the re-check filters on. The shell stays bound so the box keeps running.
-        let channel = client.open_shell(id).await;
-        let daemon = server.state.clone();
-        let manager = server.state.box_manager().await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let listed = manager.list().await.unwrap();
-            if listed
-                .iter()
-                .any(|info| info.name.as_deref() == Some("carve-out-box") && info.attrs.is_some())
-            {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the launched box never surfaced its attrs: {listed:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let daemon = GivenDaemon {
+            boxes: vec![RunningBox {
+                name: "carve-out-box".to_string(),
+                placed_per_box: true,
+                network: boxes::NetworkMode::HostNet,
+                egress: Some(boxes::EgressPolicy::deny_all()),
+            }],
+            decides: true,
+            ..GivenDaemon::default()
+        };
 
         // The contract is one line per stale state, not one per pass, so count lines over the capture.
         let stale_lines = |log: &str| -> usize {
@@ -3254,8 +3159,12 @@ mod tests {
 
         let mut said = None;
         let facts = HolderFacts::default();
-        recheck_live_carve_outs(
+        // A free target, so the probe classifies it free whatever this host runs at the answerer's
+        // documented port.
+        let recorded = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_udp_port());
+        recheck_live_carve_outs_against(
             &daemon,
+            Some(recorded),
             Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7001)),
             &facts,
             &mut said,
@@ -3264,8 +3173,9 @@ mod tests {
         let after_first = stale_lines(&capture.contents());
         assert_eq!(after_first, 1, "one stale state is one line per box");
 
-        recheck_live_carve_outs(
+        recheck_live_carve_outs_against(
             &daemon,
+            Some(recorded),
             Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7001)),
             &facts,
             &mut said,
@@ -3277,9 +3187,6 @@ mod tests {
             "the same stale state is never re-logged"
         );
 
-        // A free target, so the probe classifies it free whatever this host runs at the answerer's
-        // documented port.
-        let recorded = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_udp_port());
         recheck_live_carve_outs_against(
             &daemon,
             Some(recorded),
@@ -3348,16 +3255,26 @@ mod tests {
             "the line names the command that stops the box: {foreign_line}"
         );
         drop(foreign);
-
-        drop(channel);
-        crate::box_runtime::clear_host_ip_enforcement_fact();
     }
 
-    /// A daemon stand-in that answers the re-check from fixed values and counts its box reads.
+    /// A daemon stand-in that answers from fixed values, counts its box reads and records the
+    /// answerer port it is told.
+    #[derive(Clone, Default)]
     struct GivenDaemon {
         boxes: Vec<RunningBox>,
         decides: bool,
-        box_reads: std::sync::atomic::AtomicUsize,
+        box_reads: Arc<std::sync::atomic::AtomicUsize>,
+        answerer_port: Arc<Mutex<Option<u16>>>,
+    }
+
+    impl GivenDaemon {
+        fn box_reads(&self) -> usize {
+            self.box_reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn answerer_port(&self) -> Option<u16> {
+            *self.answerer_port.lock().unwrap()
+        }
     }
 
     impl AnswererDaemon for GivenDaemon {
@@ -3371,12 +3288,45 @@ mod tests {
             self.decides
         }
 
-        async fn set_answerer_port(&self, _port: u16) {}
+        async fn set_answerer_port(&self, port: u16) {
+            *self.answerer_port.lock().unwrap() = Some(port);
+        }
 
-        async fn clear_answerer_port(&self) {}
+        async fn clear_answerer_port(&self) {
+            *self.answerer_port.lock().unwrap() = None;
+        }
 
         async fn hostname_proxy_port(&self) -> Option<u16> {
             None
+        }
+    }
+
+    /// What the acquisition reads in place of a daemon: a [`GivenDaemon`], the box names of a
+    /// native daemon and a node directory.
+    struct Given {
+        daemon: GivenDaemon,
+        registry: Arc<std::sync::RwLock<HostnameRegistry>>,
+        identity: tempfile::TempDir,
+    }
+
+    impl Given {
+        fn new() -> Self {
+            Self {
+                daemon: GivenDaemon::default(),
+                registry: Arc::new(std::sync::RwLock::new(
+                    HostnameRegistry::new(DEFAULT_HOST_ID, false)
+                        .with_node_address(Ipv4Addr::LOCALHOST),
+                )),
+                identity: tempfile::tempdir().expect("a tempdir for the node id"),
+            }
+        }
+
+        fn inputs(&self) -> AnswererInputs<GivenDaemon> {
+            AnswererInputs {
+                daemon: self.daemon.clone(),
+                registry: Arc::clone(&self.registry),
+                identity_dir: self.identity.path().to_path_buf(),
+            }
         }
     }
 
@@ -3419,7 +3369,7 @@ mod tests {
         let undecided = GivenDaemon {
             boxes: running.clone(),
             decides: false,
-            box_reads: std::sync::atomic::AtomicUsize::new(0),
+            ..GivenDaemon::default()
         };
         let mut said = None;
         recheck_live_carve_outs(
@@ -3430,9 +3380,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            undecided
-                .box_reads
-                .load(std::sync::atomic::Ordering::SeqCst),
+            undecided.box_reads(),
             0,
             "the re-check reads no box on a host that cannot decide per box"
         );
@@ -3442,7 +3390,7 @@ mod tests {
         let decided = GivenDaemon {
             boxes: running,
             decides: true,
-            box_reads: std::sync::atomic::AtomicUsize::new(0),
+            ..GivenDaemon::default()
         };
         let recorded = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_udp_port());
         recheck_live_carve_outs_against(
@@ -3454,7 +3402,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            decided.box_reads.load(std::sync::atomic::Ordering::SeqCst),
+            decided.box_reads(),
             1,
             "the boxes come from the daemon value"
         );
@@ -3482,12 +3430,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_daemon_hosts_only_when_the_channel_is_absent() {
         let buf = CaptureWriter::default();
-        let server = crate::test_harness::TestServer::new().await;
-        server
-            .state
-            .box_manager()
-            .await
-            .hostnames()
+        let given = Given::new();
+        given
+            .registry
             .write()
             .expect("the registry lock is held")
             .register_host_net(BoxId::nil(), "web");
@@ -3496,7 +3441,7 @@ mod tests {
         let status = AnswererStatus::starting();
         let shutdown = CancellationToken::new();
         let task = drive(
-            server.state.clone(),
+            given.inputs(),
             hook_port,
             status.clone(),
             AnswererPaths {
@@ -3540,14 +3485,14 @@ mod tests {
         end(task, &shutdown);
 
         let buf = CaptureWriter::default();
-        let server = crate::test_harness::TestServer::new().await;
+        let given = Given::new();
         let unmarked = dir.path().join("unmarked.sock");
         let _listener = tokio::net::UnixListener::bind(&unmarked)
             .expect("the unmarked channel's socket file binds");
         let status = AnswererStatus::starting();
         let shutdown = CancellationToken::new();
         let task = drive(
-            server.state.clone(),
+            given.inputs(),
             hook_port,
             status.clone(),
             AnswererPaths {
@@ -3573,7 +3518,7 @@ mod tests {
         end(task, &shutdown);
 
         let buf = CaptureWriter::default();
-        let server = crate::test_harness::TestServer::new().await;
+        let given = Given::new();
         let channel = dir.path().join("refusing.sock");
         std::fs::write(dir.path().join("refusing-marker.socket"), b"[Unit]\n")
             .expect("the install marker is written");
@@ -3601,7 +3546,7 @@ mod tests {
         let status = AnswererStatus::starting();
         let shutdown = CancellationToken::new();
         let task = drive(
-            server.state.clone(),
+            given.inputs(),
             hook_port,
             status.clone(),
             AnswererPaths {
@@ -3636,12 +3581,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_release_rebinds_the_interim_when_the_channel_never_comes() {
         let buf = CaptureWriter::default();
-        let server = crate::test_harness::TestServer::new().await;
-        server
-            .state
-            .box_manager()
-            .await
-            .hostnames()
+        let given = Given::new();
+        given
+            .registry
             .write()
             .expect("the registry lock is held")
             .register_host_net(BoxId::nil(), "web");
@@ -3650,14 +3592,8 @@ mod tests {
         let status = AnswererStatus::starting();
         let shutdown = CancellationToken::new();
 
-        crate::rpc::spawn_answerer_control(&server.state, status.clone())
-            .await
-            .expect("the answerer control socket binds");
-        let sock = std::path::PathBuf::from(server.state.minimal_state_dir().await.as_str())
-            .join(crate::rpc::ANSWERER_CONTROL_SOCK_FILE);
-
         let task = drive(
-            server.state.clone(),
+            given.inputs(),
             hook_port,
             status.clone(),
             AnswererPaths {
@@ -3680,18 +3616,13 @@ mod tests {
             "the interim answers before the release"
         );
 
-        let (acted, detail) = ask_control(
-            &sock,
-            minimald_rpc::BoxControlRequest::ReleaseAnswererCancel,
-        )
-        .await;
+        let ReleaseReply { acted, detail } = status.release_cancel().await;
         assert!(
             !acted,
             "a cancel with no release pending answers a no-op: {detail}"
         );
 
-        let (acted, detail) =
-            ask_control(&sock, minimald_rpc::BoxControlRequest::ReleaseAnswerer).await;
+        let ReleaseReply { acted, detail } = status.release().await;
         assert!(acted, "the release is answered as acted on: {detail}");
         assert!(
             detail.contains("released the interim answerer"),
@@ -3729,20 +3660,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_interim_that_loses_its_port_reports_no_answerer_port() {
         let buf = CaptureWriter::default();
-        let server = crate::test_harness::TestServer::new().await;
+        let given = Given::new();
         let dir = tempfile::tempdir().expect("a tempdir for the channel that never comes");
         let hook_port = free_udp_port();
         let status = AnswererStatus::starting();
         let shutdown = CancellationToken::new();
 
-        crate::rpc::spawn_answerer_control(&server.state, status.clone())
-            .await
-            .expect("the answerer control socket binds");
-        let sock = std::path::PathBuf::from(server.state.minimal_state_dir().await.as_str())
-            .join(crate::rpc::ANSWERER_CONTROL_SOCK_FILE);
-
         let task = drive(
-            server.state.clone(),
+            given.inputs(),
             hook_port,
             status.clone(),
             AnswererPaths {
@@ -3760,13 +3685,12 @@ mod tests {
         )
         .await;
         assert_eq!(
-            server.state.zone_answerer_port().await,
+            given.daemon.answerer_port(),
             Some(hook_port),
             "the hosting daemon reports its interim's port"
         );
 
-        let (acted, detail) =
-            ask_control(&sock, minimald_rpc::BoxControlRequest::ReleaseAnswerer).await;
+        let ReleaseReply { acted, detail } = status.release().await;
         assert!(acted, "the release is answered as acted on: {detail}");
         let _foreign = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, hook_port))
             .expect("the foreign process takes the freed hook port");
@@ -3778,7 +3702,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            server.state.zone_answerer_port().await,
+            given.daemon.answerer_port(),
             None,
             "a daemon whose hook port a foreign process holds reports no answerer port"
         );
@@ -3810,7 +3734,7 @@ mod tests {
     /// Starts a stand-in installed answerer whose first publish stays unacknowledged until `gate` is
     /// notified, and returns once that publish has reached the service.
     async fn drive_gated(
-        server: &crate::test_harness::TestServer,
+        given: &Given,
         gate: Arc<tokio::sync::Notify>,
     ) -> (
         FakeServiceHandle,
@@ -3819,12 +3743,12 @@ mod tests {
         AnswererStatus,
         tempfile::TempDir,
     ) {
-        drive_gated_stalled(server, gate, Duration::ZERO).await
+        drive_gated_stalled(given, gate, Duration::ZERO).await
     }
 
     /// [`drive_gated`] with the carve-out re-checks stalled by `stall`.
     async fn drive_gated_stalled(
-        server: &crate::test_harness::TestServer,
+        given: &Given,
         gate: Arc<tokio::sync::Notify>,
         stall: Duration,
     ) -> (
@@ -3847,7 +3771,7 @@ mod tests {
         let status = AnswererStatus::starting();
         let shutdown = CancellationToken::new();
         let task = drive_stalled(
-            server.state.clone(),
+            given.inputs(),
             free_udp_port(),
             status.clone(),
             AnswererPaths {
@@ -3874,15 +3798,14 @@ mod tests {
     /// the 30 s recheck, because the held publish diffs against the rows the first publish carried.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn row_registered_during_first_publish_reaches_answerer() {
-        let server = crate::test_harness::TestServer::new().await;
-        let registry = server.state.box_manager().await.hostnames();
+        let given = Given::new();
+        let registry = Arc::clone(&given.registry);
         registry
             .write()
             .expect("the registry lock is held")
             .register_host_net(BoxId::nil(), "web");
         let gate = Arc::new(tokio::sync::Notify::new());
-        let (service, task, shutdown, _status, _dir) =
-            drive_gated(&server, Arc::clone(&gate)).await;
+        let (service, task, shutdown, _status, _dir) = drive_gated(&given, Arc::clone(&gate)).await;
         assert_eq!(
             service.answer("api.min.internal"),
             None,
@@ -3920,11 +3843,11 @@ mod tests {
     async fn slow_carve_out_recheck_does_not_hold_back_a_new_name() {
         // Longer than the 2 s the activate waits (`NAME_CHANGE_BOUND`).
         let stall = Duration::from_secs(3);
-        let server = crate::test_harness::TestServer::new().await;
-        let registry = server.state.box_manager().await.hostnames();
+        let given = Given::new();
+        let registry = Arc::clone(&given.registry);
         let gate = Arc::new(tokio::sync::Notify::new());
         let (service, task, shutdown, _status, _dir) =
-            drive_gated_stalled(&server, Arc::clone(&gate), stall).await;
+            drive_gated_stalled(&given, Arc::clone(&gate), stall).await;
 
         let waiter = {
             let mut reg = registry.write().expect("the registry lock is held");
@@ -3950,10 +3873,10 @@ mod tests {
     /// box registered during the first publish and for one registered after it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn activated_box_name_answers_at_installed_answerer_on_return() {
-        let server = crate::test_harness::TestServer::new().await;
-        let registry = server.state.box_manager().await.hostnames();
+        let given = Given::new();
+        let registry = Arc::clone(&given.registry);
         let gate = Arc::new(tokio::sync::Notify::new());
-        let (service, task, shutdown, status, _dir) = drive_gated(&server, Arc::clone(&gate)).await;
+        let (service, task, shutdown, status, _dir) = drive_gated(&given, Arc::clone(&gate)).await;
 
         let waiter = {
             let mut reg = registry.write().expect("the registry lock is held");
@@ -4007,9 +3930,9 @@ mod tests {
     /// the row.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn destroyed_box_name_is_nxdomain_at_installed_answerer_on_return() {
-        let server = crate::test_harness::TestServer::new().await;
-        let registry = server.state.box_manager().await.hostnames();
-        let stand_in = super::stand_in::InstalledStandIn::start(server.state.clone()).await;
+        let given = Given::new();
+        let registry = Arc::clone(&given.registry);
+        let stand_in = super::stand_in::InstalledStandIn::start_over(given.inputs()).await;
 
         let waiter = {
             let mut reg = registry.write().expect("the registry lock is held");
@@ -4263,6 +4186,11 @@ pub(crate) mod stand_in {
 
     impl InstalledStandIn {
         pub(crate) async fn start(state: crate::server::ServerStateHandle) -> Self {
+            Self::start_over(crate::server::answerer_inputs(&state).await).await
+        }
+
+        /// [`Self::start`] over the daemon's side the acquisition is given.
+        pub(crate) async fn start_over(inputs: AnswererInputs<impl AnswererDaemon>) -> Self {
             let dir = tempfile::tempdir().expect("a tempdir for the channel and the marker");
             let channel = dir.path().join("answerer.sock");
             let marker = dir.path().join("minzoned.socket");
@@ -4293,7 +4221,6 @@ pub(crate) mod stand_in {
                             .expect("the acquisition's own runtime builds");
                         let local = tokio::task::LocalSet::new();
                         local.block_on(&runtime, async move {
-                            let inputs = crate::server::answerer_inputs(&state).await;
                             acquire_at(inputs, hook_port, status, paths, shutdown).await;
                         });
                     })
