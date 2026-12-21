@@ -1437,6 +1437,77 @@ EOF
         && ok "an unknown part in kept_from is named with its file" || bad "unknown kept_from exit $status: $out"
 }
 
+# Prints the networking findings of a parts.py JSON report as the text report shows them: the
+# parts, then the file and line of each import between them. A networking module that the crate
+# does not have is a finding too, because the check then guards nothing.
+networking_findings() {
+    python3 - "$1" "$2" <<'PY'
+import json, sys, tomllib
+s = json.load(open(sys.argv[1]))
+with open(sys.argv[2], "rb") as fh:
+    net = tomllib.load(fh).get("named", {}).get("networking")
+if net is None:
+    print(f"parts: {sys.argv[2]} names no networking part in [named]")
+elif net in s["missing"] or net not in s["parts"]:
+    print(f"parts: `{net}` is named in metrics/parts.toml, but the crate has no top-level module with that name")
+for f in s["forbidden"]:
+    if f["from_name"] != "networking":
+        continue
+    print(f"parts: `{f['from']}` (networking) imports `{f['to']}`, a part that creates, runs or ends boxes")
+    for site in f["sites"]:
+        print(f"  {site}: `{f['from']}` imports `{f['to']}`")
+for f in s["named_in_cycle"]:
+    if f["name"] != "networking":
+        continue
+    print(f"parts: `{f['part']}` (networking) is in the daemon's largest import cycle, "
+          f"with {len(f['cycle'])} parts: " + ", ".join(f"`{p}`" for p in f["cycle"]))
+    for imp in f["imports"]:
+        more = len(imp["sites"]) - 1
+        tail = f" (and {more} more)" if more else ""
+        print(f"  {imp['sites'][0]}: `{imp['from']}` imports `{imp['to']}`{tail}")
+PY
+}
+
+this_tree_keeps_networking_alone() {   # parts.py over the daemon in this checkout
+    local status=0 out found
+    out="$(cd "$root" && python3 "$parts" --json 2>&1 > "$tmp/tree-parts.json")" || status=$?
+    if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
+        bad "the parts check could not read this tree (exit $status): $out"
+        return
+    fi
+    found="$(networking_findings "$tmp/tree-parts.json" "$root/metrics/parts.toml")"
+    [ -z "$found" ] && ok "the daemon's networking imports no box part and is in no import cycle" \
+        || bad "the daemon's networking reaches into box code:"$'\n'"$found"
+
+    # The same check over a copy of the daemon whose networking imports a box part.
+    local copy="$tmp/tree-copy"
+    mkdir -p "$copy/crates/minimald" "$copy/metrics"
+    cp -R "$root/crates/minimald/src" "$copy/crates/minimald/src"
+    cp "$root/metrics/parts.toml" "$copy/metrics/parts.toml"
+    local entry=crates/minimald/src/net/mod.rs
+    [ -f "$copy/$entry" ] || entry=crates/minimald/src/net.rs
+    printf '\npub fn reaches_back() {\n    let _ = crate::box_runtime::Unused;\n}\n' >> "$copy/$entry"
+    local line
+    line="$(grep -n 'crate::box_runtime::Unused' "$copy/$entry" | cut -d: -f1)"
+    status=0
+    out="$(cd "$copy" && python3 "$parts" --json 2>&1 > "$tmp/copy-parts.json")" || status=$?
+    [ "$status" -eq 2 ] && ok "a networking import of a box part fails the check on this tree" \
+        || bad "copy exit $status: $out"
+    found="$(networking_findings "$tmp/copy-parts.json" "$copy/metrics/parts.toml")"
+    grep -qxF 'parts: `net` (networking) imports `box_runtime`, a part that creates, runs or ends boxes' <<<"$found" \
+        && ok "the report names the networking part and the box part" || bad "parts not named: $found"
+    grep -qxF "  $entry:$line: \`net\` imports \`box_runtime\`" <<<"$found" \
+        && ok "the report shows the added import with its file and line" || bad "no site for $entry:$line: $found"
+
+    # The same check when metrics/parts.toml names a networking module the daemon does not have.
+    sed -i.bak 's/^networking = "net"$/networking = "net_gone"/' "$copy/metrics/parts.toml"
+    status=0
+    out="$(cd "$copy" && python3 "$parts" --json 2>&1 > "$tmp/gone-parts.json")" || status=$?
+    found="$(networking_findings "$tmp/gone-parts.json" "$copy/metrics/parts.toml")"
+    grep -qxF 'parts: `net_gone` is named in metrics/parts.toml, but the crate has no top-level module with that name' <<<"$found" \
+        && ok "a networking module the daemon does not have fails the check" || bad "missing module not reported (exit $status): $found"
+}
+
 nested_inline_modules_are_not_parts() {   # an inline module inside another inline module
     local status=0 out
     out="$(cd "$root" && python3 "$parts" --json --root scripts/metrics/testdata/parts/nested.rs)" || status=$?
@@ -2027,6 +2098,7 @@ all_cases=(
     clippy_strict_unchanged
     named_parts_stay_outside_the_largest_cycle
     networking_imports_no_box_running_part
+    this_tree_keeps_networking_alone
     nested_inline_modules_are_not_parts
     box_name_messages_have_one_definition
     allowed_name_rule_has_one_definition
