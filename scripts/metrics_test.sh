@@ -250,8 +250,9 @@ report_is_byte_stable() {
     grep -q '"generated"' "$tmp/report-stable1/meta.json" && ok "the report's time lives in its meta.json" || bad "no time in report meta"
 }
 
-forbidden_edge_is_reported() {
-    # The fixture tree is clean; seed a session->build style edge: common (leaf) -> graph.
+# The fixture tree is clean. This writes $tmp/bad-meta.json with a forbidden
+# edge common (leaf) -> graph and a dev-dependency decode -> mip.
+seed_bad_meta() {
     python3 - "$data/small-metadata.json" "$tmp/bad-meta.json" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))
@@ -259,11 +260,15 @@ next(p for p in m["packages"] if p["name"] == "common")["dependencies"].append({
 next(p for p in m["packages"] if p["name"] == "decode")["dependencies"].append({"name": "mip", "kind": "dev"})
 json.dump(m, open(sys.argv[2], "w"))
 PY
+}
+
+forbidden_edge_is_reported() {
+    seed_bad_meta
     local status=0 out
     out="$(python3 "$layers" --rules "$data/small-layers.toml" --metadata "$tmp/bad-meta.json" --json)" || status=$?
     [ "$status" -eq 2 ] && ok "a forbidden edge exits 2" || bad "exit $status for a forbidden edge"
-    echo "$out" | grep -q '"from": "common"' && ok "the edge is named with its crates" || bad "edge not reported"
-    echo "$out" | grep -q '"to": "mip"' && bad "a dev-dependency counted as an edge" || ok "dev-dependencies are not edges"
+    grep -q '"from": "common"' <<<"$out" && ok "the edge is named with its crates" || bad "edge not reported"
+    grep -q '"to": "mip"' <<<"$out" && bad "a dev-dependency counted as an edge" || ok "dev-dependencies are not edges"
     status=0
     python3 "$layers" --rules "$data/small-layers.toml" --metadata "$data/small-metadata.json" >/dev/null || status=$?
     [ "$status" -eq 0 ] && ok "the clean fixture exits 0" || bad "clean fixture exit $status"
@@ -274,6 +279,7 @@ PY
 }
 
 excepted_edge_is_counted_not_failed() {
+    seed_bad_meta
     cat > "$tmp/exc-layers.toml" <<'EOF'
 schema = 1
 [layers]
@@ -296,10 +302,10 @@ EOF
     [ "$status" -eq 0 ] && ok "an excepted edge does not fail the gate" || bad "excepted edge exit $status"
     [ "$(echo "$out" | python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["exceptions"], s["unexcepted"])')" = "1 0" ] \
         && ok "it counts toward exceptions, not unexcepted" || bad "exception counts"
-    echo "$out" | grep -q '"issue": "fixture#1"' && ok "the exception's issue is carried" || bad "issue not carried"
+    grep -q '"issue": "fixture#1"' <<<"$out" && ok "the exception's issue is carried" || bad "issue not carried"
     status=0
     out="$(python3 "$layers" --rules "$tmp/exc-layers.toml" --metadata "$data/small-metadata.json" --json)" || status=$?
-    echo "$out" | grep -q '"common -> graph"' && ok "a stale exception is reported" || bad "stale exception not reported"
+    grep -q '"common -> graph"' <<<"$out" && ok "a stale exception is reported" || bad "stale exception not reported"
     [ "$status" -eq 2 ] && ok "a stale exception exits 2" || bad "stale exception exit $status"
 }
 
@@ -356,7 +362,7 @@ EOF
     local status=0 out
     out="$(python3 "$layers" --rules "$tmp/un-layers.toml" --metadata "$data/small-metadata.json" --json)" || status=$?
     [ "$status" -eq 2 ] && ok "a member in no layer exits 2" || bad "unassigned exit $status"
-    echo "$out" | grep -q '"mip"' && ok "the unassigned crate is named" || bad "unassigned not named"
+    grep -q '"mip"' <<<"$out" && ok "the unassigned crate is named" || bad "unassigned not named"
     run_collect "$tmp/un" "${standard[@]}" --rules "$tmp/un-layers.toml" >/dev/null 2>&1 || status=$?
     [ "$(py "$tmp/un/snapshot.json" "s['gates']['ceiling:layers.unassigned']['result']")" = "fail" ] \
         && ok "the layers.unassigned gate fails in the snapshot" || bad "unassigned gate"
@@ -837,7 +843,7 @@ PY
     local status=0 out
     out="$(cd "$repo" && PATH="$fake:$PATH" bash scripts/metrics/run.sh gate main --out "$repo/.scratch/exit" 2>"$tmp/exit.err")" || status=$?
     grep -q 'size FAILED' "$tmp/exit.err" && ok "the fixture loses a collector" || { bad "tokei did not fail: $(tail -n3 "$tmp/exit.err")"; return; }
-    printf '%s\n' "$out" | tail -n1 | grep -q '^quality-gate: fail ' && ok "the fixture fails a gate" || { bad "verdict: $(printf '%s\n' "$out" | tail -n1)"; return; }
+    grep -q '^quality-gate: fail ' < <(tail -n1 <<<"$out") && ok "the fixture fails a gate" || { bad "verdict: $(printf '%s\n' "$out" | tail -n1)"; return; }
     [ "$status" -eq 2 ] && ok "a failed gate exits 2 even when the snapshot is incomplete" || bad "exit $status with a failed gate and a lost collector"
 }
 
@@ -894,7 +900,7 @@ PY
     git -C "$remote" rev-parse --verify -q refs/heads/metrics-data >/dev/null && ok "metrics-data exists on the remote" || bad "no metrics-data on the remote"
     [ "$(git -C "$remote" rev-parse main)" = "$main_before" ] && ok "main on the remote is untouched" || bad "main moved"
     [ "$(git -C "$remote" rev-list --count metrics-data)" = "1" ] && ok "the data branch is an orphan with one commit" || bad "data branch history: $(git -C "$remote" rev-list --count metrics-data)"
-    git -C "$remote" ls-tree --name-only -r metrics-data | grep -qx "history/2026-10-14-$head7.json" && ok "the snapshot is named by date and sha7 under history/" || bad "tree: $(git -C "$remote" ls-tree --name-only -r metrics-data)"
+    grep -qx "history/2026-10-14-$head7.json" < <(git -C "$remote" ls-tree --name-only -r metrics-data) && ok "the snapshot is named by date and sha7 under history/" || bad "tree: $(git -C "$remote" ls-tree --name-only -r metrics-data)"
     [ "$(git -C "$repo" rev-parse --abbrev-ref HEAD)" = "main" ] && [ -z "$(git -C "$repo" status --porcelain)" ] && ok "the working checkout is left on its branch, clean" || bad "working checkout disturbed"
     # Second publish appends; same snapshot twice is a no-op.
     status=0
@@ -964,18 +970,18 @@ nightly_budget_is_declared() {   # the nightly job's wall clock is bounded by it
     local collector publisher
     collector="$(awk '/^  metrics:$/{p=1} /^  publish:$/{p=0} p' "$wf")"
     publisher="$(awk '/^  publish:$/{p=1} p' "$wf")"
-    printf '%s\n' "$collector" | grep -q 'continue-on-error: true' && ok "the job is non-blocking" || bad "metrics job blocks"
-    awk '/^  metrics:$/{p=1} p' "$wf" | grep -q 'publish-snapshot.sh' && ok "the job publishes through the script" || bad "no publish step"
+    grep -q 'continue-on-error: true' <<<"$collector" && ok "the job is non-blocking" || bad "metrics job blocks"
+    grep -q 'publish-snapshot.sh' < <(awk '/^  metrics:$/{p=1} p' "$wf") && ok "the job publishes through the script" || bad "no publish step"
     # The collector runs untrusted code, so the write token lives only in
     # `publish`, which runs on main alone.
-    ! printf '%s\n' "$collector" | grep -q 'contents: write' && ! printf '%s\n' "$collector" | grep -q 'persist-credentials: true' \
+    ! grep -q 'contents: write' <<<"$collector" && ! grep -q 'persist-credentials: true' <<<"$collector" \
         && ok "the collector job holds no write token and persists none" || bad "the collector job can write"
-    printf '%s\n' "$publisher" | grep -q 'contents: write' && printf '%s\n' "$publisher" | grep -q "github.ref == 'refs/heads/main'" \
-        && printf '%s\n' "$publisher" | grep -q 'publish-snapshot.sh' \
+    grep -q 'contents: write' <<<"$publisher" && grep -q "github.ref == 'refs/heads/main'" <<<"$publisher" \
+        && grep -q 'publish-snapshot.sh' <<<"$publisher" \
         && ok "publish alone holds the write token, on main only" || bad "publish job shape"
     # The tools build from crates.io sources, and only main writes the
     # cache of them that every run restores.
-    ! printf '%s\n' "$collector" | grep -q 'cargo-binstall@' \
+    ! grep -q 'cargo-binstall@' <<<"$collector" \
         && ok "the collector installs its tools from source" || bad "the collector installs cargo-binstall"
     # Every save step, not just one: the line before each `uses:` is its `if:`.
     local saves guarded
@@ -985,8 +991,8 @@ nightly_budget_is_declared() {   # the nightly job's wall clock is bounded by it
         && ok "every cache save in the collector runs on main only" || bad "cache saves: $saves, guarded to main: $guarded"
     grep -q '^  workflow_dispatch:' "$wf" && grep -q '^  workflow_call:' "$wf" && ok "the workflow runs alone and when called" || bad "metrics.yml lacks workflow_dispatch or workflow_call"
     [ -f "$nightly" ] || { echo "skip - no nightly workflow in this tree"; return; }
-    awk '/^  metrics:$/{p=1} /^  notify:$/{p=0} p' "$nightly" | grep -q 'uses: ./.github/workflows/metrics.yml' && ok "the nightly calls metrics.yml" || bad "nightly-tests does not call metrics.yml"
-    awk '/^  notify:$/{p=1} p' "$nightly" | grep -q 'needs:.*metrics' && bad "notify depends on metrics (it must not while non-blocking)" || ok "notify does not depend on metrics"
+    grep -q 'uses: ./.github/workflows/metrics.yml' < <(awk '/^  metrics:$/{p=1} /^  notify:$/{p=0} p' "$nightly") && ok "the nightly calls metrics.yml" || bad "nightly-tests does not call metrics.yml"
+    grep -q 'needs:.*metrics' < <(awk '/^  notify:$/{p=1} p' "$nightly") && bad "notify depends on metrics (it must not while non-blocking)" || ok "notify does not depend on metrics"
 }
 
 summary_is_appended_for_a_snapshot() {   # the nightly's glance: summary.md beside the snapshot, appended to the step summary
@@ -1266,7 +1272,7 @@ gate_runs_without_rustc() {
     [ "$status" -eq 0 ] && ok "the gate exits 0 with rustc and cargo-clippy unusable" || bad "gate exit $status: $(tail -n3 "$tmp/gate-norustc.err")"
     [ ! -s "$fake/invoked.log" ] && ok "neither rustc nor cargo-clippy was invoked" || bad "compiler invoked: $(cat "$fake/invoked.log")"
     local last; last="$(printf '%s\n' "$out" | tail -n1)"
-    if printf '%s' "$last" | grep -qE '^quality-gate: (pass|warn|fail) report=.+ sha256=[0-9a-f]{64}$'; then
+    if grep -qE '^quality-gate: (pass|warn|fail) report=.+ sha256=[0-9a-f]{64}$' <<<"$last"; then
         ok "stdout ends with the verdict, the report path and its sha256"
     else
         bad "last line: $last"; return
@@ -1297,7 +1303,7 @@ darwin_scope_lists_uncovered_crates_in_report() {   # the report side
     [ -f "$out/report.json" ] || { bad "no darwin report"; return; }
     [ "$(py "$out/report.json" "s['scope_uncovered']")" = "['decode']" ] \
         && ok "the changed crate the pinned scope left out is listed" || bad "scope_uncovered: $(py "$out/report.json" "s['scope_uncovered']")"
-    grep -A3 '^### Scope' "$out/report.md" | grep -q 'scoped to `graph`' && ok "the report names the pinned scope" || bad "scope not named"
+    grep -q 'scoped to `graph`' < <(grep -A3 '^### Scope' "$out/report.md") && ok "the report names the pinned scope" || bad "scope not named"
     grep -q '^- `decode`$' "$out/report.md" && ok "the report lists decode under Scope" || bad "decode not listed"
     [ "$(py "$out/report.json" "[r['new_strict_hits'] for r in s['changed_crates'] if r['crate']=='decode']")" = "[None]" ] \
         && ok "an uncovered crate's strict hits read as not measured, not zero" || bad "uncovered crate hits"
@@ -1316,7 +1322,7 @@ gate_fits_probe_budget() {
     elapsed=$(( $(date +%s) - start ))
     [ "$elapsed" -lt 300 ] && ok "the gate over the real tree took ${elapsed}s, inside the 300 s probe budget" || bad "gate took ${elapsed}s"
     [ "$status" -ne 1 ] && ok "the gate wrote its report (exit $status)" || bad "gate crashed: $(tail -n3 "$tmp/gate-budget.out")"
-    tail -n1 "$tmp/gate-budget.out" | grep -q '^quality-gate: ' && ok "the evidence line is last on stdout" || bad "no evidence line"
+    grep -q '^quality-gate: ' < <(tail -n1 "$tmp/gate-budget.out") && ok "the evidence line is last on stdout" || bad "no evidence line"
 }
 
 clippy_strict_unchanged() {   # the refactor onto changed-lines.sh keeps the gate's contract
@@ -1348,7 +1354,7 @@ PY
     canned "$tmp/canned-hit.json" 10
     out="$(cd "$repo" && CANNED="$tmp/canned-hit.json" PATH="$fake:$PATH" bash "$root/scripts/clippy-strict.sh" 2>"$tmp/strict-hit.err")" || status=$?
     [ "$status" -eq 2 ] && ok "a strict hit on a changed line exits 2" || bad "hit exit $status: $(cat "$tmp/strict-hit.err")"
-    printf '%s\n' "$out" | grep -q '^crates/graph/src/lib.rs:10: used `unwrap()` on a `Result` \[clippy::unwrap_used\]$' \
+    grep -q '^crates/graph/src/lib.rs:10: used `unwrap()` on a `Result` \[clippy::unwrap_used\]$' <<<"$out" \
         && ok "the hit is printed as path:line: message [code]" || bad "hit output: $out"
     grep -q 'diagnostic(s) on the lines your branch changed' "$tmp/strict-hit.err" && ok "the guidance follows on stderr" || bad "no guidance"
     grep -q '^clippy-strict: scope -p graph$' "$tmp/strict-hit.err" && ok "the scope is derived from the changed crate" || bad "scope: $(grep scope "$tmp/strict-hit.err")"
@@ -1358,7 +1364,7 @@ PY
     [ "$status" -eq 0 ] && [ "$out" = "clippy-strict: clean" ] && ok "a hit on an unchanged line is clean, exit 0" || bad "clean: exit $status, '$out'"
     status=0
     out="$(cd "$repo" && CANNED="$tmp/canned-hit.json" PATH="$fake:$PATH" bash "$root/scripts/clippy-strict.sh" HEAD 2>/dev/null)" || status=$?
-    [ "$status" -eq 0 ] && printf '%s' "$out" | grep -q '^clippy-strict: no Rust changes since ' && ok "no changes since BASE exits 0 before cargo runs" || bad "no-change: exit $status, '$out'"
+    [ "$status" -eq 0 ] && grep -q '^clippy-strict: no Rust changes since ' <<<"$out" && ok "no changes since BASE exits 0 before cargo runs" || bad "no-change: exit $status, '$out'"
     # The pinned-scope message names what the scope leaves out, as before.
     status=0
     (cd "$repo" && CANNED="$tmp/canned-clean.json" PATH="$fake:$PATH" bash "$root/scripts/clippy-strict.sh" "" -p other >/dev/null 2>"$tmp/strict-pinned.err") || status=$?
@@ -1935,9 +1941,9 @@ EOF
     printf 'fn write_widget() {}\n' > "$fixture/crates/other/src/main.rs"
     status=0
     out="$(python3 "$single" --root "$fixture" --rules "$fixture/rules.toml" 2>&1)" || status=$?
-    [ "$status" -eq 2 ] && printf '%s\n' "$out" | grep -qx 'the widget writer:' \
-        && printf '%s\n' "$out" | grep -qx '  crates/owner/src/lib.rs:1: the owner' \
-        && printf '%s\n' "$out" | grep -qx '  crates/other/src/main.rs:1: a second implementation, with no reason listed' \
+    [ "$status" -eq 2 ] && grep -qx 'the widget writer:' <<<"$out" \
+        && grep -qx '  crates/owner/src/lib.rs:1: the owner' <<<"$out" \
+        && grep -qx '  crates/other/src/main.rs:1: a second implementation, with no reason listed' <<<"$out" \
         && ok "a second implementation with no reason fails and names the item and both places" \
         || bad "unlisted copy (exit $status): '$out'"
     printf '[[item.copy]]\npath = "crates/other/src/main.rs"\nreason = "It runs before the owner crate is built."\n' \
@@ -1949,7 +1955,7 @@ EOF
     status=0
     out="$(python3 "$single" --root "$fixture" --rules "$fixture/rules.toml" 2>&1)" || status=$?
     [ "$status" -eq 2 ] \
-        && printf '%s\n' "$out" | grep -q '  crates/other/src/main.rs: listed as a copy, and no implementation is found there' \
+        && grep -q '  crates/other/src/main.rs: listed as a copy, and no implementation is found there' <<<"$out" \
         && ok "a listed copy that is gone is reported" || bad "stale copy (exit $status): '$out'"
 
     # The file replacement item as this repository lists it, without its
@@ -1970,7 +1976,7 @@ PY
     status=0
     out="$(python3 "$single" --root "$replace" --rules "$replace/rules.toml" 2>&1)" || status=$?
     [ "$status" -eq 2 ] \
-        && printf '%s\n' "$out" | grep -qx '  crates/other/src/lib.rs:2: a second implementation, with no reason listed' \
+        && grep -qx '  crates/other/src/lib.rs:2: a second implementation, with no reason listed' <<<"$out" \
         && ok "a write and a rename of a temp path in one statement is a file replacement" \
         || bad "one-line file replacement (exit $status): '$out'"
 }
