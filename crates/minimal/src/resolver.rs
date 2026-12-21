@@ -4370,7 +4370,7 @@ pub(crate) async fn print_mirror_collisions(
     control_sock: Option<std::path::PathBuf>,
 ) -> Vec<String> {
     let ports = match control_sock {
-        Some(sock) => minvmd::control::read_mirror_collisions(&sock).await,
+        Some(sock) => vmhost::mirror::read_mirror_collisions(&sock).await,
         None => None,
     };
     tracing::info!(
