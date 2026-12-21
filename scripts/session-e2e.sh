@@ -9498,9 +9498,11 @@ scsa_lane_lines() {
       -exec cat {} + 2>/dev/null
   fi | sed 's/\x1b\[[0-9;]*m//g' | grep -F 'rule_matched' || true
 }
-# Every log line on this lane that carries the refusal reason $1, in either form.
+# Every log line on this lane that carries the refusal reason $1, in either
+# form, and names the box $SCSA_SID. Lines from other boxes never change the
+# count, and a rotated or pruned file drops only lines older than this box.
 scsa_reason_lines() {
-  scsa_lane_lines | grep -E -- "rule_matched(\":|=)\"$1\"" || true
+  scsa_lane_lines | grep -E -- "rule_matched(\":|=)\"$1\"" | grep -F -- "$SCSA_SID" || true
 }
 # The newest refusal lines on this lane, for the failure output.
 scsa_refusal_lines() {
@@ -9559,7 +9561,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
       echo "tcp $addr:$port refused on $(scsa_host) with reason $reason:"
       scsa_reason_lines "$reason" | tail -n "$((after - before))" | sed 's/^/  /'
     else
-      echo "::error::host $(scsa_host), connection tcp $addr:$port from box $SCSA_SID: no new log line names the refusal reason $reason, the reason the table of network decisions gives this connection"
+      echo "::error::host $(scsa_host), connection tcp $addr:$port from box $SCSA_SID: no new log line names box $SCSA_SID and the refusal reason $reason, the reason the table of network decisions gives this connection"
       echo "--- curl stderr ---"; cat "$WORK/scsa-$addr.err" 2>/dev/null || true
       echo "--- the refusal lines on this lane, newest last ---"
       scsa_refusal_lines
