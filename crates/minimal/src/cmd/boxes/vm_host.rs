@@ -45,7 +45,7 @@ pub(crate) fn vm_host_control_sock(
 pub(crate) fn control_sock_beside(ssh_sock: &std::path::Path) -> Option<std::path::PathBuf> {
     ssh_sock
         .parent()
-        .map(|dir| dir.join(minvmd::control::CONTROL_SOCK_FILE))
+        .map(|dir| dir.join(vmhost::names::CONTROL_SOCK_FILE))
 }
 
 /// The control sockets of this state dir's running VM host daemons, for the release the
@@ -1201,7 +1201,7 @@ mod tests {
         let host_dir = dir.path().join("providers").join("local-minvmd0");
         std::fs::create_dir_all(&host_dir).unwrap();
         let requests = fake_vm_host(
-            host_dir.join(minvmd::control::CONTROL_SOCK_FILE),
+            host_dir.join(vmhost::names::CONTROL_SOCK_FILE),
             r#"{"switch_address":"100.64.0.2","loopback_address":"127.0.64.0"}"#.to_string(),
         )
         .await;
@@ -1238,7 +1238,7 @@ mod tests {
     async fn cli_attach_resumes_the_box_through_the_shared_path() {
         let dir = tempfile::TempDir::new().unwrap();
         let requests = fake_vm_host(
-            dir.path().join(minvmd::control::CONTROL_SOCK_FILE),
+            dir.path().join(vmhost::names::CONTROL_SOCK_FILE),
             r#"{"switch_address":"100.64.0.2","loopback_address":"127.0.64.0","box_id":"07070707070707070707070707070707"}"#
                 .to_string(),
         )
@@ -1321,7 +1321,7 @@ mod tests {
                               minvmd.log for the cause (`min dirs` shows where logs are kept)";
         let dir = tempfile::TempDir::new().unwrap();
         let requests = fake_vm_host(
-            dir.path().join(minvmd::control::CONTROL_SOCK_FILE),
+            dir.path().join(vmhost::names::CONTROL_SOCK_FILE),
             serde_json_lenient::to_string(&minimald_rpc::BoxControlReply::Error {
                 error: format!("could not give the box an address: {REASON}"),
             })
@@ -2025,7 +2025,7 @@ mod tests {
         use boxes::NetworkMode::{HostNet, NoNet};
         use mfile::spec::Lifetime::{UntilComplete, UntilStopped};
         let dir = tempfile::TempDir::new().unwrap();
-        let sock = dir.path().join(minvmd::control::CONTROL_SOCK_FILE);
+        let sock = dir.path().join(vmhost::names::CONTROL_SOCK_FILE);
         let requests =
             fake_vm_host(sock.clone(), r#"{"name":"web","held":true}"#.to_string()).await;
         let mut held = 0;
@@ -2300,7 +2300,7 @@ mod tests {
     async fn dashboard_rename_of_host_ip_box_retires_nothing() {
         let dir = tempfile::TempDir::new().unwrap();
         let (requests, residency) = fake_vm_host_with_residency(
-            dir.path().join(minvmd::control::CONTROL_SOCK_FILE),
+            dir.path().join(vmhost::names::CONTROL_SOCK_FILE),
             r#"{"name":"web","held":true}"#.to_string(),
         )
         .await;
@@ -2391,7 +2391,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let ssh_sock = dir.path().join("ssh.sock");
         let requests = fake_vm_host(
-            dir.path().join(minvmd::control::CONTROL_SOCK_FILE),
+            dir.path().join(vmhost::names::CONTROL_SOCK_FILE),
             r#"{"name":"web","held":false}"#.to_string(),
         )
         .await;
@@ -2443,7 +2443,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let ssh_sock = dir.path().join("ssh.sock");
         let requests = fake_vm_host(
-            dir.path().join(minvmd::control::CONTROL_SOCK_FILE),
+            dir.path().join(vmhost::names::CONTROL_SOCK_FILE),
             r#"{"name":"web","held":false}"#.to_string(),
         )
         .await;
@@ -2515,7 +2515,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let ssh_sock = dir.path().join("ssh.sock");
         let (requests, residency) = fake_vm_host_with_residency(
-            dir.path().join(minvmd::control::CONTROL_SOCK_FILE),
+            dir.path().join(vmhost::names::CONTROL_SOCK_FILE),
             r#"{"name":"web","held":false}"#.to_string(),
         )
         .await;
@@ -2596,7 +2596,7 @@ mod tests {
     #[tokio::test]
     async fn failed_host_ip_retire_is_retried() {
         let dir = tempfile::TempDir::new().unwrap();
-        let control_sock = dir.path().join(minvmd::control::CONTROL_SOCK_FILE);
+        let control_sock = dir.path().join(vmhost::names::CONTROL_SOCK_FILE);
         let retires = fake_vm_host_dropping_retires(&control_sock, 2);
 
         let id = boxes::SessionId::nil();
@@ -2632,7 +2632,7 @@ mod tests {
     #[tokio::test]
     async fn failed_host_ip_retire_is_retried_on_destroy_and_after_attach() {
         let dir = tempfile::TempDir::new().unwrap();
-        let control_sock = dir.path().join(minvmd::control::CONTROL_SOCK_FILE);
+        let control_sock = dir.path().join(vmhost::names::CONTROL_SOCK_FILE);
         let retires = fake_vm_host_dropping_retires(&control_sock, 1);
         let id = boxes::SessionId::nil();
         release_held_box_name(Some(control_sock), id, None, None).await;
@@ -2643,7 +2643,7 @@ mod tests {
         );
 
         let dir = tempfile::TempDir::new().unwrap();
-        let control_sock = dir.path().join(minvmd::control::CONTROL_SOCK_FILE);
+        let control_sock = dir.path().join(vmhost::names::CONTROL_SOCK_FILE);
         let retires = fake_vm_host_dropping_retires(&control_sock, 1);
         retire_host_ip_box_with_vm_host(Some(control_sock), id, HostIpBoxEnd::Destroyed).await;
         assert_eq!(retires.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -2652,7 +2652,7 @@ mod tests {
     #[tokio::test]
     async fn failed_host_ip_retire_is_retried_within_one_deadline() {
         let dir = tempfile::TempDir::new().unwrap();
-        let control_sock = dir.path().join(minvmd::control::CONTROL_SOCK_FILE);
+        let control_sock = dir.path().join(vmhost::names::CONTROL_SOCK_FILE);
         let listener = tokio::net::UnixListener::bind(&control_sock).unwrap();
         let accepted = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let seen = std::sync::Arc::clone(&accepted);
@@ -2695,7 +2695,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let ssh_sock = dir.path().join("ssh.sock");
         let (_, residency) = fake_vm_host_with_residency(
-            dir.path().join(minvmd::control::CONTROL_SOCK_FILE),
+            dir.path().join(vmhost::names::CONTROL_SOCK_FILE),
             r#"{"name":"web","held":true}"#.to_string(),
         )
         .await;
@@ -2736,7 +2736,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let ssh_sock = dir.path().join("ssh.sock");
         let requests = fake_vm_host(
-            dir.path().join(minvmd::control::CONTROL_SOCK_FILE),
+            dir.path().join(vmhost::names::CONTROL_SOCK_FILE),
             r#"{"error":"the native daemon's control socket answers only the answerer verbs"}"#
                 .to_string(),
         )
@@ -2770,7 +2770,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let ssh_sock = dir.path().join("ssh.sock");
         let (requests, residency) = fake_vm_host_with_residency(
-            dir.path().join(minvmd::control::CONTROL_SOCK_FILE),
+            dir.path().join(vmhost::names::CONTROL_SOCK_FILE),
             r#"{"name":"web","held":true}"#.to_string(),
         )
         .await;
@@ -2858,7 +2858,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let ssh_sock = dir.path().join("ssh.sock");
         let requests = fake_vm_host(
-            dir.path().join(minvmd::control::CONTROL_SOCK_FILE),
+            dir.path().join(vmhost::names::CONTROL_SOCK_FILE),
             r#"{"error":"unknown verb"}"#.to_string(),
         )
         .await;
@@ -2902,7 +2902,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let ssh_sock = dir.path().join("ssh.sock");
         let requests = fake_vm_host(
-            dir.path().join(minvmd::control::CONTROL_SOCK_FILE),
+            dir.path().join(vmhost::names::CONTROL_SOCK_FILE),
             r#"{"switch_address":"100.64.0.2","loopback_address":"127.0.64.0"}"#.to_string(),
         )
         .await;
@@ -3053,11 +3053,11 @@ mod tests {
         let state = tempfile::TempDir::new().unwrap();
         let vm_host_dir = client::resolve_host_dir(Some(state.path()), true).unwrap();
         std::fs::create_dir_all(&vm_host_dir).unwrap();
-        let vm_state = minvmd::state::StateDir::new(vm_host_dir.clone()).unwrap();
+        let vm_state = vmhost::state::StateDir::new(vm_host_dir.clone()).unwrap();
         vm_state
-            .write_state(&minvmd::state::State {
-                lifecycle: minvmd::lifecycle::Lifecycle::Running,
-                ..minvmd::state::State::stopped()
+            .write_state(&vmhost::state::State {
+                lifecycle: vmhost::lifecycle::Lifecycle::Running,
+                ..vmhost::state::State::stopped()
             })
             .unwrap();
         let _alive = vm_state.try_acquire_alive_lock().unwrap();
@@ -3066,7 +3066,7 @@ mod tests {
             loopback_address: std::net::Ipv4Addr::new(127, 0, 64, 0),
         };
         let requests = fake_vm_host(
-            vm_host_dir.join(minvmd::control::CONTROL_SOCK_FILE),
+            vm_host_dir.join(vmhost::names::CONTROL_SOCK_FILE),
             r#"{"switch_address":"100.64.0.2","loopback_address":"127.0.64.0"}"#.to_string(),
         )
         .await;
@@ -3125,11 +3125,11 @@ mod tests {
     async fn registration_failure_is_surfaced_at_session_start() {
         let state = tempfile::TempDir::new().unwrap();
         let host_dir = state.path().join("providers").join("local-minvmd0");
-        let state_dir = minvmd::state::StateDir::new(host_dir.clone()).unwrap();
+        let state_dir = vmhost::state::StateDir::new(host_dir.clone()).unwrap();
         state_dir
-            .write_state(&minvmd::state::State {
-                lifecycle: minvmd::lifecycle::Lifecycle::Running,
-                ..minvmd::state::State::stopped()
+            .write_state(&vmhost::state::State {
+                lifecycle: vmhost::lifecycle::Lifecycle::Running,
+                ..vmhost::state::State::stopped()
             })
             .unwrap();
         // Held so the activation's autospawn sees a running VM host daemon and spawns nothing.
