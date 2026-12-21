@@ -9468,12 +9468,14 @@ fi
 # ---------------------------------------------------------------------------
 # curl, git, npm and pip in a box each look up a name on the box's allow list
 # and get an answer, on native Linux and in a VM. Each client reaches DNS
-# through its own resolver library, so each sends its own questions. A
-# client's lookup failed when its error names a resolve failure: curl exit 6,
-# git "Could not resolve host", npm ENOTFOUND or EAI_AGAIN, pip a name
-# resolution error. Any other result means the name was answered, and the
-# case prints the exit code beside it. example.com is the control: when it
-# does not answer, the network is down and the case does not run.
+# through its own resolver library, so each sends its own questions. A client
+# got an answer only when its command exits 0: each command fetches from the
+# host it names, which it cannot do without the name's address. A resolve
+# failure (curl exit 6, git "Could not resolve host", npm ENOTFOUND or
+# EAI_AGAIN, pip a name resolution error) or a timeout is retried. Any other
+# non-zero exit fails the case at once, because it proves no lookup either
+# way. example.com is the control: when it times out, the network is down and
+# the case does not run.
 CC_CLIENTS="curl git npm pip"
 CC_HOSTS="raw.githubusercontent.com github.com registry.npmjs.org pypi.org files.pythonhosted.org"
 cc_cleanup() {
@@ -9523,7 +9525,8 @@ cc_log_lines() {
   fi
 }
 # Runs client $1 in the box up to three times while its lookup fails. Leaves
-# the last exit code in cc_rc and returns 1 when every lookup failed.
+# the last exit code in cc_rc. Returns 0 when the client exited 0, 1 when every
+# attempt failed its lookup, and 2 when the client failed for another reason.
 cc_lookup() {
   local try cmd
   cmd="$(cc_command "$1")"
@@ -9531,7 +9534,8 @@ cc_lookup() {
     mnl box exec "$CC_SID" -- sh -c "$cmd" >/dev/null 2>"$WORK/cc-$1.err"
     cc_rc=$?
     echo "exec: min box exec $CC_SID -- $cmd (attempt $try) -> exit $cc_rc"
-    cc_lookup_failed "$1" "$cc_rc" "$WORK/cc-$1.err" || return 0
+    [ "$cc_rc" -eq 0 ] && return 0
+    cc_lookup_failed "$1" "$cc_rc" "$WORK/cc-$1.err" || return 2
     [ "$try" -lt 3 ] && sleep "$((try * 3))"
   done
   return 1
@@ -9615,10 +9619,15 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   else
     for cc_c in $CC_CLIENTS; do
       cc_h="$(cc_host "$cc_c")"
-      if cc_lookup "$cc_c"; then
-        echo "$cc_c looked up $cc_h $(cc_lane) and got an answer (exit $cc_rc)"
+      cc_lookup "$cc_c"; cc_res=$?
+      if [ "$cc_res" -eq 0 ]; then
+        echo "$cc_c looked up $cc_h $(cc_lane) and got an answer: '$(cc_command "$cc_c")' exited 0"
       else
-        echo "::error::$cc_c could not look up $cc_h $(cc_lane), and the box's allow list holds it: '$(cc_command "$cc_c")' failed its lookup 3 times (last exit $cc_rc)"
+        if [ "$cc_res" -eq 1 ]; then
+          echo "::error::$cc_c could not look up $cc_h $(cc_lane), and the box's allow list holds it: '$(cc_command "$cc_c")' failed its lookup 3 times (last exit $cc_rc)"
+        else
+          echo "::error::$cc_c did not show a lookup of $cc_h $(cc_lane): '$(cc_command "$cc_c")' exited $cc_rc, and its stderr names no resolve failure, so it failed for another reason"
+        fi
         echo "--- $cc_c stderr ---"; cat "$WORK/cc-$cc_c.err" 2>/dev/null || true
         echo "--- daemon log lines that name $cc_h ---"
         cc_log_lines "$cc_h" || true
