@@ -61,15 +61,13 @@ longer reaches macOS builds since #721 decoupled `mctx` from it.
 
 ## Redistributed third-party code in release artifacts
 
-The release artifacts redistribute two Apache-2.0 components, pinned in
-`vendor/`:
+The release artifacts redistribute two Apache-2.0 components:
 
-- libkrun v1.19.8 (`vendor/libkrun/libkrun.lock`), built from source
-  with the patches in `vendor/libkrun/patches/` applied,
-  https://github.com/containers/libkrun. The macOS (darwin/arm64)
-  release distributes it as `libkrun.1.dylib`. The Linux (amd64, arm64)
-  release links it statically into the `minvmd` binary
-  (`scripts/build-libkrun-linux.sh`).
+- libkrun v2.0.0, unmodified: the `libkrun` crate and its `krun-*`
+  crates from crates.io, pinned in `Cargo.lock`,
+  https://github.com/libkrun/libkrun. It is compiled into the `minvmd`
+  binary of the macOS (darwin/arm64) and the Linux (amd64, arm64)
+  releases; no release ships it as a separate library.
 - gvproxy v0.9.0 from gvisor-tap-vsock
   (`vendor/gvproxy/gvproxy.lock`), built from source with the patch in
   `vendor/gvproxy/patches/` applied (`scripts/build-gvproxy.sh`),

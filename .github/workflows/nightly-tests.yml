@@ -108,10 +108,6 @@ jobs:
             target/
           key: ${{ runner.os }}-x86_64-minvmd-kvm-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-x86_64-minvmd-kvm-
-      - name: Materialize libkrun prefix (upstream package)
-        uses: ./.github/actions/setup-libkrun-linux
-        with:
-          arch: x86_64
       - name: Build guest initramfs (minimald as /init)
         run: ./scripts/build-initramfs.sh "$RUNNER_TEMP/initramfs.cpio" x86_64-unknown-linux-musl
       - name: Build minvmd + the CLI

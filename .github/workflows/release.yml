@@ -226,26 +226,14 @@ jobs:
               with:
                   shared-key: release-amd64
                   save-if: ${{ github.ref == 'refs/heads/main' }}
-            - name: Build static libkrun (musl)
-              # Staged BEFORE the build: scripts/dist-build.sh links minvmd
-              # against this prefix, so LIBKRUN_PREFIX must be exported first.
-              # Static libkrun.a from the vendored pin, so minvmd JOINS the
-              # static-musl build instead of being the one binary that can't.
-              # build.rs reads the .a there, selects a static link and records
-              # no rpath. libkrunfw is not involved — minvmd supplies its own
-              # kernel, and a static musl binary cannot dlopen one anyway.
-              # See gominimal/minimal#1065.
-              uses: ./.github/actions/build-libkrun-static-linux
-              with:
-                  target: x86_64-unknown-linux-musl
             - name: Build static release binaries
               # THE build entrypoint (scripts/dist-build.sh), shared with
               # downstream packaging so CI builds == downstream builds: one
               # cargo invocation per package so the fat-LTO links run one at a
               # time (recollapsing them is what SIGTERMed the arm64 job, exit
-              # 143), and minvmd last, demanding the static libkrun the step
-              # above staged so a stub build can never ship. See the script's
-              # header for the full rationale and its env knobs.
+              # 143), and minvmd last, with libkrun compiled in and demanded
+              # so a stub build can never ship. See the script's header for
+              # the full rationale and its env knobs.
               env:
                   # The GitHub App's client secret, compiled into `min` for the
                   # browser sign-in; a build without it offers only the device
@@ -302,33 +290,23 @@ jobs:
                   name: bep-linux-amd64
                   path: target/x86_64-unknown-linux-musl/release/bep-linux-amd64
                   retention-days: 7
-            - name: Verify minvmd is static and links libkrun
+            - name: Verify minvmd is static and carries libkrun
               # Both halves matter and neither is implied by a successful build:
-              # a stub minvmd (build.rs found no libkrun) also compiles and
+              # a stub minvmd (build.rs compiled no libkrun) also compiles and
               # links, and would ship as a binary that bails at VM boot.
               run: |
                   set -euo pipefail
                   bin=target/x86_64-unknown-linux-musl/release/minvmd-linux-amd64
-                  syms="$RUNNER_TEMP/minvmd-amd64.strings"
                   # Both spellings are static. x86_64-musl emits a static PIE,
                   # which file(1) calls "static-pie linked"; aarch64-musl emits a
                   # plain static executable, "statically linked". Neither has a
                   # PT_INTERP or a DT_NEEDED, which is the property we want.
                   file "$bin" | grep -qE 'statically linked|static-pie linked' \
                     || { echo "::error::$bin is not statically linked"; file "$bin"; exit 1; }
-                  # The KVM backend's bindgen types are only present when libkrun
-                  # is really linked in; the stub carries none of them.
-                  #
-                  # Dump once, then assert against the FILE, never against a live
-                  # pipe: `grep -q` exits at its first match and SIGPIPEs the
-                  # `strings -a` walking a ~10 MB binary, and under `pipefail`
-                  # that producer's death fails the step — so a PASSING check
-                  # reads as a stub build and kills a good release. Same reason
-                  # scripts/build-libkrun-linux.sh materializes its nm output.
-                  strings -a "$bin" > "$syms"
-                  grep -q 'kvm_run' "$syms" \
-                    || { echo "::error::$bin does not contain libkrun's KVM backend (stub build?)"; exit 1; }
-                  echo "minvmd OK: static, libkrun linked ($(stat -c%s "$bin") bytes)"
+                  # libkrun and its KVM backend are compiled in; the stub
+                  # carries neither (the script's header says how it tells).
+                  scripts/check-minvmd-libkrun.sh --kvm "$bin"
+                  echo "minvmd OK: static, libkrun compiled in ($(stat -c%s "$bin") bytes)"
             - name: Upload binary (minvmd)
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
               with:
@@ -379,16 +357,6 @@ jobs:
               with:
                   shared-key: release-arm64
                   save-if: ${{ github.ref == 'refs/heads/main' }}
-            - name: Build static libkrun (musl)
-              # See the amd64 job: staged before the build, because
-              # scripts/dist-build.sh links minvmd against this prefix. arm64
-              # had no minvmd artifact at all before this — the dynamic build
-              # needed a native glibc host per arch, and only amd64 got one. A
-              # static musl build has no such constraint, so the two Linux
-              # arches finally ship the same set of binaries.
-              uses: ./.github/actions/build-libkrun-static-linux
-              with:
-                  target: aarch64-unknown-linux-musl
             - name: Build static release binaries
               # See the amd64 job: the shared entrypoint (scripts/dist-build.sh),
               # one cargo invocation per package so the fat-LTO links run one
@@ -446,22 +414,17 @@ jobs:
                   name: bep-linux-arm64
                   path: target/aarch64-unknown-linux-musl/release/bep-linux-arm64
                   retention-days: 7
-            - name: Verify minvmd is static and links libkrun
+            - name: Verify minvmd is static and carries libkrun
               # See the amd64 job: a stub minvmd builds and links cleanly too, so
               # neither half of this is implied by the build succeeding.
               run: |
                   set -euo pipefail
                   bin=target/aarch64-unknown-linux-musl/release/minvmd-linux-arm64
-                  syms="$RUNNER_TEMP/minvmd-arm64.strings"
-                  # See the amd64 job for why both file(1) spellings are accepted,
-                  # and why the symbol check runs against a dumped file rather
-                  # than a live `strings | grep -q` pipe under pipefail.
+                  # See the amd64 job for why both file(1) spellings are accepted.
                   file "$bin" | grep -qE 'statically linked|static-pie linked' \
                     || { echo "::error::$bin is not statically linked"; file "$bin"; exit 1; }
-                  strings -a "$bin" > "$syms"
-                  grep -q 'kvm_run' "$syms" \
-                    || { echo "::error::$bin does not contain libkrun's KVM backend (stub build?)"; exit 1; }
-                  echo "minvmd OK: static, libkrun linked ($(stat -c%s "$bin") bytes)"
+                  scripts/check-minvmd-libkrun.sh --kvm "$bin"
+                  echo "minvmd OK: static, libkrun compiled in ($(stat -c%s "$bin") bytes)"
             - name: Upload binary (minvmd)
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
               with:
@@ -470,11 +433,10 @@ jobs:
                   retention-days: 7
 
     build-release-macos-arm64:
-        # Self-hosted Apple Silicon runner. minvmd links libkrun (Hypervisor.framework
-        # backend) via `#[link(name = "krun")]` and builds the real (non-stub) impl
-        # only on macOS against a provisioned libkrun — it can't join the static-musl
-        # cross builds above, so it's built natively here (mirrors ci-macos.yml's
-        # build-macos). Gated on RUN_MACOS_CI so it's skipped while the single
+        # Self-hosted Apple Silicon runner. minvmd compiles libkrun in, and its
+        # Hypervisor.framework backend links only against the macOS SDK, so
+        # minvmd can't join the static-musl cross builds above; it's built
+        # natively here (mirrors ci-macos.yml's build-macos). Gated on RUN_MACOS_CI so it's skipped while the single
         # self-hosted runner is offline — a skip here also skips `release`, which
         # needs it.
         #
@@ -515,18 +477,24 @@ jobs:
               uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
               with:
                   toolchain: stable
-            - name: Provision libkrun (pinned own build)
-              uses: ./.github/actions/setup-libkrun-macos
             - name: Build release minvmd binary
               run: cargo build --release --locked -p minvmd --bin minvmd
-            - name: Rewrite + verify minvmd libkrun linkage (@rpath)
-              # Retarget Homebrew's absolute libkrun install name to the shipped
-              # bin/../lib layout and verify the result (rpath entries, no
-              # non-system deps). Extracted to scripts/ so a future CI lane can
-              # exercise the production rewrite per-PR; release is currently its
-              # only consumer. Signing happens below, as the last mutation
-              # before upload.
-              run: scripts/rewrite-macos-linkage.sh target/release/minvmd
+            - name: Verify minvmd carries libkrun and links only system libraries
+              # libkrun is compiled into minvmd, so the binary ships alone: no
+              # dylib beside it and no rpath to find one. Every dependency must
+              # be under /usr/lib or /System, and the libkrun check catches a
+              # stub build, which links cleanly too. Signing happens below, as
+              # the last mutation before upload.
+              run: |
+                  otool -L target/release/minvmd
+                  bad="$(otool -L target/release/minvmd | tail -n +2 | awk '{print $1}' \
+                    | grep -vE '^(/usr/lib/|/System/)' || true)"
+                  if [ -n "$bad" ]; then
+                    echo "::error::minvmd links non-system libraries (allowed: /usr/lib, /System):" >&2
+                    printf '%s\n' "$bad" >&2
+                    exit 1
+                  fi
+                  scripts/check-minvmd-libkrun.sh target/release/minvmd
             - name: Build release minimal binary
               # Separate cargo invocation from minvmd above, so its default
               # `libkrun` feature can't unify into the CLI (which opts out via
@@ -891,45 +859,6 @@ jobs:
               if: always()
               run: security lock-keychain minimal-signing.keychain-db
 
-    build-libkrun-macos-arm64:
-        # Build the TRIMMED libkrun.dylib to SHIP in the release, so macOS users
-        # don't have to `brew install` it themselves. Same setup-libkrun-macos
-        # composite (scripts/build-libkrun-macos.sh at the vendor/libkrun/
-        # libkrun.lock pin) that every macOS CI lane links and boots against —
-        # the shipped dylib is BY CONSTRUCTION the one CI tested. GitHub-hosted
-        # macos-latest is Apple Silicon (arm64).
-        runs-on: macos-latest
-        timeout-minutes: 45
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-              with:
-                  persist-credentials: false
-            - name: Toolchain
-              uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
-              with:
-                  toolchain: stable
-            - name: Provision libkrun (pinned own build)
-              uses: ./.github/actions/setup-libkrun-macos
-            - name: Stage the dylib for signing
-              # The build script already asserted self-containment (no
-              # /opt/homebrew or /usr/local deps) and the krun_add_disk3 API
-              # floor, set the @rpath/libkrun.1.dylib install name, and ad-hoc
-              # signed it.
-              run: cp "$LIBKRUN_PREFIX/libkrun.1.dylib" "$RUNNER_TEMP/temp-libkrun-macos-arm64.dylib"
-            - name: Upload ad-hoc-signed libkrun dylib (temp)
-              # This GitHub-hosted runner has no access to the Developer ID signing
-              # keychain, so the dylib leaves here only ad-hoc signed, under a
-              # `temp-` prefixed name. sign-macos-artifacts (self-hosted) downloads
-              # it, re-signs with Developer ID, and re-uploads under the final
-              # `libkrun-macos-arm64` name. The release job drops any leftover
-              # `temp-` artifact so the ad-hoc copy never ships.
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-              with:
-                  name: temp-libkrun-macos-arm64
-                  path: ${{ runner.temp }}/temp-libkrun-macos-arm64.dylib
-                  if-no-files-found: error
-                  retention-days: 7
-
     sign-macos-artifacts:
         # Developer ID signing for the macOS artifacts built on normal runners.
         #
@@ -941,7 +870,7 @@ jobs:
         environment: release
         timeout-minutes: 15
         if: vars.RUN_MACOS_CI != 'false'
-        needs: [build-libkrun-macos-arm64, fetch-release-guest-artifacts]
+        needs: [fetch-release-guest-artifacts]
         steps:
             - name: Download unsigned macOS artifacts (temp)
               uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -952,11 +881,10 @@ jobs:
             - name: Codesign macOS artifacts with Developer ID
               # Sign with the same Developer ID identity, secure --timestamp, and
               # hardened runtime (--options runtime) as the binaries so the whole
-              # install is notarization-ready. --force replaces each file's existing
-              # signature (build-libkrun-macos.sh's ad-hoc on libkrun, the Go
-              # linker's ad-hoc on gvproxy). No entitlements: neither libkrun (a library) nor gvproxy
-              # (the network switch) is the hypervisor entry point. The temp- prefix
-              # is dropped so each file carries the final basename the
+              # install is notarization-ready. --force replaces the Go linker's
+              # ad-hoc signature on gvproxy. No entitlements: gvproxy (the network
+              # switch) is not the hypervisor entry point. The temp- prefix is
+              # dropped so the file carries the final basename the
               # archive/installer expect.
               env:
                   KC_PW: ${{ secrets.KC_PW }}
@@ -971,20 +899,11 @@ jobs:
                   in="$RUNNER_TEMP/unsigned"
                   out="$RUNNER_TEMP/signed"
                   mkdir -p "$out"
-                  cp "$in/temp-libkrun-macos-arm64.dylib" "$out/libkrun-macos-arm64.dylib"
-                  cp "$in/temp-gvproxy-darwin-arm64"      "$out/gvproxy-darwin-arm64"
+                  cp "$in/temp-gvproxy-darwin-arm64" "$out/gvproxy-darwin-arm64"
 
-                  for f in "$out/libkrun-macos-arm64.dylib" "$out/gvproxy-darwin-arm64"; do
-                    codesign --force --timestamp --options runtime --sign "$IDENTITY" "$f"
-                    codesign --verify --strict --verbose=2 "$f"
-                  done
-            - name: Upload signed libkrun dylib
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-              with:
-                  name: libkrun-macos-arm64
-                  path: ${{ runner.temp }}/signed/libkrun-macos-arm64.dylib
-                  if-no-files-found: error
-                  retention-days: 7
+                  f="$out/gvproxy-darwin-arm64"
+                  codesign --force --timestamp --options runtime --sign "$IDENTITY" "$f"
+                  codesign --verify --strict --verbose=2 "$f"
             - name: Upload signed gvproxy (darwin-arm64)
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
               with:
@@ -1528,8 +1447,8 @@ jobs:
         # same proof ci-linux-kvm's `test-kvm` runs. Every moving part is a
         # downloaded release artifact: the static-musl `minvmd`, the guest kernel
         # + ext4 rootfs + initramfs, and the pinned gvproxy switch. Nothing is
-        # materialized and no LD_LIBRARY_PATH is set — minvmd links libkrun
-        # statically and dlopens nothing, so the host needs no libkrun at all.
+        # materialized and no LD_LIBRARY_PATH is set — minvmd has libkrun
+        # compiled in and dlopens nothing, so the host needs no libkrun at all.
         needs: [release]
         runs-on: ubuntu-latest # x86_64; KVM-capable
         timeout-minutes: 30
@@ -1601,7 +1520,7 @@ jobs:
                   chmod +x "$BIN/min" "$BIN/minvmd" "$BIN/mip" "$BIN/gvproxy"
                   echo "$BIN" >> "$GITHUB_PATH"
             - name: Verify the shipped minvmd needs no libkrun at runtime
-              # The shipped minvmd links libkrun statically and dlopens nothing,
+              # The shipped minvmd has libkrun compiled in and dlopens nothing,
               # so this job no longer materializes a libkrun prefix or sets
               # LD_LIBRARY_PATH. Assert that rather than assume it: a regression
               # to a dynamic build would otherwise surface as a confusing
@@ -1653,11 +1572,9 @@ jobs:
     smoke-macos:
         # DM1 (macOS is always VM-backed): prove the SIGNED macOS artifacts boot
         # the microVM from the INSTALLER LAYOUT — the same session e2e ci-macos
-        # runs, but against the Developer-ID-signed `min`/`minvmd`, the signed
-        # shipped `libkrun.1.dylib` laid out as a `lib/` sibling of `bin/` (minvmd
-        # resolves it via its @loader_path/../lib rpath, exactly as
-        # scripts/install.sh drops it), the signed gvproxy, and the shipped arm64
-        # guest kernel/rootfs/initramfs.
+        # runs, but against the Developer-ID-signed `min`/`minvmd` (libkrun is
+        # compiled into minvmd), the signed gvproxy, and the shipped arm64 guest
+        # kernel/rootfs/initramfs, laid out as scripts/install.sh drops them.
         #
         # SKIP-TOLERANT: runs on the single self-hosted Apple-Silicon mini (it
         # holds the signing keychain), a scarce shared resource. Gated on the same
@@ -1685,11 +1602,6 @@ jobs:
               with:
                   name: minvmd-macos-arm64
                   path: ${{ runner.temp }}/dl
-            - name: Download signed libkrun dylib
-              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-              with:
-                  name: libkrun-macos-arm64
-                  path: ${{ runner.temp }}/dl
             - name: Download signed gvproxy
               uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
               with:
@@ -1712,22 +1624,17 @@ jobs:
                   path: ${{ runner.temp }}/dl
             - name: Assemble the installer layout
               # Reproduce the on-disk tree scripts/install.sh writes (spec 07):
-              # bin/{min,minvmd,gvproxy}, lib/libkrun.1.dylib (bin's sibling, the
-              # @rpath target), data/{vmlinuz,rootfs.img,initramfs.cpio}. The dylib
-              # basename MUST be libkrun.1.dylib — minvmd's load command is
-              # @rpath/libkrun.1.dylib. Then bin/ joins PATH so `min` autospawns
-              # `minvmd` (which finds libkrun via @loader_path/../lib) by bare
-              # name. gvproxy is NOT resolved from PATH — the e2e step below
+              # bin/{min,minvmd,gvproxy}, data/{vmlinuz,rootfs.img,initramfs.cpio}.
+              # Then bin/ joins PATH so `min` autospawns `minvmd` by bare name. gvproxy is NOT resolved from PATH — the e2e step below
               # points MINVMD_GVPROXY_BIN at the laid-out binary.
               run: |
                   set -euo pipefail
                   DL="$RUNNER_TEMP/dl"
                   ROOT="$RUNNER_TEMP/install"
-                  mkdir -p "$ROOT/bin" "$ROOT/lib" "$ROOT/data"
+                  mkdir -p "$ROOT/bin" "$ROOT/data"
                   mv "$DL/minimal-macos-arm64" "$ROOT/bin/min"
                   mv "$DL/minvmd-macos-arm64" "$ROOT/bin/minvmd"
                   mv "$DL/gvproxy-darwin-arm64" "$ROOT/bin/gvproxy"
-                  mv "$DL/libkrun-macos-arm64.dylib" "$ROOT/lib/libkrun.1.dylib"
                   mv "$DL/vmlinuz-arm64" "$ROOT/data/vmlinuz"
                   mv "$DL/rootfs-arm64.img" "$ROOT/data/rootfs.img"
                   mv "$DL/initramfs-arm64.cpio" "$ROOT/data/initramfs.cpio"

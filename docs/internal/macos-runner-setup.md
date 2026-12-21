@@ -215,7 +215,7 @@ Macs keep taking jobs.
 
 ## Troubleshooting
 
-- **A boot fails with `EINVAL` from `krun_start_enter`:** `minvmd` lost its
+- **Every VM fails to start right after the codesign step:** `minvmd` lost its
   hypervisor entitlement. The job signs it in the step **Codesign minvmd
   (hypervisor entitlement)**. Check that the step ran and that nothing rebuilt
   the binary after it.

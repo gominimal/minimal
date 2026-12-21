@@ -19,8 +19,8 @@ kernel       := scratch / "vmlinuz"
 rootfs       := scratch / "rootfs.img"
 initramfs    := scratch / "initramfs.cpio"
 gvproxy      := scratch / "gvproxy"
-# On Linux minvmd builds for the musl target (static libkrun — the linkage
-# users receive), so it lands under target/<triple>/ rather than target/debug.
+# On Linux minvmd builds for the musl target (the static binary users
+# receive), so it lands under target/<triple>/ rather than target/debug.
 # macOS keeps the native debug dir.
 minvmd-dir   := if os() == "linux" { justfile_directory() / "target" / musl-target / "debug" } else { justfile_directory() / "target/debug" }
 minvmd-bin   := minvmd-dir / "minvmd"
@@ -52,8 +52,8 @@ e2e-env    := "E2E_VM=1 E2E_PROJECT_DIR=/tmp" + if os() == "linux" { " E2E_MINIM
 # overrunning the 60s READY / 75s autospawn / 30s lifecycle defaults.
 #
 # minvmd-dir leads: on Linux it holds the musl build, and `min` autospawns
-# `minvmd` by bare name. No LD_LIBRARY_PATH — minvmd links libkrun statically
-# and dlopens nothing, so there is nothing for the loader to resolve.
+# `minvmd` by bare name. No LD_LIBRARY_PATH — minvmd has libkrun compiled
+# in and dlopens nothing, so there is nothing for the loader to resolve.
 export PATH := minvmd-dir + ":" + justfile_directory() / "target/debug:" + env('PATH')
 export MINVMD_KERNEL_PATH := kernel
 export MINVMD_ROOTFS_PATH := rootfs
@@ -85,7 +85,7 @@ _preflight-cross:
 
 # ── build & fetch ────────────────────────────────────────────────────────────
 #
-# Prereqs — macOS: `brew install slp/krun/libkrun zstd jq`.
+# Prereqs — macOS: `brew install zstd jq` (libkrun is compiled into minvmd).
 # Linux: a KVM host with kvm-group membership, Rust + protoc + jq + cpio + zstd.
 # `just preflight` checks them. See crates/minvmd/README.md for the manual bring-up.
 
@@ -149,7 +149,7 @@ initramfs-nodocker:
       scripts/build-initramfs.sh {{initramfs}} {{musl-target}}
 
 # The ad-hoc (-s -) hypervisor-entitlement codesign must be the LAST touch:
-# any later cargo call that relinks minvmd drops it (EINVAL from krun_start_enter).
+# any later cargo call that relinks minvmd drops it, and the VM then fails to start.
 #
 # bep, the Box Egress Proxy, is built in its own cargo call beside minvmd:
 # minvmd starts it from its own directory (MINVMD_BEP_BIN overrides). It is
@@ -235,8 +235,8 @@ bep-replace-keys *args: bep-build minimal-cli
     fi
 
 # The same target and linkage the release ships, so the dev stack exercises
-# what users run. MINVMD_REQUIRE_LIBKRUN makes a missing libkrun.a an error
-# rather than a silent runtime-bailing stub.
+# what users run. libkrun is compiled in; MINVMD_REQUIRE_LIBKRUN makes a
+# build that would fall back to the runtime-bailing stub an error.
 #
 # bep, the Box Egress Proxy, is built for the same musl target in its own
 # cargo call, so it lands in minvmd-dir beside minvmd. minvmd starts it from
@@ -244,12 +244,11 @@ bep-replace-keys *args: bep-build minimal-cli
 # needs MINVMD_BEP_BIN. A separate call keeps minvmd's libkrun feature out
 # of bep (cargo unifies features across the packages one build selects).
 #
-# Build minvmd and bep (debug, static musl; minvmd against the vendored libkrun.a).
+# Build minvmd and bep (debug, static musl; libkrun compiled into minvmd).
 [linux]
-minvmd-build: libkrun-static
+minvmd-build:
     cargo build -p bep --bin bep --locked --target {{musl-target}}
-    MINVMD_REQUIRE_LIBKRUN=static LIBKRUN_PREFIX="{{krun-static}}" \
-      cargo build -p minvmd --bin minvmd --locked --target {{musl-target}}
+    MINVMD_REQUIRE_LIBKRUN=1 cargo build -p minvmd --bin minvmd --locked --target {{musl-target}}
 
 # Its own cargo invocation, never beside `-p minvmd`: cargo unifies features
 # across the packages one build selects, and minvmd's default `libkrun`
@@ -345,9 +344,9 @@ secret-service-links:
 # for a target triple, built exactly the way release.yml's build jobs build
 # them (they call this same script), plus completions from the built `min`.
 # Per-package invocations (fat-LTO links serialize), FEATURES for the guest
-# minimald, and the fail-loud static-libkrun requirement for minvmd live in
-# scripts/dist-build.sh — read its header for the LIBKRUN_PREFIX /
-# COMPLETIONS_DIR / FEATURES env knobs.
+# minimald, and the fail-loud libkrun requirement for minvmd live in
+# scripts/dist-build.sh — read its header for the COMPLETIONS_DIR / FEATURES
+# env knobs.
 #
 # Linux-only: the shippable Linux build is musl-static, and running it from a
 # macOS host would skip minvmd's mandatory codesign and build minimald against
@@ -991,7 +990,7 @@ test-vm: _nextest artifacts initramfs gvproxy
 [linux]
 test-vm: _nextest _kvm artifacts initramfs minvmd-build gvproxy
     MINVMD_E2E=1 MINVMD_BIN="{{minvmd-bin}}" XDG_STATE_HOME="{{scratch}}/test-state" \
-      MINVMD_REQUIRE_LIBKRUN=static LIBKRUN_PREFIX="{{krun-static}}" \
+      MINVMD_REQUIRE_LIBKRUN=1 \
       MINVMD_GVPROXY_BIN="{{gvproxy}}" \
       cargo nextest run -p minvmd --profile vm --target {{musl-target}} \
       --run-ignored all --no-tests=fail \
