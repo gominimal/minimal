@@ -9532,6 +9532,22 @@ cc_lookup() {
   done
   return 1
 }
+# Runs curl on example.com in the box up to three times while it fails to
+# resolve (6) or times out (28). Leaves the last exit code in cc_rc and
+# returns 1 when no attempt succeeded.
+cc_control() {
+  local try
+  for try in 1 2 3; do
+    mnl box exec "$CC_SID" -- curl -sS --max-time 30 -o /dev/null https://example.com \
+      >/dev/null 2>"$WORK/cc-control.err"
+    cc_rc=$?
+    echo "exec: min box exec $CC_SID -- curl https://example.com (attempt $try) -> exit $cc_rc"
+    [ "$cc_rc" -eq 0 ] && return 0
+    [ "$cc_rc" -ne 6 ] && [ "$cc_rc" -ne 28 ] && return 1
+    [ "$try" -lt 3 ] && sleep "$((try * 3))"
+  done
+  return 1
+}
 proof_common_clients_resolve_an_allowed_name() {
 if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   if [ -z "${MINVMD_GVPROXY_BIN:-}" ] && [ -z "$E2E_NATIVE_SWITCH" ]; then
@@ -9574,11 +9590,14 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   done
 
   cc_proven=""
-  if ! mnl box exec "$CC_SID" -- curl -sS --max-time 30 -o /dev/null https://example.com \
-      >/dev/null 2>"$WORK/cc-control.err" \
-    && ! mnl box exec "$CC_SID" -- curl -sS --max-time 30 -o /dev/null https://example.com \
-      >/dev/null 2>>"$WORK/cc-control.err"; then
-    echo "::warning::the box could not reach https://example.com, the control in its allow list, in 2 attempts $(cc_lane); the client lookups are skipped as weather"
+  if ! cc_control; then
+    if [ "$cc_rc" -ne 6 ] && [ "$cc_rc" -ne 28 ]; then
+      echo "::error::the box exited $cc_rc on https://example.com $(cc_lane), and its allow list holds that name: not a resolve failure (6) or a timeout (28), so not weather"
+      cat "$WORK/cc-control.err" 2>/dev/null || true
+      cc_cleanup
+      fail
+    fi
+    echo "::warning::the box could not reach https://example.com, the control in its allow list, in 3 attempts $(cc_lane) (last exit $cc_rc); the client lookups are skipped as weather"
     cat "$WORK/cc-control.err" 2>/dev/null || true
   else
     for cc_c in $CC_CLIENTS; do
