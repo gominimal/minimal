@@ -1,5 +1,6 @@
-//! Box record, id, name and networking policy types, plus the modules for the store, wire, daemon
-//! and client sides.
+//! The box record and name, plus the modules for the store, wire, daemon and client sides. The
+//! box id, the network rules, the terminal text escaping, the composition types and their wire
+//! messages are defined in `boxtypes` and re-exported here under their old paths.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -16,27 +17,17 @@ pub use client_config::credential_rules;
 pub use client_config::keys;
 pub mod events;
 pub mod store;
-pub mod terminal;
-pub mod wire;
+pub use boxtypes::wire;
 
+pub use boxtypes::network::{
+    BoxPolicy, CredentialedUpstream, DynamicIngress, EGRESS_DEFAULT_PHASE, EffectiveBoxPolicy,
+    EffectiveEgress, EgressDefaultPhase, IngressPolicy, MIN_DYNAMIC_INGRESS_PORT, PolicyError,
+    PortMapping, effective_egress, egress_deny_all_opt_out_from_raw, normalized_cidr,
+};
 pub use boxtypes::{
     BUILD_BOX_TYPE, BoxId, EgressPolicy, IpProto, NetworkMode, SESSION_BOX_TYPE, TASK_BOX_TYPE,
-    UNTYPED_BOX_TYPE, box_id_hex, is_valid_dns_host,
+    UNTYPED_BOX_TYPE, box_id_hex, is_valid_dns_host, network, terminal,
 };
-
-// The policy types below are built by struct literal in other crates, so they are not
-// `#[non_exhaustive]`.
-
-/// A single static ingress port mapping for an `OwnIp` `PTask`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PortMapping {
-    /// Host-side port that forwards inbound connections into the `PTask`.
-    pub external_port: u16,
-    /// `PTask`-side port that receives forwarded connections.
-    pub internal_port: u16,
-    /// Transport protocol for this mapping.
-    pub proto: IpProto,
-}
 
 /// Egress hosts the toolchain integration test needs, shared by the `minimald` unit fixture and the
 /// `minvmd` integration test so the lists cannot drift.
@@ -59,503 +50,6 @@ pub const NET068_TOOLCHAIN_EGRESS_HOSTS: &[&str] = &[
     "production.cloudfront.docker.com",
     "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com",
 ];
-
-/// How dynamic ingress requests from inside a box are decided.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum DynamicIngress {
-    /// Dynamic ingress requests are published without prompting.
-    Allow,
-    /// Dynamic ingress requests are refused (the default when no setting is
-    /// declared).
-    #[default]
-    Deny,
-    /// Dynamic ingress requests prompt the attached human. If nobody is
-    /// attached, the request is refused.
-    Ask,
-}
-
-impl fmt::Display for DynamicIngress {
-    /// Matches the `snake_case` serde form.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Allow => "allow",
-            Self::Deny => "deny",
-            Self::Ask => "ask",
-        })
-    }
-}
-
-/// Effective ingress policy for an `OwnIp` `PTask`.
-///
-/// Default (empty `port_mappings`, no `dynamic_allowed_range`, no
-/// `dynamic_ingress`) is deny-all-external.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct IngressPolicy {
-    /// Static port mappings applied at `PTask` launch.
-    pub port_mappings: Vec<PortMapping>,
-    /// Inclusive port range within which dynamic port-mapping requests are accepted; `None` means
-    /// dynamic mapping is disallowed.
-    ///
-    /// Under [`DynamicIngress::Allow`], a port a process in the box listens on is published while
-    /// it falls in this range and withdrawn when the listener closes. [`core::egress::IngressRules`]
-    /// makes that decision.
-    pub dynamic_allowed_range: Option<(u16, u16)>,
-    /// How dynamic port-mapping requests from inside the box are decided. `None` means the default
-    /// deny-all applies.
-    ///
-    /// Only `allow` publishes a port because a process listens on it. `ask` routes the request to
-    /// the attached human, and `deny`, like an absent setting, keeps every listening port
-    /// unpublished.
-    pub dynamic_ingress: Option<DynamicIngress>,
-}
-
-impl IngressPolicy {
-    /// Whether this ingress policy configures any forwarding at all (a static
-    /// mapping, a dynamic range, or a non-default dynamic-ingress setting). An
-    /// empty policy is the deny-all default.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.port_mappings.is_empty()
-            && self.dynamic_allowed_range.is_none()
-            && self
-                .dynamic_ingress
-                .is_none_or(|d| d == DynamicIngress::Deny)
-    }
-}
-
-/// A box's declaration of a credentialed upstream: the Box Egress Proxy's listener is this box's
-/// infrastructure, reachable at the proxy's address on the switch whatever the box's egress rules
-/// say. A policy that carries `None` instead has its box's frames to that address refused under the
-/// box-to-host default-deny.
-///
-/// Both settings default to empty and are skipped when empty, so an empty declaration serializes as
-/// `{}`. The `quic443` stance is not here: it is a setting of every box, in [`BoxPolicy::quic443`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(deny_unknown_fields)]
-pub struct CredentialedUpstream {
-    /// The `[network.bep]` settings: steering, `proxy_env` and `no_proxy`.
-    #[serde(default, skip_serializing_if = "core::bep::BepSettings::is_empty")]
-    pub bep: core::bep::BepSettings,
-    /// The `[secrets]` grants, by the environment variable each lands in.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub secrets: core::bep::SecretGrants,
-    /// The upstream authorities, each `host` or `host:port`, of the
-    /// `[secret-store-rules]` rules the creation accepted for this box's
-    /// store references. A `dns` or `both` box's lookups of their hosts are
-    /// steered to the proxy. Skipped when empty, so a daemon that predates the field still reads
-    /// the policy.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub store_upstreams: Vec<String>,
-}
-
-impl CredentialedUpstream {
-    /// The host part of each of [`Self::store_upstreams`], with any port removed.
-    pub fn store_upstream_hosts(&self) -> impl Iterator<Item = &str> + '_ {
-        self.store_upstreams
-            .iter()
-            .map(|authority| match authority.rsplit_once(':') {
-                Some((host, port))
-                    if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
-                {
-                    host
-                }
-                _ => authority.as_str(),
-            })
-    }
-
-    /// Whether a declared lane takes effect in a box of this network mode on a host of this kind.
-    /// An own-address box reaches the proxy through the switch's gate on every host. A host-address
-    /// box does so only on a VM host, where the host-side gate admits the box's cohort to the
-    /// proxy's listener. On a native host it shares the host's network and no gate admits it. A
-    /// `none` box has no network.
-    #[must_use]
-    pub fn in_effect(network: NetworkMode, host: paths::HostKind) -> bool {
-        match network {
-            NetworkMode::OwnIp => true,
-            NetworkMode::HostNet => host == paths::HostKind::Minvmd,
-            _ => false,
-        }
-    }
-
-    /// The policy row that states a declared lane, without indentation. A box whose mode leaves the
-    /// lane without effect on its host gets a `(not in effect: <mode> box)` mark, the mode named by
-    /// its CLI word.
-    #[must_use]
-    pub fn policy_row(network: NetworkMode, host: paths::HostKind) -> String {
-        if Self::in_effect(network, host) {
-            Self::POLICY_ROW.to_string()
-        } else {
-            format!(
-                "{} (not in effect: {} box)",
-                Self::POLICY_ROW,
-                network.word()
-            )
-        }
-    }
-
-    /// The row text with no mode mark, as [`Self::policy_row`] prints it for an own-address box.
-    pub const POLICY_ROW: &'static str =
-        "credentialed upstream  allowed to reach the Box Egress Proxy";
-}
-
-/// The networking policy for a session: its egress and ingress configuration.
-///
-/// `None` for a dimension means it was not configured. [`effective_egress`] resolves an absent
-/// egress section.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-// Every field is an `Option`, so without `deny_unknown_fields` an unrelated JSON object would
-// decode as an all-`None` policy. `GetSessionPolicy`'s response is an untagged
-// `Errorable<BoxPolicy>`, and the daemon's `{"error": ...}` reply must fall through to the `Err`
-// arm instead of passing as a valid empty policy.
-#[serde(deny_unknown_fields)]
-pub struct BoxPolicy {
-    /// Egress policy; `None` when no explicit egress config is present.
-    pub egress: Option<EgressPolicy>,
-    /// Ingress policy; `None` when no explicit ingress config is present.
-    pub ingress: Option<IngressPolicy>,
-    /// The box's declaration of a credentialed upstream. `Some` marks the Box Egress Proxy's
-    /// listener as this box's infrastructure, the one destination its egress rules never decide.
-    /// `None` is no lane: the proxy's address stays refused under the box-to-host default-deny.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credentialed_upstream: Option<CredentialedUpstream>,
-    /// The `[session.network] quic443` stance, `None` when the project declares none, which reads
-    /// as `auto`. `block` and `allow` override the `auto` resolution on the lane's grants and
-    /// steering. It is a setting of every box, so a declared `block` reaches the gate of a box with
-    /// no credentialed upstream.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quic443: Option<core::bep::Quic443>,
-}
-
-impl BoxPolicy {
-    /// Builds a policy from its egress and ingress halves, with no credentialed-upstream
-    /// declaration.
-    #[must_use]
-    pub fn new(egress: Option<EgressPolicy>, ingress: Option<IngressPolicy>) -> Self {
-        Self {
-            egress,
-            ingress,
-            credentialed_upstream: None,
-            quic443: None,
-        }
-    }
-}
-
-/// Which release the deny-all egress default is in. It is a build-time fact, so readers use
-/// [`EGRESS_DEFAULT_PHASE`] instead of a flag.
-///
-/// Not `#[non_exhaustive]`, so a new phase breaks every exhaustive match over this enum instead of
-/// falling into a wildcard arm.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum EgressDefaultPhase {
-    /// The coming default is announced at activate, and an absent `egress` section still allows
-    /// all. No build ships this phase now. It stays so the cutover's arms are named and tested.
-    Announced,
-    /// The default binds: an own-address box created with no `egress`
-    /// section reaches nothing outside itself and shows
-    /// `deny all` in `min session policy`, the opt-out excepted.
-    InForce,
-}
-
-/// The phase this build ships. Every reader of it follows, and minvmd's own phase must match: a
-/// build-time assertion there refuses a split.
-pub const EGRESS_DEFAULT_PHASE: EgressDefaultPhase = EgressDefaultPhase::InForce;
-
-/// The egress a box's traffic is held to: its declared section, or the default
-/// [`effective_egress`] resolves for an absent one. The gate enforces it and `min session policy`
-/// shows it. The declaration on the record is untouched.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum EffectiveEgress {
-    /// An absent `egress` section under the in-force default:
-    /// nothing outside the box is reachable, the resolver Minimal owns for
-    /// it excepted.
-    DenyAll,
-    /// Every dimension allows all. What an absent section keeps behind the daemon's opt-out, on any
-    /// box without an address of its own, and under the announced phase.
-    #[default]
-    AllowAll,
-    /// The box declared its own egress section, carried as declared except
-    /// that under the in-force default (without the opt-out) a
-    /// destination list the section leaves absent is resolved to present
-    /// and empty, on a box of any network mode: an absent list in the
-    /// expanded spec grants nothing.
-    Declared(EgressPolicy),
-}
-
-impl EffectiveEgress {
-    /// The one-line verdict the egress block prints in place of its rows, or `None` when the
-    /// section has rule rows to list. A default is marked as one (`deny-all (default)`,
-    /// `allow-all (default)`). A declared deny-all ([`EgressPolicy::admits_nothing`]) prints
-    /// unmarked.
-    #[must_use]
-    pub fn summary_label(&self) -> Option<&'static str> {
-        match self {
-            Self::DenyAll => Some("deny-all (default)"),
-            Self::AllowAll => Some("allow-all (default)"),
-            Self::Declared(egress) if egress.admits_nothing() => Some("deny-all"),
-            Self::Declared(_) => None,
-        }
-    }
-}
-
-/// The answer `GetEffectiveSessionPolicy` serves and `min session policy` renders. It carries
-/// [`EffectiveEgress::DenyAll`] without rewriting the strict [`BoxPolicy`] declaration, and carries
-/// the ingress half verbatim.
-///
-/// The egress is not an `Option`: an absent section is already resolved to
-/// [`EffectiveEgress::DenyAll`] or [`EffectiveEgress::AllowAll`], so a reader cannot mistake no
-/// declaration for no rules.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-// As on `BoxPolicy`, `deny_unknown_fields` makes the daemon's `{"error": "..."}` reply fall
-// through the untagged `Errorable` to the `Err` arm. The strictness is also the wire contract with
-// an older `min`, which rejects a key it has no field for, so a new fact rides its own reply
-// (`GetSessionRuntimeFacts`, as live ingress rides `GetLiveIngress`) instead of a new field here.
-// `credentialed_upstream` is the exception: a client that cannot read the reply shows a visible
-// error, while a lane it cannot see is a security fact that `min session policy` reads from no
-// other reply.
-#[serde(deny_unknown_fields)]
-pub struct EffectiveBoxPolicy {
-    /// The effective egress: the declaration, or the default the rollout
-    /// phase and the daemon's opt-out leave in force.
-    pub egress: EffectiveEgress,
-    /// Ingress policy; `None` when no explicit ingress config is present.
-    pub ingress: Option<IngressPolicy>,
-    /// The box's credentialed-upstream lane, carried verbatim from the declaration. `None` is no
-    /// lane.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credentialed_upstream: Option<CredentialedUpstream>,
-}
-
-/// Resolves the effective egress of a box.
-///
-/// An absent `egress` section resolves to deny-all when the phase is
-/// [`EgressDefaultPhase::InForce`], the box is own-address ([`NetworkMode::OwnIp`]) and the daemon
-/// has not opted out. In every other case it resolves to allow-all: before the default is in force,
-/// behind the opt-out, or for a box that owns no address to deny from.
-///
-/// A declared section is kept. Once the default is in force and not opted out, an absent
-/// `allow_subnets` or `allow_dns_hosts` becomes present and empty on a box of any network mode, so
-/// it grants nothing. Otherwise an absent list keeps the allow-all reading. `allow_protocols` is
-/// left as declared in every arm: it filters the reach the destination lists grant and grants none
-/// itself, so `allow_subnets = ["0.0.0.0/0"]` alone is the written-out IPv4 allow-all.
-///
-/// `opt_out` is the daemon's deny-all opt-out flag. The daemon passes it, because only the daemon
-/// knows whether it set the flag.
-#[must_use]
-pub fn effective_egress(
-    declared: Option<&EgressPolicy>,
-    network: NetworkMode,
-    phase: EgressDefaultPhase,
-    opt_out: bool,
-) -> EffectiveEgress {
-    let in_force = phase == EgressDefaultPhase::InForce && !opt_out;
-    match declared {
-        Some(section) if in_force => {
-            let mut section = section.clone();
-            section.allow_subnets.get_or_insert_with(Vec::new);
-            section.allow_dns_hosts.get_or_insert_with(Vec::new);
-            EffectiveEgress::Declared(section)
-        }
-        Some(section) => EffectiveEgress::Declared(section.clone()),
-        None if in_force && network == NetworkMode::OwnIp => EffectiveEgress::DenyAll,
-        None => EffectiveEgress::AllowAll,
-    }
-}
-
-/// Reads the deny-all opt-out from its raw environment spelling. The VM host daemon
-/// (`MINVMD_EGRESS_DENY_ALL_OPT_OUT`) and the guest daemon share this parse. Only `1`, `true`, `yes`
-/// or `on` opt out, ignoring case and surrounding whitespace. Absent or anything else keeps the
-/// build's egress default.
-#[must_use]
-pub fn egress_deny_all_opt_out_from_raw(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
-/// The lowest host port a dynamic ingress range may start at. Below it a port is privileged, and
-/// the rootless switch cannot publish one.
-pub const MIN_DYNAMIC_INGRESS_PORT: u16 = 1024;
-
-/// The refusal for a non-empty `ingress` on a box that is not own-IP. A dynamic declaration (a range
-/// or a non-deny stance) names the dynamic fields, otherwise the refusal names the port mappings.
-/// The dynamic check comes first, matching the CLI's order, so both surfaces give the same first
-/// complaint.
-fn ingress_requires_own_ip(ingress: &IngressPolicy, mode: NetworkMode) -> PolicyError {
-    let dynamic = ingress.dynamic_allowed_range.is_some()
-        || ingress
-            .dynamic_ingress
-            .is_some_and(|d| d != DynamicIngress::Deny);
-    if dynamic {
-        PolicyError::DynamicIngressRequiresOwnIp { mode }
-    } else {
-        PolicyError::IngressRequiresOwnIp { mode }
-    }
-}
-
-/// Why a session's networking policy is incompatible with its network mode.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PolicyError {
-    /// An egress policy was set on a [`NetworkMode::NoNet`] box, which has no network to enforce it
-    /// on. The message names the mode word, not the `Debug` name.
-    #[error(
-        "egress rules need network mode own_ip or host_ip (this box is {}): a none box \
-         has no network to apply them to",
-        .mode.word()
-    )]
-    EgressRequiresNetwork { mode: NetworkMode },
-    /// A static ingress port mapping was set on a box that is not [`NetworkMode::OwnIp`]. The
-    /// message names policy fields and the mode word, not CLI flags, because every client reads it.
-    #[error(
-        "ingress port mappings need network mode own_ip (this box is {}): only an own-IP \
-         box has a published address to apply them to",
-        .mode.word()
-    )]
-    IngressRequiresOwnIp { mode: NetworkMode },
-    /// A dynamic ingress declaration (a non-deny `dynamic_ingress` stance or a
-    /// `dynamic_allowed_range`) was set on a box that is not [`NetworkMode::OwnIp`].
-    #[error(
-        "ingress dynamic_ingress and dynamic_allowed_range need network mode own_ip (this \
-         box is {}): only an own-IP box has a published address to apply them to",
-        .mode.word()
-    )]
-    DynamicIngressRequiresOwnIp { mode: NetworkMode },
-    /// An ingress port mapping used a transport gvproxy cannot forward. gvproxy forwards only TCP
-    /// and UDP, so any other protocol (such as ICMP) is rejected at validation.
-    #[error("ingress port mapping uses protocol {proto}; only tcp and udp are supported")]
-    UnsupportedIngressProtocol { proto: IpProto },
-    /// An ingress port mapping published a host port below 1024, which the rootless switch cannot
-    /// bind.
-    #[error(
-        "ingress port mapping publishes privileged host port {external_port}; \
-         minimald refuses to publish host ports below 1024 — choose an \
-         external_port >= 1024"
-    )]
-    PrivilegedPort { external_port: u16 },
-    /// An egress `allow_subnets` entry is not a syntactically valid CIDR prefix (for example
-    /// `10.0.0/8`).
-    #[error("egress allow_subnets entry {cidr:?} is not a valid CIDR prefix")]
-    InvalidSubnet { cidr: String },
-    /// An egress `deny_subnets` entry is not a syntactically valid CIDR prefix.
-    #[error("egress deny_subnets entry {cidr:?} is not a valid CIDR prefix")]
-    InvalidDenySubnet { cidr: String },
-    /// An egress `allow_dns_hosts` entry is not a valid DNS hostname: empty, contains whitespace, a
-    /// label longer than 63 bytes or empty, a total length over 253, or characters outside
-    /// `[A-Za-z0-9-_.]`.
-    #[error(
-        "egress allow_dns_hosts entry {host:?} is not a valid DNS hostname \
-         (wildcards are not supported; write an internationalized name in its \
-         punycode xn-- form)"
-    )]
-    InvalidDnsHost { host: String },
-    /// An ingress `dynamic_allowed_range` has its lower bound above its upper bound (for example
-    /// `(8443, 8000)`). The range is inclusive, so a reversed pair describes no ports.
-    #[error(
-        "ingress dynamic_allowed_range lower bound {lo} exceeds upper bound \
-         {hi}; the range is inclusive — set lo <= hi"
-    )]
-    InvalidDynamicRange { lo: u16, hi: u16 },
-    /// An ingress `dynamic_allowed_range` lower bound is a privileged host port (< 1024). The lower
-    /// bound is the smallest host port a listen-published port may publish, so the rootless-privilege
-    /// limit on a static `external_port` applies.
-    #[error(
-        "ingress dynamic_allowed_range lower bound {lo} is a privileged host \
-         port; minimald refuses to publish host ports below 1024 — set a lower \
-         bound >= 1024"
-    )]
-    PrivilegedDynamicRange { lo: u16 },
-    /// An ingress port mapping publishes the same host port on the same transport more than once.
-    /// gvproxy's static forwarder binds one forward per transport and host port. The same host port
-    /// on TCP and UDP is two binds and is allowed.
-    #[error(
-        "ingress port mapping publishes {proto} host port {external_port} \
-         more than once; each host port may appear in at most one ingress \
-         mapping per protocol"
-    )]
-    DuplicateIngressPort { external_port: u16, proto: IpProto },
-    /// An ingress port mapping targets box port 0, which is reserved and cannot receive forwarded
-    /// connections.
-    #[error(
-        "ingress port mapping targets box port 0; port 0 is reserved — \
-         choose an internal_port >= 1"
-    )]
-    InvalidIngressPort { internal_port: u16 },
-}
-
-/// The static ingress mapping checks [`Record::validate_policy`] runs before
-/// its mode check, so a malformed mapping is named wherever it appears.
-fn validate_port_mappings(mappings: &[PortMapping]) -> Result<(), PolicyError> {
-    if let Some(proto) = mappings
-        .iter()
-        .map(|mapping| mapping.proto)
-        .find(|proto| !matches!(proto, IpProto::Tcp | IpProto::Udp))
-    {
-        return Err(PolicyError::UnsupportedIngressProtocol { proto });
-    }
-    if let Some(external_port) = mappings
-        .iter()
-        .map(|mapping| mapping.external_port)
-        .find(|&port| port < 1024)
-    {
-        return Err(PolicyError::PrivilegedPort { external_port });
-    }
-    let mut seen = std::collections::HashSet::new();
-    if let Some(mapping) = mappings
-        .iter()
-        .find(|mapping| !seen.insert((mapping.external_port, mapping.proto)))
-    {
-        return Err(PolicyError::DuplicateIngressPort {
-            external_port: mapping.external_port,
-            proto: mapping.proto,
-        });
-    }
-    if let Some(internal_port) = mappings
-        .iter()
-        .map(|mapping| mapping.internal_port)
-        .find(|&port| port == 0)
-    {
-        return Err(PolicyError::InvalidIngressPort { internal_port });
-    }
-    Ok(())
-}
-
-/// The normalized (host-bits-masked) form of a syntactically valid CIDR
-/// prefix, or `None` when `s` is not a valid prefix or already has no host
-/// bits set. `10.0.0.1/8` normalizes to `10.0.0.0/8`; `10.0.0.0/8` is
-/// already normalized and yields `None`, so callers can print a notice only
-/// when the user's string is read as a different network than they wrote.
-/// IPv6 prefixes also yield `None`: the egress rules compile only IPv4
-/// subnets, so an IPv6 entry is never read as any network.
-#[must_use]
-pub fn normalized_cidr(s: &str) -> Option<String> {
-    let (addr, prefix) = s.split_once('/')?;
-    let prefix = prefix.parse::<u8>().ok()?;
-    let ip = addr.parse::<std::net::IpAddr>().ok()?;
-    let normalized = match ip {
-        std::net::IpAddr::V4(v4) => {
-            if prefix > 32 {
-                return None;
-            }
-            let mask = if prefix == 0 {
-                0
-            } else {
-                u32::MAX << (32 - prefix)
-            };
-            let masked = u32::from(v4) & mask;
-            if masked == u32::from(v4) {
-                return None;
-            }
-            std::net::IpAddr::V4(std::net::Ipv4Addr::from(masked))
-        }
-        std::net::IpAddr::V6(_) => return None,
-    };
-    Some(format!("{normalized}/{prefix}"))
-}
 
 /// Alias of [`BoxId`] for code that still says session.
 pub type SessionId = BoxId;
@@ -674,6 +168,31 @@ impl HostIpEnforcement {
     }
 }
 
+/// A task attachment entry outside `~/`, as the creating client judged it against the user's
+/// `[patches]` policy on its own machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostTaskAttachment {
+    /// The entry's key as the task declares it: an absolute path.
+    pub path: String,
+    /// Whether it is an `attachments.file` entry, not an `attachments.dir` one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file: bool,
+    /// What the policy decided for it.
+    pub decision: HostTaskAttachmentDecision,
+}
+
+/// What the user's `[patches]` policy decided for a [`HostTaskAttachment`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostTaskAttachmentDecision {
+    /// Allowed, for a task that declares it read-only.
+    ReadOnly,
+    /// Allowed, for a task that declares it read-write.
+    ReadWrite,
+    /// Matched by an `ignore` rule: the box starts without it.
+    Ignored,
+}
+
 /// One grant's sealed value, delivered into the box: the box's
 /// environment holds `sealed` in the variable `variable`. The value is
 /// sealed to this host's Box Egress Proxy key, so it is not a credential
@@ -760,11 +279,12 @@ pub struct Record {
     #[serde(default)]
     pub box_addresses: Option<BoxAddresses>,
 
-    /// The task addresses the same registration handed: the switch addresses this box's task runs
-    /// attach at, one run per address at a time. Each is a row on the host carrying the box's id and
-    /// egress, withdrawn with the box. Kept off [`BoxAddresses`] so that pair stays `Copy`. Empty for
-    /// a record that handed no box addresses, and a VM-backed task run under such a record is
-    /// refused and the session must be re-activated.
+    /// The task addresses the same registration handed: the switch addresses the package builds this
+    /// box asks for attach at, one process per address at a time. Each is a row on the host carrying
+    /// the box's id and egress, withdrawn with the box. Kept off [`BoxAddresses`] so that pair stays
+    /// `Copy`. Empty for a record that handed no box addresses: a `host_ip` box on a VM host then
+    /// refuses a package build that needs the network until an attach registers the addresses. A task
+    /// that runs in the box does not read this list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_addresses: Vec<std::net::Ipv4Addr>,
 
@@ -828,6 +348,12 @@ pub struct Record {
     /// no grant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sealed_deliveries: Vec<SealedDelivery>,
+
+    /// The task attachment entries outside `~/` the creating client judged against the user's
+    /// `[patches]` policy. A launch of the box's task mounts an allowed one and leaves an ignored
+    /// one out. Any other entry outside `~/` refuses the launch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_task_attachments: Vec<HostTaskAttachment>,
 
     /// The CAs the box's provider added that no stored spec holds, each PEM-encoded: the Box Egress
     /// Proxy's interception anchor of a box created with no spec. A box created with a spec holds
@@ -1009,18 +535,7 @@ impl Record {
     /// [`PolicyError::InvalidDnsHost`] when an egress `allow_dns_hosts` entry
     /// is not a valid DNS hostname.
     pub fn validate_new_policy(&self) -> Result<(), PolicyError> {
-        self.validate_policy()?;
-        if let Some(bad) = self
-            .policy
-            .egress
-            .as_ref()
-            .and_then(EgressPolicy::first_invalid_dns_host)
-        {
-            return Err(PolicyError::InvalidDnsHost {
-                host: bad.to_owned(),
-            });
-        }
-        Ok(())
+        network::validate_new_policy(self.network, &self.policy)
     }
 
     /// Validates that this record's networking policy is compatible with its network mode. An
@@ -1054,65 +569,7 @@ impl Record {
     /// privileged host port (< 1024). Does not validate `dynamic_ingress`, which
     /// is accepted on an `OwnIp` `PTask` and serialized verbatim.
     pub fn validate_policy(&self) -> Result<(), PolicyError> {
-        if let Some(ingress) = &self.policy.ingress {
-            validate_port_mappings(&ingress.port_mappings)?;
-        }
-        // A none box has no network to enforce either declaration on.
-        if self.network == NetworkMode::NoNet {
-            if self.policy.egress.is_some() {
-                return Err(PolicyError::EgressRequiresNetwork { mode: self.network });
-            }
-            if let Some(ingress) = self.policy.ingress.as_ref().filter(|i| !i.is_empty()) {
-                return Err(ingress_requires_own_ip(ingress, self.network));
-            }
-            return Ok(());
-        }
-        // An own-address and a host-address box both carry a network their egress rules can bound,
-        // so the syntactic checks run for both.
-        if let Some(bad) = self
-            .policy
-            .egress
-            .as_ref()
-            .and_then(EgressPolicy::first_invalid_subnet)
-        {
-            return Err(PolicyError::InvalidSubnet {
-                cidr: bad.to_owned(),
-            });
-        }
-        if let Some(bad) = self
-            .policy
-            .egress
-            .as_ref()
-            .and_then(EgressPolicy::first_invalid_deny_subnet)
-        {
-            return Err(PolicyError::InvalidDenySubnet {
-                cidr: bad.to_owned(),
-            });
-        }
-        if self.network == NetworkMode::OwnIp {
-            // A reversed range describes no ports, and a privileged lower bound names a host port
-            // the rootless switch cannot publish.
-            if let Some((lo, hi)) = self
-                .policy
-                .ingress
-                .as_ref()
-                .and_then(|ingress| ingress.dynamic_allowed_range)
-            {
-                if lo > hi {
-                    return Err(PolicyError::InvalidDynamicRange { lo, hi });
-                }
-                if lo < MIN_DYNAMIC_INGRESS_PORT {
-                    return Err(PolicyError::PrivilegedDynamicRange { lo });
-                }
-            }
-            return Ok(());
-        }
-        // Host-address box: ingress still requires an own address, because the box shares its
-        // host's namespace.
-        if let Some(ingress) = self.policy.ingress.as_ref().filter(|i| !i.is_empty()) {
-            return Err(ingress_requires_own_ip(ingress, self.network));
-        }
-        Ok(())
+        network::validate_policy(self.network, &self.policy)
     }
 }
 
@@ -2045,6 +1502,69 @@ mod tests {
         assert_eq!(back, id);
     }
 
+    /// A record stored with network rules loads through the old paths, keeps every rule, passes
+    /// the launch checks, and refuses a bad rule with the same message.
+    #[test]
+    fn stored_network_rules_still_load() {
+        let json = r#"{
+            "id": "00000000-0000-0000-0000-000000000002",
+            "name": null,
+            "username": null,
+            "project_path": "/p",
+            "network": "own_ip",
+            "policy": {
+                "egress": {
+                    "allow_subnets": ["10.0.0.0/8"],
+                    "allow_dns_hosts": ["github.com"],
+                    "allow_protocols": ["tcp"],
+                    "deny_subnets": ["10.1.0.0/16"]
+                },
+                "ingress": {
+                    "port_mappings": [{"external_port": 8080, "internal_port": 80, "proto": "tcp"}],
+                    "dynamic_allowed_range": [9000, 9100],
+                    "dynamic_ingress": "allow"
+                },
+                "quic443": "allow"
+            },
+            "attrs": {}
+        }"#;
+        let mut record: Record =
+            serde_json_lenient::from_str(json).expect("a stored record with network rules loads");
+        assert_eq!(record.network, NetworkMode::OwnIp);
+        let egress: &EgressPolicy = record.policy.egress.as_ref().expect("egress is kept");
+        assert_eq!(egress.allow_dns_hosts, Some(vec!["github.com".to_string()]));
+        assert_eq!(egress.deny_subnets, Some(vec!["10.1.0.0/16".to_string()]));
+        let ingress: &IngressPolicy = record.policy.ingress.as_ref().expect("ingress is kept");
+        assert_eq!(
+            ingress.port_mappings,
+            [PortMapping {
+                external_port: 8080,
+                internal_port: 80,
+                proto: IpProto::Tcp,
+            }]
+        );
+        assert_eq!(ingress.dynamic_ingress, Some(DynamicIngress::Allow));
+        assert_eq!(record.policy.quic443, Some(core::bep::Quic443::Allow));
+        assert_eq!(record.validate_new_policy(), Ok(()));
+        assert_eq!(
+            terminal::printable("a\u{1b}b"),
+            "a\\u{1b}b",
+            "the terminal module keeps its old path"
+        );
+
+        record.policy.egress = Some(EgressPolicy {
+            allow_subnets: Some(vec!["10.0.0/8".to_string()]),
+            ..EgressPolicy::default()
+        });
+        let refusal = record
+            .validate_policy()
+            .expect_err("a bad subnet is refused");
+        assert_eq!(
+            refusal.to_string(),
+            "egress allow_subnets entry \"10.0.0/8\" is not a valid CIDR prefix"
+        );
+    }
+
     #[test]
     fn a_store_grant_parses_store_and_id_in_a_saved_record() {
         let json = r#"{
@@ -2221,6 +1741,7 @@ mod tests {
             bound_ports: std::collections::BTreeSet::new(),
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
+            host_task_attachments: Vec::new(),
             infrastructure_cas: Vec::new(),
             host_trusted_cas: Vec::new(),
             box_type: None,
@@ -2480,22 +2001,14 @@ mod tests {
     /// reading of the absent list, and allow-all is written out as `0.0.0.0/0`.
     #[test]
     fn absent_destination_lists_grant_nothing_once_merged() {
-        use crate::core::egress::{DropReason, EgressRules, FrameVerdict, summarize, verdict};
+        use crate::core::egress::EgressRules;
 
         let resolver = [100, 64, 0, 1];
         let lease = [100, 64, 0, 9];
-        // A TCP SYN from the lease to a public address, port 443: the direct
-        // connection a name allow list does not grant.
-        let direct_to_ip = {
-            let mut frame = vec![0u8; 14 + 20 + 20];
-            frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-            frame[14] = 0x45;
-            frame[23] = 6;
-            frame[26..30].copy_from_slice(&lease);
-            frame[30..34].copy_from_slice(&[203, 0, 113, 7]);
-            frame[36..38].copy_from_slice(&443u16.to_be_bytes());
-            summarize(&frame)
-        };
+        // A public address: the direct connection a name allow list does not grant.
+        let public = [203, 0, 113, 7];
+        // Whether the compiled address dimension covers the public address. A frame to an
+        // address it does not cover is refused as an undeclared subnet.
         let reach_on = |section: &EgressPolicy, network: NetworkMode, opt_out: bool| {
             let EffectiveEgress::Declared(merged) =
                 effective_egress(Some(section), network, EgressDefaultPhase::InForce, opt_out)
@@ -2503,13 +2016,16 @@ mod tests {
                 panic!("a declared section stays declared");
             };
             let rules = EgressRules::from_policy(Some(&merged), resolver, lease);
-            (merged, verdict(&direct_to_ip, &rules))
+            let covered = rules
+                .allow_subnets()
+                .is_none_or(|allow| allow.iter().any(|cidr| cidr.contains(public)));
+            (merged, covered)
         };
         let reach =
             |section: &EgressPolicy, opt_out: bool| reach_on(section, NetworkMode::OwnIp, opt_out);
 
         // Names only: the absent `allow_subnets` resolves to present and empty, and the direct
-        // connection drops on the subnet dimension. That is the one drop a DNS pin lifts, so the
+        // connection is not covered by the subnet dimension. That is the one drop a DNS pin lifts, so the
         // name grant still works. `allow_protocols` is a filter, not a grant, and stays as
         // declared.
         let names_only = EgressPolicy {
@@ -2528,14 +2044,8 @@ mod tests {
             "an absent destination list is present and empty once merged",
         );
         assert!(
-            matches!(
-                direct,
-                FrameVerdict::Drop(DropReason::UndeclaredSubnet {
-                    dst: [203, 0, 113, 7],
-                    ..
-                })
-            ),
-            "a name allow list grants no direct-to-address reach: {direct:?}",
+            !direct,
+            "a name allow list grants no direct-to-address reach"
         );
         assert!(
             !merged.admits_nothing(),
@@ -2549,11 +2059,8 @@ mod tests {
             "a host-address declaration resolves the same"
         );
         assert!(
-            matches!(
-                direct,
-                FrameVerdict::Drop(DropReason::UndeclaredSubnet { .. })
-            ),
-            "names-only on a host-address box grants no direct-to-address reach: {direct:?}",
+            !direct,
+            "names-only on a host-address box grants no direct-to-address reach"
         );
 
         let (opted_out, direct) = reach(&names_only, true);
@@ -2561,7 +2068,7 @@ mod tests {
             opted_out, names_only,
             "the opt-out leaves the section as declared"
         );
-        assert_eq!(direct, FrameVerdict::Admit, "the opt-out keeps allow-all");
+        assert!(direct, "the opt-out keeps allow-all");
 
         let written_out = EgressPolicy {
             allow_subnets: Some(vec!["0.0.0.0/0".into(), "::/0".into()]),
@@ -2577,11 +2084,51 @@ mod tests {
             Some(Vec::new()),
             "the names the written-out box did not list grant nothing",
         );
-        assert_eq!(
-            direct,
-            FrameVerdict::Admit,
-            "`0.0.0.0/0` admits every address"
-        );
+        assert!(direct, "`0.0.0.0/0` covers every address");
+    }
+
+    /// Every case of the published table of network decisions declares its box rules in a form
+    /// the rule compiler keeps whole: each subnet parses as an IPv4 block and each protocol is
+    /// compiled, so the table's answers are for the rules it shows. The relay on a native host and
+    /// the check outside a VM each run the cases' answers against the shared decision.
+    #[test]
+    fn box_rules_still_parse_every_declared_entry() {
+        use crate::core::egress::EgressRules;
+
+        const TABLE: &str = include_str!("../testdata/network-decisions.json");
+        let table: serde_json_lenient::Value =
+            serde_json_lenient::from_str(TABLE).expect("the table of network decisions is JSON");
+        let cases = table["cases"]
+            .as_array()
+            .expect("the table holds a list of cases");
+        assert!(!cases.is_empty(), "the table holds cases");
+        let resolver = [100, 64, 0, 1];
+        let lease = [100, 64, 0, 9];
+        for case in cases {
+            let name = case["case"].as_str().expect("every case is named");
+            let egress: EgressPolicy = serde_json_lenient::from_value(case["egress"].clone())
+                .unwrap_or_else(|err| panic!("case {name:?}: its egress rules do not read: {err}"));
+            let rules = EgressRules::from_policy(Some(&egress), resolver, lease);
+            let declared = |list: &Option<Vec<String>>| list.as_ref().map(Vec::len);
+            assert_eq!(
+                rules.allow_subnets().map(<[_]>::len),
+                declared(&egress.allow_subnets),
+                "case {name:?}: an allow_subnets entry does not parse: {:?}",
+                egress.allow_subnets,
+            );
+            assert_eq!(
+                rules.deny_subnets().map(<[_]>::len),
+                declared(&egress.deny_subnets),
+                "case {name:?}: a deny_subnets entry does not parse: {:?}",
+                egress.deny_subnets,
+            );
+            assert_eq!(
+                rules.allow_protocols().map(<[_]>::len),
+                egress.allow_protocols.as_ref().map(Vec::len),
+                "case {name:?}: an allow_protocols entry is not compiled: {:?}",
+                egress.allow_protocols,
+            );
+        }
     }
 
     #[test]

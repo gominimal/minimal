@@ -100,7 +100,11 @@ pub(crate) fn rotated_path(state_dir: &Path) -> PathBuf {
 /// decision it names. That is right only for a refusal, because undoing a refusal that went
 /// unrecorded would open the port. An allow is recorded through [`try_append`], whose failure the
 /// caller fails closed on.
-pub(crate) async fn append(state_dir: &Path, record: &DecisionRecord, host: &HostReportKey) {
+pub(crate) async fn append<C: HostReporter>(
+    state_dir: &Path,
+    record: &DecisionRecord,
+    host: &HostReportKey<C>,
+) {
     if let Err(e) = try_append_capped(state_dir, record, MAX_LOG_BYTES).await {
         tracing::warn!(
             box = %record.box_name,
@@ -111,44 +115,36 @@ pub(crate) async fn append(state_dir: &Path, record: &DecisionRecord, host: &Hos
     }
     // A refusal goes to the host whether or not the local line landed, because the host's copy is
     // the one a box cannot reach.
-    report_to_host(record, host);
+    C::report(record, host);
 }
 
 /// How the VM host daemon finds the box a decision is about when the box has no audit route by
-/// switch address. Not written to the local log, because the record names the box already.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct HostReportKey {
+/// switch address. The report goes over the box's own control channel `C`. Not written to the
+/// local log, because the record names the box already.
+#[derive(Debug, Clone)]
+pub(crate) struct HostReportKey<C> {
+    /// The box's id, which the report carries when no route names the box.
     pub(crate) box_id: Option<boxes::BoxId>,
-    /// The box's switch control channel. Its VM host door carries a report
-    /// keyed by box id. A native channel has no door, so nothing is sent.
-    #[cfg(target_os = "linux")]
-    pub(crate) control: Option<crate::net::policy::ControlChannel>,
+    /// The box's control channel. A channel with no VM host behind it
+    /// sends nothing.
+    pub(crate) control: Option<C>,
 }
 
-/// Reports `record` to the VM host daemon, which keeps its own copy outside the VM. Best-effort and
-/// in the background, so an unreachable host never changes the decision. A daemon with no VM host
-/// behind the box sends nothing.
-fn report_to_host(record: &DecisionRecord, host: &HostReportKey) {
-    #[cfg(target_os = "linux")]
-    crate::net::listeners::report_expose_decision(
-        &record.box_name,
-        host.box_id,
-        host.control.as_ref(),
-        record.port,
-        record.decision,
-        match record.decided_by {
-            DecidedBy::BoxPolicy => minimald_rpc::ExposeDecidedBy::BoxPolicy,
-            DecidedBy::AttachedHuman => minimald_rpc::ExposeDecidedBy::AttachedHuman,
-            DecidedBy::Daemon => minimald_rpc::ExposeDecidedBy::Daemon,
-        },
-        match record.outcome {
-            DecisionOutcome::Published => minimald_rpc::ExposeDecisionOutcome::Published,
-            DecisionOutcome::Refused => minimald_rpc::ExposeDecisionOutcome::Refused,
-            DecisionOutcome::PublishFailed => minimald_rpc::ExposeDecisionOutcome::PublishFailed,
-        },
-    );
-    #[cfg(not(target_os = "linux"))]
-    let _ = (record, host);
+impl<C> Default for HostReportKey<C> {
+    fn default() -> Self {
+        Self {
+            box_id: None,
+            control: None,
+        }
+    }
+}
+
+/// A control channel that carries a decision record to the VM host daemon, which keeps its own
+/// copy of the decision outside the VM.
+pub(crate) trait HostReporter: Sized {
+    /// Sends `record` to the VM host daemon in the background, keyed by `host` when no route names
+    /// the box. Best-effort, so an unreachable host never changes the decision.
+    fn report(record: &DecisionRecord, host: &HostReportKey<Self>);
 }
 
 /// Appends one decision, rotating first when the line would carry the log past [`MAX_LOG_BYTES`],
@@ -157,13 +153,13 @@ fn report_to_host(record: &DecisionRecord, host: &HostReportKey) {
 ///
 /// A record that landed is also reported to the VM host daemon. One that did not land is not: the
 /// caller withdraws the allow it names and records that withdrawal through [`append`].
-pub(crate) async fn try_append(
+pub(crate) async fn try_append<C: HostReporter>(
     state_dir: &Path,
     record: &DecisionRecord,
-    host: &HostReportKey,
+    host: &HostReportKey<C>,
 ) -> std::io::Result<()> {
     try_append_capped(state_dir, record, MAX_LOG_BYTES).await?;
-    report_to_host(record, host);
+    C::report(record, host);
     Ok(())
 }
 
@@ -327,6 +323,13 @@ fn open_refused(what: &'static str, error: nix::Error) -> std::io::Error {
 mod tests {
     use super::*;
 
+    /// A control channel with no VM host behind it.
+    struct NoHost;
+
+    impl HostReporter for NoHost {
+        fn report(_: &DecisionRecord, _: &HostReportKey<Self>) {}
+    }
+
     #[tokio::test]
     async fn append_writes_one_parseable_line_per_decision() {
         let dir = tempfile::tempdir().unwrap();
@@ -343,7 +346,7 @@ mod tests {
                 outcome: DecisionOutcome::Published,
                 reason: None,
             },
-            &HostReportKey::default(),
+            &HostReportKey::<NoHost>::default(),
         )
         .await;
         append(
@@ -357,7 +360,7 @@ mod tests {
                 outcome: DecisionOutcome::Refused,
                 reason: Some("dynamic ingress is denied for this box".to_string()),
             },
-            &HostReportKey::default(),
+            &HostReportKey::<NoHost>::default(),
         )
         .await;
 
@@ -412,7 +415,7 @@ mod tests {
             std::fs::write(&planted, "planted\n").unwrap();
             std::os::unix::fs::symlink(&planted, log_path(state_dir)).unwrap();
 
-            append(state_dir, &record, &HostReportKey::default()).await;
+            append(state_dir, &record, &HostReportKey::<NoHost>::default()).await;
 
             assert_eq!(
                 std::fs::read_to_string(&planted).unwrap(),
@@ -444,7 +447,7 @@ mod tests {
             std::fs::create_dir_all(&planted_dir).unwrap();
             std::os::unix::fs::symlink(&planted_dir, state_dir.join("audit")).unwrap();
 
-            append(state_dir, &record, &HostReportKey::default()).await;
+            append(state_dir, &record, &HostReportKey::<NoHost>::default()).await;
 
             assert!(
                 !planted_dir.join("decisions.log").exists(),
@@ -549,9 +552,13 @@ mod tests {
         std::fs::create_dir_all(&planted_dir).unwrap();
         std::os::unix::fs::symlink(&planted_dir, state_dir.join("audit")).unwrap();
 
-        let error = try_append(state_dir, &record_for(3000), &HostReportKey::default())
-            .await
-            .expect_err("a symlinked audit directory refuses the append");
+        let error = try_append(
+            state_dir,
+            &record_for(3000),
+            &HostReportKey::<NoHost>::default(),
+        )
+        .await
+        .expect_err("a symlinked audit directory refuses the append");
         assert!(
             error
                 .to_string()

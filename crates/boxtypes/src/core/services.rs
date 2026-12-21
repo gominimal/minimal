@@ -163,6 +163,31 @@ pub fn service(name: &str) -> Option<&'static Service> {
     SERVICE_LIBRARY.iter().find(|service| service.name == name)
 }
 
+/// The host set of `service`: its hosts, the host of each authority its stored secret is sent to, and
+/// for a deep module's secret the module's hosts, which `module_hosts` gives for the module's
+/// identifier. In the entry's order, each name once.
+#[must_use]
+pub fn service_host_set(
+    service: &Service,
+    module_hosts: impl FnOnce(&str) -> Vec<String>,
+) -> Vec<String> {
+    let mut hosts: Vec<String> = service.hosts.iter().map(|h| (*h).to_owned()).collect();
+    let secret_hosts: Vec<String> = match service.secret {
+        ServiceSecret::Store { authorities, .. } => authorities
+            .iter()
+            .map(|authority| authority.split(':').next().unwrap_or(authority).to_owned())
+            .collect(),
+        ServiceSecret::Module { module, .. } => module_hosts(module),
+        ServiceSecret::None => Vec::new(),
+    };
+    for host in secret_hosts {
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}
+
 /// The names the library holds, in order, for a message that lists them.
 #[must_use]
 pub fn service_names() -> Vec<&'static str> {

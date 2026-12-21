@@ -15,12 +15,19 @@
 # symbols and in the source paths its panic locations embed, and stripping
 # the symbols leaves the paths.
 #
+# The test hooks are the other markers. The stand-in for the box egress
+# proxy lives in a `bep_stub` module of minvmd and is built only for tests.
+# No release program may hold the module's name or the name of the
+# variable `MINVMD_BEP_STUB`, which only a test hook would read.
+#
 # Requires: bash, grep, gzip.
 
 set -euo pipefail
 
 MARKERS=(
     decision_comparison
+    bep_stub
+    MINVMD_BEP_STUB
 )
 
 prog="check-release-contents"

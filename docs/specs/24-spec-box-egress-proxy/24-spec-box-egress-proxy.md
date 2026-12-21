@@ -454,7 +454,7 @@ Steering and the interception CA
     <!-- unwanted; the BEP-029 refusal applied to the path with no CONNECT line: the SNI is the only authority the connection names -->
   - WHILE a box declares a credentialed upstream THE SYSTEM SHALL admit its TCP connections to the proxy's address on port 443 and on the listener's port, and on no other port or protocol.
     tier:   T0
-    verify: cargo nextest run -p boxes proxy_lane_admits_tls_443_and_listener_port_only
+    verify: cargo nextest run -p netcore the_proxy_admits_only_a_laned_row_on_tcp_at_its_two_ports
     <!-- NET-134 widened by one (address, port, protocol) triple; UDP 443 toward the steered address stays rejected (BEP-018) -->
 
 - **BEP-081** WHERE the host runs its boxes in a VM THE SYSTEM SHALL admit `dns` and `both` steering for `own_ip` and `host_ip` boxes.
@@ -1374,10 +1374,10 @@ Setting secrets
     tier:   T0
     verify: cargo nextest run -p minimal undecided_credential_off_terminal_refuses_exit2
     <!-- unwanted; AGENTS.md: a prompt off a terminal is an immediate error. An agent that runs unattended needs a rule ahead of the creation. Under a rule with `@effect("ask")` the refusal names the rule and prints none to add (UPOL-186, UPOL-187) -->
-  - IF a `min task run` or `min box run` cannot ask, and every variable that holds a credential whose decision of BEP-107 is `ask` comes from a service that a selected loadout names or a service of the box's own `network.uses`, THEN THE SYSTEM SHALL create the box without the grants of that credential, keep the hosts of the service, and print a note on stderr.
+  - IF the creation of a box whose spec has `pty_enabled = false` cannot ask, and every variable that holds a credential whose decision of BEP-107 is `ask` comes from a service that a selected loadout names or a service of the box's own `network.uses`, THEN THE SYSTEM SHALL create the box without the grants of that credential, keep the hosts of the service, and print a note on stderr.
     tier:   T0
     verify: cargo nextest run -p minimal a_run_that_cannot_ask_leaves_out_an_undecided_grant_it_did_not_declare
-    <!-- unwanted; a run prints its lines before no box shell, so the note stays on screen. The note names the credential, what gave it, and why it is undecided, and gives the rule that approves it unless a rule asks at every creation or no rule can name the project path. A credential that the entry's own table or the project's `[secrets]` declares keeps the exit-2 refusal above, as the project wrote it. The left-out grant is out of the checks, the mint and the stored spec alike (BOX-244). The exact text is pinned in the test -->
+    <!-- unwanted; the condition reads the spec and not the command that creates the box. A box with no terminal has no box shell to paint over the lines of its creation, so the note stays on screen. `min task run` and `min box run` create such a box. The note names the credential, what gave it, and why it is undecided, and gives the rule that approves it unless a rule asks at every creation or no rule can name the project path. A credential that the entry's own table or the project's `[secrets]` declares keeps the exit-2 refusal above, as the project wrote it. The left-out grant is out of the checks, the mint and the stored spec alike (BOX-244). The exact text is pinned in the test -->
   - WHEN the decision of BEP-107 is `ask` because the organization's table says `ask`, and no rule with `@effect("ask")` of the user's policy matches, THE SYSTEM SHALL offer only allow once, ignore once, abort and deny permanently.
     tier:   T0
     verify: cargo nextest run -p minimal organization_ask_offers_no_permanent_allow

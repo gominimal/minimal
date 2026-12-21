@@ -24,7 +24,7 @@
 //! most 15 s, as the shared decision sets.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, UdpSocket};
 use std::os::unix::io::AsRawFd as _;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use hickory_proto::op::{Message, MessageType, Metadata, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, SOA};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
-use minimald_rpc::ZoneAnswererStatus;
+use minimald_rpc::{ZoneAnswererStatus, lines};
 use serde::Serialize;
 
 use boxes::core::zone_answer::{
@@ -45,9 +45,9 @@ use boxes::core::zone_answer::{
 };
 use switch::loopback::RangeProbe;
 
-use crate::box_registry::{canonical_box_name, is_host_answerable};
+use crate::names::{canonical_box_name, is_host_answerable};
 
-pub(crate) const COMPONENT: &str = "zone-answerer";
+pub const COMPONENT: &str = "zone-answerer";
 
 /// The rows a node's own table hands the name service. The service reads them again at every
 /// lookup and publish, so a change to the table is answered without a restart.
@@ -64,7 +64,7 @@ pub trait OwnRows: Send + Sync {
 }
 
 /// The view `rows` gives this node's own answers.
-pub(crate) fn own_zone_view(rows: &dyn OwnRows) -> ZoneView {
+pub fn own_zone_view(rows: &dyn OwnRows) -> ZoneView {
     rows.answer_view()
 }
 
@@ -72,6 +72,13 @@ pub(crate) fn own_zone_view(rows: &dyn OwnRows) -> ZoneView {
 /// The e2e lane names it in the resolver command it builds. A daemon that finds the port held registers with the holder at it, so it is never probed away
 /// to an OS-assigned port.
 pub const DEFAULT_ANSWERER_PORT: u16 = 7656;
+
+/// The name launchd hands the installed service's listener socket over by, so the plist's entry
+/// must use it exactly. systemd hands unnamed fds.
+pub const LISTENER_SOCKET_NAME: &str = "Listener";
+
+/// The name launchd hands the installed service's channel socket over by.
+pub const CHANNEL_SOCKET_NAME: &str = "Channel";
 
 #[cfg(test)]
 pub const CHANNEL_SOCK_FILE: &str = "answerer.sock";
@@ -93,7 +100,7 @@ const CHANNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const CHANNEL_RETRY: Duration = Duration::from_millis(250);
 
 /// Slice at which the serving loops poll their stop flag. It is a read timeout and not a
-/// non-blocking flip, see [`read_line_resumable`].
+/// non-blocking flip, see [`read_channel_line`].
 const CONNECTION_POLL: Duration = Duration::from_millis(250);
 
 /// Longer than the privileged step's whole handover (2 s for the port, 5 s for the unit), so a
@@ -241,8 +248,8 @@ fn node_id_for(base: &Path, vm: &str) -> String {
 #[must_use]
 pub fn node_id() -> String {
     node_id_for(
-        crate::state::state_base_dir().as_utf8_path().as_std_path(),
-        crate::state::vm_name(),
+        vmhost::state::state_base_dir().as_utf8_path().as_std_path(),
+        vmhost::state::vm_name(),
     )
 }
 
@@ -260,10 +267,21 @@ impl ChannelPaths {
     /// The paths this host's nodes use.
     #[must_use]
     pub fn on_this_host() -> Self {
+        Self::at(
+            resolve_channel_sock(),
+            interim_channel_sock(),
+            resolve_install_marker(),
+        )
+    }
+
+    /// The given installed-service channel `global`, the operator's interim channel `interim`, and
+    /// the install marker `marker`, whose presence says the service is installed.
+    #[must_use]
+    pub fn at(global: PathBuf, interim: PathBuf, marker: PathBuf) -> Self {
         Self {
-            global: resolve_channel_sock(),
-            interim: interim_channel_sock(),
-            marker: resolve_install_marker(),
+            global,
+            interim,
+            marker,
             release_window: RELEASE_WINDOW,
         }
     }
@@ -314,7 +332,7 @@ const NODE_ADDRESS_HOLDER: &str = "host_ip boxes";
 /// The positive answer TTL, the longest a host resolver may keep answering the old name.
 const REUSE_QUARANTINE: Duration = Duration::from_secs(zone_answer::ANSWER_TTL_SECS as u64);
 
-pub(crate) fn in_box_range(address: Ipv4Addr) -> bool {
+pub fn in_box_range(address: Ipv4Addr) -> bool {
     let (first, last) = switch::box_loopback_interior();
     first <= address && address <= last
 }
@@ -999,7 +1017,7 @@ impl HostAnswerer {
         // The installed service holds the node's shared name itself, because every node excludes it
         // from its publishes. It is live while any node is connected.
         if self.holds_node_row {
-            let node_name = crate::box_registry::node_zone_name();
+            let node_name = crate::names::node_zone_name();
             held.insert(node_name.clone(), THE_SERVICE_NODE_ROW.to_string());
             view.hold(
                 node_name,
@@ -1102,7 +1120,7 @@ fn registration(connection: u64) -> String {
 
 /// Lower-case with no root dot, as the shared decision normalizes, so no registrant can slip a case
 /// variant of a held name past the clash rule.
-pub(crate) fn canonical(name: &str) -> String {
+pub fn canonical(name: &str) -> String {
     let lowered = name.to_ascii_lowercase();
     lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
 }
@@ -1144,45 +1162,15 @@ fn zone_soa() -> Record {
     Record::from_rdata(apex, zone_answer::ANSWER_TTL_SECS, RData::SOA(soa))
 }
 
-/// Resumes across read timeouts, keeping the bytes read so far in `partial`, so a caller that
-/// polls between timeout slices never loses a line the timeout split. A close before any byte
-/// reads as no request. A line past [`MAX_REQUEST_LINE`] is an error.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "cut at `read`, the byte count `read()` reported, or at `newline`, an index `position` found inside `buf[..read]`"
-)]
-fn read_line_resumable(
-    stream: &mut UnixStream,
-    partial: &mut Vec<u8>,
-) -> io::Result<Option<String>> {
-    if let Some(newline) = partial.iter().position(|byte| *byte == b'\n') {
-        let line: Vec<u8> = partial.drain(..newline).collect();
-        partial.remove(0);
-        return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
-    }
-    let mut buf = [0u8; 1024];
-    loop {
-        let read = stream.read(&mut buf)?;
-        if read == 0 {
-            return if partial.is_empty() {
-                Ok(None)
-            } else {
-                // A peer that died mid-write: hand back what arrived, not a hang until a timeout.
-                Ok(Some(String::from_utf8_lossy(partial).into_owned()))
-            };
+/// Reads one channel line into `partial`, which keeps a split line's bytes across read timeouts.
+/// A close before any byte reads as no request, and a close inside a line hands back what arrived
+/// rather than waiting for a timeout. A line past [`MAX_REQUEST_LINE`] is an error.
+fn read_channel_line(stream: &mut UnixStream, partial: &mut Vec<u8>) -> io::Result<Option<String>> {
+    match lines::read_line_resumable(stream, partial, MAX_REQUEST_LINE) {
+        Err(lines::LineError::Cut { partial }) => {
+            Ok(Some(String::from_utf8_lossy(&partial).into_owned()))
         }
-        if let Some(newline) = buf[..read].iter().position(|byte| *byte == b'\n') {
-            partial.extend_from_slice(&buf[..newline]);
-            let line = std::mem::take(partial);
-            return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
-        }
-        partial.extend_from_slice(&buf[..read]);
-        if partial.len() > MAX_REQUEST_LINE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("channel line exceeded {MAX_REQUEST_LINE} bytes without a newline"),
-            ));
-        }
+        read => read.map_err(io::Error::from),
     }
 }
 
@@ -1242,7 +1230,7 @@ impl Drop for RefusalSlot {
 /// A reply is a single write on the other side, so a fresh buffer per read is all it needs.
 fn read_reply_line(stream: &mut UnixStream) -> io::Result<Option<String>> {
     let mut partial = Vec::new();
-    read_line_resumable(stream, &mut partial)
+    read_channel_line(stream, &mut partial)
 }
 
 fn parse_hello(line: &str) -> Result<Hello, String> {
@@ -1253,22 +1241,8 @@ fn parse_node_line(line: &str) -> Result<NodeLine, String> {
     serde_json_lenient::from_str(line).map_err(|error| error.to_string())
 }
 
-/// Every message on the channel is a single line, so a read on the other side answers a whole
-/// message per call.
-fn write_line<T: ?Sized + Serialize>(stream: &mut UnixStream, message: &T) -> io::Result<()> {
-    let mut line = serde_json_lenient::to_string(message).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("channel line did not serialize: {error}"),
-        )
-    })?;
-    line.push('\n');
-    stream.write_all(line.as_bytes())?;
-    stream.flush()
-}
-
 fn write_reply(stream: &mut UnixStream, reply: &RegistrationReply) -> io::Result<()> {
-    write_line(stream, reply)
+    lines::write_json_line(stream, reply)
 }
 
 /// The kernel's answer for who holds the other end of `stream`. The credential is decided at
@@ -1330,7 +1304,7 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 /// The host's own name and the node's shared one, and for the interim holder every name its own
 /// table holds. Computed per publish, so a table that changed between publishes is honoured.
 fn reserved_names(own: Option<&Arc<dyn OwnRows>>) -> Vec<String> {
-    let mut reserved = vec![HOST_NAME.to_string(), crate::box_registry::node_zone_name()];
+    let mut reserved = vec![HOST_NAME.to_string(), crate::names::node_zone_name()];
     if let Some(own) = own {
         reserved.extend(own.answer_view().rows().map(|(name, _)| name.to_string()));
     }
@@ -1572,7 +1546,7 @@ fn serve_registration(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        match read_line_resumable(&mut stream, &mut partial) {
+        match read_channel_line(&mut stream, &mut partial) {
             Ok(Some(line)) => {
                 if !accept_publish(
                     &mut stream,
@@ -1805,7 +1779,7 @@ impl Registration {
 
     fn request<T: Serialize>(&mut self, line: &T) -> io::Result<RegistrationReply> {
         let _ = self.stream.set_read_timeout(Some(CHANNEL_REPLY_TIMEOUT));
-        write_line(&mut self.stream, line)?;
+        lines::write_json_line(&mut self.stream, line)?;
         let reply_line = read_reply_line(&mut self.stream)?.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -1887,7 +1861,7 @@ fn connect_and_publish(sock: &Path, node: &str, rows: Vec<RegisteredRow>) -> io:
     let _ = registration
         .stream
         .set_read_timeout(Some(CHANNEL_REPLY_TIMEOUT));
-    write_line(
+    lines::write_json_line(
         &mut registration.stream,
         &Hello {
             node: node.to_string(),
@@ -2095,35 +2069,7 @@ fn wait_refusing_held_port(
 fn hook_port_holder(port: u16) -> Option<(u32, String)> {
     #[cfg(target_os = "linux")]
     {
-        let wanted = [
-            format!("0100007F:{port:04X}"),
-            format!("00000000:{port:04X}"),
-        ];
-        let table = std::fs::read_to_string("/proc/net/udp").ok()?;
-        let inode = table.lines().skip(1).find_map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            (fields.len() > 9 && wanted.iter().any(|want| fields[1] == want))
-                .then(|| fields[9].to_string())
-        })?;
-        let target = format!("socket:[{inode}]");
-        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
-                continue;
-            };
-            if fds.flatten().any(|fd| {
-                std::fs::read_link(fd.path()).is_ok_and(|link| link.as_os_str() == target.as_str())
-            }) {
-                let exe = std::fs::read_link(entry.path().join("exe")).map_or_else(
-                    |_| "an unreadable executable".to_string(),
-                    |exe| exe.display().to_string(),
-                );
-                return Some((pid, exe));
-            }
-        }
-        None
+        switch::sockets::udp_loopback_port_holder(port)
     }
     #[cfg(target_os = "macos")]
     {
@@ -2333,7 +2279,9 @@ impl AnswererStatus {
             .clone()
     }
 
-    pub(crate) fn set(&self, status: ZoneAnswererStatus) {
+    /// Records `status` as the name service's state. A state that a holder acknowledged settles the
+    /// report.
+    pub fn set(&self, status: ZoneAnswererStatus) {
         let acknowledged = matches!(
             status,
             ZoneAnswererStatus::Holder { .. }
@@ -2624,7 +2572,7 @@ fn acquire_loop_at(
         Arc::new(own),
         port,
         &paths,
-        crate::state::vm_name(),
+        vmhost::state::vm_name(),
         &status,
     );
 }
@@ -3397,7 +3345,7 @@ fn serve_with_stop(socket: UdpSocket, answerer: HostAnswerer, stop: Option<Arc<A
 /// their node's connection is up, so a service restart holds nothing until the nodes reconnect and
 /// re-publish. A peer whose uid is not the service's own is refused
 /// before a byte of its payload is read ([`serve_channel`]).
-pub(crate) fn serve_service(
+pub fn serve_service(
     listener: UdpSocket,
     channel: UnixListener,
     expected_uid: u32,
@@ -3419,14 +3367,31 @@ pub(crate) fn serve_service(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
     use std::time::Instant;
 
     use hickory_proto::op::Query;
     use tracing_subscriber::fmt::MakeWriter;
 
-    use crate::box_registry::{BoxRegistration, BoxRegistry};
-
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_port_holder_is_read_through_the_shared_parser() {
+        let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let exe = std::fs::read_link("/proc/self/exe")
+            .unwrap()
+            .display()
+            .to_string();
+        let holder = hook_port_holder(port);
+        assert_eq!(holder, Some((std::process::id(), exe.clone())));
+        let message = channelless_holder_error(port, holder);
+        assert!(
+            message.contains(&format!("pid {} ({exe})", std::process::id())),
+            "the message names the holding program: {message}"
+        );
+    }
 
     /// The CLI's liveness query reads [`HOST_NAME`], so a spelling that drifts from the zone must
     /// fail here.
@@ -3445,6 +3410,26 @@ mod tests {
         fn contents(&self) -> String {
             String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
         }
+    }
+
+    /// The capture behind the process-wide default subscriber, for tests whose logs come from
+    /// threads they do not spawn. The default can be set once per process, and `cargo test` runs
+    /// every test in one process, so each such test shares this one buffer and matches only the
+    /// lines that name its own inputs.
+    fn global_capture() -> CaptureWriter {
+        static CAPTURE: std::sync::OnceLock<CaptureWriter> = std::sync::OnceLock::new();
+        CAPTURE
+            .get_or_init(|| {
+                let buf = CaptureWriter::default();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_writer(buf.clone())
+                    .with_ansi(false)
+                    .finish();
+                tracing::subscriber::set_global_default(subscriber)
+                    .expect("no other code in the test process sets the global subscriber");
+                buf
+            })
+            .clone()
     }
 
     impl io::Write for CaptureWriter {
@@ -3470,7 +3455,91 @@ mod tests {
         }
     }
 
-    const SUBNET: switch::SwitchSubnet = switch::DEFAULT_SUBNET;
+    /// A node's own rows, held by name in the order they were added. Clones share the rows, so a
+    /// test keeps a handle to a table it gave the answerer.
+    #[derive(Clone, Default)]
+    struct TestRows(Arc<Mutex<TestRowsInner>>);
+
+    #[derive(Default)]
+    struct TestRowsInner {
+        rows: Vec<(String, ZoneRow)>,
+        changes: Vec<std::sync::mpsc::Sender<()>>,
+    }
+
+    impl TestRows {
+        /// Holds the node's own namespace, `minimald.min.internal`, at the shared loopback address,
+        /// as a VM host daemon's table does.
+        fn hold_node_row(&self) {
+            self.put(crate::names::node_zone_name(), Some(Ipv4Addr::LOCALHOST));
+        }
+
+        /// Holds a live box row `name` published at `loopback`. An address the host cannot reach
+        /// answers no address, as in a node's table.
+        fn hold(&self, name: &str, loopback: Ipv4Addr) {
+            let address = is_host_answerable(loopback).then_some(loopback);
+            self.put(crate::names::zone_name(name), address);
+        }
+
+        /// Withdraws the box row `name`. Returns whether a row was held.
+        fn withdraw(&self, name: &str) -> bool {
+            let zone_name = crate::names::zone_name(name);
+            let mut inner = self.0.lock().unwrap();
+            let before = inner.rows.len();
+            inner.rows.retain(|(held, _)| *held != zone_name);
+            let withdrawn = inner.rows.len() != before;
+            if withdrawn {
+                inner.changes.retain(|sender| sender.send(()).is_ok());
+            }
+            withdrawn
+        }
+
+        fn put(&self, name: String, address: Option<Ipv4Addr>) {
+            let mut inner = self.0.lock().unwrap();
+            inner.rows.retain(|(held, _)| *held != name);
+            inner.rows.push((
+                name,
+                ZoneRow {
+                    address,
+                    live: true,
+                },
+            ));
+            inner.changes.retain(|sender| sender.send(()).is_ok());
+        }
+    }
+
+    impl OwnRows for TestRows {
+        fn answer_view(&self) -> ZoneView {
+            let mut view = ZoneView::new();
+            for (name, row) in &self.0.lock().unwrap().rows {
+                view.hold(name.clone(), *row);
+            }
+            view
+        }
+
+        fn published_rows(&self) -> Vec<RegisteredRow> {
+            let node = crate::names::node_zone_name();
+            self.0
+                .lock()
+                .unwrap()
+                .rows
+                .iter()
+                .filter(|(name, _)| *name != node)
+                .map(|(name, row)| RegisteredRow {
+                    name: name.clone(),
+                    address: row.address,
+                    live: row.live,
+                    address_only: false,
+                    node_address: false,
+                })
+                .collect()
+        }
+
+        fn subscribe_changes(&self) -> std::sync::mpsc::Receiver<()> {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            self.0.lock().unwrap().changes.push(sender);
+            receiver
+        }
+    }
 
     fn encode_query(name: &str, rtype: RecordType) -> Vec<u8> {
         let qname = Name::from_utf8(name).expect("query name parses");
@@ -3481,27 +3550,23 @@ mod tests {
 
     /// One published box, `web`, beside the node's own namespace. Returns the registry and the
     /// box's published loopback address.
-    fn web_registry() -> (BoxRegistry, Ipv4Addr) {
-        let registry = BoxRegistry::new(SUBNET);
-        registry.register_node_namespace(7654);
+    fn web_registry() -> (TestRows, Ipv4Addr) {
+        let registry = TestRows::default();
+        registry.hold_node_row();
         let web = Ipv4Addr::new(127, 0, 64, 9);
-        registry.register(BoxRegistration::new(
-            "web",
-            Ipv4Addr::new(100, 64, 0, 9),
-            web,
-        ));
+        registry.hold("web", web);
         (registry, web)
     }
 
     /// The answerer over `own`, with `install` filling the rows a co-resident daemon would have
     /// filed over the channel.
-    fn answerer_over(own: BoxRegistry, install: impl FnOnce(&RegisteredTables)) -> HostAnswerer {
+    fn answerer_over(own: TestRows, install: impl FnOnce(&RegisteredTables)) -> HostAnswerer {
         let registered = Arc::new(RegisteredTables::new());
         install(&registered);
         HostAnswerer::new(Arc::new(own), registered)
     }
 
-    fn answerer(own: BoxRegistry) -> HostAnswerer {
+    fn answerer(own: TestRows) -> HostAnswerer {
         answerer_over(own, |_| {})
     }
 
@@ -3623,15 +3688,11 @@ mod tests {
 
     /// [`web_registry`] with a caller-chosen name and address, so two daemons in one test hold
     /// rows that cannot meet.
-    fn named_box_registry(name: &str, tail: u8) -> (BoxRegistry, Ipv4Addr) {
-        let registry = BoxRegistry::new(SUBNET);
-        registry.register_node_namespace(7654);
+    fn named_box_registry(name: &str, tail: u8) -> (TestRows, Ipv4Addr) {
+        let registry = TestRows::default();
+        registry.hold_node_row();
         let web = Ipv4Addr::new(127, 0, 64, tail);
-        registry.register(BoxRegistration::new(
-            name,
-            Ipv4Addr::new(100, 64, 0, tail),
-            web,
-        ));
+        registry.hold(name, web);
         (registry, web)
     }
 
@@ -3958,7 +4019,7 @@ mod tests {
         assert_eq!(a_answer(&reply), web);
 
         assert!(
-            registry.withdraw(Ipv4Addr::new(100, 64, 0, 9)).is_some(),
+            registry.withdraw("web"),
             "the box was published at its lease"
         );
         let reply = exchange(
@@ -4086,14 +4147,10 @@ mod tests {
 
         // The second daemon's table, registered as its own acquisition loop would. The rows are
         // held before the ack is written, so they answer by the time this returns.
-        let second = BoxRegistry::new(SUBNET);
-        second.register_node_namespace(7654);
+        let second = TestRows::default();
+        second.hold_node_row();
         let second_web = Ipv4Addr::new(127, 0, 64, 11);
-        second.register(BoxRegistration::new(
-            "peer",
-            Ipv4Addr::new(100, 64, 0, 11),
-            second_web,
-        ));
+        second.hold("peer", second_web);
         let rows = second.published_rows();
         assert_eq!(
             rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
@@ -4106,7 +4163,7 @@ mod tests {
         // below is (`acquire_loop_at`'s node id): the same node coming
         // back, which may re-take its released address inside the reuse
         // quarantine that keeps it from any other node.
-        let published = connect_and_publish(&channel, crate::state::vm_name(), rows.clone())
+        let published = connect_and_publish(&channel, vmhost::state::vm_name(), rows.clone())
             .expect("the holder accepts the table");
         assert!(
             published.refused.is_empty(),
@@ -4214,90 +4271,29 @@ mod tests {
         );
     }
 
-    /// A dormant creation keeps its loopback in the answerer's zone view, because its resume would
-    /// otherwise hand its address to a second box.
+    /// A dormant creation's address-only row keeps its address claimed for its own name, because
+    /// its resume would otherwise find the address handed to a second box.
     #[test]
-    fn a_dormant_creation_keeps_its_loopback_in_the_zone_view() {
-        let registry = BoxRegistry::new(SUBNET);
-        let web = registry
-            .register_client_box(crate::box_registry::ClientBoxSpec {
-                name: "web".into(),
-                ingress_ports: vec![],
-                egress: None,
-                credentialed_upstream: None,
-                dynamic_ingress: None,
-                dynamic_allowed_range: None,
-            })
-            .expect("the plan has an address for the box");
-        assert!(registry.withdraw(web.switch_addr()).is_some());
-        assert!(registry.row_by_name("web").is_none(), "the row is gone");
-
-        let rows = registry.published_rows();
-        assert!(rows.contains(&RegisteredRow {
+    fn a_dormant_creation_row_keeps_its_address_claimed() {
+        let web = Ipv4Addr::new(127, 0, 64, 9);
+        let rows = vec![RegisteredRow {
             name: box_zone_name("web"),
-            address: Some(web.loopback_addr()),
+            address: Some(web),
             live: false,
             address_only: true,
             node_address: false,
-        }));
+        }];
         let registered = RegisteredTables::new();
         registered.claim_own("a-node", &rows);
         assert_eq!(
             registered.allocate("a-node", &box_zone_name("web"), None),
-            Ok(web.loopback_addr()),
+            Ok(web),
             "the dormant creation's address is claimed for its own name"
         );
         let peer = registered
             .allocate("a-node", &box_zone_name("peer"), None)
             .expect("a fresh name draws an address");
-        assert_ne!(peer, web.loopback_addr());
-    }
-
-    /// A dormant creation's row claims its address and holds no name. A row that already carries
-    /// the address stops the claim, because two rows on one loopback address would each answer for
-    /// it.
-    #[test]
-    fn a_dormant_creation_claims_only_an_address_no_row_carries() {
-        let registry = BoxRegistry::new(SUBNET);
-        let spec = |name: &str| crate::box_registry::ClientBoxSpec {
-            name: name.into(),
-            ingress_ports: vec![],
-            egress: None,
-            credentialed_upstream: None,
-            dynamic_ingress: None,
-            dynamic_allowed_range: None,
-        };
-        let web = registry
-            .register_client_box(spec("web"))
-            .expect("the plan has an address for the box");
-        assert!(registry.withdraw(web.switch_addr()).is_some());
-        registry.hold_box_name("web", None);
-        let dormant = RegisteredRow {
-            name: box_zone_name("web"),
-            address: Some(web.loopback_addr()),
-            live: false,
-            address_only: true,
-            node_address: false,
-        };
-        assert!(
-            registry.published_rows().contains(&dormant),
-            "a name hold with no address does not stop the dormant claim"
-        );
-
-        registry
-            .register_client_box_at(spec("peer"), web.loopback_addr())
-            .expect("a fresh box takes the dormant creation's address");
-        let rows = registry.published_rows();
-        assert!(
-            !rows.contains(&dormant),
-            "a row that carries the address keeps it alone: {rows:?}"
-        );
-        assert_eq!(
-            rows.iter()
-                .filter(|row| row.address == Some(web.loopback_addr()))
-                .count(),
-            1
-        );
+        assert_ne!(peer, web);
     }
 
     /// A dormant creation's address-only row never takes a name from another node's live box, and
@@ -4332,7 +4328,7 @@ mod tests {
             "the live box keeps its name; the dormant address is not handed on"
         );
 
-        let answerer = HostAnswerer::new(Arc::new(BoxRegistry::new(SUBNET)), Arc::new(registered));
+        let answerer = HostAnswerer::new(Arc::new(TestRows::default()), Arc::new(registered));
         let view = answerer.zone_view();
         let held: Vec<_> = view
             .rows()
@@ -4347,38 +4343,21 @@ mod tests {
     /// by the old name frees nothing.
     #[test]
     fn a_publish_under_a_new_name_moves_the_address_to_it() {
-        let registry = BoxRegistry::new(SUBNET);
-        let web = registry
-            .register_client_box(crate::box_registry::ClientBoxSpec {
-                name: "web".into(),
-                ingress_ports: vec![],
-                egress: None,
-                credentialed_upstream: None,
-                dynamic_ingress: None,
-                dynamic_allowed_range: None,
-            })
-            .expect("the plan has an address for the box");
+        let web = Ipv4Addr::new(127, 0, 64, 9);
         let registered = Arc::new(RegisteredTables::new());
         registered
             .book()
-            .claim("a-node", &box_zone_name("web"), web.loopback_addr())
+            .claim("a-node", &box_zone_name("web"), web)
             .expect("the allocation handed the box its address");
-        let first = registered.install_validated(1, "a-node", registry.published_rows(), &[]);
+        let first = registered.install_validated(1, "a-node", vec![published_row("web", web)], &[]);
         assert!(first.refused.is_empty(), "{:?}", first.refused);
 
-        registry
-            .rename_client_box(
-                "front",
-                web.switch_addr(),
-                web.loopback_addr(),
-                web.box_id(),
-            )
-            .expect("the creator's rename moves the row");
-        let second = registered.install_validated(1, "a-node", registry.published_rows(), &[]);
+        let second =
+            registered.install_validated(1, "a-node", vec![published_row("front", web)], &[]);
         assert!(second.refused.is_empty(), "{:?}", second.refused);
 
         let service = HostAnswerer::for_service(None, Arc::clone(&registered));
-        assert_eq!(a_answer(&ask_a(&service, "front")), web.loopback_addr());
+        assert_eq!(a_answer(&ask_a(&service, "front")), web);
         assert_eq!(
             ask_a(&service, "web").metadata.response_code,
             ResponseCode::NXDomain,
@@ -4391,7 +4370,7 @@ mod tests {
         );
         assert_eq!(
             registered.release_address("a-node", &box_zone_name("front")),
-            Some(web.loopback_addr()),
+            Some(web),
             "the release by the new name frees the box's address"
         );
     }
@@ -4453,14 +4432,10 @@ mod tests {
             let port = free.local_addr().expect("the probe names its port").port();
             drop(free);
             let (first, first_web) = web_registry();
-            let second = BoxRegistry::new(SUBNET);
-            second.register_node_namespace(7654);
+            let second = TestRows::default();
+            second.hold_node_row();
             let second_web = Ipv4Addr::new(127, 0, 64, 11);
-            second.register(BoxRegistration::new(
-                "peer",
-                Ipv4Addr::new(100, 64, 0, 11),
-                second_web,
-            ));
+            second.hold("peer", second_web);
             let start = Arc::new(std::sync::Barrier::new(2));
             let mut probes = Vec::new();
             for (node, registry) in [("vm-default", first), ("vm-named", second)] {
@@ -4541,16 +4516,10 @@ mod tests {
     /// the daemon's later passes can only register, never bind.
     #[test]
     fn a_warned_daemon_announces_its_first_registration() {
-        let buf = CaptureWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .with_ansi(false)
-            .finish();
         // The global default, not a thread-local one: the acquisition loop logs from its own thread.
         // The default `fmt` filter is info, so the registration's info line is captured and the
         // re-registration's debug line is not.
-        tracing::subscriber::set_global_default(subscriber)
-            .expect("the capturing subscriber installs once per test process");
+        let buf = global_capture();
 
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
         let channel = dir.path().join(CHANNEL_SOCK_FILE);
@@ -4583,11 +4552,7 @@ mod tests {
         )
         .expect("the holder's channel binds beside the foreign hold");
         // A table change wakes the loop at once instead of at the port-recheck cadence.
-        pinger.register(BoxRegistration::new(
-            "late",
-            Ipv4Addr::new(100, 64, 0, 11),
-            Ipv4Addr::new(127, 0, 64, 11),
-        ));
+        pinger.hold("late", Ipv4Addr::new(127, 0, 64, 11));
 
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -4957,7 +4922,7 @@ mod tests {
         stream
             .set_read_timeout(Some(CHANNEL_REPLY_TIMEOUT))
             .expect("the read bound arms");
-        write_line(
+        lines::write_json_line(
             &mut stream,
             &Hello {
                 node: "vm-late".to_string(),
@@ -5002,7 +4967,7 @@ mod tests {
         stream
             .set_read_timeout(Some(CHANNEL_REPLY_TIMEOUT))
             .expect("the read bound arms");
-        write_line(
+        lines::write_json_line(
             &mut stream,
             &Hello {
                 node: "vm-old".to_string(),
@@ -5066,7 +5031,7 @@ mod tests {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { continue };
                     let mut partial = Vec::new();
-                    if read_line_resumable(&mut stream, &mut partial).is_ok() {
+                    if read_channel_line(&mut stream, &mut partial).is_ok() {
                         let _sent = stream.write_all(refusal.as_bytes());
                     }
                 }
@@ -5155,15 +5120,8 @@ mod tests {
         let (port, channel, listener, channel_listener) = service_sockets(&dir);
 
         // The global default, not a thread-local one: the per-node lines are logged from the
-        // channel's per-connection threads. It installs once per process because nextest runs each
-        // test in its own process.
-        let buf = CaptureWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::set_global_default(subscriber)
-            .expect("the capturing subscriber installs once per test process");
+        // channel's per-connection threads.
+        let buf = global_capture();
         let (stop, handle) = start_service(listener, channel_listener);
 
         let published = connect_and_publish(
@@ -5662,7 +5620,7 @@ mod tests {
     }
 
     fn start_daemon(
-        registry: BoxRegistry,
+        registry: TestRows,
         port: u16,
         paths: ChannelPaths,
         node: &str,
@@ -5977,8 +5935,8 @@ mod tests {
             release_window: RELEASE_WINDOW,
         };
         let empty_registry = || {
-            let registry = BoxRegistry::new(SUBNET);
-            registry.register_node_namespace(7654);
+            let registry = TestRows::default();
+            registry.hold_node_row();
             registry
         };
         let node_a = node_id_for(&dir.path().join("state-a"), "default");
@@ -6723,18 +6681,6 @@ mod tests {
         );
     }
 
-    fn host_address_node() -> (BoxRegistry, Ipv4Addr) {
-        let registry = BoxRegistry::new(SUBNET)
-            .with_mirror_binder(Arc::new(crate::box_registry::TestMirrorBinder::default()));
-        registry.register_node_namespace(7654);
-        (registry, Ipv4Addr::new(127, 0, 64, 200))
-    }
-
-    fn host_address_session(n: u8) -> boxes::SessionId {
-        boxes::SessionId::parse_str(&format!("00000000-0000-4000-8000-0000000001{n:02}"))
-            .expect("a session id")
-    }
-
     fn ask_a(answerer: &HostAnswerer, name: &str) -> Message {
         exchange(
             answerer,
@@ -6744,123 +6690,32 @@ mod tests {
         .expect("an in-zone name is answered")
     }
 
-    fn assert_nodata(reply: &Message, why: &str) {
-        assert_eq!(reply.metadata.response_code, ResponseCode::NoError, "{why}");
-        assert!(reply.answers.is_empty(), "{why}");
-        soa_of(reply);
+    fn node_address_row(name: &str, node: Ipv4Addr) -> RegisteredRow {
+        RegisteredRow {
+            name: format!("{name}.{}", zone_answer::ZONE_APEX),
+            address: Some(node),
+            live: true,
+            address_only: false,
+            node_address: true,
+        }
     }
 
+    /// Two host-address boxes on one node publish the node's address. The service answers both
+    /// names with it, no box's release frees it, and another node cannot take it.
     #[test]
-    fn host_address_name_answers_node_loopback_on_vm_host() {
-        let (registry, node) = host_address_node();
-        let web = host_address_session(1);
-        let answerer = answerer(registry.clone());
-
-        registry.hold_box_name("web", Some(web));
-        assert_nodata(
-            &ask_a(&answerer, "web"),
-            "a held name whose box is not running answers NODATA",
-        );
-
-        assert!(registry.admit_host_ip_box(web, None));
-        assert_nodata(
-            &ask_a(&answerer, "web"),
-            "a running box whose node's binds are not mirrored answers NODATA",
-        );
-
-        registry.open_node_mirror(node).expect("the mirror opens");
-        assert_nodata(
-            &ask_a(&answerer, "web"),
-            "the binds are not mirrored until the range probe passes",
-        );
-        registry.node_mirror().set_range_probe(true);
-        let reply = ask_a(&answerer, "web");
-        assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
-        assert_eq!(
-            a_answer(&reply),
-            node,
-            "a running host-address box answers its node's address"
-        );
-
-        let rows = registry.published_rows();
-        let row = rows
-            .iter()
-            .find(|row| row.name == "web.min.internal")
-            .expect("the held name publishes");
-        assert_eq!(row.address, Some(node));
-        assert!(row.live && row.node_address, "{row:?}");
-
-        let dumped = own_zone_view(&registry);
-        let dumped_row = dumped
-            .rows()
-            .find(|(name, _)| *name == "web.min.internal")
-            .map(|(_, row)| row.address);
-        assert_eq!(
-            dumped_row,
-            Some(Some(node)),
-            "the dump disagrees with a lookup"
-        );
-
-        // A failing probe pings a table change, so the installed service drops the node's address
-        // without waiting for a recheck.
-        let pings = registry.subscribe_table_pings();
-        registry.set_node_range_probe(false);
-        assert!(
-            pings.try_recv().is_ok(),
-            "a failing range probe pinged no table change"
-        );
-        assert_nodata(
-            &ask_a(&answerer, "web"),
-            "a failing range probe unbinds, so the name answers NODATA",
-        );
-        while pings.try_recv().is_ok() {}
-        registry.set_node_range_probe(false);
-        assert!(
-            pings.try_recv().is_err(),
-            "a repeated failing verdict changed nothing, yet pinged"
-        );
-        registry.set_node_range_probe(true);
-        assert!(
-            pings.try_recv().is_ok(),
-            "a passing range probe pinged no table change"
-        );
-        assert_eq!(a_answer(&ask_a(&answerer, "web")), node);
-
-        assert!(registry.retire_host_ip_box(web, minimald_rpc::HostIpBoxEnd::Destroyed));
-        assert_nodata(
-            &ask_a(&answerer, "web"),
-            "the node's last running host-address box ended, so its name answers NODATA",
-        );
-        let rows = registry.published_rows();
-        let row = rows
-            .iter()
-            .find(|row| row.name == "web.min.internal")
-            .expect("the held name still publishes");
-        assert_eq!(row.address, None);
-        assert!(!row.node_address, "{row:?}");
-    }
-
-    #[test]
-    fn two_host_address_boxes_answer_one_node_address() {
-        let (registry, node) = host_address_node();
-        let (web, api) = (host_address_session(1), host_address_session(2));
-        registry.open_node_mirror(node).expect("the mirror opens");
-        registry.node_mirror().set_range_probe(true);
-        registry.hold_box_name("web", Some(web));
-        registry.hold_box_name("api", Some(api));
-        assert!(registry.admit_host_ip_box(web, None));
-        assert!(registry.admit_host_ip_box(api, None));
-
-        let own = answerer(registry.clone());
-        assert_eq!(a_answer(&ask_a(&own, "web")), node);
-        assert_eq!(a_answer(&ask_a(&own, "api")), node);
-
+    fn rows_at_the_node_address_answer_one_address() {
+        let node = Ipv4Addr::new(127, 0, 64, 200);
         let registered = Arc::new(RegisteredTables::new());
         registered
             .book()
             .claim("a-node", NODE_ADDRESS_HOLDER, node)
             .expect("the node's address is the node's");
-        let outcome = registered.install_validated(1, "a-node", registry.published_rows(), &[]);
+        let outcome = registered.install_validated(
+            1,
+            "a-node",
+            vec![node_address_row("web", node), node_address_row("api", node)],
+            &[],
+        );
         assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
         let service = HostAnswerer::for_service(None, Arc::clone(&registered));
         assert_eq!(a_answer(&ask_a(&service, "web")), node);
@@ -6871,29 +6726,15 @@ mod tests {
             "no box's name holds the node's address, so no box's release frees it"
         );
 
-        let foreign = registered.install_validated(
-            2,
-            "b-node",
-            vec![RegisteredRow {
-                name: "db.min.internal".to_string(),
-                address: Some(node),
-                live: true,
-                address_only: false,
-                node_address: true,
-            }],
-            &[],
-        );
+        let foreign =
+            registered.install_validated(2, "b-node", vec![node_address_row("db", node)], &[]);
         assert_eq!(foreign.held, Vec::new(), "{:?}", foreign.refused);
-
-        assert!(registry.retire_host_ip_box(web, minimald_rpc::HostIpBoxEnd::Destroyed));
-        assert_nodata(&ask_a(&own, "web"), "the ended box's name answers NODATA");
-        assert_eq!(a_answer(&ask_a(&own, "api")), node);
     }
 
     /// The checked-in snapshot of every type the channel carries, with the
     /// protocol version it belongs to. The native daemon's copies of the
     /// node-side types are checked against the same file.
-    const WIRE_SNAPSHOT: &str = include_str!("../../tests/golden/answerer_channel.json");
+    const WIRE_SNAPSHOT: &str = include_str!("../../minvmd/tests/golden/answerer_channel.json");
 
     /// Serializes one wire value whose every field is set, and checks that
     /// each field is in the JSON. The pattern names every field of the type,
@@ -7052,7 +6893,7 @@ mod tests {
             std::fs::write(
                 concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/tests/golden/answerer_channel.json"
+                    "/../minvmd/tests/golden/answerer_channel.json"
                 ),
                 &actual,
             )
@@ -7178,5 +7019,44 @@ mod tests {
 
         drop(published);
         stop.store(true, Ordering::SeqCst);
+    }
+
+    /// A node with no installed service holds the port itself and answers its own box's name from
+    /// its table, then answers nothing for it once the row is withdrawn.
+    #[test]
+    fn moved_name_service_answers_a_box_name() {
+        let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
+        let channel = dir.path().join(CHANNEL_SOCK_FILE);
+        let port = free_port();
+        let (rows, web) = web_registry();
+        let table = rows.clone();
+        let status = AnswererStatus::starting();
+        let probe = status.clone();
+        std::thread::Builder::new()
+            .name("test-zone-answerer".to_string())
+            .spawn(move || acquire_loop_at(rows, port, channel, status))
+            .expect("the acquisition thread spawns");
+        await_status_is(
+            &probe,
+            ZoneAnswererStatus::Holder { port },
+            "the node never held the free port",
+        );
+
+        let reply = await_answer(
+            || query(port, "web.min.internal.", RecordType::A),
+            "the node never answered its box's name",
+        );
+        assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(a_answer(&reply), web, "the box's name answers its address");
+
+        assert!(table.withdraw("web"), "the row was held");
+        let gone = await_answer(
+            || {
+                query(port, "web.min.internal.", RecordType::A)
+                    .filter(|reply| reply.metadata.response_code == ResponseCode::NXDomain)
+            },
+            "the withdrawn name kept answering",
+        );
+        assert!(gone.answers.is_empty(), "{gone:?}");
     }
 }

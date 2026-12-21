@@ -8,10 +8,6 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-# WireGuard mesh peer and its CLI/RPC plumbing (Unit 4). Off by default so the
-# default `minimald` build pulls in no WireGuard code and pays no binary-size or
-# startup cost (R4.7); enable with `--features networking-wg`.
-networking-wg = ["dep:boringtun", "dep:base64", "dep:rand_core"]
 # Exposes the in-process test harness (TestServer/TestClient) so external
 # crates — notably `minimal`'s integration tests — can spin up a real
 # minimald server over an in-memory or UDS transport without a separate
@@ -66,11 +62,8 @@ tracing.workspace = true
 tracing-appender.workspace = true
 mlog.workspace = true
 tracing-subscriber.workspace = true
-
-# WireGuard mesh peer (Unit 4, R4.1/R4.7): compiled only under `networking-wg`.
-base64 = { workspace = true, optional = true }
-boringtun = { workspace = true, optional = true }
-rand_core = { workspace = true, optional = true }
+# The shared network decision kernel, asked beside the relay's own verdict.
+netcore.workspace = true
 
 args.workspace = true
 async-dialog.workspace = true
@@ -84,7 +77,7 @@ diagnostics.workspace = true
 graph.workspace = true
 mctx.workspace = true
 mfile.workspace = true
-minimald-rpc.workspace = true
+minimald-rpc = { workspace = true, features = ["tokio"] }
 orchestrator.workspace = true
 op.workspace = true
 ot.workspace = true
@@ -99,9 +92,6 @@ version.workspace = true
 [dev-dependencies]
 # The transport probe the read-ahead wiring test puts under each session loop.
 common = { workspace = true, features = ["test-util"] }
-# The two-namespace UC7 mesh integration test (`tests/mesh_uc7.rs`) drives a
-# tokio runtime and `setns(2)` directly.
-libc.workspace = true
 # `test-util` (not in tokio's `full`) for `#[tokio::test(start_paused = true)]`:
 # lets the wedged-host probe's deadline elapse in virtual time.
 tokio = { workspace = true, features = ["test-util"] }

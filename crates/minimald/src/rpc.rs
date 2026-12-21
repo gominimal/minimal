@@ -4,12 +4,11 @@ use minimald_rpc::{
     AbortSession, AbortSessionResponse, BoxControlReply, BoxControlRequest, CleanCacheRequest,
     CleanCacheUpdate, CreateSession, CreateSessionReply, DaemonRequest, DestroySession,
     DestroySessionResponse, Errorable, FinalizeSession, GetEffectiveSessionPolicy,
-    GetEffectiveSessionPolicyRequest, GetMeshStatus, GetSessionPolicy, GetSessionPolicyRequest,
-    GetSessionRecord, GetSessionRecordRequest, GetSessionRecordResponse, GetSessionScreen,
-    GetVersion, GetVersionResponse, ListSessions, ListSessionsEntry, ListSessionsResponse,
-    OneshotSshRpc, RenameSession, RenameSessionResponse, ResourcePool, SessionDelta,
-    SessionDeltaRequest, SessionDeltaResponse, Shutdown, ShutdownRequest, ShutdownResponse,
-    SubmitVerdict,
+    GetEffectiveSessionPolicyRequest, GetSessionPolicy, GetSessionPolicyRequest, GetSessionRecord,
+    GetSessionRecordRequest, GetSessionRecordResponse, GetSessionScreen, GetVersion,
+    GetVersionResponse, ListSessions, ListSessionsEntry, ListSessionsResponse, OneshotSshRpc,
+    RenameSession, RenameSessionResponse, ResourcePool, SessionDelta, SessionDeltaRequest,
+    SessionDeltaResponse, Shutdown, ShutdownRequest, ShutdownResponse, SubmitVerdict,
 };
 use russh::{
     Channel as RuChannel, ChannelId,
@@ -456,6 +455,14 @@ async fn serve_create_session(
             ) {
                 return Ok(CreateSessionReply::refused(refused.to_string()));
             }
+            // An approved task attachment names a path on the machine `min`
+            // runs on. In a guest the daemon's filesystem is another
+            // machine's, so the path would name something else.
+            if let Some(refused) =
+                host_entries_in_a_vm_reply(in_microvm, &req.config.host_task_attachments)
+            {
+                return Ok(refused);
+            }
             // Kept because the manager consumes the config.
             let egress = req.config.policy.egress.clone();
             req.config.attrs.remove(HOST_IP_ENFORCEMENT_ATTR);
@@ -644,6 +651,24 @@ async fn serve_create_session(
         .await
 }
 
+/// The `CreateSession` reply that refuses a create carrying a task attachment
+/// entry outside `~/` to be mounted, on a daemon in a VM
+/// ([`crate::task_attachments::refuse_host_entries_in_a_vm`]), or `None`.
+/// It ends the client with 3, the code the launch gives an entry outside
+/// `~/` that no run approved.
+fn host_entries_in_a_vm_reply(
+    in_microvm: bool,
+    held: &[boxes::HostTaskAttachment],
+) -> Option<CreateSessionReply> {
+    let refused = crate::task_attachments::refuse_host_entries_in_a_vm(in_microvm, held).err()?;
+    Some(CreateSessionReply::Err {
+        error: refused,
+        code: None,
+        exit_code: Some(3),
+        hint: None,
+    })
+}
+
 /// The `CreateSession` reply for an activation refused on a host with no
 /// identity plane: its text, the code and next step of the first
 /// refusal that has one, and the exit code the client ends with.
@@ -700,11 +725,11 @@ fn refuse_unhanded_vm_box(
     Ok(())
 }
 
-/// The advisory a create owes the start it answers, only for a host-address box on a native host
-/// whose egress declares rules. In the guest the start-up line and each launch's record already
-/// say the interim's state. An own-address box's verdict is decided on address leases, and a box
-/// that declared nothing asked for no enforcement. The text is [`classifier::advisory_text`], the
-/// same the daemon's log line for an advisory-carrying create carries.
+/// The advisory a create owes the start it answers, only for a host-address box on a native host.
+/// In the guest the start-up line and each launch's record already say the interim's state. An
+/// own-address box's verdict is decided on address leases. Which causes a box that declared nothing
+/// is told about is [`classifier::create_advisory`]'s, the text the daemon's log line for an
+/// advisory-carrying create carries.
 fn create_classifier_advisory(
     in_microvm: bool,
     network: minimald_rpc::NetworkMode,
@@ -714,8 +739,7 @@ fn create_classifier_advisory(
     if in_microvm || network != minimald_rpc::NetworkMode::HostNet {
         return None;
     }
-    let egress = egress?;
-    cause.map(|cause| classifier::advisory_text(cause, egress))
+    cause.and_then(|cause| classifier::create_advisory(cause, egress))
 }
 
 /// The bind probe over the reserved local range, on the blocking pool. It costs 254 binds with
@@ -1482,17 +1506,17 @@ impl OneshotSshRpc for StopExec {
 async fn serve_stop_exec(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     StopExec
         .handle_channel(c, async |req: StopExecRequest| {
-            let state_dir = s.minimal_state_dir().await;
-            Ok(stop_exec_answer(&state_dir, req.box_id, &req.exec_id).await)
+            let mngr = s.box_manager().await;
+            Ok(stop_exec_answer(async |id| mngr.box_dir(id).await, req.box_id, &req.exec_id).await)
         })
         .await
 }
 
-/// The `StopExec` answer for exec `exec_id` in box `box_id`. The daemon's
-/// state directory `state_dir` holds the box's events, which answer for an
-/// exec that a daemon before a restart started.
+/// The `StopExec` answer for exec `exec_id` in box `box_id`. `box_dir`
+/// finds the box's directory in the box store. The box's events there
+/// answer for an exec that a daemon before a restart started.
 pub(crate) async fn stop_exec_answer(
-    state_dir: &paths::DaemonAbsPath,
+    box_dir: impl AsyncFnOnce(BoxId) -> std::io::Result<Option<boxes::store::BoxDir>>,
     box_id: BoxId,
     exec_id: &str,
 ) -> Errorable<StopExecResponse> {
@@ -1506,7 +1530,7 @@ pub(crate) async fn stop_exec_answer(
     // the stop of a live exec does not wait on the disk.
     let answer = match crate::exec::stop_exec(box_id, &id).await {
         Some(answer) => Some(answer),
-        None => match stored_exec_stop(state_dir, box_id, &id).await {
+        None => match stored_exec_stop(box_dir, box_id, &id).await {
             Ok(answer) => answer,
             Err(error) => {
                 tracing::warn!(%box_id, exec_id = %id, %error, "exec stop: could not read the box's events");
@@ -1548,29 +1572,28 @@ pub(crate) async fn stop_exec_answer(
 
 /// The stop answer for exec `id` of box `box_id` when this daemon holds no
 /// entry for it: how the box's events record its end. `None` when the box
-/// or its events record no end of that exec. An error when the box's
-/// index or record cannot be read.
+/// or its events record no end of that exec. An error when the store
+/// cannot read the box's record.
 async fn stored_exec_stop(
-    state_dir: &paths::DaemonAbsPath,
+    box_dir: impl AsyncFnOnce(BoxId) -> std::io::Result<Option<boxes::store::BoxDir>>,
     box_id: BoxId,
     id: &minimald_rpc::exec::ExecId,
 ) -> std::io::Result<Option<crate::exec::ExecStopAnswer>> {
-    let state_dir = state_dir.clone();
+    let Some(dir) = box_dir(box_id).await? else {
+        return Ok(None);
+    };
     let id = id.clone();
     let found = crate::traced::spawn_blocking(move || {
-        let dir = boxes::store::BoxDir::find(&state_dir, &box_id)?;
-        Ok::<_, std::io::Error>(dir.and_then(|dir| {
-            let events = dir.events_path();
-            let exit = crate::exec::stored_exec_exit(events.as_utf8_path().parent()?, &id);
-            if exit.is_some() {
-                tracing::info!(exec_id = %id, %box_id, "exec stop: the box's events record that the exec already ended");
-            }
-            exit
-        }))
+        let events = dir.events_path();
+        let exit = crate::exec::stored_exec_exit(events.as_utf8_path().parent()?, &id);
+        if exit.is_some() {
+            tracing::info!(exec_id = %id, %box_id, "exec stop: the box's events record that the exec already ended");
+        }
+        exit
     })
     .await
-    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-    Ok(found?.map(|exit| crate::exec::ExecStopAnswer {
+    .map_err(std::io::Error::other)?;
+    Ok(found.map(|exit| crate::exec::ExecStopAnswer {
         exit,
         already_ended: true,
     }))
@@ -2359,15 +2382,6 @@ async fn serve_get_session_screen(
         .await
 }
 
-async fn serve_get_mesh_status(
-    s: ServerStateHandle,
-    c: RuChannel<Msg>,
-) -> Result<(), ConnectionError> {
-    GetMeshStatus
-        .handle_channel(c, async |_req| Ok(s.mesh_status().await))
-        .await
-}
-
 /// Serves [`CLEAN_CACHE_SUBSYSTEM`]: runs a cache clean and streams its progress as
 /// newline-delimited [`CleanCacheUpdate`]s.
 ///
@@ -2590,7 +2604,6 @@ async fn read_log_stream(
     use minimald_rpc::{ReadLogRequest, ReadLogUpdate};
 
     let req: ReadLogRequest = read_channel_request(c).await?;
-    let state_dir = s.minimal_state_dir().await;
     let refuse = |refusal: String| {
         tracing::info!(
             box_id = %req.id,
@@ -2600,14 +2613,7 @@ async fn read_log_stream(
         );
         ConnectionError::Internal(refusal)
     };
-    // The store calls below are blocking file reads. Each runs on the
-    // blocking pool, so a slow disk does not hold a runtime worker.
-    let found = {
-        let id = req.id;
-        crate::traced::spawn_blocking(move || boxes::store::BoxDir::find(&state_dir, &id))
-            .await
-            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
-    };
+    let found = s.box_manager().await.box_dir(req.id).await;
     let dir = match found {
         Ok(Some(dir)) => dir,
         Ok(None) => {
@@ -2655,7 +2661,7 @@ async fn read_log_stream(
             let offset = reader.as_ref().map_or(0, boxes::store::LogReader::offset);
             return write_log_update(c, &ReadLogUpdate::Done { offset }).await;
         }
-        if !is_box_retained(&dir).await {
+        if !is_box_retained(s, req.id).await {
             // Output written after the read above and before the reap is
             // still sent: the stream ends on the first empty read after the
             // box is gone.
@@ -2706,11 +2712,12 @@ async fn read_log_chunk(
     chunk
 }
 
-/// Whether the box `dir` holds is still retained, checked on the blocking
-/// pool. A failed check counts as retained, so the next poll asks again.
-async fn is_box_retained(dir: &boxes::store::BoxDir) -> bool {
-    let dir = dir.clone();
-    crate::traced::spawn_blocking(move || dir.is_retained())
+/// Whether the box `id` is still retained, read through the box store. A
+/// failed check counts as retained, so the next poll asks again.
+async fn is_box_retained(s: &ServerStateHandle, id: BoxId) -> bool {
+    s.box_manager()
+        .await
+        .is_box_retained(id)
         .await
         .unwrap_or(true)
 }
@@ -3504,7 +3511,6 @@ pub async fn handle_ssh_rpc(
         DaemonRequest::GetSessionHooks => serve!(serve_get_session_hooks(s, channel)),
         DaemonRequest::SessionDelta => serve!(serve_session_delta(s, channel)),
         DaemonRequest::GetSessionScreen => serve!(serve_get_session_screen(s, channel)),
-        DaemonRequest::GetMeshStatus => serve!(serve_get_mesh_status(s, channel)),
         DaemonRequest::WorkspaceFilesTarZst => {
             serve!(serve_stream_workspace_files(s, config, channel))
         }
@@ -4004,8 +4010,10 @@ mod read_log_tests {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
         let id = create(&mut client, "guarded").await;
-        let state = server.state.minimal_state_dir().await;
-        let dir = BoxDir::find(&state, &id)
+        let manager = server.state.box_manager().await;
+        let dir = manager
+            .box_dir(id)
+            .await
             .unwrap()
             .expect("the created box has a directory");
         let paths = box_paths(&dir);
@@ -4080,7 +4088,7 @@ mod read_log_tests {
         }
 
         let linked = create(&mut client, "linked").await;
-        let linked_dir = BoxDir::find(&state, &linked).unwrap().unwrap();
+        let linked_dir = manager.box_dir(linked).await.unwrap().unwrap();
         let linked_paths = box_paths(&linked_dir);
         std::fs::create_dir_all(linked_paths.working.as_utf8_path()).unwrap();
         let target = linked_paths.working.as_utf8_path().join("target");
@@ -4106,6 +4114,73 @@ mod read_log_tests {
         let (updates, err) = read_log(&mut client, unknown).await;
         assert!(updates.is_empty(), "{updates:?}");
         assert!(err.contains(minimald_rpc::UNKNOWN_SESSION_ID_LEAD), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn followed_read_ends_with_reaped_after_the_box_is_reaped() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let server = TestServer::new().await;
+        let mut client = server.connect().await;
+        let id = crate::test_harness::create_configured_box(&mut client, "followed", "/tmp").await;
+        let manager = server.state.box_manager().await;
+        let dir = manager.box_dir(id).await.unwrap().unwrap();
+        let mut log = BoxOutputLog::open(id, &box_paths(&dir)).unwrap();
+        log.write(b"before the reap\r\n");
+
+        let mut channel = client
+            .open_subsystem(minimald_rpc::READ_LOG_SUBSYSTEM, &[])
+            .await;
+        let req = ReadLogRequest {
+            id,
+            offset: 0,
+            follow: true,
+        };
+        let mut writer = channel.make_writer();
+        writer
+            .write_all(&serde_json_lenient::to_vec(&req).unwrap())
+            .await
+            .unwrap();
+        drop(writer);
+        channel.eof().await.unwrap();
+
+        let mut out = Vec::new();
+        let mut updates = Vec::<ReadLogUpdate>::new();
+        let mut deleted = false;
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    russh::ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                    russh::ChannelMsg::Close | russh::ChannelMsg::Eof => break,
+                    _ => continue,
+                }
+                while let Some(end) = out.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = out.drain(..=end).collect();
+                    updates.push(serde_json_lenient::from_slice(&line).unwrap());
+                }
+                if !deleted && !updates.is_empty() {
+                    manager.delete_box(id).await.unwrap();
+                    deleted = true;
+                }
+                if updates.last() == Some(&ReadLogUpdate::Reaped) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the followed read ends in time");
+
+        assert_eq!(
+            updates,
+            [
+                ReadLogUpdate::Output {
+                    offset: 0,
+                    data: b"before the reap\r\n".to_vec()
+                },
+                ReadLogUpdate::Reaped,
+            ],
+            "the follower gets the output, then the reap"
+        );
     }
 }
 

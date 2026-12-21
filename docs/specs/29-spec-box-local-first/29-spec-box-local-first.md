@@ -793,11 +793,57 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p minimald a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start
     <!-- unwanted; the architecture's box record paragraph: such a start leaves the record as a daemon restart leaves one (BOX-154), and a `run` returns 125 (BCLI-010). A step of the sandbox's own setup that fails after the process forked exits 125 for a run, and the record keeps `exited` with that code, because the code alone cannot tell it from a program that exits 125 -->
-  - WHEN the box host starts a run's first process THE SYSTEM SHALL mount the `attachments` table that the box's copy of `minimal.toml` declares for the entry's task. It SHALL NOT read that table from the stored spec. IF an entry of the table is not under `~/` THEN THE SYSTEM SHALL refuse the start with exit 3 and mount none of its attachments.
+  - WHEN the box host starts a run's first process THE SYSTEM SHALL mount the `attachments` table that the box's copy of `minimal.toml` declares for the entry's task. It SHALL NOT read that table from the stored spec. WHERE the box's record holds an entry that is not under `~/`, with the same kind and the setting the table declares, as one the user's `[patches]` policy allowed at the create, it SHALL mount that entry, and WHERE the record holds the entry as ignored it SHALL leave the entry out. IF any other entry of the table is not under `~/` THEN THE SYSTEM SHALL refuse the start with exit 3 and mount none of its attachments.
     tier:   T0
     verify: cargo nextest run -p minimald a_task_launch_mounts_its_tasks_own_attachment_table
     verify: cargo nextest run -p minimald a_run_entry_of_another_type_mounts_its_attachment_table_as_a_task_does
-    <!-- event-driven; interim, beside BCLI-090's refusal of a type's `attachments` table for a run: the stored spec does not carry a run command's mounts, so the box host reads the table from the box's copy of the file. Anything in the box can edit that copy, and no policy judged it, so the host mounts only paths under the box's home. The launch decides from the run entrypoint, never from the Box Type -->
+    verify: cargo nextest run -p minimald a_task_launch_mounts_an_entry_outside_home_only_as_its_record_holds_it
+    verify: cargo nextest run -p minimal the_attachment_gate_holds_each_entry_outside_home_as_the_policy_decides_it
+    <!-- event-driven; interim, beside BCLI-090's refusal of a type's `attachments` table for a run: the stored spec does not carry a run command's mounts, so the box host reads the table from the box's copy of the file. Anything in the box can edit that copy, so the host mounts a path outside the box's home only as the record holds it: `min task run` judges those entries of the host's file against the user's policy before the create and sends each decision with it, and a daemon in a VM, which does not see the host's paths, refuses a create that carries one to be mounted. The launch decides from the run entrypoint, never from the Box Type -->
+  - WHEN a process in a box asks the box host to run a task of the box's copy of `minimal.toml`, and the box provides everything the task declares, THE SYSTEM SHALL run the task's command as a process of that box, in the box's namespaces, cgroup and network, with the box's variables under the task's `env_vars`. It SHALL give the command the asker's stdin when the asker forwards one, and an empty stdin otherwise. It SHALL relay the command's output and exit code to the asker, and the run SHALL end when the command exits, whether or not a process that the command left running still holds its output open. It SHALL NOT build a sandbox for the task, and it SHALL NOT install a package, mount a path, attach an address or grant a secret for it. The box host SHALL answer the box's other requests while the task runs.
+    tier:   T0
+    verify: cargo nextest run -p minimald an_in_box_task_runs_as_a_process_of_its_box_and_relays_its_exit_code
+    verify: cargo nextest run -p minimald a_task_with_no_network_of_its_own_runs_in_the_box
+    verify: cargo nextest run -p minimald a_task_with_the_boxs_network_runs_in_the_box
+    verify: cargo nextest run -p minimald a_task_with_the_boxs_services_runs_in_the_box
+    verify: cargo nextest run -p minimald an_in_box_task_reads_an_empty_stdin_when_none_is_forwarded
+    verify: cargo nextest run -p minimald an_in_box_task_that_leaves_a_job_running_ends_with_its_command
+    verify: cargo nextest run -p minimald the_channel_serves_a_request_while_an_in_box_task_runs
+    verify: cargo nextest run -p minimald an_in_box_task_whose_shim_cannot_start_names_that_cause
+    <!-- event-driven; the task is read from the box's copy of the file, which any process in the box can edit. That is safe, because a run that passes the checks below is given nothing the box does not already have: an edited task is one more command of the box. The settings that are checked and the command that runs come from one read of the file. The run takes no task address (NET-138). The box provides a task that declares no `network`, no secret, no attachment and no `state_key`, and lists only packages the box has. The task's `env_vars` go over the box's variables as the environment of any process of the box does: a process of the box can set any variable for itself, so this is no grant. The sentence above on a run's own variables binds the run that creates a box. A job the command leaves behind runs on as a process of the box, as a job of a `min box exec` command does -->
+  - WHEN the task's `timeout`, written flat or as `execution.timeout`, runs out, the asker closes its connection, or the box is stopped while the task's command runs, THE SYSTEM SHALL send SIGTERM to the command's process group and SIGKILL to what is left of the group after its grace period. A timeout SHALL stop the command whether or not the asker reads the command's output, and the run SHALL then end with exit code 124 once the asker has read the output relayed to it. A timeout and a closed connection SHALL signal no other process of the box. A stop of the box SHALL signal the task's command before the box's other processes, and SHALL signal those as BOX-013 states.
+    tier:   T0
+    verify: cargo nextest run -p minimald an_in_box_task_ends_at_its_timeout
+    verify: cargo nextest run -p minimald an_in_box_task_ends_at_its_nested_timeout
+    verify: cargo nextest run -p minimald a_command_that_exits_before_its_timeout_keeps_its_exit_code
+    verify: cargo nextest run -p minimald an_in_box_task_ends_at_its_timeout_while_its_helper_reads_nothing
+    verify: cargo nextest run -p minimald an_in_box_task_ends_when_its_helper_goes_away
+    verify: cargo nextest run -p minimald stop_signals_only_the_shim_of_an_in_box_task_run
+    <!-- event-driven; a task is a process of its box, so a stop of the box ends it by design. The stop signals the process that started the command first, which ends the command's group, so the task's exit code reaches the asker before the box's other processes end. A process that the command moved out of its group with `setsid` runs on until the box stops -->
+  - IF the task's own table, its type chain, `[defaults]` or `[defaults.<type>]` lists a package that the box does not have THEN THE SYSTEM SHALL refuse the run with exit 2 and install nothing. The refusal SHALL name the missing packages, the command that adds them in the box, and the host command that runs the task in a box of its own. IF the project defines a listed package as a build other than the one the box can install THEN the refusal SHALL name that package and the host command, and no command in the box.
+    tier:   T0
+    verify: cargo nextest run -p minimald an_in_box_task_with_a_missing_package_is_refused_with_min_add
+    verify: cargo nextest run -p minimald a_task_with_a_missing_package_is_refused_with_min_add
+    verify: cargo nextest run -p minimald an_in_box_task_whose_type_lists_a_missing_package_is_refused_with_min_add
+    verify: cargo nextest run -p minimald a_task_package_is_held_only_as_the_build_the_project_defines
+    verify: cargo nextest run -p minimald a_task_package_is_held_only_with_its_runtime_dependencies
+    verify: cargo nextest run -p minimald a_task_with_a_package_the_project_redefined_is_refused_without_min_add
+    <!-- unwanted; the box has a package when its root filesystem holds the builds that the project now defines of the package and of its runtime dependencies, and an install counts only once every file of it is in place. The host neither installs nor prompts -->
+  - IF the `network` that the task's own table, its type chain, `[defaults]` and `[defaults.<type>]` give the task sets a key to a value other than the one the box runs with, or sets any `ingress`, THEN THE SYSTEM SHALL refuse the run with exit 2. The refusal SHALL name the key and the host command that runs the task in a box of its own. The system SHALL read what the box runs with from the box's record and stored spec, never from the box's copy of `minimal.toml`.
+    tier:   T0
+    verify: cargo nextest run -p minimald an_in_box_task_with_a_stricter_network_is_refused
+    verify: cargo nextest run -p minimald a_task_with_a_stricter_network_is_refused
+    verify: cargo nextest run -p minimald a_task_with_a_wider_network_or_an_ingress_is_refused
+    <!-- unwanted; stricter rules are refused as wider ones are, because the box cannot hold one of its processes to rules of its own. `mode`, `egress`, `quic443` and `credentialed_upstream` are compared with the record: the lists of `egress` as sets, an `egress` the task does not set equals only a box with no egress rules, and a box that sets no `quic443` runs with `auto`. The stored spec carries no `uses`, so a task's `uses` is compared by what it gives a box: the hosts of its services are part of the task's `egress`, and their grants are among its secrets. Every other key is compared with the same key of the stored spec. Loadouts, flags and client configuration do not reach this expansion -->
+  - IF the task declares a secret that the box's stored spec does not hold with the same settings, an `attachments.dir` or `attachments.file` entry, a `state_key` other than the stored spec's, or an empty `state_key` while the stored spec names one, THEN THE SYSTEM SHALL refuse the run with exit 2. The refusal SHALL name what the task declares and the host command that runs the task in a box of its own.
+    tier:   T0
+    verify: cargo nextest run -p minimald an_in_box_task_with_an_attachment_or_a_secret_is_refused
+    verify: cargo nextest run -p minimald a_task_with_an_attachment_or_a_secret_is_refused
+    verify: cargo nextest run -p minimald a_task_with_another_state_key_is_refused
+    verify: cargo nextest run -p minimald a_task_whose_type_sets_another_state_key_is_refused
+    verify: cargo nextest run -p minimald a_task_whose_type_sets_an_attachment_is_refused
+    verify: cargo nextest run -p minimald a_task_that_opts_out_of_kept_state_is_refused_in_a_box_that_keeps_it
+    <!-- unwanted; the stored spec carries no task's attachments, so every attachment entry is refused, under `~/` or not. A box with no stored spec holds no secret -->
   - IF the expansion of a run's entry gives it a `lifetime` other than `until_complete` THEN THE SYSTEM SHALL refuse the run with exit 2 before it creates a box. The refusal SHALL name the entry, its lifetime and the table of `minimal.toml` that sets it. WHERE no type of the entry's chain fixes `pty_enabled`, it SHALL name the change that lets `min box start <entry>` start the entry, which runs the command on the box's terminal: setting `pty_enabled = true` in the entry's own table. It SHALL offer only a change to `minimal.toml` that clears the refusal.
     tier:   T0
     verify: cargo nextest run -p minimal task_run_refuses_a_lifetime_other_than_until_complete
@@ -913,13 +959,13 @@ After this ships, a developer on a stock install with no identity plane runs ses
 
 - **BOX-240** WHEN a box is created THE SYSTEM SHALL resolve the box's `network.uses` once, after every layer and every egress flag, by adding each host of each named service's host set to the box's `egress.allow_dns_hosts`, after the names already there, unless that list already holds the name in any letter case or with a trailing dot. The user policy decides each added host (spec 32, UPOL-203). A host that the policy ignores stays in the spec with an Ignored verdict and the daemon leaves it out alone, and the other items of the service keep their own decisions (UPOL-205). A service's host set is its own hosts, the host of each authority of its stored secret, and, for a deep module's secret, the module's hosts.
   tier:     T0
-  verify:   cargo nextest run -p minimal session_start_takes_the_hosts_of_the_services_it_uses task_box_network_resolves_the_services_it_uses session_effective_egress_resolves_the_entry_services
+  verify:   cargo nextest run -p minimal session_start_takes_the_hosts_of_the_services_it_uses task_box_network_resolves_the_services_it_uses effective_egress_resolves_the_entry_services
   - WHERE the box's network mode is `host_ip` and the box has no `egress`, so that its egress admits every name, THE SYSTEM SHALL leave `egress.allow_dns_hosts` as it is.
     tier:   T0
     verify: cargo nextest run -p minimal resolve_services_adds_each_missing_host_once
   - WHERE the box's network mode is `none`, or `--deny-all-egress` is on the creating command, THE SYSTEM SHALL leave `egress.allow_dns_hosts` without the hosts of any service.
     tier:   T0
-    verify: cargo nextest run -p minimal resolve_services_adds_each_missing_host_once session_effective_egress_resolves_the_entry_services
+    verify: cargo nextest run -p minimal resolve_services_adds_each_missing_host_once effective_egress_resolves_the_entry_services
   - THE SYSTEM SHALL store the box's spec without `network.uses`, so that the projection (BOX-071) reads the resolved hosts from `egress.allow_dns_hosts`.
     tier:   T0
     verify: cargo nextest run -p minimal session_start_takes_the_hosts_of_the_services_it_uses

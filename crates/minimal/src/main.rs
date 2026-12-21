@@ -347,6 +347,11 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     {
         return minimal::task::RunSetsConnectionVar::EXIT_CODE;
     }
+    if e.downcast_ref::<minimal::task::TaskAttachmentsRefused>()
+        .is_some()
+    {
+        return minimal::task::TaskAttachmentsRefused::EXIT_CODE;
+    }
     if e.downcast_ref::<minimal::task::RunFlagMisplaced>()
         .is_some()
     {
@@ -356,6 +361,12 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     // task, loadout or local host is not found (4).
     if e.downcast_ref::<minimal::NetworkFlagRefusal>().is_some() {
         return minimal::NetworkFlagRefusal::EXIT_CODE;
+    }
+    if e.downcast_ref::<minimal::FileIngressRefusal>().is_some() {
+        return minimal::FileIngressRefusal::EXIT_CODE;
+    }
+    if e.downcast_ref::<minimal::AddSessionRefusal>().is_some() {
+        return minimal::AddSessionRefusal::EXIT_CODE;
     }
     if e.downcast_ref::<minimal::task::ProjectFileNotFound>()
         .is_some()
@@ -403,6 +414,11 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if let Some(refusal) = e.downcast_ref::<minimal::StartEntryRefusal>() {
         return refusal.exit_code();
     }
+    // An entry the command's type noun does not cover.
+    if e.downcast_ref::<minimal::EntryExcluded>().is_some() {
+        return minimal::EntryExcluded::EXIT_CODE;
+    }
+    // A start whose name a running box holds.
     if e.downcast_ref::<minimal::StartNameHeld>().is_some() {
         return minimal::StartNameHeld::EXIT_CODE;
     }
@@ -413,9 +429,7 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimald_rpc::HeldNameRefusal>().is_some() {
         return minimald_rpc::HeldNameRefusal::EXIT_CODE;
     }
-    if e.downcast_ref::<minimal::SessionEntryUndecided>().is_some() {
-        return minimal::SessionEntryUndecided::EXIT_CODE;
-    }
+    // An invalid project `minimal.toml` refuses the activation with exit 3.
     if e.downcast_ref::<minimal::ProjectFileInvalid>().is_some() {
         return 3;
     }
@@ -1414,37 +1428,43 @@ mod tests {
 
     #[test]
     fn start_entry_refusals_exit_with_their_codes() {
-        use minimal::{StartEntryRefusal, StartVerb};
+        use minimal::{StartEntryRefusal, TypeFilter};
         let entry = || "build".to_owned();
         for (refusal, code) in [
             (
                 StartEntryRefusal::Unknown {
-                    verb: StartVerb::Box,
+                    filter: TypeFilter::ANY,
                     entry: entry(),
                     entries: Vec::new(),
-                },
-                4,
-            ),
-            (
-                StartEntryRefusal::NotSession {
-                    entry: entry(),
-                    box_type: Some("task".to_owned()),
-                    hint: None,
                 },
                 4,
             ),
             (
                 StartEntryRefusal::Several {
-                    verb: StartVerb::Session,
+                    filter: TypeFilter::SESSION,
                     entries: Vec::new(),
                 },
                 2,
             ),
-            (StartEntryRefusal::DefaultBlocked { box_type: None }, 2),
+            (
+                StartEntryRefusal::DefaultBlocked {
+                    filter: TypeFilter::SESSION,
+                    box_type: None,
+                },
+                2,
+            ),
         ] {
             let err = anyhow::Error::new(refusal);
             assert_eq!(failure_exit_code(&err), code, "{err:#}");
         }
+        let excluded = anyhow::Error::new(minimal::EntryExcluded {
+            filter: TypeFilter::SESSION,
+            action: "start",
+            entry: entry(),
+            box_type: Some("task".to_owned()),
+            hint: None,
+        });
+        assert_eq!(failure_exit_code(&excluded), 4, "{excluded:#}");
     }
 
     #[test]
@@ -1716,12 +1736,18 @@ mod tests {
                 2,
             ),
             (
-                minimal::BoxAttachRefusal::AmbiguousSessions {
+                minimal::BoxAttachRefusal::Ambiguous {
+                    filter: minimal::TypeFilter::SESSION,
                     candidates: Vec::new(),
                 },
                 2,
             ),
-            (minimal::BoxAttachRefusal::NoSessionCandidate, 4),
+            (
+                minimal::BoxAttachRefusal::NoCandidate {
+                    filter: minimal::TypeFilter::SESSION,
+                },
+                4,
+            ),
         ] {
             let err = anyhow::Error::new(refusal);
             assert_eq!(failure_exit_code(&err), code, "{err:#}");
@@ -1950,6 +1976,44 @@ mod tests {
             ExitCode::from(2)
         );
         minimal::output::json_fixtures::assert_fixture("box-show-network-yaml.jsonl", &object);
+    }
+
+    /// A run its task's attachment entries outside `~/` refuse before the
+    /// create ends with 3, the code the launch gives such an entry, so a
+    /// script tells it from the task's own exit.
+    #[test]
+    fn a_task_attachment_refusal_exits_3() {
+        // The entry is in a directory of the test's own, so nothing on the machine that runs it
+        // decides how far the judge gets.
+        let host = tempfile::tempdir().unwrap();
+        let entry = host.path().canonicalize().unwrap().join("build-cache");
+        let task = mfile::EnvAttachments {
+            dir: [(
+                entry.to_str().unwrap().to_string(),
+                mfile::AttachmentSetting::ReadWrite,
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let policy = tempfile::tempdir().unwrap();
+        let refusal = mfile::task_attachment_policy::judge_task_attachments(
+            "cache",
+            &task,
+            &boxes::core::policy::UserPolicy::empty(),
+            &policy.path().join("user_policy.toml"),
+            policy.path(),
+            None,
+            &mfile::task_attachment_policy::ProcessEnv::current(),
+        )
+        .expect_err("no rule decides the entry and no one can be asked");
+        let e = anyhow::Error::new(minimal::task::TaskAttachmentsRefused::new(refusal));
+        assert_eq!(failure_exit_code(&e), 3);
+        let mut stderr = Vec::new();
+        let code = answer_failure(&e, false, false, None, &mut stderr);
+        let printed = String::from_utf8(stderr).unwrap();
+        assert_eq!(code, ExitCode::from(3), "{printed}");
+        assert!(printed.contains("would require approval"), "{printed}");
+        assert!(printed.contains("No box was created."), "{printed}");
     }
 
     #[test]
@@ -2293,6 +2357,13 @@ mod tests {
                 "output_failed",
                 1,
             ),
+            (
+                anyhow::Error::new(minimal::AddSessionRefusal {
+                    message: "min add --session is now --box. Run min add --box jq".into(),
+                }),
+                "unspecified",
+                2,
+            ),
             (anyhow::anyhow!("something else"), "unspecified", 1),
         ];
         for (err, kind, exit) in rows {
@@ -2343,7 +2414,7 @@ mod tests {
             ),
             (
                 anyhow::Error::new(minimal::StartEntryRefusal::Unknown {
-                    verb: minimal::StartVerb::Box,
+                    filter: minimal::TypeFilter::ANY,
                     entry: "nope".into(),
                     entries: vec!["web".into(), "default".into()],
                 }),

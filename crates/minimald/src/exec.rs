@@ -258,8 +258,10 @@ pub(crate) async fn handle_exec(
         let record = match box_handle.record().instrument(span.clone()).await {
             Ok(record) => record,
             Err(e) => {
-                tracing::warn!(session_id = %box_id, error = %e, "execution request rejected: the box is gone");
-                answer_box_removed(session, id, channel)?;
+                tracing::warn!(session_id = %box_id, error = %e, "execution request rejected: the box actor ended");
+                answer_actor_ended(&mngr, box_id, session, id, channel)
+                    .instrument(span.clone())
+                    .await?;
                 return Ok(());
             }
         };
@@ -282,8 +284,10 @@ pub(crate) async fn handle_exec(
         let gate = match ExecBox::of(&box_handle).instrument(span.clone()).await {
             Ok(exec_box) => exec_box.exec_gate(),
             Err(e) => {
-                tracing::warn!(session_id = %box_id, error = %e, "execution request rejected: the box is gone");
-                answer_box_removed(session, id, channel)?;
+                tracing::warn!(session_id = %box_id, error = %e, "execution request rejected: the box actor ended");
+                answer_actor_ended(&mngr, box_id, session, id, channel)
+                    .instrument(span.clone())
+                    .await?;
                 return Ok(());
             }
         };
@@ -357,6 +361,16 @@ pub(crate) async fn handle_exec(
                 trace_env.clone(),
             );
             let drop_env = minimald_rpc::taskenv::drops_from_channel_env(&config.env_vars);
+            let record = match box_handle.record_handle().instrument(span.clone()).await {
+                Ok(record) => record,
+                Err(e) => {
+                    tracing::warn!(session_id = %box_id, error = %e, "execution request rejected: the box actor ended");
+                    answer_actor_ended(&mngr, box_id, session, id, channel)
+                        .instrument(span.clone())
+                        .await?;
+                    return Ok(());
+                }
+            };
             let span = span.clone();
             session.channel_success(id)?;
             spawn(tracing::Instrument::instrument(
@@ -371,6 +385,7 @@ pub(crate) async fn handle_exec(
                             env: task_env,
                             drop_env,
                             cwd,
+                            record,
                         },
                     };
                     exec_task.run(channel).await;
@@ -466,6 +481,64 @@ fn names_a_command(argv: &str) -> bool {
         ExecRequest::parse(argv),
         Ok(ExecRequest::Shell(_) | ExecRequest::Argv(_) | ExecRequest::Exec(_))
     )
+}
+
+/// The refusal of a command whose box actor ended after the lookup found it.
+/// The actor of an ended box ends on its own while its record stays, so the
+/// stored record decides: `Some` with the box's state when the record
+/// exists, `None` when no record exists and the box was removed.
+///
+/// # Errors
+///
+/// The box manager's error when the record cannot be read.
+pub(crate) async fn actor_ended_refusal(
+    mngr: &crate::box_manager::BoxManagerHandle,
+    box_id: BoxId,
+) -> io::Result<Option<String>> {
+    let record = mngr.get_record(BoxKeyPredicate::Id(box_id)).await?;
+    Ok(record.map(|record| {
+        let label = record.name.clone().unwrap_or_else(|| box_id.to_string());
+        actor_ended_message(&label, record.status)
+    }))
+}
+
+/// The refusal text for a box whose actor ended while its record says
+/// `status`. A record that still says running belongs to a box that stopped
+/// answering before its record recorded the end.
+pub(crate) fn actor_ended_message(box_label: &str, status: boxes::BoxState) -> String {
+    match status {
+        boxes::BoxState::Active => {
+            format!("box {box_label} stopped responding, so the command did not run.\n")
+        }
+        _ => not_running_message(box_label, status),
+    }
+}
+
+/// Answers a command on channel `id` whose box actor ended: as not running
+/// when the box's record exists, as removed when it does not, and with a
+/// channel failure when the record cannot be read.
+async fn answer_actor_ended(
+    mngr: &crate::box_manager::BoxManagerHandle,
+    box_id: BoxId,
+    session: &mut Session,
+    id: ChannelId,
+    channel: Channel<Msg>,
+) -> Result<(), russh::Error> {
+    match actor_ended_refusal(mngr, box_id).await {
+        Ok(Some(message)) => {
+            session.channel_success(id)?;
+            spawn(async move {
+                answer_exec(channel, b"", message.as_bytes(), NOT_RUNNING_STATUS).await;
+            });
+            Ok(())
+        }
+        Ok(None) => answer_box_removed(session, id, channel),
+        Err(e) => {
+            tracing::warn!(session_id = %box_id, error = %e, "execution request rejected: the box record cannot be read");
+            session.channel_failure(id)?;
+            Ok(())
+        }
+    }
 }
 
 /// Accepts the exec on channel `id` and answers it with

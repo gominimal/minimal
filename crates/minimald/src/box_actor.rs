@@ -460,13 +460,12 @@ enum BoxMessage {
     /// in mailbox order, so a finalize ahead of it ends first.
     DestroyIfUnfinalized(oneshot::Sender<Result<Option<Vec<String>>, std::io::Error>>),
     GetRecord(oneshot::Sender<Record>),
-    /// The daemon's shared gvproxy switch, reached through the session because
-    /// that is the handle the task path holds.
+    /// The actor's handle to its record in the box store. The handle reads
+    /// through the store after the actor stops.
+    GetRecordHandle(oneshot::Sender<BoxRecordHandle>),
+    /// The daemon's shared gvproxy switch, for a test to read its leases.
+    #[cfg(test)]
     GetNetSwitch(oneshot::Sender<Arc<Mutex<crate::net::SwitchClient>>>),
-    /// Whether this daemon opted out of the deny-all egress default,
-    /// read by the task path so a task resolves its session's
-    /// effective egress the same way the launcher does.
-    GetDenyAllOptOut(oneshot::Sender<bool>),
     /// Hand back the box's composition, if it has one. Sourced from
     /// the persisted snapshot: `BoxActor::run` loads it at spawn, so this
     /// answers for an actor brought up from disk after a restart.
@@ -604,6 +603,39 @@ enum BoxMessage {
     /// can queue messages behind it in a known order.
     #[cfg(test)]
     HoldUntil(oneshot::Sender<()>, oneshot::Receiver<()>),
+}
+
+/// How a stop of the box ended, as its caller is answered.
+type StopResult = Result<boxes::core::record::StopEnding, std::io::Error>;
+
+/// The answer to the message that ended the actor, with the channel it goes back on.
+#[derive(Debug)]
+enum EndingReply {
+    Stop(oneshot::Sender<StopResult>, StopResult),
+    Restart(
+        oneshot::Sender<Result<bool, RestartError>>,
+        Result<bool, RestartError>,
+    ),
+    Resume(
+        oneshot::Sender<Result<bool, AttachError>>,
+        Result<bool, AttachError>,
+    ),
+}
+
+impl EndingReply {
+    fn send(self) {
+        match self {
+            Self::Stop(reply, stopped) => {
+                let _ = reply.send(stopped);
+            }
+            Self::Restart(reply, restarted) => {
+                let _ = reply.send(restarted);
+            }
+            Self::Resume(reply, resumed) => {
+                let _ = reply.send(resumed);
+            }
+        }
+    }
 }
 
 /// Manages one box from the moment its record is allocated. It owns its record's writes and
@@ -796,6 +828,9 @@ pub struct BoxActor {
     /// nothing: a launch could run an `until_complete` entrypoint a second
     /// time.
     exit_unsettled: bool,
+    /// The answer to the stop, restart or resume that ends this actor, sent once the manager has
+    /// been told to evict it.
+    ending_reply: Option<EndingReply>,
     /// Set by [`Self::end_on_failed_start`] once it set the record to
     /// `stopped`, for the `EnsureHost` arm to end the actor.
     start_failed_recorded: bool,
@@ -928,6 +963,7 @@ impl BoxActor {
             held_spec: None,
             entrypoint_watch: None,
             exit_unsettled: false,
+            ending_reply: None,
             start_failed_recorded: false,
             resume_in_flight: false,
             resume_attach_minted: false,
@@ -2385,10 +2421,16 @@ impl BoxActor {
         if matches!(teardown, Teardown::SelfInitiated) {
             let box_id = *self.record.id();
             let manager = self.manager.clone();
+            let ending_reply = self.ending_reply.take();
             // Close the mailbox first (see above), then notify the manager.
             drop(self);
             if let Some(manager) = manager.upgrade() {
                 manager.evict(box_id).await;
+            }
+            // After the eviction: the request the caller sends next is not given the handle of this
+            // actor.
+            if let Some(reply) = ending_reply {
+                reply.send();
             }
         }
     }
@@ -2830,7 +2872,7 @@ impl BoxActor {
                     // The stop wrote the kept timeout ending. The
                     // box is `exited`, and the manager answers from its
                     // record. No actor hosts an ended box.
-                    let _ = reply.send(stopped);
+                    self.ending_reply = Some(EndingReply::Stop(reply, stopped));
                     return ControlFlow::Break(Teardown::SelfInitiated);
                 }
                 if stopped.is_err() {
@@ -2839,7 +2881,7 @@ impl BoxActor {
                     let _ = reply.send(stopped);
                     return ControlFlow::Continue(());
                 }
-                let _ = reply.send(stopped);
+                self.ending_reply = Some(EndingReply::Stop(reply, stopped));
                 // The actor ends with the box, and evicts itself: no actor
                 // hosts a stopped box.
                 return ControlFlow::Break(Teardown::SelfInitiated);
@@ -2863,10 +2905,12 @@ impl BoxActor {
                         | boxes::core::record::RecordState::Exited(_)))
                 ) && self.unrecorded_stop.is_none()
                     && !self.has_live_host();
-                let _ = reply.send(restarted);
                 if ended {
+                    // Answered by the teardown, after the eviction, as a stop is.
+                    self.ending_reply = Some(EndingReply::Restart(reply, restarted));
                     return ControlFlow::Break(Teardown::SelfInitiated);
                 }
+                let _ = reply.send(restarted);
             }
             BoxMessage::ResumeDetached {
                 box_hnd,
@@ -2885,10 +2929,12 @@ impl BoxActor {
                         | boxes::core::record::RecordState::Exited(_)))
                 ) && self.unrecorded_stop.is_none()
                     && !self.has_live_host();
-                let _ = reply.send(resumed);
                 if ended {
+                    // Answered by the teardown, after the eviction, as a stop is.
+                    self.ending_reply = Some(EndingReply::Resume(reply, resumed));
                     return ControlFlow::Break(Teardown::SelfInitiated);
                 }
+                let _ = reply.send(resumed);
             }
             BoxMessage::RunDetachHooks(r) => {
                 self.run_hooks_headless(crate::hooks::HookEvent::Detach)
@@ -2990,15 +3036,12 @@ impl BoxActor {
             BoxMessage::GetRecord(r) => {
                 let _ = r.send(self.record.record().await.unwrap());
             }
+            BoxMessage::GetRecordHandle(r) => {
+                let _ = r.send(self.record.clone());
+            }
+            #[cfg(test)]
             BoxMessage::GetNetSwitch(r) => {
                 let _ = r.send(Arc::clone(&self.net_switch));
-            }
-            BoxMessage::GetDenyAllOptOut(r) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "the asker may already be gone; there is nothing to answer then"
-                )]
-                let _ = r.send(self.deny_all_opt_out);
             }
             #[cfg(test)]
             BoxMessage::PeekComposition(r) => {
@@ -3390,6 +3433,76 @@ pub(crate) mod launch_record_seam {
     }
 }
 
+/// The test seam for a slow record write after a task run's launch: a test
+/// names a box whose run launch waits `delay` before it writes the box's
+/// `started` event, as a loaded machine's writes can. The run takes the
+/// entrypoint's streams only after that write. Keyed by box id, so tests
+/// running beside each other never slow each other's launches.
+#[cfg(test)]
+pub(crate) mod run_record_seam {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use boxes::BoxId;
+
+    static DELAYED: Mutex<Option<HashMap<BoxId, Duration>>> = Mutex::new(None);
+
+    /// Makes every run launch of box `id` wait `delay` before it writes
+    /// the box's `started` event.
+    pub(crate) fn delay(id: BoxId, delay: Duration) {
+        DELAYED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .insert(id, delay);
+    }
+
+    /// How long a run launch of box `id` waits, if a test set a delay.
+    pub(super) fn delay_for(id: &BoxId) -> Option<Duration> {
+        DELAYED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|delayed| delayed.get(id).copied())
+    }
+}
+
+/// The test seam for a launch that runs late right after it released the
+/// program, as an actor or a host loop on a loaded machine can: a test
+/// names a box whose every launch waits `delay` after the release, before
+/// it returns. Keyed by box id, so tests running beside each other never
+/// slow each other's launches.
+#[cfg(test)]
+pub(crate) mod after_release_seam {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use boxes::BoxId;
+
+    static DELAYED: Mutex<Option<HashMap<BoxId, Duration>>> = Mutex::new(None);
+
+    /// Makes every launch of box `id` wait `delay` after the release.
+    pub(crate) fn delay(id: BoxId, delay: Duration) {
+        DELAYED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .insert(id, delay);
+    }
+
+    /// How long a launch of box `id` waits after the release, if a test set
+    /// a delay.
+    pub(super) fn delay_for(id: &BoxId) -> Option<Duration> {
+        DELAYED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|delayed| delayed.get(id).copied())
+    }
+}
+
 /// The test seam that counts, per session id, the releases the box actor sends a held command's
 /// host ([`BoxActor::release_held_program`]). A test reads how many an attach or an exec sent:
 /// one for a command on the terminal that an attach launched, none for any other host.
@@ -3604,6 +3717,21 @@ pub(crate) mod listen_plan_seam {
 }
 
 impl BoxHandle {
+    /// The box's handle to its record in the box store. It reads the
+    /// record through the store, and keeps working after the actor stops.
+    ///
+    /// # Errors
+    ///
+    /// `NotConnected` when the actor is gone.
+    pub(crate) async fn record_handle(&self) -> Result<BoxRecordHandle, std::io::Error> {
+        let (send, recv) = oneshot::channel();
+        // Ignore send errors - the recv will also fail.
+        let _ = self.0.send(BoxMessage::GetRecordHandle(send)).await;
+        recv.await.map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "session actor is gone")
+        })
+    }
+
     /// Stops the box and keeps its record: SIGTERM to every
     /// process, `grace` to end, then SIGKILL to the rest, or SIGKILL at once
     /// with `force`. Answers how the box ended. The actor ends with the box.

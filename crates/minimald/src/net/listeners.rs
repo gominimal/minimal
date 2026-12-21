@@ -7,13 +7,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::LazyLock;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use switch::sockets;
 use tokio::sync::watch;
 
 use boxes::IpProto;
@@ -119,16 +120,19 @@ async fn report_round<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
-    let mut line = serde_json_lenient::to_string(request)
+    use minimald_rpc::lines::{MAX_REPLY_LINE_BYTES, read_line, write_json_line};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+    let mut line = Vec::new();
+    write_json_line(&mut line, request)
         .map_err(|error| io::Error::other(format!("the port report did not serialize: {error}")))?;
-    line.push('\n');
     let mut stream = stream;
-    stream.write_all(line.as_bytes()).await?;
-    let mut reply = String::new();
-    tokio::io::BufReader::new(&mut stream)
-        .read_line(&mut reply)
+    stream.write_all(&line).await?;
+    // One byte past the bound lets the shared reader tell a long line from a full one.
+    let mut raw = Vec::new();
+    tokio::io::BufReader::new((&mut stream).take(MAX_REPLY_LINE_BYTES as u64 + 1))
+        .read_until(b'\n', &mut raw)
         .await?;
+    let reply = read_line(&mut raw.as_slice(), MAX_REPLY_LINE_BYTES)?.unwrap_or_default();
     if reply.trim().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -742,14 +746,11 @@ fn send_host_audit(channel: BoxReportChannel, request: minimald_rpc::BoxControlR
 /// A box with an audit route is named by its switch address, otherwise by `box_id` over the VM host
 /// door of `control`. Nothing is sent on a native host, or when neither key is known.
 pub(crate) fn report_expose_decision(
-    box_name: &str,
+    record: &crate::audit::DecisionRecord,
     box_id: Option<boxes::BoxId>,
     control: Option<&ControlChannel>,
-    port: u16,
-    decision: boxes::DynamicIngress,
-    decided_by: minimald_rpc::ExposeDecidedBy,
-    outcome: minimald_rpc::ExposeDecisionOutcome,
 ) {
+    let box_name = record.box_name.as_str();
     let route = HOST_AUDIT_ROUTES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -773,10 +774,26 @@ pub(crate) fn report_expose_decision(
         minimald_rpc::BoxControlRequest::ReportExposeDecision(minimald_rpc::ExposeDecisionReport {
             switch_address,
             box_id,
-            port,
-            decision,
-            decided_by,
-            outcome,
+            port: record.port,
+            decision: record.decision,
+            decided_by: match record.decided_by {
+                crate::audit::DecidedBy::BoxPolicy => minimald_rpc::ExposeDecidedBy::BoxPolicy,
+                crate::audit::DecidedBy::AttachedHuman => {
+                    minimald_rpc::ExposeDecidedBy::AttachedHuman
+                }
+                crate::audit::DecidedBy::Daemon => minimald_rpc::ExposeDecidedBy::Daemon,
+            },
+            outcome: match record.outcome {
+                crate::audit::DecisionOutcome::Published => {
+                    minimald_rpc::ExposeDecisionOutcome::Published
+                }
+                crate::audit::DecisionOutcome::Refused => {
+                    minimald_rpc::ExposeDecisionOutcome::Refused
+                }
+                crate::audit::DecisionOutcome::PublishFailed => {
+                    minimald_rpc::ExposeDecisionOutcome::PublishFailed
+                }
+            },
         }),
     );
 }
@@ -1834,7 +1851,7 @@ impl WatchState {
                                 crate::audit::DecisionOutcome::Published,
                                 None,
                             ),
-                            &crate::audit::HostReportKey::default(),
+                            &crate::audit::HostReportKey::<ControlChannel>::default(),
                         )
                         .await
                         {
@@ -2026,7 +2043,7 @@ impl WatchState {
                                         crate::audit::DecisionOutcome::Published,
                                         None,
                                     ),
-                                    &crate::audit::HostReportKey::default(),
+                                    &crate::audit::HostReportKey::<ControlChannel>::default(),
                                 )
                                 .await
                                 {
@@ -2205,7 +2222,7 @@ impl WatchState {
             &self.listen_record(port, outcome, reason),
             // A watched box reports through the route its watcher registered by switch address, so
             // it needs no box id.
-            &crate::audit::HostReportKey::default(),
+            &crate::audit::HostReportKey::<ControlChannel>::default(),
         )
         .await;
     }
@@ -2491,41 +2508,20 @@ fn listening_inodes(dir: &Path, lease: Ipv4Addr) -> io::Result<HashMap<u64, u16>
             Err(error) if v6 && error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        for line in text.lines().skip(1) {
-            let inode = line
-                .split_whitespace()
-                .nth(9)
-                .and_then(|word| word.parse().ok());
-            if let (Some(port), Some(inode)) = (listen_port(line, v6, lease), inode) {
-                by_inode.insert(inode, port);
+        for row in sockets::rows(&text, v6) {
+            if let Some(port) = listen_port(&row, lease) {
+                by_inode.insert(row.inode, port);
             }
         }
     }
     Ok(by_inode)
 }
 
-/// The socket inodes of the `socket:[<inode>]` links under a process's `fd` directory.
-/// Fails only when the directory cannot be read.
-fn socket_inodes(fd_dir: &Path) -> io::Result<Vec<u64>> {
-    Ok(std::fs::read_dir(fd_dir)?
-        .flatten()
-        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
-        .filter_map(|target| {
-            target
-                .to_str()?
-                .strip_prefix("socket:[")?
-                .strip_suffix(']')?
-                .parse()
-                .ok()
-        })
-        .collect())
-}
-
 /// The listening ports of `entry`'s network namespace whose socket `entry`'s own process holds a
 /// descriptor for.
 #[cfg(test)]
 fn listening_ports_held_by(entry: &Path, lease: Ipv4Addr) -> io::Result<HashSet<u16>> {
-    let held = socket_inodes(&entry.join("fd"))?;
+    let held = sockets::socket_inodes(&entry.join("fd"))?;
     let listening = listening_inodes(entry, lease)?;
     Ok(held
         .iter()
@@ -2547,30 +2543,15 @@ fn listening_ports_in(entry: &Path, lease: Ipv4Addr) -> io::Result<HashSet<u16>>
 /// reach. The first line is the header.
 fn read_listening(table: &Path, v6: bool, lease: Ipv4Addr) -> io::Result<HashSet<u16>> {
     let text = std::fs::read_to_string(table)?;
-    Ok(text
-        .lines()
-        .skip(1)
-        .filter_map(|line| listen_port(line, v6, lease))
+    Ok(sockets::rows(&text, v6)
+        .filter_map(|row| listen_port(&row, lease))
         .collect())
 }
 
-/// `None` for the header, a truncated row, a socket not in `TCP_LISTEN` (an established socket is a
-/// connection), or a listener the forward's dial cannot reach.
-fn listen_port(line: &str, v6: bool, lease: Ipv4Addr) -> Option<u16> {
-    let mut fields = line.split_whitespace();
-    // `sl:` is the index column.
-    fields.next()?;
-    let local = fields.next()?;
-    // Skip `rem_address`, then read `st`.
-    fields.next()?;
-    if fields.next()? != "0A" {
-        return None;
-    }
-    let (address, port) = local.rsplit_once(':')?;
-    if !binds_for_the_lease(address, v6, lease) {
-        return None;
-    }
-    u16::from_str_radix(port, 16).ok()
+/// The port of a listening row, or `None` for a socket not in `TCP_LISTEN` (an established socket
+/// is a connection) or a listener the forward's dial cannot reach.
+fn listen_port(row: &sockets::SocketRow, lease: Ipv4Addr) -> Option<u16> {
+    (row.is_listening() && binds_for_the_lease(row.local.ip(), lease)).then_some(row.local.port())
 }
 
 /// Whether a listening row's local address can answer the forward's dial. The forward dials
@@ -2582,39 +2563,16 @@ fn listen_port(line: &str, v6: bool, lease: Ipv4Addr) -> Option<u16> {
 /// For a `tcp6` row the same rule reads the IPv4 address the v6 socket can serve: the dual-stack
 /// any (`::`), or a mapped address (`::ffff:a.b.c.d`) whose v4 part is the any or the lease. A
 /// listener on any other v6 address cannot be reached at the box's IPv4 lease.
-fn binds_for_the_lease(address: &str, v6: bool, lease: Ipv4Addr) -> bool {
-    if !v6 {
-        return match v4_word(address) {
-            Some(bound) => bound.is_unspecified() || bound == lease,
-            None => false,
-        };
-    }
-    if address.len() != 32 {
-        return false;
-    }
-    // The kernel prints each 32-bit word little-endian, so the mapped
-    // marker reads `FFFF0000` and the dual-stack any as four zero words.
-    if address.bytes().all(|b| b == b'0') {
-        return true;
-    }
-    address.starts_with("0000000000000000FFFF0000")
-        && match address.get(24..32).and_then(v4_word) {
-            Some(bound) => bound.is_unspecified() || bound == lease,
-            None => false,
-        }
-}
-
-/// One word of the kernel's address column as the IPv4 address it names.
-/// The table prints each 32-bit word little-endian (`127.0.0.1` reads
-/// `0100007F`), so the eight hex digits are byte-swapped back into network
-/// order. `None` for anything that is not exactly that.
-fn v4_word(word: &str) -> Option<Ipv4Addr> {
-    if word.len() != 8 || !word.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    u32::from_str_radix(word, 16)
-        .ok()
-        .map(|word| Ipv4Addr::from(word.swap_bytes()))
+fn binds_for_the_lease(address: IpAddr, lease: Ipv4Addr) -> bool {
+    let bound = match address {
+        IpAddr::V4(bound) => bound,
+        IpAddr::V6(bound) if bound.is_unspecified() => return true,
+        IpAddr::V6(bound) => match bound.to_ipv4_mapped() {
+            Some(bound) => bound,
+            None => return false,
+        },
+    };
+    bound.is_unspecified() || bound == lease
 }
 
 /// Whether the cgroup v2 path `cgroup` (the part after `0::` in `/proc/<pid>/cgroup`) is in
@@ -2650,7 +2608,7 @@ pub(crate) fn host_address_listening_ports(
         else {
             continue;
         };
-        let Ok(inodes) = socket_inodes(&entry.path().join("fd")) else {
+        let Ok(inodes) = sockets::socket_inodes(&entry.path().join("fd")) else {
             continue;
         };
         let inodes: Vec<u64> = inodes
@@ -4909,55 +4867,55 @@ mod tests {
 
     #[test]
     fn socket_rows_read_their_listening_port() {
+        let tail = "00000000:00000000 00:00000000 00000000  1000        0 101 1";
         // The v4 table: a listener on the any address, one on the box's lease (`09004064`, the
         // little-endian word for 100.64.0.9), a loopback listener (`0100007F:1F92`) that no dial at
         // the lease reaches, an established socket, and a row too short to read.
-        let v4 = "  sl  local_address  rem_address   st\n\
-                  0: 00000000:1F90 00000000:0000 0A 00000000:00000000\n\
-                  1: 09004064:1F91 00000000:0000 0A 00000000:00000000\n\
-                  2: 0100007F:1F92 00000000:0000 0A 00000000:00000000\n\
-                  3: 0100007F:1F90 0100007F:9C4A 01 00000000:00000000\n\
-                  4: 0100007F";
-        let ports: HashSet<u16> = v4
-            .lines()
-            .skip(1)
-            .filter_map(|line| listen_port(line, false, LEASE))
+        let v4 = format!(
+            "  sl  local_address  rem_address   st\n\
+             0: 00000000:1F90 00000000:0000 0A {tail}\n\
+             1: 09004064:1F91 00000000:0000 0A {tail}\n\
+             2: 0100007F:1F92 00000000:0000 0A {tail}\n\
+             3: 0100007F:1F90 0100007F:9C4A 01 {tail}\n\
+             4: 0100007F"
+        );
+        let ports: HashSet<u16> = sockets::rows(&v4, false)
+            .filter_map(|row| listen_port(&row, LEASE))
             .collect();
         assert_eq!(ports, HashSet::from([8080, 8081]));
 
         // The v6 table: the dual-stack any, a v4-mapped bind on the lease, a v4-mapped loopback
         // bind and a pure v6 address. The last two answer no IPv4 dial at the lease.
-        let v6 = "  sl  local_address  rem_address   st\n\
-                  0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A\n\
-                  1: 0000000000000000FFFF000009004064:2328 00000000000000000000000000000000:0000 0A\n\
-                  2: 0000000000000000FFFF00000100007F:2329 00000000000000000000000000000000:0000 0A\n\
-                  3: 00000000000000000000000100000000:2329 00000000000000000000000000000000:0000 0A\n";
-        let ports: HashSet<u16> = v6
-            .lines()
-            .skip(1)
-            .filter_map(|line| listen_port(line, true, LEASE))
+        let any6 = "00000000000000000000000000000000:0000";
+        let v6 = format!(
+            "  sl  local_address  rem_address   st\n\
+             0: 00000000000000000000000000000000:1F90 {any6} 0A {tail}\n\
+             1: 0000000000000000FFFF000009004064:2328 {any6} 0A {tail}\n\
+             2: 0000000000000000FFFF00000100007F:2329 {any6} 0A {tail}\n\
+             3: 00000000000000000000000100000000:2329 {any6} 0A {tail}\n"
+        );
+        let ports: HashSet<u16> = sockets::rows(&v6, true)
+            .filter_map(|row| listen_port(&row, LEASE))
             .collect();
         assert_eq!(ports, HashSet::from([8080, 9000]));
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        assert!(binds_for_the_lease(ip("::"), LEASE), "the dual-stack any");
         assert!(
-            binds_for_the_lease("00000000000000000000000000000000", true, LEASE),
-            "the dual-stack any"
-        );
-        assert!(
-            binds_for_the_lease("0000000000000000FFFF000009004064", true, LEASE),
+            binds_for_the_lease(ip("::ffff:100.64.0.9"), LEASE),
             "a mapped bind on the lease"
         );
         assert!(
-            !binds_for_the_lease("0000000000000000FFFF00000100007F", true, LEASE),
+            !binds_for_the_lease(ip("::ffff:127.0.0.1"), LEASE),
             "a mapped loopback bind"
         );
         assert!(
-            !binds_for_the_lease("00000000000000000000000100000000", true, LEASE),
+            !binds_for_the_lease(ip("::1:0:0:0"), LEASE),
             "a pure v6 address"
         );
-        assert!(binds_for_the_lease("00000000", false, LEASE), "the v4 any");
-        assert!(binds_for_the_lease("09004064", false, LEASE), "the lease");
+        assert!(binds_for_the_lease(ip("0.0.0.0"), LEASE), "the v4 any");
+        assert!(binds_for_the_lease(ip("100.64.0.9"), LEASE), "the lease");
         assert!(
-            !binds_for_the_lease("0100007F", false, LEASE),
+            !binds_for_the_lease(ip("127.0.0.1"), LEASE),
             "the box's loopback"
         );
     }
@@ -5003,7 +4961,7 @@ mod tests {
         std::fs::write(
             entry.path().join("net/tcp"),
             "  sl  local_address  rem_address   st\n\
-             0: 00000000:1F90 00000000:0000 0A 00000000:00000000\n",
+             0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 101 1\n",
         )
         .expect("its tcp table");
         assert_eq!(
@@ -5233,6 +5191,89 @@ mod tests {
             }
         });
         (task, seen)
+    }
+
+    /// A port report reads the door's reply through the shared line reader: a door that closes
+    /// first gives the same message as before, and a cut or overlong reply is refused.
+    #[tokio::test]
+    async fn port_watcher_reads_lines_through_the_shared_reader() {
+        use tokio::io::AsyncBufReadExt as _;
+        let recorded =
+            serde_json_lenient::to_string(&minimald_rpc::BoxControlReply::PortRecorded {
+                port: 3000,
+                proto: IpProto::Tcp,
+            })
+            .expect("the reply serialises");
+        let whole = format!("{recorded}\n").into_bytes();
+        let overlong = vec![b'x'; minimald_rpc::lines::MAX_REPLY_LINE_BYTES + 1];
+        /// The error kind and words of a refused reply.
+        type Expected = Result<(), (io::ErrorKind, &'static str)>;
+        let cases: [(&[u8], Expected); 4] = [
+            (&whole, Ok(())),
+            (
+                b"",
+                Err((
+                    io::ErrorKind::UnexpectedEof,
+                    "the VM host daemon closed the connection without answering",
+                )),
+            ),
+            (
+                b"{\"PortRecorded\":",
+                Err((
+                    io::ErrorKind::UnexpectedEof,
+                    "the connection closed after 16 bytes of a line and before its newline",
+                )),
+            ),
+            (
+                &overlong,
+                Err((
+                    io::ErrorKind::InvalidData,
+                    "the line passed 1048576 bytes without a newline",
+                )),
+            ),
+        ];
+        for (sent, expected) in cases {
+            let (client, door) = tokio::io::duplex(4 * 1024 * 1024);
+            let sent = sent.to_vec();
+            let door = crate::traced::spawn(async move {
+                let mut door = tokio::io::BufReader::new(door);
+                let mut line = String::new();
+                door.read_line(&mut line)
+                    .await
+                    .expect("the request line reads");
+                door.get_mut()
+                    .write_all(&sent)
+                    .await
+                    .expect("the reply writes");
+                line
+            });
+            let replied = report_round(
+                client,
+                &minimald_rpc::BoxControlRequest::ReadRow(minimald_rpc::ReadRowRequest {
+                    name: "dev".to_string(),
+                }),
+            )
+            .await;
+            let request = door.await.expect("the door task ends");
+            assert!(
+                request.ends_with('\n') && request.contains("dev"),
+                "{request}"
+            );
+            match (replied, expected) {
+                (Ok(reply), Ok(())) => assert!(
+                    matches!(
+                        reply,
+                        minimald_rpc::BoxControlReply::PortRecorded { port: 3000, .. }
+                    ),
+                    "{reply:?}"
+                ),
+                (Err(error), Err((kind, said))) => {
+                    assert_eq!(error.kind(), kind, "{error}");
+                    assert!(error.to_string().contains(said), "{error}");
+                }
+                (replied, expected) => panic!("got {replied:?}, expected {expected:?}"),
+            }
+        }
     }
 
     /// A door that reads each admit and holds the connection open, as a lost reply on the KVM

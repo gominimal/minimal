@@ -42,6 +42,29 @@
    "dependencies": [
     {
      "kind": null,
+     "name": "thiserror",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "Interactive terminal prompts over any async reader/writer (no TTY required).",
+   "id": "path+file:///workbench/minimal/crates/async-dialog#0.0.1",
+   "manifest_path": "<root>/crates/async-dialog/Cargo.toml",
+   "name": "async-dialog"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
      "name": "aes-gcm",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
@@ -70,6 +93,12 @@
      "kind": null,
      "name": "p256",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
+     "source": null
     },
     {
      "kind": null,
@@ -167,6 +196,31 @@
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
+     "kind": "dev",
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "secret-service",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tpm2-protocol",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "zbus",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "zruntime",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
      "kind": null,
      "name": "core-foundation",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -187,7 +241,7 @@
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     }
    ],
-   "description": "Box Egress Proxy: credential modules and the sealed envelope a box carries in place of a credential.",
+   "description": "Box Egress Proxy: credential modules, the sealed envelope a box carries in place of a credential, and the host's secret items (Secret Service, or Minimal's encrypted file store on a Linux host with none).",
    "id": "path+file:///workbench/minimal/crates/bep#0.0.1",
    "manifest_path": "<root>/crates/bep/Cargo.toml",
    "name": "bep"
@@ -196,30 +250,235 @@
    "dependencies": [
     {
      "kind": null,
+     "name": "boxtypes",
+     "path": "<root>/crates/boxtypes",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "camino",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "client-config",
+     "path": "<root>/crates/client-config",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "common",
+     "path": "<root>/crates/common",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "globset",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "nutype",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
      "name": "thiserror",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
      "kind": null,
-     "name": "tokio",
+     "name": "toml",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "uuid",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "walkdir",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
      "kind": "dev",
-     "name": "tokio",
+     "name": "indoc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "proptest",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     }
    ],
-   "description": "Interactive terminal prompts over any async reader/writer (no TTY required).",
-   "id": "path+file:///workbench/minimal/crates/async-dialog#0.0.1",
-   "manifest_path": "<root>/crates/async-dialog/Cargo.toml",
-   "name": "async-dialog"
+   "description": "Box domain types shared by min and minimald: loadouts, lifecycle hooks and the client/daemon composition pipeline, the box's network mode and policy (including the pure egress verdict), on-disk box state, and the JSON wire forms of all of these.",
+   "id": "path+file:///workbench/minimal/crates/boxes#0.0.1",
+   "manifest_path": "<root>/crates/boxes/Cargo.toml",
+   "name": "boxes"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": "dev",
+     "name": "proptest",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "The pure planning kernel of a box launch: who a box is in kernel terms, the order its mounts are made in, the order its credentials are dropped in, and how the daemon reads a launch's progress. No I/O; every function is total and its intended theorem is stated beside it.",
+   "id": "path+file:///workbench/minimal/crates/boxplan#0.0.1",
+   "manifest_path": "<root>/crates/boxplan/Cargo.toml",
+   "name": "boxplan"
   },
   {
    "dependencies": [
     {
      "kind": null,
-     "name": "blake3",
+     "name": "boxplan",
+     "path": "<root>/crates/boxplan",
+     "source": null
+    }
+   ],
+   "description": "The launch protocol between the daemon, the launcher and the box, built on boxplan's own transitions: explored and certified by crates/fv-boxplan, and checked by Kani in the proofs.",
+   "id": "path+file:///workbench/minimal/crates/boxplan-model#0.0.1",
+   "manifest_path": "<root>/crates/boxplan-model/Cargo.toml",
+   "name": "boxplan-model"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "Checks, on the running kernel, the facts about Linux that crates/boxplan assumes, one line for each axiom of crates/boxplan/axioms/AXIOMS.md, and runs its design experiments.",
+   "id": "path+file:///workbench/minimal/crates/boxplan-probe#0.0.1",
+   "manifest_path": "<root>/crates/boxplan-probe/Cargo.toml",
+   "name": "boxplan-probe"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "camino",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "client-config",
+     "path": "<root>/crates/client-config",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "common",
+     "path": "<root>/crates/common",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "globset",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "nutype",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "thiserror",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "toml",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "uuid",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "walkdir",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "indoc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "proptest",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "Types that a project file and a box share: the box id, the Box Type names, the network rules and their checks, the checks on a project name, the credential grants and checks, the service library, the composition of a box from loadouts, a project and packages with its JSON messages, and the escaping of text for a terminal. Depends on no session-plane crate.",
+   "id": "path+file:///workbench/minimal/crates/boxtypes#0.0.1",
+   "manifest_path": "<root>/crates/boxtypes/Cargo.toml",
+   "name": "boxtypes"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "anyhow",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
@@ -230,18 +489,133 @@
     },
     {
      "kind": null,
+     "name": "decode",
+     "path": "<root>/crates/decode",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "futures",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
      "name": "graph",
      "path": "<root>/crates/graph",
      "source": null
     },
     {
      "kind": null,
-     "name": "libc",
+     "name": "lcache",
+     "path": "<root>/crates/lcache",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "memchr",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
      "kind": null,
+     "name": "mlog",
+     "path": "<root>/crates/mlog",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "moka",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "nickel-lang-core",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "nix",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "object",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "op",
+     "path": "<root>/crates/op",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "ot",
+     "path": "<root>/crates/ot",
+     "source": null
+    },
+    {
+     "kind": null,
      "name": "path-absolutize",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "regex",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tokio-util",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "url",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tracing-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "mip check linting of minimal.toml, packages, profiles, and stacks.",
+   "id": "path+file:///workbench/minimal/crates/check#0.0.1",
+   "manifest_path": "<root>/crates/check/Cargo.toml",
+   "name": "check"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "common",
+     "path": "<root>/crates/common",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "mfile",
+     "path": "<root>/crates/mfile",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "rand",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
@@ -261,14 +635,57 @@
     },
     {
      "kind": null,
+     "name": "thiserror",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
      "name": "tracing",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     }
    ],
-   "description": "Local cache of built artifacts, keyed by SpecHash.",
-   "id": "path+file:///workbench/minimal/crates/lcache#0.0.1",
-   "manifest_path": "<root>/crates/lcache/Cargo.toml",
-   "name": "lcache"
+   "description": "Git repository checkout management for source operations (upstream layers at pinned versions).",
+   "id": "path+file:///workbench/minimal/crates/checkouts#0.0.1",
+   "manifest_path": "<root>/crates/checkouts/Cargo.toml",
+   "name": "checkouts"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "thiserror",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "toml",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "indoc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "The client's config.toml: its schema, the session keys, and the secret-store rules with their deny checks. Shared by min, boxes and bep, with no build-plane dependencies.",
+   "id": "path+file:///workbench/minimal/crates/client-config#0.0.1",
+   "manifest_path": "<root>/crates/client-config/Cargo.toml",
+   "name": "client-config"
   },
   {
    "dependencies": [
@@ -386,11 +803,6 @@
     },
     {
      "kind": null,
-     "name": "serde_json_lenient",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
      "name": "sha2",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
@@ -430,6 +842,21 @@
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
+     "kind": "dev",
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "nix",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
      "kind": null,
      "name": "libc",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -444,7 +871,134 @@
    "dependencies": [
     {
      "kind": null,
-     "name": "indicatif",
+     "name": "anyhow",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "args",
+     "path": "<root>/crates/args",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "blake3",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "codespan-reporting",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "common",
+     "path": "<root>/crates/common",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "either",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "generational-arena",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "mfile",
+     "path": "<root>/crates/mfile",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "nickel-lang-core",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "regex",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "shlex",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "smallvec",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "stdlib",
+     "path": "<root>/crates/stdlib",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "toml",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "indoc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "Evaluates a Nickel config layer into in-memory packages/profiles/stacks.",
+   "id": "path+file:///workbench/minimal/crates/decode#0.0.1",
+   "manifest_path": "<root>/crates/decode/Cargo.toml",
+   "name": "decode"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "anyhow",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "async-compression",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "async-tar",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "chrono",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "thiserror",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
@@ -453,15 +1007,170 @@
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
+     "kind": null,
+     "name": "toml",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "walkdir",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
      "kind": "dev",
-     "name": "tokio",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tokio-stream",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "libc",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     }
    ],
-   "description": "Operation tracking for progress rendering (render-agnostic core + drivers).",
-   "id": "path+file:///workbench/minimal/crates/ot#0.0.1",
-   "manifest_path": "<root>/crates/ot/Cargo.toml",
-   "name": "ot"
+   "description": "App-agnostic machinery for diagnostic support bundles.",
+   "id": "path+file:///workbench/minimal/crates/diagnostics#0.0.1",
+   "manifest_path": "<root>/crates/diagnostics/Cargo.toml",
+   "name": "diagnostics"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "boxplan-model",
+     "path": "<root>/crates/boxplan-model",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "fv-model",
+     "path": "<root>/crates/fv-model",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "boxplan",
+     "path": "<root>/crates/boxplan",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-cert",
+     "path": "<root>/crates/fv-cert",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-certfile",
+     "path": "<root>/crates/fv-certfile",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-explore",
+     "path": "<root>/crates/fv-explore",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-recheck",
+     "path": "<root>/crates/fv-recheck",
+     "source": null
+    }
+   ],
+   "description": "The launch model (crates/boxplan-model) held to the launch kernel's tables and recorded runs: every row of model/expected.tsv, a certificate of every instance, the recorded runs of model/replay.tsv and of model/traces.tsv.",
+   "id": "path+file:///workbench/minimal/crates/fv-boxplan#0.0.1",
+   "manifest_path": "<root>/crates/fv-boxplan/Cargo.toml",
+   "name": "fv-boxplan"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "fv-model",
+     "path": "<root>/crates/fv-model",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-explore",
+     "path": "<root>/crates/fv-explore",
+     "source": null
+    }
+   ],
+   "description": "The certificate checker: accepts an explorer's graph only if it is exactly a model's reachable set, and judges properties on it.",
+   "id": "path+file:///workbench/minimal/crates/fv-cert#0.0.1",
+   "manifest_path": "<root>/crates/fv-cert/Cargo.toml",
+   "name": "fv-cert"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "fv-cert",
+     "path": "<root>/crates/fv-cert",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "fv-model",
+     "path": "<root>/crates/fv-model",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-explore",
+     "path": "<root>/crates/fv-explore",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-recheck",
+     "path": "<root>/crates/fv-recheck",
+     "source": null
+    }
+   ],
+   "description": "Writes a model's checked graph and the verdicts on it as a text file that a second checker can hold to itself.",
+   "id": "path+file:///workbench/minimal/crates/fv-certfile#0.0.1",
+   "manifest_path": "<root>/crates/fv-certfile/Cargo.toml",
+   "name": "fv-certfile"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "fv-model",
+     "path": "<root>/crates/fv-model",
+     "source": null
+    }
+   ],
+   "description": "A breadth-first explorer of a model's reachable states. Its graph is not trusted: fv-cert checks it.",
+   "id": "path+file:///workbench/minimal/crates/fv-explore#0.0.1",
+   "manifest_path": "<root>/crates/fv-explore/Cargo.toml",
+   "name": "fv-explore"
+  },
+  {
+   "dependencies": [],
+   "description": "What a protocol model is: a type with an initial state and one transition function, which every checker reads.",
+   "id": "path+file:///workbench/minimal/crates/fv-model#0.0.1",
+   "manifest_path": "<root>/crates/fv-model/Cargo.toml",
+   "name": "fv-model"
+  },
+  {
+   "dependencies": [],
+   "description": "A second checker of a certificate file, without the model and with no code shared with the first.",
+   "id": "path+file:///workbench/minimal/crates/fv-recheck#0.0.1",
+   "manifest_path": "<root>/crates/fv-recheck/Cargo.toml",
+   "name": "fv-recheck"
   },
   {
    "dependencies": [
@@ -565,445 +1274,14 @@
    "dependencies": [
     {
      "kind": null,
-     "name": "common",
-     "path": "<root>/crates/common",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "mfile",
-     "path": "<root>/crates/mfile",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "rand",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde_json_lenient",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "thiserror",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "Git repository checkout management for source operations (upstream layers at pinned versions).",
-   "id": "path+file:///workbench/minimal/crates/checkouts#0.0.1",
-   "manifest_path": "<root>/crates/checkouts/Cargo.toml",
-   "name": "checkouts"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "args",
-     "path": "<root>/crates/args",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "boxes",
-     "path": "<root>/crates/boxes",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "common",
-     "path": "<root>/crates/common",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "paths",
-     "path": "<root>/crates/paths",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "serde",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "shlex",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "toml",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "indoc",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "tracing-subscriber",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "Finding and reading the minimal.toml file.",
-   "id": "path+file:///workbench/minimal/crates/mfile#0.0.1",
-   "manifest_path": "<root>/crates/mfile/Cargo.toml",
-   "name": "mfile"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "boxtypes",
-     "path": "<root>/crates/boxtypes",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "camino",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "client-config",
-     "path": "<root>/crates/client-config",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "common",
-     "path": "<root>/crates/common",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "globset",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "hex",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "nutype",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "paths",
-     "path": "<root>/crates/paths",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "serde",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde_json_lenient",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "thiserror",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "toml",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "uuid",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "walkdir",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "indoc",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "proptest",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "Box domain types shared by min and minimald: loadouts, lifecycle hooks and the client/daemon composition pipeline, the box's network mode and policy (including the pure egress verdict), on-disk box state, and the JSON wire forms of all of these.",
-   "id": "path+file:///workbench/minimal/crates/boxes#0.0.1",
-   "manifest_path": "<root>/crates/boxes/Cargo.toml",
-   "name": "boxes"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "client-config",
-     "path": "<root>/crates/client-config",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "serde",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "uuid",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "indoc",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "proptest",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "serde_json_lenient",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "toml",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "Types that a project file and a box share: the box id, the Box Type names, the network mode and egress section, the checks on a project name, the credential grants and checks, and the service library. Depends on no session-plane crate.",
-   "id": "path+file:///workbench/minimal/crates/boxtypes#0.0.1",
-   "manifest_path": "<root>/crates/boxtypes/Cargo.toml",
-   "name": "boxtypes"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "camino",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "dirs",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "thiserror",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "toml",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "Realm-tagged path types distinguishing host, sandbox, and daemon filesystems.",
-   "id": "path+file:///workbench/minimal/crates/paths#0.0.1",
-   "manifest_path": "<root>/crates/paths/Cargo.toml",
-   "name": "paths"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "anyhow",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "args",
-     "path": "<root>/crates/args",
-     "source": null
-    },
-    {
-     "kind": null,
      "name": "blake3",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
      "kind": null,
-     "name": "codespan-reporting",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
      "name": "common",
      "path": "<root>/crates/common",
      "source": null
-    },
-    {
-     "kind": null,
-     "name": "either",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "generational-arena",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "mfile",
-     "path": "<root>/crates/mfile",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "nickel-lang-core",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "regex",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "shlex",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "smallvec",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "stdlib",
-     "path": "<root>/crates/stdlib",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "toml",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "indoc",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "Evaluates a Nickel config layer into in-memory packages/profiles/stacks.",
-   "id": "path+file:///workbench/minimal/crates/decode#0.0.1",
-   "manifest_path": "<root>/crates/decode/Cargo.toml",
-   "name": "decode"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "fd-lock",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "The embedded Minimal standard library.",
-   "id": "path+file:///workbench/minimal/crates/stdlib#0.0.22",
-   "manifest_path": "<root>/crates/stdlib/Cargo.toml",
-   "name": "stdlib"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "bytes",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "common",
-     "path": "<root>/crates/common",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "crc32c",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "google-cloud-storage",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
      "kind": null,
@@ -1013,141 +1291,8 @@
     },
     {
      "kind": null,
-     "name": "hex",
+     "name": "libc",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "lcache",
-     "path": "<root>/crates/lcache",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "mfile",
-     "path": "<root>/crates/mfile",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "ot",
-     "path": "<root>/crates/ot",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "reqwest",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "sha2",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tokio",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "mockall",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "tokio",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "Remote cache: fetch/upload build artifacts over the network.",
-   "id": "path+file:///workbench/minimal/crates/rcache#0.0.1",
-   "manifest_path": "<root>/crates/rcache/Cargo.toml",
-   "name": "rcache"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "anyhow",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "common",
-     "path": "<root>/crates/common",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "decode",
-     "path": "<root>/crates/decode",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "futures",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "graph",
-     "path": "<root>/crates/graph",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "lcache",
-     "path": "<root>/crates/lcache",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "mlog",
-     "path": "<root>/crates/mlog",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "moka",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "nickel-lang-core",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "nix",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "object",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "op",
-     "path": "<root>/crates/op",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "ot",
-     "path": "<root>/crates/ot",
-     "source": null
     },
     {
      "kind": null,
@@ -1156,465 +1301,6 @@
     },
     {
      "kind": null,
-     "name": "regex",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tokio",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tokio-util",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "url",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "mip check linting of minimal.toml, packages, profiles, and stacks.",
-   "id": "path+file:///workbench/minimal/crates/check#0.0.1",
-   "manifest_path": "<root>/crates/check/Cargo.toml",
-   "name": "check"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "json-subscriber",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "libc",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "opentelemetry",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "opentelemetry-appender-tracing",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "opentelemetry-http",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "opentelemetry-otlp",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "opentelemetry-semantic-conventions",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "opentelemetry_sdk",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "paths",
-     "path": "<root>/crates/paths",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "reqwest",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing-appender",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing-opentelemetry",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing-subscriber",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "version",
-     "path": "<root>/crates/version",
-     "source": null
-    },
-    {
-     "kind": "dev",
-     "name": "opentelemetry_sdk",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "serde_json",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "serde_json_lenient",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "JSON file-log layer both minimald and minvmd write through; one definition of the on-disk log format.",
-   "id": "path+file:///workbench/minimal/crates/mlog#0.0.1",
-   "manifest_path": "<root>/crates/mlog/Cargo.toml",
-   "name": "mlog"
-  },
-  {
-   "dependencies": [],
-   "description": "The pure decision kernel of the host-side network gate. No I/O, no clock, no dependencies.",
-   "id": "path+file:///workbench/minimal/crates/netcore#0.0.1",
-   "manifest_path": "<root>/crates/netcore/Cargo.toml",
-   "name": "netcore"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": "dev",
-     "name": "proptest",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "The pure planning kernel of a box launch: who a box is in kernel terms, the order its mounts are made in, the order its credentials are dropped in, and how the daemon reads a launch's progress. No I/O; every function is total and its intended theorem is stated beside it.",
-   "id": "path+file:///workbench/minimal/crates/boxplan#0.0.1",
-   "manifest_path": "<root>/crates/boxplan/Cargo.toml",
-   "name": "boxplan"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "boxplan",
-     "path": "<root>/crates/boxplan",
-     "source": null
-    }
-   ],
-   "description": "The launch protocol between the daemon, the launcher and the box, built on boxplan's own transitions: explored and certified by crates/fv-boxplan, and checked by Kani in the proofs.",
-   "id": "path+file:///workbench/minimal/crates/boxplan-model#0.0.1",
-   "manifest_path": "<root>/crates/boxplan-model/Cargo.toml",
-   "name": "boxplan-model"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "libc",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "Checks, on the running kernel, the facts about Linux that crates/boxplan assumes, one line for each axiom of crates/boxplan/axioms/AXIOMS.md, and runs its design experiments.",
-   "id": "path+file:///workbench/minimal/crates/boxplan-probe#0.0.1",
-   "manifest_path": "<root>/crates/boxplan-probe/Cargo.toml",
-   "name": "boxplan-probe"
-  },
-  {
-   "dependencies": [],
-   "description": null,
-   "id": "path+file:///workbench/minimal/crates/fv-model#0.9.0",
-   "manifest_path": "<root>/crates/fv-model/Cargo.toml",
-   "name": "fv-model"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "fv-model",
-     "path": "<root>/crates/fv-model",
-     "source": null
-    }
-   ],
-   "description": null,
-   "id": "path+file:///workbench/minimal/crates/fv-explore#0.9.0",
-   "manifest_path": "<root>/crates/fv-explore/Cargo.toml",
-   "name": "fv-explore"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "fv-model",
-     "path": "<root>/crates/fv-model",
-     "source": null
-    },
-    {
-     "kind": "dev",
-     "name": "fv-explore",
-     "path": "<root>/crates/fv-explore",
-     "source": null
-    }
-   ],
-   "description": null,
-   "id": "path+file:///workbench/minimal/crates/fv-cert#0.9.0",
-   "manifest_path": "<root>/crates/fv-cert/Cargo.toml",
-   "name": "fv-cert"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "fv-cert",
-     "path": "<root>/crates/fv-cert",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "fv-model",
-     "path": "<root>/crates/fv-model",
-     "source": null
-    },
-    {
-     "kind": "dev",
-     "name": "fv-explore",
-     "path": "<root>/crates/fv-explore",
-     "source": null
-    },
-    {
-     "kind": "dev",
-     "name": "fv-recheck",
-     "path": "<root>/crates/fv-recheck",
-     "source": null
-    }
-   ],
-   "description": null,
-   "id": "path+file:///workbench/minimal/crates/fv-certfile#0.9.0",
-   "manifest_path": "<root>/crates/fv-certfile/Cargo.toml",
-   "name": "fv-certfile"
-  },
-  {
-   "dependencies": [],
-   "description": null,
-   "id": "path+file:///workbench/minimal/crates/fv-recheck#0.9.0",
-   "manifest_path": "<root>/crates/fv-recheck/Cargo.toml",
-   "name": "fv-recheck"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "boxplan-model",
-     "path": "<root>/crates/boxplan-model",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "fv-model",
-     "path": "<root>/crates/fv-model",
-     "source": null
-    },
-    {
-     "kind": "dev",
-     "name": "boxplan",
-     "path": "<root>/crates/boxplan",
-     "source": null
-    },
-    {
-     "kind": "dev",
-     "name": "fv-cert",
-     "path": "<root>/crates/fv-cert",
-     "source": null
-    },
-    {
-     "kind": "dev",
-     "name": "fv-certfile",
-     "path": "<root>/crates/fv-certfile",
-     "source": null
-    },
-    {
-     "kind": "dev",
-     "name": "fv-explore",
-     "path": "<root>/crates/fv-explore",
-     "source": null
-    },
-    {
-     "kind": "dev",
-     "name": "fv-recheck",
-     "path": "<root>/crates/fv-recheck",
-     "source": null
-    }
-   ],
-   "description": "The launch model (crates/boxplan-model) held to the launch kernel's tables and recorded runs: every row of model/expected.tsv, a certificate of every instance, the recorded runs of model/replay.tsv and of model/traces.tsv.",
-   "id": "path+file:///workbench/minimal/crates/fv-boxplan#0.0.1",
-   "manifest_path": "<root>/crates/fv-boxplan/Cargo.toml",
-   "name": "fv-boxplan"
-  },
-  {
-   "dependencies": [],
-   "description": "Shared build-time version identity for min, mip, minimald, and minvmd.",
-   "id": "path+file:///workbench/minimal/crates/version#0.8.0",
-   "manifest_path": "<root>/crates/version/Cargo.toml",
-   "name": "version"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "fd-lock",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "libc",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "paths",
-     "path": "<root>/crates/paths",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "serde",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "toml",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "What the min CLI needs to know about a VM without compiling the VM program: its saved state file, its locks and its lifecycle states.",
-   "id": "path+file:///workbench/minimal/crates/vmhost#0.8.0",
-   "manifest_path": "<root>/crates/vmhost/Cargo.toml",
-   "name": "vmhost"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "anyhow",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "base64",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "common",
-     "path": "<root>/crates/common",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "decode",
-     "path": "<root>/crates/decode",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "flate2",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "futures",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "globset",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "graph",
-     "path": "<root>/crates/graph",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "hex",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "lcache",
-     "path": "<root>/crates/lcache",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "mfile",
-     "path": "<root>/crates/mfile",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "oci-spec",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "ot",
-     "path": "<root>/crates/ot",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "rayon",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "rcache",
-     "path": "<root>/crates/rcache",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "sandbox",
-     "path": "<root>/crates/sandbox",
-     "source": null
-    },
-    {
-     "kind": null,
      "name": "serde",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
@@ -1625,231 +1311,19 @@
     },
     {
      "kind": null,
-     "name": "sha2",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "shlex",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "size",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tar",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
      "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "thiserror",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tokio",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tokio-util",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "toml_edit",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
      "kind": null,
      "name": "tracing",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "url",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "walkdir",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "indoc",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "smallvec",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
     }
    ],
-   "description": "Complex operations over the graph and packages (builds, cache object construction).",
-   "id": "path+file:///workbench/minimal/crates/op#0.0.1",
-   "manifest_path": "<root>/crates/op/Cargo.toml",
-   "name": "op"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "common",
-     "path": "<root>/crates/common",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "globset",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "hex",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "sha2",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "shlex",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "thiserror",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tokio",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tokio-util",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "walkdir",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "hakoniwa",
-     "source": "git+https://github.com/souk4711/hakoniwa.git?rev=0810ffa37620ef5c57de263c8eaa1f4d7633c14a"
-    },
-    {
-     "kind": null,
-     "name": "libc",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "nix",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "The sandbox layer: namespaced (user, mount, network) process launch on Linux via hakoniwa, with the plan \u2192 container \u2192 spawn \u2192 attach sequence every box and package build goes through; network wiring is supplied by the consumer as an impl Network.",
-   "id": "path+file:///workbench/minimal/crates/sandbox#0.0.1",
-   "manifest_path": "<root>/crates/sandbox/Cargo.toml",
-   "name": "sandbox"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "anyhow",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "async-compression",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "async-tar",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "chrono",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde_json_lenient",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "thiserror",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tokio",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "toml",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "walkdir",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "tokio-stream",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "libc",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "App-agnostic machinery for diagnostic support bundles.",
-   "id": "path+file:///workbench/minimal/crates/diagnostics#0.0.1",
-   "manifest_path": "<root>/crates/diagnostics/Cargo.toml",
-   "name": "diagnostics"
+   "description": "Local cache of built artifacts, keyed by SpecHash.",
+   "id": "path+file:///workbench/minimal/crates/lcache#0.0.1",
+   "manifest_path": "<root>/crates/lcache/Cargo.toml",
+   "name": "lcache"
   },
   {
    "dependencies": [
@@ -1916,9 +1390,19 @@
     },
     {
      "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
      "name": "mfile",
      "path": "<root>/crates/mfile",
      "source": null
+    },
+    {
+     "kind": null,
+     "name": "nix",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
      "kind": null,
@@ -2033,19 +1517,190 @@
     },
     {
      "kind": null,
+     "name": "args",
+     "path": "<root>/crates/args",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "base64",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "boxtypes",
+     "path": "<root>/crates/boxtypes",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "camino",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "client-config",
+     "path": "<root>/crates/client-config",
+     "source": null
+    },
+    {
+     "kind": null,
      "name": "common",
      "path": "<root>/crates/common",
      "source": null
     },
     {
      "kind": null,
-     "name": "decode",
-     "path": "<root>/crates/decode",
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
      "source": null
     },
     {
      "kind": null,
-     "name": "either",
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "sha2",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "shlex",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "toml",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "version",
+     "path": "<root>/crates/version",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "x509-parser",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "indoc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "proptest",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "rcgen",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tracing-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "Finding and reading the minimal.toml file.",
+   "id": "path+file:///workbench/minimal/crates/mfile#0.0.1",
+   "manifest_path": "<root>/crates/mfile/Cargo.toml",
+   "name": "mfile"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "anyhow",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "async-compression",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "async-tar",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "base64",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "bep",
+     "path": "<root>/crates/bep",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "boxes",
+     "path": "<root>/crates/boxes",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "camino",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "chrono",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "clap",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "clap_complete",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "common",
+     "path": "<root>/crates/common",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "crossterm",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "diagnostics",
+     "path": "<root>/crates/diagnostics",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "dirs",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
@@ -2055,7 +1710,7 @@
     },
     {
      "kind": null,
-     "name": "generational-arena",
+     "name": "getrandom",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
@@ -2066,9 +1721,53 @@
     },
     {
      "kind": null,
-     "name": "lcache",
-     "path": "<root>/crates/lcache",
+     "name": "hex",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "hickory-proto",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "inquire",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "mctx",
+     "path": "<root>/crates/mctx",
      "source": null
+    },
+    {
+     "kind": null,
+     "name": "mfile",
+     "path": "<root>/crates/mfile",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "minimal-client",
+     "path": "<root>/crates/minimal-client",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "minimald-rpc",
+     "path": "<root>/crates/minimald-rpc",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "mlog",
+     "path": "<root>/crates/mlog",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "nix",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
      "kind": null,
@@ -2084,15 +1783,558 @@
     },
     {
      "kind": null,
-     "name": "rcache",
-     "path": "<root>/crates/rcache",
+     "name": "p256",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
      "source": null
+    },
+    {
+     "kind": null,
+     "name": "ratatui",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "reqwest",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "russh",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "russh-sftp",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "sha2",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "switch",
+     "path": "<root>/crates/switch",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tokio-stream",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "toml",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "toml_edit",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "unicode-width",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "url",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "uuid",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "version",
+     "path": "<root>/crates/version",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "vmhost",
+     "path": "<root>/crates/vmhost",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "zeroize",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "zoneanswerer",
+     "path": "<root>/crates/zoneanswerer",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "insta",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "nix",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "proptest",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "rcgen",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "minimald",
+     "path": "<root>/crates/minimald",
+     "source": null
+    }
+   ],
+   "description": "The min CLI: sessions, tasks, loadouts, packages, networking, diagnostics, project setup, and the min dash session-manager TUI, over SSH to minimald, auto-spawning minvmd where the daemon lives in a microVM.",
+   "id": "path+file:///workbench/minimal/crates/minimal#0.9.0",
+   "manifest_path": "<root>/crates/minimal/Cargo.toml",
+   "name": "minimal"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "anyhow",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "async-compression",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "async-tar",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "boxes",
+     "path": "<root>/crates/boxes",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "common",
+     "path": "<root>/crates/common",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "constcat",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "indicatif",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "minimald-rpc",
+     "path": "<root>/crates/minimald-rpc",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "nix",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "ot",
+     "path": "<root>/crates/ot",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "russh",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "russh-sftp",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "version",
+     "path": "<root>/crates/version",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "common",
+     "path": "<root>/crates/common",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tracing-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "SSH client transport for talking to minimald over the UDS bridge, shared by the min CLI and the TUI",
+   "id": "path+file:///workbench/minimal/crates/minimal-client#0.9.0",
+   "manifest_path": "<root>/crates/minimal-client/Cargo.toml",
+   "name": "minimal-client"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "anyhow",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "args",
+     "path": "<root>/crates/args",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "async-compression",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "async-dialog",
+     "path": "<root>/crates/async-dialog",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "async-tar",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "bep",
+     "path": "<root>/crates/bep",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "blake3",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "boxes",
+     "path": "<root>/crates/boxes",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "bytes",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "camino",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "check",
+     "path": "<root>/crates/check",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "chrono",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "clap",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "clap_complete",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "client-config",
+     "path": "<root>/crates/client-config",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "common",
+     "path": "<root>/crates/common",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "constcat",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "diagnostics",
+     "path": "<root>/crates/diagnostics",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "fd-lock",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "futures",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "graph",
+     "path": "<root>/crates/graph",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "hakoniwa",
+     "source": "git+https://github.com/souk4711/hakoniwa.git?rev=0810ffa37620ef5c57de263c8eaa1f4d7633c14a"
+    },
+    {
+     "kind": null,
+     "name": "hex",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "hickory-proto",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "mctx",
+     "path": "<root>/crates/mctx",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "mfile",
+     "path": "<root>/crates/mfile",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "minimald-rpc",
+     "path": "<root>/crates/minimald-rpc",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "mlog",
+     "path": "<root>/crates/mlog",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "netcore",
+     "path": "<root>/crates/netcore",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "nix",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "op",
+     "path": "<root>/crates/op",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "openssl-probe",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "orchestrator",
+     "path": "<root>/crates/orchestrator",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "ot",
+     "path": "<root>/crates/ot",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "russh",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "russh-sftp",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
      "kind": null,
      "name": "sandbox",
      "path": "<root>/crates/sandbox",
      "source": null
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "sha2",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "size",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "stdlib",
+     "path": "<root>/crates/stdlib",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "switch",
+     "path": "<root>/crates/switch",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "sysinfo",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tar",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
      "kind": null,
@@ -2111,19 +2353,468 @@
     },
     {
      "kind": null,
+     "name": "toml",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
      "name": "tracing",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing-appender",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "uuid",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "version",
+     "path": "<root>/crates/version",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "vt100",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "walkdir",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "zstd",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "common",
+     "path": "<root>/crates/common",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "decode",
+     "path": "<root>/crates/decode",
+     "source": null
     },
     {
      "kind": "dev",
      "name": "indoc",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "lcache",
+     "path": "<root>/crates/lcache",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "opentelemetry",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "opentelemetry_sdk",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "proptest",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "serial_test",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tracing-opentelemetry",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tokio-vsock",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "vsock",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
     }
    ],
-   "description": "Runtime orchestration of builds behind a pluggable Backend.",
-   "id": "path+file:///workbench/minimal/crates/orchestrator#0.0.1",
-   "manifest_path": "<root>/crates/orchestrator/Cargo.toml",
-   "name": "orchestrator"
+   "description": "The session daemon: a russh SSH server that dispatches to per-subsystem mailbox actors (session manager, one actor per session, the session host, maintenance), owns the gvproxy switch, DNS and hostname proxy for own-address boxes, and runs as pid-1 inside the minvmd microVM.",
+   "id": "path+file:///workbench/minimal/crates/minimald#0.9.0",
+   "manifest_path": "<root>/crates/minimald/Cargo.toml",
+   "name": "minimald"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "boxes",
+     "path": "<root>/crates/boxes",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "chrono",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "constcat",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "hex",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "rand",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "The client/daemon wire contract: minimald's oneshot SSH RPC request/response types, the tagged exec-channel vocabulary, and the task-env and trace propagation keys, and the one JSON-value-per-line reader and writer of the control sockets. Transport-free (no russh; tokio only behind the `tokio` feature, for the async line reader and writer); the one contract both min and minimald build against.",
+   "id": "path+file:///workbench/minimal/crates/minimald-rpc#0.0.1",
+   "manifest_path": "<root>/crates/minimald-rpc/Cargo.toml",
+   "name": "minimald-rpc"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "anyhow",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "bep",
+     "path": "<root>/crates/bep",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "boxes",
+     "path": "<root>/crates/boxes",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "clap",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "clap_complete",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "client-config",
+     "path": "<root>/crates/client-config",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "common",
+     "path": "<root>/crates/common",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "diagnostics",
+     "path": "<root>/crates/diagnostics",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "fd-lock",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "hickory-proto",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "minimald-rpc",
+     "path": "<root>/crates/minimald-rpc",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "mlog",
+     "path": "<root>/crates/mlog",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "netcore",
+     "path": "<root>/crates/netcore",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "russh",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde_json",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "switch",
+     "path": "<root>/crates/switch",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "sysinfo",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "thiserror",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "toml",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing-appender",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "uuid",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "version",
+     "path": "<root>/crates/version",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "vmhost",
+     "path": "<root>/crates/vmhost",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "zoneanswerer",
+     "path": "<root>/crates/zoneanswerer",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "camino",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "opentelemetry",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "opentelemetry_sdk",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "russh-sftp",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "serial_test",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "sha2",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "switch",
+     "path": "<root>/crates/switch",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tracing-opentelemetry",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "zoneanswerer",
+     "path": "<root>/crates/zoneanswerer",
+     "source": null
+    }
+   ],
+   "description": "Host daemon that boots Linux microVMs via libkrun and bridges host UDS to in-VM vsock.",
+   "id": "path+file:///workbench/minimal/crates/minvmd#0.9.0",
+   "manifest_path": "<root>/crates/minvmd/Cargo.toml",
+   "name": "minvmd"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "anyhow",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "clap",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "minimald-rpc",
+     "path": "<root>/crates/minimald-rpc",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "switch",
+     "path": "<root>/crates/switch",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "tracing-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "version",
+     "path": "<root>/crates/version",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "zoneanswerer",
+     "path": "<root>/crates/zoneanswerer",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "The host's box-name service (DNS and addresses for boxes), linked without libkrun, that the privileged step installs.",
+   "id": "path+file:///workbench/minimal/crates/minzoned#0.9.0",
+   "manifest_path": "<root>/crates/minzoned/Cargo.toml",
+   "name": "minzoned"
   },
   {
    "dependencies": [
@@ -2142,6 +2833,12 @@
      "kind": null,
      "name": "blake3",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "boxes",
+     "path": "<root>/crates/boxes",
+     "source": null
     },
     {
      "kind": null,
@@ -2318,12 +3015,576 @@
      "kind": "dev",
      "name": "serial_test",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
     }
    ],
    "description": "The Minimal package/build CLI.",
-   "id": "path+file:///workbench/minimal/crates/mip#0.8.0",
+   "id": "path+file:///workbench/minimal/crates/mip#0.9.0",
    "manifest_path": "<root>/crates/mip/Cargo.toml",
    "name": "mip"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "json-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "opentelemetry",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "opentelemetry-appender-tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "opentelemetry-http",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "opentelemetry-otlp",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "opentelemetry-semantic-conventions",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "opentelemetry_sdk",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "reqwest",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing-appender",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing-opentelemetry",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "version",
+     "path": "<root>/crates/version",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "opentelemetry_sdk",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "serde_json",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "JSON file-log layer both minimald and minvmd write through; one definition of the on-disk log format.",
+   "id": "path+file:///workbench/minimal/crates/mlog#0.0.1",
+   "manifest_path": "<root>/crates/mlog/Cargo.toml",
+   "name": "mlog"
+  },
+  {
+   "dependencies": [],
+   "description": "The pure decision kernel of the host-side network gate. No I/O, no clock, no dependencies.",
+   "id": "path+file:///workbench/minimal/crates/netcore#0.0.1",
+   "manifest_path": "<root>/crates/netcore/Cargo.toml",
+   "name": "netcore"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "anyhow",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "base64",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "common",
+     "path": "<root>/crates/common",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "decode",
+     "path": "<root>/crates/decode",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "flate2",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "futures",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "globset",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "graph",
+     "path": "<root>/crates/graph",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "hex",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "lcache",
+     "path": "<root>/crates/lcache",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "mfile",
+     "path": "<root>/crates/mfile",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "oci-spec",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "ot",
+     "path": "<root>/crates/ot",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "rayon",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "rcache",
+     "path": "<root>/crates/rcache",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "sandbox",
+     "path": "<root>/crates/sandbox",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "sha2",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "shlex",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "size",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tar",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "thiserror",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tokio-util",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "toml_edit",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "url",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "indoc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "smallvec",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "Complex operations over the graph and packages (builds, cache object construction, the build box of a box's package build).",
+   "id": "path+file:///workbench/minimal/crates/op#0.0.1",
+   "manifest_path": "<root>/crates/op/Cargo.toml",
+   "name": "op"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "anyhow",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "common",
+     "path": "<root>/crates/common",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "decode",
+     "path": "<root>/crates/decode",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "either",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "futures",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "generational-arena",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "graph",
+     "path": "<root>/crates/graph",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "lcache",
+     "path": "<root>/crates/lcache",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "op",
+     "path": "<root>/crates/op",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "ot",
+     "path": "<root>/crates/ot",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "rcache",
+     "path": "<root>/crates/rcache",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "sandbox",
+     "path": "<root>/crates/sandbox",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "thiserror",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tokio-util",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "indoc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tracing-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "Runtime orchestration of builds behind a pluggable Backend.",
+   "id": "path+file:///workbench/minimal/crates/orchestrator#0.0.1",
+   "manifest_path": "<root>/crates/orchestrator/Cargo.toml",
+   "name": "orchestrator"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "indicatif",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "Operation tracking for progress rendering (render-agnostic core + drivers).",
+   "id": "path+file:///workbench/minimal/crates/ot#0.0.1",
+   "manifest_path": "<root>/crates/ot/Cargo.toml",
+   "name": "ot"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "camino",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "dirs",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "thiserror",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "toml",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "Realm-tagged path types distinguishing host, sandbox, and daemon filesystems.",
+   "id": "path+file:///workbench/minimal/crates/paths#0.0.1",
+   "manifest_path": "<root>/crates/paths/Cargo.toml",
+   "name": "paths"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "bytes",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "common",
+     "path": "<root>/crates/common",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "crc32c",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "google-cloud-storage",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "graph",
+     "path": "<root>/crates/graph",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "hex",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "lcache",
+     "path": "<root>/crates/lcache",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "mfile",
+     "path": "<root>/crates/mfile",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "ot",
+     "path": "<root>/crates/ot",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "reqwest",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "sha2",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "mockall",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tokio",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tracing-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "Remote cache: fetch/upload build artifacts over the network.",
+   "id": "path+file:///workbench/minimal/crates/rcache#0.0.1",
+   "manifest_path": "<root>/crates/rcache/Cargo.toml",
+   "name": "rcache"
   },
   {
    "dependencies": [
@@ -2455,86 +3716,13 @@
    "dependencies": [
     {
      "kind": null,
-     "name": "anyhow",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "async-compression",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "async-tar",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "base64",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "bep",
-     "path": "<root>/crates/bep",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "boxes",
-     "path": "<root>/crates/boxes",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "camino",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "chrono",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "clap",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "clap_complete",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
      "name": "common",
      "path": "<root>/crates/common",
      "source": null
     },
     {
      "kind": null,
-     "name": "crossterm",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "diagnostics",
-     "path": "<root>/crates/diagnostics",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "dirs",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "futures",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "getrandom",
+     "name": "globset",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
@@ -2544,102 +3732,9 @@
     },
     {
      "kind": null,
-     "name": "hickory-proto",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "inquire",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "mctx",
-     "path": "<root>/crates/mctx",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "mfile",
-     "path": "<root>/crates/mfile",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "minimal-client",
-     "path": "<root>/crates/minimal-client",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "minimald-rpc",
-     "path": "<root>/crates/minimald-rpc",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "minvmd",
-     "path": "<root>/crates/minvmd",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "mlog",
-     "path": "<root>/crates/mlog",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "nix",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "op",
-     "path": "<root>/crates/op",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "ot",
-     "path": "<root>/crates/ot",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "p256",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
      "name": "paths",
      "path": "<root>/crates/paths",
      "source": null
-    },
-    {
-     "kind": null,
-     "name": "ratatui",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "reqwest",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "russh",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde_json_lenient",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
      "kind": null,
@@ -2648,353 +3743,12 @@
     },
     {
      "kind": null,
-     "name": "switch",
-     "path": "<root>/crates/switch",
-     "source": null
+     "name": "shlex",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
      "kind": null,
      "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tokio",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tokio-stream",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "toml",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "toml_edit",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing-subscriber",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "unicode-width",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "url",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "version",
-     "path": "<root>/crates/version",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "zeroize",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "insta",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "minvmd",
-     "path": "<root>/crates/minvmd",
-     "source": null
-    },
-    {
-     "kind": "dev",
-     "name": "nix",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "tokio",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "minimald",
-     "path": "<root>/crates/minimald",
-     "source": null
-    }
-   ],
-   "description": "The min CLI: sessions, tasks, loadouts, packages, networking, diagnostics, project setup, and the min dash session-manager TUI, over SSH to minimald, auto-spawning minvmd where the daemon lives in a microVM.",
-   "id": "path+file:///workbench/minimal/crates/minimal#0.8.0",
-   "manifest_path": "<root>/crates/minimal/Cargo.toml",
-   "name": "minimal"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "anyhow",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "async-compression",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "async-tar",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "boxes",
-     "path": "<root>/crates/boxes",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "camino",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "constcat",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "indicatif",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "libc",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "minimald-rpc",
-     "path": "<root>/crates/minimald-rpc",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "nix",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "ot",
-     "path": "<root>/crates/ot",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "paths",
-     "path": "<root>/crates/paths",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "russh",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde_json_lenient",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tokio",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "version",
-     "path": "<root>/crates/version",
-     "source": null
-    },
-    {
-     "kind": "dev",
-     "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "tokio",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "SSH client transport for talking to minimald over the UDS bridge, shared by the min CLI and the TUI",
-   "id": "path+file:///workbench/minimal/crates/minimal-client#0.8.0",
-   "manifest_path": "<root>/crates/minimal-client/Cargo.toml",
-   "name": "minimal-client"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "boxes",
-     "path": "<root>/crates/boxes",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "chrono",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "constcat",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "hex",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "paths",
-     "path": "<root>/crates/paths",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "rand",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde_json_lenient",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "The client/daemon wire contract: minimald's oneshot SSH RPC request/response types, the tagged exec-channel vocabulary, and the task-env and trace propagation keys. Transport-free (no russh, no tokio); the one contract both min and minimald build against.",
-   "id": "path+file:///workbench/minimal/crates/minimald-rpc#0.0.1",
-   "manifest_path": "<root>/crates/minimald-rpc/Cargo.toml",
-   "name": "minimald-rpc"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "anyhow",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "boxes",
-     "path": "<root>/crates/boxes",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "clap",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "clap_complete",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "fd-lock",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "hickory-proto",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "libc",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "minimald-rpc",
-     "path": "<root>/crates/minimald-rpc",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "mlog",
-     "path": "<root>/crates/mlog",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "netcore",
-     "path": "<root>/crates/netcore",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "paths",
-     "path": "<root>/crates/paths",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "russh",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde_json",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "serde_json_lenient",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "switch",
-     "path": "<root>/crates/switch",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "sysinfo",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
@@ -3009,7 +3763,7 @@
     },
     {
      "kind": null,
-     "name": "toml",
+     "name": "tokio-util",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
@@ -3019,82 +3773,42 @@
     },
     {
      "kind": null,
-     "name": "tracing-appender",
+     "name": "hakoniwa",
+     "source": "git+https://github.com/souk4711/hakoniwa.git?rev=0810ffa37620ef5c57de263c8eaa1f4d7633c14a"
+    },
+    {
+     "kind": null,
+     "name": "libc",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
      "kind": null,
-     "name": "tracing-subscriber",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "uuid",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "version",
-     "path": "<root>/crates/version",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "vmhost",
-     "path": "<root>/crates/vmhost",
-     "source": null
-    },
-    {
-     "kind": "dev",
-     "name": "camino",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "opentelemetry",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "opentelemetry_sdk",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "russh-sftp",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "serial_test",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "sha2",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "switch",
-     "path": "<root>/crates/switch",
-     "source": null
-    },
-    {
-     "kind": "dev",
-     "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "tracing-opentelemetry",
+     "name": "nix",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     }
    ],
-   "description": "Host daemon that boots Linux microVMs via libkrun and bridges host UDS to in-VM vsock.",
-   "id": "path+file:///workbench/minimal/crates/minvmd#0.8.0",
-   "manifest_path": "<root>/crates/minvmd/Cargo.toml",
-   "name": "minvmd"
+   "description": "The sandbox layer: namespaced (user, mount, network) process launch on Linux via hakoniwa, with the plan \u2192 container \u2192 spawn \u2192 attach sequence every box and package build goes through; network wiring is supplied by the consumer as an impl Network.",
+   "id": "path+file:///workbench/minimal/crates/sandbox#0.0.1",
+   "manifest_path": "<root>/crates/sandbox/Cargo.toml",
+   "name": "sandbox"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "fd-lock",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "The embedded Minimal standard library.",
+   "id": "path+file:///workbench/minimal/crates/stdlib#0.0.22",
+   "manifest_path": "<root>/crates/stdlib/Cargo.toml",
+   "name": "stdlib"
   },
   {
    "dependencies": [
@@ -3125,10 +3839,17 @@
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     }
    ],
-   "description": "gvproxy-switch primitives: subnet arithmetic, MAC derivation, vsock constants, config rendering.",
+   "description": "gvproxy-switch primitives: subnet arithmetic, MAC derivation, vsock constants, config rendering, the control client.",
    "id": "path+file:///workbench/minimal/crates/switch#0.0.1",
    "manifest_path": "<root>/crates/switch/Cargo.toml",
    "name": "switch"
+  },
+  {
+   "dependencies": [],
+   "description": "Shared build-time version identity for min, mip, minimald, and minvmd.",
+   "id": "path+file:///workbench/minimal/crates/version#0.9.0",
+   "manifest_path": "<root>/crates/version/Cargo.toml",
+   "name": "version"
   },
   {
    "dependencies": [
@@ -3139,93 +3860,8 @@
     },
     {
      "kind": null,
-     "name": "args",
-     "path": "<root>/crates/args",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "async-compression",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "async-dialog",
-     "path": "<root>/crates/async-dialog",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "async-tar",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "base64",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "blake3",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "boringtun",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
      "name": "boxes",
      "path": "<root>/crates/boxes",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "bytes",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "camino",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "check",
-     "path": "<root>/crates/check",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "chrono",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "clap",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "clap_complete",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "common",
-     "path": "<root>/crates/common",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "constcat",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "diagnostics",
-     "path": "<root>/crates/diagnostics",
      "source": null
     },
     {
@@ -3235,46 +3871,8 @@
     },
     {
      "kind": null,
-     "name": "futures",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "graph",
-     "path": "<root>/crates/graph",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "hakoniwa",
-     "source": "git+https://github.com/souk4711/hakoniwa.git?rev=0810ffa37620ef5c57de263c8eaa1f4d7633c14a"
-    },
-    {
-     "kind": null,
-     "name": "hex",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "hickory-proto",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
      "name": "libc",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "mctx",
-     "path": "<root>/crates/mctx",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "mfile",
-     "path": "<root>/crates/mfile",
-     "source": null
     },
     {
      "kind": null,
@@ -3290,53 +3888,14 @@
     },
     {
      "kind": null,
-     "name": "nix",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "op",
-     "path": "<root>/crates/op",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "orchestrator",
-     "path": "<root>/crates/orchestrator",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "ot",
-     "path": "<root>/crates/ot",
-     "source": null
-    },
-    {
-     "kind": null,
      "name": "paths",
      "path": "<root>/crates/paths",
      "source": null
     },
     {
      "kind": null,
-     "name": "rand_core",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
      "name": "russh",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "russh-sftp",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "sandbox",
-     "path": "<root>/crates/sandbox",
-     "source": null
     },
     {
      "kind": null,
@@ -3350,216 +3909,7 @@
     },
     {
      "kind": null,
-     "name": "sha2",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "size",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "stdlib",
-     "path": "<root>/crates/stdlib",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "switch",
-     "path": "<root>/crates/switch",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "sysinfo",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tar",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tempfile",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "thiserror",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
      "name": "tokio",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tokio-util",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing-appender",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tracing-subscriber",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "uuid",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "version",
-     "path": "<root>/crates/version",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "vt100",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "walkdir",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "zstd",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "decode",
-     "path": "<root>/crates/decode",
-     "source": null
-    },
-    {
-     "kind": "dev",
-     "name": "indoc",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "lcache",
-     "path": "<root>/crates/lcache",
-     "source": null
-    },
-    {
-     "kind": "dev",
-     "name": "libc",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "opentelemetry",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "opentelemetry_sdk",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "proptest",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "serial_test",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "tokio",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": "dev",
-     "name": "tracing-opentelemetry",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "tokio-vsock",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "vsock",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ],
-   "description": "The session daemon: a russh SSH server that dispatches to per-subsystem mailbox actors (session manager, one actor per session, the session host, maintenance), owns the gvproxy switch, DNS and hostname proxy for own-address boxes, and runs as pid-1 inside the minvmd microVM.",
-   "id": "path+file:///workbench/minimal/crates/minimald#0.8.0",
-   "manifest_path": "<root>/crates/minimald/Cargo.toml",
-   "name": "minimald"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "anyhow",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "clap",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "minvmd",
-     "path": "<root>/crates/minvmd",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "switch",
-     "path": "<root>/crates/switch",
-     "source": null
-    },
-    {
-     "kind": null,
-     "name": "tracing-subscriber",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "version",
-     "path": "<root>/crates/version",
-     "source": null
-    }
-   ],
-   "description": "The host's box-name service (DNS and addresses for boxes), linked without libkrun, that the privileged step installs.",
-   "id": "path+file:///workbench/minimal/crates/minzoned#0.8.0",
-   "manifest_path": "<root>/crates/minzoned/Cargo.toml",
-   "name": "minzoned"
-  },
-  {
-   "dependencies": [
-    {
-     "kind": null,
-     "name": "serde",
-     "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-     "kind": null,
-     "name": "thiserror",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
@@ -3574,66 +3924,140 @@
     },
     {
      "kind": "dev",
-     "name": "indoc",
+     "name": "tempfile",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tracing-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "What the min CLI needs to know about a VM without compiling the VM program: its saved state file, its locks, its lifecycle states, its saved box names and the stop of the VM.",
+   "id": "path+file:///workbench/minimal/crates/vmhost#0.9.0",
+   "manifest_path": "<root>/crates/vmhost/Cargo.toml",
+   "name": "vmhost"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "boxes",
+     "path": "<root>/crates/boxes",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "hickory-proto",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "minimald-rpc",
+     "path": "<root>/crates/minimald-rpc",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "switch",
+     "path": "<root>/crates/switch",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "vmhost",
+     "path": "<root>/crates/vmhost",
+     "source": null
     },
     {
      "kind": "dev",
      "name": "tempfile",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tracing-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
     }
    ],
-   "description": "The client's config.toml: its schema, the session keys, and the secret-store rules with their deny checks. Shared by min, boxes and bep, with no build-plane dependencies.",
-   "id": "path+file:///workbench/minimal/crates/client-config#0.0.1",
-   "manifest_path": "<root>/crates/client-config/Cargo.toml",
-   "name": "client-config"
+   "description": "The host's box-name service for `*.min.internal`: the DNS answerer, the channel nodes publish their rows on, and the address book, linked without the VM program.",
+   "id": "path+file:///workbench/minimal/crates/zoneanswerer#0.9.0",
+   "manifest_path": "<root>/crates/zoneanswerer/Cargo.toml",
+   "name": "zoneanswerer"
   }
  ],
  "workspace_members": [
   "path+file:///workbench/minimal/crates/args#0.0.1",
-  "path+file:///workbench/minimal/crates/bep#0.0.1",
   "path+file:///workbench/minimal/crates/async-dialog#0.0.1",
-  "path+file:///workbench/minimal/crates/lcache#0.0.1",
-  "path+file:///workbench/minimal/crates/common#0.0.1",
-  "path+file:///workbench/minimal/crates/ot#0.0.1",
-  "path+file:///workbench/minimal/crates/graph#0.0.1",
-  "path+file:///workbench/minimal/crates/checkouts#0.0.1",
-  "path+file:///workbench/minimal/crates/mfile#0.0.1",
+  "path+file:///workbench/minimal/crates/bep#0.0.1",
   "path+file:///workbench/minimal/crates/boxes#0.0.1",
-  "path+file:///workbench/minimal/crates/boxtypes#0.0.1",
-  "path+file:///workbench/minimal/crates/paths#0.0.1",
-  "path+file:///workbench/minimal/crates/decode#0.0.1",
-  "path+file:///workbench/minimal/crates/stdlib#0.0.22",
-  "path+file:///workbench/minimal/crates/rcache#0.0.1",
-  "path+file:///workbench/minimal/crates/check#0.0.1",
-  "path+file:///workbench/minimal/crates/mlog#0.0.1",
-  "path+file:///workbench/minimal/crates/netcore#0.0.1",
   "path+file:///workbench/minimal/crates/boxplan#0.0.1",
   "path+file:///workbench/minimal/crates/boxplan-model#0.0.1",
   "path+file:///workbench/minimal/crates/boxplan-probe#0.0.1",
-  "path+file:///workbench/minimal/crates/fv-model#0.9.0",
-  "path+file:///workbench/minimal/crates/fv-explore#0.9.0",
-  "path+file:///workbench/minimal/crates/fv-cert#0.9.0",
-  "path+file:///workbench/minimal/crates/fv-certfile#0.9.0",
-  "path+file:///workbench/minimal/crates/fv-recheck#0.9.0",
-  "path+file:///workbench/minimal/crates/fv-boxplan#0.0.1",
-  "path+file:///workbench/minimal/crates/version#0.8.0",
-  "path+file:///workbench/minimal/crates/vmhost#0.8.0",
-  "path+file:///workbench/minimal/crates/op#0.0.1",
-  "path+file:///workbench/minimal/crates/sandbox#0.0.1",
+  "path+file:///workbench/minimal/crates/boxtypes#0.0.1",
+  "path+file:///workbench/minimal/crates/check#0.0.1",
+  "path+file:///workbench/minimal/crates/checkouts#0.0.1",
+  "path+file:///workbench/minimal/crates/client-config#0.0.1",
+  "path+file:///workbench/minimal/crates/common#0.0.1",
+  "path+file:///workbench/minimal/crates/decode#0.0.1",
   "path+file:///workbench/minimal/crates/diagnostics#0.0.1",
+  "path+file:///workbench/minimal/crates/fv-boxplan#0.0.1",
+  "path+file:///workbench/minimal/crates/fv-cert#0.0.1",
+  "path+file:///workbench/minimal/crates/fv-certfile#0.0.1",
+  "path+file:///workbench/minimal/crates/fv-explore#0.0.1",
+  "path+file:///workbench/minimal/crates/fv-model#0.0.1",
+  "path+file:///workbench/minimal/crates/fv-recheck#0.0.1",
+  "path+file:///workbench/minimal/crates/graph#0.0.1",
+  "path+file:///workbench/minimal/crates/lcache#0.0.1",
   "path+file:///workbench/minimal/crates/mctx#0.0.1",
+  "path+file:///workbench/minimal/crates/mfile#0.0.1",
+  "path+file:///workbench/minimal/crates/minimal#0.9.0",
+  "path+file:///workbench/minimal/crates/minimal-client#0.9.0",
+  "path+file:///workbench/minimal/crates/minimald#0.9.0",
+  "path+file:///workbench/minimal/crates/minimald-rpc#0.0.1",
+  "path+file:///workbench/minimal/crates/minvmd#0.9.0",
+  "path+file:///workbench/minimal/crates/minzoned#0.9.0",
+  "path+file:///workbench/minimal/crates/mip#0.9.0",
+  "path+file:///workbench/minimal/crates/mlog#0.0.1",
+  "path+file:///workbench/minimal/crates/netcore#0.0.1",
+  "path+file:///workbench/minimal/crates/op#0.0.1",
   "path+file:///workbench/minimal/crates/orchestrator#0.0.1",
-  "path+file:///workbench/minimal/crates/mip#0.8.0",
+  "path+file:///workbench/minimal/crates/ot#0.0.1",
+  "path+file:///workbench/minimal/crates/paths#0.0.1",
+  "path+file:///workbench/minimal/crates/rcache#0.0.1",
   "path+file:///workbench/minimal/crates/remote-client#0.0.1",
   "path+file:///workbench/minimal/crates/remote-proto#0.0.1",
-  "path+file:///workbench/minimal/crates/minimal#0.8.0",
-  "path+file:///workbench/minimal/crates/minimal-client#0.8.0",
-  "path+file:///workbench/minimal/crates/minimald-rpc#0.0.1",
-  "path+file:///workbench/minimal/crates/minvmd#0.8.0",
+  "path+file:///workbench/minimal/crates/sandbox#0.0.1",
+  "path+file:///workbench/minimal/crates/stdlib#0.0.22",
   "path+file:///workbench/minimal/crates/switch#0.0.1",
-  "path+file:///workbench/minimal/crates/minimald#0.8.0",
-  "path+file:///workbench/minimal/crates/minzoned#0.8.0",
-  "path+file:///workbench/minimal/crates/client-config#0.0.1"
+  "path+file:///workbench/minimal/crates/version#0.9.0",
+  "path+file:///workbench/minimal/crates/vmhost#0.9.0",
+  "path+file:///workbench/minimal/crates/zoneanswerer#0.9.0"
  ]
 }

@@ -121,6 +121,7 @@ fn record_with(mode: boxes::NetworkMode) -> boxes::Record {
         bound_ports: std::collections::BTreeSet::new(),
         ends_with_run: false,
         sealed_deliveries: Vec::new(),
+        host_task_attachments: Vec::new(),
         infrastructure_cas: Vec::new(),
         host_trusted_cas: Vec::new(),
         box_type: None,
@@ -136,7 +137,7 @@ fn record_with(mode: boxes::NetworkMode) -> boxes::Record {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_task_run_of_a_registered_box_with_no_box_id_is_refused() {
+async fn a_build_of_a_registered_box_with_no_box_id_is_refused() {
     let switch = tokio::sync::Mutex::new(
         crate::net::SwitchClient::new("/usr/bin/gvproxy", "/run/minimal/gvproxy").with_transport(
             crate::net::SwitchTransport::HostShuttle {
@@ -167,237 +168,6 @@ async fn a_task_run_of_a_registered_box_with_no_box_id_is_refused() {
     assert!(
         refused.to_string().contains("`min box rm --force <box>`"),
         "{refused}"
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_task_takes_the_network_of_its_box() {
-    use std::sync::Arc;
-
-    let switch = Arc::new(tokio::sync::Mutex::new(
-        crate::net::SwitchClient::new("/usr/bin/gvproxy", "/run/minimal/gvproxy").with_transport(
-            crate::net::SwitchTransport::HostShuttle {
-                cid: crate::net::VSOCK_HOST_CID,
-                port: crate::net::VSOCK_GVPROXY_SHUTTLE_PORT,
-            },
-        ),
-    ));
-
-    let host = super::task_network(
-        &record_with(boxes::NetworkMode::HostNet),
-        &switch,
-        boxes::EGRESS_DEFAULT_PHASE,
-        false,
-    );
-    assert!(!host.plan().await.unwrap().isolates_netns());
-
-    let no_net = super::task_network(
-        &record_with(boxes::NetworkMode::NoNet),
-        &switch,
-        boxes::EGRESS_DEFAULT_PHASE,
-        false,
-    );
-    let plan = no_net.plan().await.unwrap();
-    assert!(plan.isolates_netns() && plan.tap().is_none());
-
-    let mut record = record_with(boxes::NetworkMode::OwnIp);
-    record.name = Some("web".to_string());
-    record.policy.ingress = Some(boxes::IngressPolicy::default());
-    record.task_addresses = vec![std::net::Ipv4Addr::new(100, 64, 128, 2)];
-    let own_ip = super::task_network(&record, &switch, boxes::EGRESS_DEFAULT_PHASE, false);
-    let plan = own_ip.plan().await.unwrap();
-    assert!(
-        plan.isolates_netns(),
-        "an own-IP task gets its own namespace"
-    );
-    assert!(matches!(plan.resolver(), sandbox::Resolver::Nameservers(_)));
-    // The task carries the box's effective egress under the shipped phase and none of its
-    // ingress, because the box's PTask holds that.
-    let gated = crate::box_actor::effective_egress_section(
-        &record.policy,
-        record.network,
-        boxes::EGRESS_DEFAULT_PHASE,
-        false,
-    )
-    .is_some();
-    let described = format!("{own_ip:?}");
-    assert!(
-        described.contains("\"web-task\"") && described.contains(&format!("has_policy: {gated}")),
-        "got {described}"
-    );
-    own_ip.abandon().await;
-
-    // No name: the box id, rather than an empty hostname.
-    let unnamed = super::task_network(
-        &record_with(boxes::NetworkMode::OwnIp),
-        &switch,
-        boxes::EGRESS_DEFAULT_PHASE,
-        false,
-    );
-    assert!(format!("{unnamed:?}").contains(&boxes::BoxId::nil().to_string()));
-}
-
-/// A VM host's switch, which hands every address and draws none.
-#[cfg(target_os = "linux")]
-fn vm_host_switch() -> std::sync::Arc<tokio::sync::Mutex<crate::net::SwitchClient>> {
-    std::sync::Arc::new(tokio::sync::Mutex::new(
-        crate::net::SwitchClient::new("/usr/bin/gvproxy", "/run/minimal/gvproxy").with_transport(
-            crate::net::SwitchTransport::HostShuttle {
-                cid: crate::net::VSOCK_HOST_CID,
-                port: crate::net::VSOCK_GVPROXY_SHUTTLE_PORT,
-            },
-        ),
-    ))
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn in_box_run_task_draws_a_task_slot() {
-    let switch = vm_host_switch();
-    let mut record = record_with(boxes::NetworkMode::OwnIp);
-    record.task_addresses = vec![
-        std::net::Ipv4Addr::new(100, 64, 128, 2),
-        std::net::Ipv4Addr::new(100, 64, 128, 3),
-    ];
-    let first = super::task_network(&record, &switch, boxes::EGRESS_DEFAULT_PHASE, false);
-    first.plan().await.expect("a free task address");
-    let second = super::task_network(&record, &switch, boxes::EGRESS_DEFAULT_PHASE, false);
-    second.plan().await.expect("a second free task address");
-    let held: Vec<_> = switch
-        .lock()
-        .await
-        .leases()
-        .iter()
-        .map(|lease| lease.ip)
-        .collect();
-    assert_eq!(
-        held, record.task_addresses,
-        "each run holds one task address"
-    );
-
-    let third = super::task_network(&record, &switch, boxes::EGRESS_DEFAULT_PHASE, false);
-    let err = third.plan().await.expect_err("every task address is held");
-    assert!(
-        err.to_string()
-            .contains("2 task runs already in progress for this session"),
-        "{err}"
-    );
-    first.abandon().await;
-    third
-        .plan()
-        .await
-        .expect("the address the first run held is free again");
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn legacy_unregistered_vm_record_refused_with_reactivate_message() {
-    let switch = vm_host_switch();
-    let record = record_with(boxes::NetworkMode::OwnIp);
-    let task = super::task_network(&record, &switch, boxes::EGRESS_DEFAULT_PHASE, false);
-    let err = task.plan().await.expect_err("nothing is drawn");
-    assert!(
-        err.to_string()
-            .contains("destroy the session and re-activate it"),
-        "{err}"
-    );
-    assert!(switch.lock().await.leases().is_empty());
-}
-
-/// A gate with no ingress declaration blocks a task's inbound too, so a task gets a gate only where
-/// its session's effective egress has rules. The phase is passed by name, not read from the shipped
-/// constant, so both arms stay proven whichever one ships.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_task_gate_follows_the_egress_default() {
-    use std::sync::Arc;
-
-    let switch = Arc::new(tokio::sync::Mutex::new(
-        crate::net::SwitchClient::new("/usr/bin/gvproxy", "/run/minimal/gvproxy").with_transport(
-            crate::net::SwitchTransport::HostShuttle {
-                cid: crate::net::VSOCK_HOST_CID,
-                port: crate::net::VSOCK_GVPROXY_SHUTTLE_PORT,
-            },
-        ),
-    ));
-    let record = record_with(boxes::NetworkMode::OwnIp);
-
-    assert_eq!(
-        crate::box_actor::effective_egress_section(
-            &record.policy,
-            record.network,
-            boxes::EgressDefaultPhase::Announced,
-            false,
-        ),
-        None,
-        "an announced default resolves an absent section to allow-all"
-    );
-    let announced = super::task_network(
-        &record,
-        &switch,
-        boxes::EgressDefaultPhase::Announced,
-        false,
-    );
-    assert!(
-        format!("{announced:?}").contains("has_policy: false"),
-        "an announced default gates nothing: {announced:?}"
-    );
-
-    assert_eq!(
-        crate::box_actor::effective_egress_section(
-            &record.policy,
-            record.network,
-            boxes::EgressDefaultPhase::InForce,
-            false,
-        ),
-        Some(boxes::EgressPolicy::deny_all()),
-        "the in-force default resolves an absent section to deny-all"
-    );
-    let in_force = super::task_network(&record, &switch, boxes::EgressDefaultPhase::InForce, false);
-    assert!(
-        format!("{in_force:?}").contains("has_policy: true"),
-        "the in-force default gates a bare box's task: {in_force:?}"
-    );
-
-    let section = boxes::EgressPolicy {
-        allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
-        ..boxes::EgressPolicy::default()
-    };
-    let mut declared_record = record_with(boxes::NetworkMode::OwnIp);
-    declared_record.policy.egress = Some(section.clone());
-    for (phase, expected) in [
-        (boxes::EgressDefaultPhase::Announced, section.clone()),
-        (
-            boxes::EgressDefaultPhase::InForce,
-            boxes::EgressPolicy {
-                allow_dns_hosts: Some(Vec::new()),
-                ..section.clone()
-            },
-        ),
-    ] {
-        assert_eq!(
-            crate::box_actor::effective_egress_section(
-                &declared_record.policy,
-                declared_record.network,
-                phase,
-                false,
-            ),
-            Some(expected),
-            "a declared egress section reaches the task's gate as the \
-             default resolves it while the default is {phase:?}",
-        );
-    }
-    let declared = super::task_network(
-        &declared_record,
-        &switch,
-        boxes::EGRESS_DEFAULT_PHASE,
-        false,
-    );
-    assert!(
-        format!("{declared:?}").contains("has_policy: true"),
-        "a declared egress section gates the task under the shipped \
-         phase too: {declared:?}"
     );
 }
 
@@ -4408,7 +4178,9 @@ wait"#;
             "no live entry holds it"
         );
 
-        let answer = crate::rpc::stop_exec_answer(&state_dir, box_id, ended.as_str()).await;
+        let store = crate::store::Store::init(state_dir).await.unwrap();
+        let box_dir = async |id| store.box_dir(id).await;
+        let answer = crate::rpc::stop_exec_answer(box_dir, box_id, ended.as_str()).await;
         assert_eq!(
             answer,
             minimald_rpc::Errorable::Ok(crate::rpc::StopExecResponse {
@@ -4419,13 +4191,13 @@ wait"#;
         );
 
         let unknown = mint_exec_id();
-        let answer = crate::rpc::stop_exec_answer(&state_dir, box_id, unknown.as_str()).await;
+        let answer = crate::rpc::stop_exec_answer(box_dir, box_id, unknown.as_str()).await;
         assert!(
             matches!(&answer, minimald_rpc::Errorable::Err { error } if error.contains("has no exec")),
             "{answer:?}"
         );
         let answer =
-            crate::rpc::stop_exec_answer(&state_dir, boxes::BoxId::mint(), ended.as_str()).await;
+            crate::rpc::stop_exec_answer(box_dir, boxes::BoxId::mint(), ended.as_str()).await;
         assert!(
             matches!(&answer, minimald_rpc::Errorable::Err { error } if error.contains("has no exec")),
             "{answer:?}"
@@ -5013,7 +4785,7 @@ mod end_to_end {
             String::from_utf8_lossy(&out.stdout),
         );
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("unknown flag `--packags`"),
+            String::from_utf8_lossy(&out.stderr).contains("min check has no flag '--packags'"),
             "the bad flag should be named on stderr, got {:?}",
             String::from_utf8_lossy(&out.stderr),
         );
@@ -5242,7 +5014,8 @@ mod end_to_end {
             .expect("the box is live");
         let exec_box = super::super::ExecBox::of(&handle).await.unwrap();
         let events_path = exec_box.dir.join(boxes::events::EVENTS_FILE);
-        let state_dir = server.state.minimal_state_dir().await;
+        let manager = server.state.box_manager().await;
+        let box_dir = async |id| manager.box_dir(id).await;
 
         let box_id_str = box_id.to_string();
         let request = ExecRequest::Exec(ExecSpec {
@@ -5288,7 +5061,7 @@ mod end_to_end {
 
         let answer = tokio::time::timeout(
             crate::nsenter::SHIM_ESCALATION + std::time::Duration::from_secs(10),
-            crate::rpc::stop_exec_answer(&state_dir, box_id, &exec_id),
+            crate::rpc::stop_exec_answer(box_dir, box_id, &exec_id),
         )
         .await
         .expect("the stop ends the exec");
@@ -5303,7 +5076,7 @@ mod end_to_end {
             .expect("the channel reports the end");
 
         let unknown = super::super::mint_exec_id();
-        let answer = crate::rpc::stop_exec_answer(&state_dir, box_id, unknown.as_str()).await;
+        let answer = crate::rpc::stop_exec_answer(box_dir, box_id, unknown.as_str()).await;
         assert!(
             matches!(&answer, minimald_rpc::Errorable::Err { error } if error.contains("has no exec")),
             "{answer:?}"
@@ -5707,7 +5480,7 @@ fn client_stderr_lines_do_not_name_the_daemon() {
         super::git::NO_REPOSITORY_NOTICE.to_owned(),
         super::run::start_failed_notice("build", &"the session is gone"),
         super::run::start_failed_notice("check", &"the session is gone"),
-        super::run::check_args_notice(&"unknown flag `--nope`"),
+        super::run::check_args_notice(&mctx::CheckArgs::parse("--nope").unwrap_err()),
         String::from_utf8(SHUTDOWN_NOTICE.to_vec()).unwrap(),
         String::from_utf8(super::bridge::DESTROYED_NOTICE.to_vec()).unwrap(),
     ];

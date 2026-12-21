@@ -39,6 +39,16 @@ use crate::net::kernel_config::{
 use netcore::frame::Facts;
 use netcore::ingress::Heard;
 use netcore::split::IngressFor;
+pub use vmhost::names::{
+    BUILD_ROWS_FILE, BuildRow, KEPT_BOXES_FILE, PersistedBox, REGISTRY_FILE, persisted_box_names,
+};
+use vmhost::names::{
+    BUILD_ROWS_FILE_VERSION, BuildRowEntry, BuildRowsFile, Creation, KEPT_BOXES_FILE_VERSION,
+    KeptBoxEntry, KeptBoxesFile, REGISTRY_FILE_VERSION, RegistryFile, parse_kept_boxes,
+};
+pub(crate) use zoneanswerer::names::canonical_box_name;
+use zoneanswerer::names::{in_reserved_local_range, zone_name};
+use zoneanswerer::names::{is_host_answerable, node_zone_name};
 
 /// The per-row cap on runtime-admitted ports. An admit that names a new port at the cap is
 /// refused. A re-admit of a held port is answered as recorded, so a retried lost reply never
@@ -86,11 +96,6 @@ const _: () = assert!(
     "NET-138 bounds a detached row's withdrawal at 60 s from its attachment's end"
 );
 
-pub const REGISTRY_FILE: &str = "box-registry.json";
-
-/// A file of any other version is not read, which leaves those boxes rowless.
-const REGISTRY_FILE_VERSION: u32 = 1;
-
 /// The file the registry persists its held box names to ([`BoxRegistry::hold_box_name`]). Separate
 /// from [`REGISTRY_FILE`], because [`RegistryFile`] denies unknown fields, and a bad file here
 /// costs the holds alone, never a creation.
@@ -106,13 +111,6 @@ pub const HOST_IP_IDS_FILE: &str = "box-host-ip-ids.json";
 
 const HOST_IP_IDS_FILE_VERSION: u32 = 1;
 
-/// The file the registry persists the kind of each build row's creation to ([`BuildRow`]), by
-/// box id. Separate so a daemon without build rows still reads the registry file and reads a
-/// build row's creation there as an ordinary box's.
-pub const BUILD_ROWS_FILE: &str = "box-build-rows.json";
-
-const BUILD_ROWS_FILE_VERSION: u32 = 1;
-
 /// The file the registry persists each held `host_ip` box's declared egress policy and
 /// credentialed lane to ([`BoxRegistry::admit_host_ip_box`]), resident or set aside. A restart
 /// reloads them as set-aside rules, so a box the guest reports running gets its egress back
@@ -120,16 +118,6 @@ const BUILD_ROWS_FILE_VERSION: u32 = 1;
 pub const HOST_IP_RULES_FILE: &str = "box-host-ip-rules.json";
 
 const HOST_IP_RULES_FILE_VERSION: u32 = 1;
-
-/// The file the registry persists each box that has no row to, by box id with its name: a
-/// `host_ip` or `none` box ([`BoxRegistry::hold_box_name`]). A hold reloaded after a restart is
-/// dropped when nothing re-makes it, so a hold alone does not record the box. This file keeps the
-/// box from its first hold until its destroy
-/// ([`BoxRegistry::retire_host_ip_box`] with [`minimald_rpc::HostIpBoxEnd::Destroyed`]), so a
-/// stopped VM's listing still has a box that exited before its VM stopped.
-pub const KEPT_BOXES_FILE: &str = "box-kept-boxes.json";
-
-const KEPT_BOXES_FILE_VERSION: u32 = 1;
 
 /// How long a hold reloaded from [`HELD_NAMES_FILE`] stands unconfirmed before it is dropped
 /// ([`BoxRegistry::expire_unconfirmed_holds`]). Only a host client re-makes a hold, with its
@@ -288,15 +276,6 @@ impl Drop for RevocationHold {
 
 /// Read from the sessions zone so the registry and the store's reserved names spell one label.
 const NODE_NAMESPACE: &str = zone_answer::NODE_ROW_LABEL;
-
-/// The node namespace's row name under the zone, as [`BoxRegistry::zone_view`] holds it:
-/// `minimald.min.internal`. The row never travels the answerer channel, because every VM's table
-/// holds the same name and a second VM's registration would clash with the first writer's. The
-/// holder's own node row answers host-side.
-#[must_use]
-pub fn node_zone_name() -> String {
-    zone_name(NODE_NAMESPACE)
-}
 
 /// The published rows, keyed by switch address in wire octets. A `BTreeMap` because the order
 /// escapes to diagnostics and to [`BoxTable::rows`] and must not vary run to run.
@@ -768,55 +747,22 @@ pub struct ClientBoxSpec {
     pub dynamic_allowed_range: Option<(u16, u16)>,
 }
 
-/// What a build row is for. A build row is not a box: no listing shows it, and no detach grace
-/// ends it. The kind persists in [`BUILD_ROWS_FILE`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BuildRow {
-    /// The row a host-address box's own builds attach under. The box's
-    /// retirement withdraws it ([`BoxRegistry::withdraw_build_row`]).
-    Requester,
-    /// The row of one build grant. Its grant lives only in this process, so
-    /// a reload retires the row ([`BoxRegistry::persisting_to`]).
-    Grant,
+/// What the registry makes of a [`Creation`]: its row's box id and declaration.
+trait RegisteredCreation: Sized {
+    fn new(
+        spec: &ClientBoxSpec,
+        switch_address: Ipv4Addr,
+        loopback_address: Ipv4Addr,
+        task_addresses: Vec<Ipv4Addr>,
+        id: BoxId,
+    ) -> Self;
+
+    fn id(&self) -> BoxId;
+
+    fn spec(&self) -> ClientBoxSpec;
 }
 
-/// One client box's creation as the registry keeps it past its row and persists it
-/// ([`BoxRegistry::persisting_to`]): the declaration its creator registered, the addresses and
-/// box id the registration handed back, and whether a row stands for it.
-///
-/// A creation lives from its registration until its creator withdraws the box
-/// ([`BoxRegistry::withdraw_client_box`]) or a new registration takes its name. A row withdrawn at
-/// the end of its detach grace or resume bound leaves the creation dormant (`standing: false`)
-/// for [`BoxRegistry::resume_client_box`]. A new registration under a dormant creation's name
-/// leaves it superseded ([`Creations`]): still resumable by its box id once no live row holds the
-/// name. Until its creator withdraws it, a creation keeps its switch and task addresses out of
-/// the hand-out book and its loopback address as the answerer's link for its name. At most one
-/// creation per box name is the name's own.
-///
-/// The file holds one JSON object per creation in [`RegistryFile::boxes`].
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Creation {
-    name: String,
-    box_id: minimald_rpc::BoxId,
-    switch_address: Ipv4Addr,
-    loopback_address: Ipv4Addr,
-    ingress_ports: Vec<u16>,
-    egress: Option<EgressPolicy>,
-    credentialed_upstream: Option<boxes::CredentialedUpstream>,
-    dynamic_ingress: Option<DynamicIngress>,
-    dynamic_allowed_range: Option<(u16, u16)>,
-    /// Persisted so a reload and a resume restore the box's task rows.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    task_addresses: Vec<Ipv4Addr>,
-    standing: bool,
-    /// Persists in [`BUILD_ROWS_FILE`], never in the registry file.
-    #[serde(skip)]
-    build_row: Option<BuildRow>,
-}
-
-impl Creation {
+impl RegisteredCreation for Creation {
     fn new(
         spec: &ClientBoxSpec,
         switch_address: Ipv4Addr,
@@ -895,13 +841,6 @@ impl std::ops::DerefMut for Creations {
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RegistryFile {
-    version: u32,
-    boxes: Vec<Creation>,
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct HeldNamesFile {
     version: u32,
     held_names: BTreeMap<String, Option<boxes::SessionId>>,
@@ -913,20 +852,6 @@ struct HostIpIdsFile {
     version: u32,
     ids: Vec<boxes::BoxId>,
     credentialed: Vec<boxes::BoxId>,
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BuildRowsFile {
-    version: u32,
-    build_rows: Vec<BuildRowEntry>,
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BuildRowEntry {
-    box_id: minimald_rpc::BoxId,
-    kind: BuildRow,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -946,52 +871,14 @@ struct HostIpRulesEntry {
     credentialed_upstream: bool,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeptBoxesFile {
-    version: u32,
-    boxes: Vec<KeptBoxEntry>,
-}
-
-/// `name` is `None` for a box the in-VM daemon minted an id for (`MintBoxId`) that no hold
-/// named.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeptBoxEntry {
-    box_id: boxes::BoxId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-}
-
-/// Writes `file` to a sibling temporary file created afresh with mode 0600 (it names this user's
-/// boxes and sessions), synced, then renamed over `path`, and syncs the directory, so a crash
-/// leaves the old file or the new one whole.
+/// Replaces the file at `path` with `file` as JSON, owner-only because it names this user's boxes
+/// and sessions, so a crash leaves the old file or the new one whole.
 pub(crate) fn write_registry_file(
     path: &std::path::Path,
     file: &impl serde::Serialize,
 ) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let bytes = serde_json_lenient::to_vec_pretty(file).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    match std::fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    {
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        out.write_all(&bytes)?;
-        out.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
+    paths::replace::replace_file(path, &bytes, 0o600)?;
     Ok(())
 }
 
@@ -1024,66 +911,6 @@ fn read_registry_file(path: &std::path::Path) -> Option<Vec<Creation>> {
         Ok(file) => Some(file.boxes),
         Err(error) => set_aside_registry_file(path, &error.to_string()),
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PersistedBox {
-    /// The box's name, as its creator registered or last held it. `None`
-    /// for a box that holds no name.
-    pub name: Option<String>,
-    pub id: minimald_rpc::BoxId,
-}
-
-/// Reads the boxes a stopped VM's state dir holds, with no daemon running: the registry's
-/// creations ([`REGISTRY_FILE`], live or dormant) and [`KEPT_BOXES_FILE`]'s boxes.
-///
-/// Read-only, unlike [`read_registry_file`]: a file that is missing, unreadable, unparsable or of
-/// another version holds no boxes and is never written, renamed or set aside. Each box id is
-/// listed once: the registry's boxes in file order, then the kept boxes in id order. Build rows
-/// ([`BuildRow`]) are left out, and a build rows file that cannot be used leaves nothing out.
-#[must_use]
-pub fn persisted_box_names(state_dir: &std::path::Path) -> Vec<PersistedBox> {
-    let build_rows: std::collections::HashSet<minimald_rpc::BoxId> =
-        std::fs::read(state_dir.join(BUILD_ROWS_FILE))
-            .ok()
-            .and_then(|bytes| serde_json_lenient::from_slice::<BuildRowsFile>(&bytes).ok())
-            .filter(|file| file.version == BUILD_ROWS_FILE_VERSION)
-            .map(|file| file.build_rows.into_iter().map(|row| row.box_id).collect())
-            .unwrap_or_default();
-    let kept = std::fs::read(state_dir.join(KEPT_BOXES_FILE))
-        .ok()
-        .and_then(|bytes| parse_kept_boxes(&bytes).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(id, name)| PersistedBox { name, id });
-    let mut seen = std::collections::HashSet::new();
-    persisted_creations(state_dir)
-        .into_iter()
-        .filter(|creation| !build_rows.contains(&creation.box_id))
-        .map(|creation| PersistedBox {
-            name: Some(creation.name),
-            id: creation.box_id,
-        })
-        .chain(kept)
-        .filter(|held| seen.insert(held.id))
-        .collect()
-}
-
-fn persisted_creations(state_dir: &std::path::Path) -> Vec<Creation> {
-    #[derive(serde::Deserialize)]
-    struct Version {
-        version: u32,
-    }
-    let Ok(bytes) = std::fs::read(state_dir.join(REGISTRY_FILE)) else {
-        return Vec::new();
-    };
-    match serde_json_lenient::from_slice::<Version>(&bytes) {
-        Ok(Version { version }) if version == REGISTRY_FILE_VERSION => {}
-        _ => return Vec::new(),
-    }
-    serde_json_lenient::from_slice::<RegistryFile>(&bytes)
-        .map(|file| file.boxes)
-        .unwrap_or_default()
 }
 
 /// Renames the unusable registry file at `path` aside to the same name with an
@@ -1178,21 +1005,6 @@ fn read_held_names_file(path: &std::path::Path) -> BTreeMap<String, Option<boxes
         ),
     }
     BTreeMap::new()
-}
-
-fn parse_kept_boxes(bytes: &[u8]) -> Result<BTreeMap<boxes::BoxId, Option<String>>, String> {
-    match serde_json_lenient::from_slice::<KeptBoxesFile>(bytes) {
-        Ok(file) if file.version == KEPT_BOXES_FILE_VERSION => Ok(file
-            .boxes
-            .into_iter()
-            .map(|entry| (entry.box_id, entry.name))
-            .collect()),
-        Ok(file) => Err(format!(
-            "version {}, this build reads {KEPT_BOXES_FILE_VERSION}",
-            file.version
-        )),
-        Err(error) => Err(error.to_string()),
-    }
 }
 
 /// A file that cannot be read, does not parse, or is of another version reloads no box and is
@@ -1634,12 +1446,12 @@ pub enum AllocationError {
     /// addresses.
     #[error("the address plan does not serve subnet {0}; no box address can be allocated")]
     UnplannedSubnet(SwitchSubnet),
-    /// The id minted for the registration is already held by a live row, a kept creation, an
-    /// attachment or a retained revocation record. It is refused, never re-minted, before any
+    /// The id minted for the registration is already held by a live row, a kept creation or a
+    /// retained revocation record. It is refused, never re-minted, before any
     /// address is spent.
     #[error(
-        "box id {} is already in use. A running box, a stopped box that can resume, a Box \
-         Egress Proxy attachment, or a revocation record of the Box Egress Proxy holds it",
+        "box id {} is already in use. A running box, a stopped box that can resume, or a \
+         revocation record of the Box Egress Proxy holds it",
         crate::bep_attach::BoxIdText(id)
     )]
     CollidingBoxId { id: BoxId },
@@ -2768,7 +2580,7 @@ pub struct BoxRegistry {
     /// [`KEPT_BOX_RECONCILE_GRACE`] has passed since. Not persisted.
     kept_since: Arc<Mutex<BTreeMap<boxes::BoxId, Instant>>>,
     /// One `()` to every live subscriber whenever a row lands, goes, or is marked stopped. The
-    /// host answerer ([`crate::net::answerer`]) and the zone-table dump ([`crate::diag`])
+    /// host answerer ([`zoneanswerer::answerer`]) and the zone-table dump ([`crate::diag`])
     /// subscribe. Senders whose subscriber is gone are pruned on the next ping.
     table_pings: Arc<Mutex<Vec<std::sync::mpsc::Sender<()>>>>,
     /// Cloned into every [`BoxTable`]: one channel for the whole registry, whatever handle files
@@ -3121,7 +2933,6 @@ enum IdHolder {
     LiveRow,
     /// A kept creation, live or dormant.
     KeptCreation,
-    Attachment,
     HostIpBox,
     /// A revocation record the proxy retains.
     RevocationRecord,
@@ -3138,7 +2949,6 @@ impl IdHolder {
         match self {
             IdHolder::LiveRow => "live row",
             IdHolder::KeptCreation => "kept creation",
-            IdHolder::Attachment => "attachment",
             IdHolder::HostIpBox => "host_ip box",
             IdHolder::RevocationRecord => "revocation record",
             IdHolder::AuditedRevocation { .. } => "revocation record in the audit log",
@@ -3372,23 +3182,20 @@ fn exchange_control(
     op: &str,
     request: &serde_json::Value,
 ) -> std::io::Result<serde_json::Value> {
-    use std::io::{BufRead as _, Write as _};
-
-    let stream = std::os::unix::net::UnixStream::connect(path)?;
+    let mut stream = std::os::unix::net::UnixStream::connect(path)?;
     stream.set_read_timeout(Some(PROXY_CONTROL_TIMEOUT))?;
     stream.set_write_timeout(Some(PROXY_CONTROL_TIMEOUT))?;
-    let mut reader = std::io::BufReader::new(stream.try_clone()?);
-    let mut writer = stream;
-    let mut line = request.to_string();
-    line.push('\n');
-    writer.write_all(line.as_bytes())?;
-    let mut reply = String::new();
-    if reader.read_line(&mut reply)? == 0 {
+    minimald_rpc::lines::write_json_line(&mut stream, request)?;
+    let Some(reply) = minimald_rpc::lines::read_line(
+        &mut std::io::BufReader::new(&mut stream),
+        minimald_rpc::lines::MAX_REPLY_LINE_BYTES,
+    )?
+    else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "the proxy closed the control connection",
         ));
-    }
+    };
     let reply: serde_json::Value = serde_json::from_str(&reply).map_err(std::io::Error::other)?;
     if reply.get("ok") != Some(&serde_json::Value::Bool(true)) {
         let why = reply
@@ -4408,8 +4215,8 @@ impl BoxRegistry {
         let dynamic_ingress = registration.dynamic_ingress.unwrap_or(DynamicIngress::Deny);
         let dynamic_range = registration.dynamic_allowed_range;
         // A task row carries its box's id and egress, with the lease on the task's own address,
-        // and nothing else. A task run reaches out under its box's egress and is reached by
-        // nothing.
+        // and nothing else. A build the box asks for reaches out under its box's egress and is
+        // reached by nothing.
         let task_rows: Vec<Arc<BoxRecord>> = registration
             .task_addrs
             .iter()
@@ -4557,7 +4364,6 @@ impl BoxRegistry {
             && record.switch_addr != self.subnet.daemon_ip()
         {
             attachments.issue(
-                &record.name(),
                 record.box_id(),
                 record.switch_addr,
                 record.loopback_addr,
@@ -4947,7 +4753,7 @@ impl BoxRegistry {
                 box_id = %crate::bep_attach::BoxIdText(&id),
                 held_by = holder.as_str(),
                 "refused a host_ip box registration whose id is already held: the check \
-                 reads live rows, kept creations, attachments and the proxy's revocation \
+                 reads live rows, kept creations, host_ip boxes and the proxy's revocation \
                  records"
             );
             return Err(AllocationError::CollidingBoxId { id });
@@ -5117,7 +4923,7 @@ impl BoxRegistry {
                 record,
                 audit,
                 "refused a box registration whose id is already held: the check reads live \
-                 rows, kept creations, attachments and the proxy's revocation records"
+                 rows, kept creations, host_ip boxes and the proxy's revocation records"
             );
             return Err(AllocationError::CollidingBoxId { id });
         }
@@ -5333,9 +5139,10 @@ impl BoxRegistry {
         )
     }
 
-    /// Which record already holds `id`, if any: a live row, a kept creation, an attachment, a
-    /// `host_ip` box, or a revocation record the Box Egress Proxy retains
-    /// ([`proxy_revoked_box_ids`]). Every client-driven registration runs it on the id it minted.
+    /// Which record already holds `id`, if any: a live row, a kept creation, a `host_ip` box, or a
+    /// revocation record the Box Egress Proxy retains ([`proxy_revoked_box_ids`]). A proxy
+    /// attachment is issued and withdrawn under the row lock with its row, so the live rows cover
+    /// every id an attachment carries. Every client-driven registration runs it on the id it minted.
     /// A dormant creation ([`Creation`]) holds its id while its creator may still resume it. An
     /// id is never reused because no client can present one and the mint never draws the same
     /// UUIDv7 twice, not because this check remembers spent ids.
@@ -5361,13 +5168,6 @@ impl BoxRegistry {
         }
         if self.host_ip_id_set().ids.contains(&id) {
             return Ok(Some(IdHolder::HostIpBox));
-        }
-        if self
-            .attachments
-            .as_ref()
-            .is_some_and(|attachments| attachments.holds_id(id))
-        {
-            return Ok(Some(IdHolder::Attachment));
         }
         let Some(path) = self.proxy_control.as_deref() else {
             return Ok(None);
@@ -8749,46 +8549,6 @@ fn take_next(cursor: &AtomicU32, first: u32, last: u32) -> Option<Ipv4Addr> {
     (first <= next && next <= last).then(|| Ipv4Addr::from(next))
 }
 
-/// A namespace's name under the zone apex, as the zone view holds it: `<name>.min.internal`. The
-/// name passes through as declared, because the view normalizes what it is given.
-fn zone_name(name: &str) -> String {
-    format!("{name}.{}", zone_answer::ZONE_APEX)
-}
-
-/// The one form a box's registry name is compared in wherever it keys the box's published address:
-/// the answerer's allocations and releases ([`crate::net::answerer::box_zone_name`]), in-flight
-/// registrations ([`BoxRegistry::begin_registration`]), row name lookups
-/// ([`BoxRegistry::row_by_name`]), name-collision refusals ([`AllocationError::NameAlreadyHeld`])
-/// and withdrawal name proofs. Names are DNS labels, so the fold is ASCII lower-case: "Web" and
-/// "web" are one box to the answerer, and must be one to everything its hold is checked against.
-pub(crate) fn canonical_box_name(name: &str) -> String {
-    name.to_ascii_lowercase()
-}
-
-/// Whether `addr` is one an A answer in the box zone may carry: the host's shared loopback address,
-/// or an address from the reserved local range boxes are published at. Anything else, a box's
-/// switch lease inside the guest's fabric or an address another host holds, is not reachable from
-/// the host OS, so a name held only there answers NODATA. The same gate the native daemon's
-/// registry applies (`minimald::net::dns::is_host_answerable`), restated against the range's one
-/// definition in the switch crate so the two cannot drift.
-pub(crate) fn is_host_answerable(addr: Ipv4Addr) -> bool {
-    addr == Ipv4Addr::LOCALHOST || in_reserved_local_range(addr)
-}
-
-/// Whether `addr` falls in the reserved local range the address plan
-/// publishes boxes at.
-fn in_reserved_local_range(addr: Ipv4Addr) -> bool {
-    let (network, prefix) = switch::RESERVED_LOCAL_RANGE;
-    let host_bits = 32 - u32::from(prefix);
-    // A /0 range would mean "every address"; the shift below needs a
-    // network part to keep.
-    if host_bits >= 32 {
-        return true;
-    }
-    let mask = u32::MAX << host_bits;
-    u32::from(network) & mask == u32::from(addr) & mask
-}
-
 /// The read-only view of the published rows the egress gate decides by: the lookup a frame's source
 /// address resolves through. The view cannot add, replace or withdraw a row, so the component that
 /// reads guest frames never fills the table.
@@ -9600,7 +9360,7 @@ fn host_address_answers(registry: &BoxRegistry) -> BTreeMap<String, HostAddressA
                 (true, Some(address)) => HostAddressAnswer::Address(address),
             };
             (
-                crate::net::answerer::canonical(&format!("{name}.{}", zone_answer::ZONE_APEX)),
+                zoneanswerer::answerer::canonical(&format!("{name}.{}", zone_answer::ZONE_APEX)),
                 answer,
             )
         })
@@ -9621,7 +9381,7 @@ fn log_host_address_answer_changes(answers: &BTreeMap<String, HostAddressAnswer>
     for (name, answer) in answers {
         if last.get(name) != Some(answer) {
             tracing::debug!(
-                component = crate::net::answerer::COMPONENT,
+                component = zoneanswerer::answerer::COMPONENT,
                 name = %name,
                 answer = %answer.describe(),
                 "a host-address box's name answers anew"
@@ -9630,7 +9390,7 @@ fn log_host_address_answer_changes(answers: &BTreeMap<String, HostAddressAnswer>
     }
     for name in last.keys().filter(|name| !answers.contains_key(*name)) {
         tracing::debug!(
-            component = crate::net::answerer::COMPONENT,
+            component = zoneanswerer::answerer::COMPONENT,
             name = %name,
             "a host-address box's name is no longer held; it answers nothing"
         );
@@ -9679,16 +9439,16 @@ fn published_rows(registry: &BoxRegistry) -> Vec<zone_answer::RegisteredRow> {
             live: row.live,
             address_only: false,
             node_address: matches!(
-                host_address.get(&crate::net::answerer::canonical(name)),
+                host_address.get(&zoneanswerer::answerer::canonical(name)),
                 Some(HostAddressAnswer::Address(_))
             ),
         })
         .collect();
     for (name, address) in registry.dormant_creation_rows() {
-        if !crate::net::answerer::in_box_range(address) {
+        if !zoneanswerer::answerer::in_box_range(address) {
             continue;
         }
-        let row_name = crate::net::answerer::canonical(&name);
+        let row_name = zoneanswerer::answerer::canonical(&name);
         // A row that carries this address holds it already: a second claim
         // at it would put two boxes on one loopback address. A row of the
         // same name that carries an address holds the name's book entry.
@@ -9696,7 +9456,8 @@ fn published_rows(registry: &BoxRegistry) -> Vec<zone_answer::RegisteredRow> {
         // the dormant creation's claim.
         if rows.iter().any(|row| {
             row.address == Some(address)
-                || (row.address.is_some() && crate::net::answerer::canonical(&row.name) == row_name)
+                || (row.address.is_some()
+                    && zoneanswerer::answerer::canonical(&row.name) == row_name)
         }) {
             continue;
         }
@@ -9711,7 +9472,7 @@ fn published_rows(registry: &BoxRegistry) -> Vec<zone_answer::RegisteredRow> {
     rows
 }
 
-impl crate::net::answerer::OwnRows for BoxRegistry {
+impl zoneanswerer::answerer::OwnRows for BoxRegistry {
     fn answer_view(&self) -> zone_answer::ZoneView {
         own_zone_view_with(self, &host_address_answers(self))
     }
@@ -9731,12 +9492,12 @@ mod tests {
     use std::time::Duration;
 
     use boxes::IpProto;
-    use boxes::core::egress::FrameVerdict;
     use switch::SwitchSubnet;
     use tokio::io::AsyncWriteExt;
 
     use crate::net::egress_gate::test_support::{
-        DEADLINE, arp_frame, expect_frame, expect_silence, gate_over, ipv4_frame, send_frame,
+        DEADLINE, arp_frame, expect_frame, expect_silence, gate_decides, gate_over, ipv4_frame,
+        send_frame,
     };
 
     use super::*;
@@ -9875,6 +9636,13 @@ mod tests {
 
         // Re-registering an address replaces the row with the newest declaration, even a wider one:
         // whether a re-declaration may widen is the registering side's contract, not the table's.
+        let outside = ipv4_frame(
+            Ipv4Addr::new(100, 64, 0, 9).octets(),
+            6,
+            [203, 0, 113, 7],
+            443,
+        );
+        assert!(gate_decides(&registry, &outside).is_err());
         let restated = registry.register(BoxRegistration::new(
             "web",
             Ipv4Addr::new(100, 64, 0, 9),
@@ -9890,21 +9658,8 @@ mod tests {
             restated_row.egress() != web.egress(),
             "the re-registration replaced the row the gate resolves"
         );
-        let outside = boxes::core::egress::summarize(&ipv4_frame(
-            Ipv4Addr::new(100, 64, 0, 9).octets(),
-            6,
-            [203, 0, 113, 7],
-            443,
-        ));
-        assert!(matches!(
-            boxes::core::egress::verdict(&outside, web.egress()),
-            FrameVerdict::Drop(_)
-        ));
         assert!(
-            matches!(
-                boxes::core::egress::verdict(&outside, restated_row.egress()),
-                FrameVerdict::Admit
-            ),
+            gate_decides(&registry, &outside).is_ok(),
             "the re-registration's reach is what the gate now decides by"
         );
     }
@@ -9930,16 +9685,8 @@ mod tests {
                     dynamic_allowed_range: None,
                 })
                 .expect("the default plan hands out a client box");
-            let outside = boxes::core::egress::summarize(&ipv4_frame(
-                row.switch_addr().octets(),
-                6,
-                dest,
-                443,
-            ));
-            matches!(
-                boxes::core::egress::verdict(&outside, row.egress()),
-                FrameVerdict::Admit
-            )
+            let outside = ipv4_frame(row.switch_addr().octets(), 6, dest, 443);
+            gate_decides(&registry, &outside).is_ok()
         };
         let reach = |phase, opt_out, egress| reach_to(phase, opt_out, egress, [203, 0, 113, 7]);
 
@@ -10165,10 +9912,12 @@ mod tests {
                 dynamic_allowed_range: None,
             })
             .expect("the plan has an address for the first box");
-        assert!(
-            attachments.holds_id(web.box_id()),
-            "the box's id is held by its row's attachment, the half of the live \
-             set a source's delivery resolves through"
+        assert_eq!(
+            attachments
+                .by_source(web.switch_addr().octets())
+                .map(|attachment| attachment.box_id()),
+            Some(web.box_id()),
+            "the box's address resolves to its id through its row's attachment"
         );
 
         let refused = registry
@@ -10771,12 +10520,10 @@ mod tests {
         before
             .register_build_row(client_spec("build-web-1"), BuildRow::Grant)
             .expect("the plan has an address for the grant row");
-        // A directory at the temporary path stops the registry write from replacing it.
-        let blocker = dir.path().join(REGISTRY_FILE).with_extension("json.tmp");
-        std::fs::create_dir(&blocker).expect("block the registry write");
+        let taken = block_replacement(&dir.path().join(REGISTRY_FILE));
         assert!(before.withdraw_build_row("build-web-1").is_some());
         drop(before);
-        std::fs::remove_dir(&blocker).expect("unblock the registry write");
+        unblock_replacement(taken);
         let registry = std::fs::read_to_string(dir.path().join(REGISTRY_FILE))
             .expect("the registry file reads");
         assert!(registry.contains("build-web-1"), "the creation stays");
@@ -10884,6 +10631,103 @@ mod tests {
 
     fn persisted_registry(dir: &tempfile::TempDir) -> BoxRegistry {
         BoxRegistry::new(SUBNET).persisting_to(dir.path().join(REGISTRY_FILE))
+    }
+
+    /// Takes the staging names the next replacements of `path` in this process use, so those
+    /// replacements fail and leave `path` as it was. A staging name is
+    /// `.<file name>.<process id>.<number>.tmp`, and the number counts up per process.
+    fn block_replacement(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let probe_dir = tempfile::tempdir().expect("a temp dir");
+        let staged = paths::replace::StagedFile::write(&probe_dir.path().join("probe"), b"", 0o600)
+            .expect("a probe staging file");
+        let probe = std::fs::read_dir(probe_dir.path())
+            .expect("the probe dir reads")
+            .next()
+            .expect("the probe staging file is listed")
+            .expect("the entry reads")
+            .file_name();
+        drop(staged);
+        let probe = probe.to_string_lossy();
+        let next: u64 = probe
+            .trim_end_matches(".tmp")
+            .rsplit('.')
+            .next()
+            .and_then(|number| number.parse().ok())
+            .expect("the staging name ends in its number");
+        let name = path
+            .file_name()
+            .expect("a file path")
+            .to_string_lossy()
+            .into_owned();
+        (next + 1..next + 4097)
+            .map(|number| {
+                let taken =
+                    path.with_file_name(format!(".{name}.{}.{number}.tmp", std::process::id()));
+                std::fs::write(&taken, b"").expect("take a staging name");
+                taken
+            })
+            .collect()
+    }
+
+    fn unblock_replacement(taken: Vec<std::path::PathBuf>) {
+        for path in taken {
+            std::fs::remove_file(path).expect("free a staging name");
+        }
+    }
+
+    fn file_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("the dir reads")
+            .map(|entry| {
+                entry
+                    .expect("the entry reads")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn registry_file_is_whole_or_untouched() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join(REGISTRY_FILE);
+        let registry = persisted_registry(&dir);
+        registry
+            .register_client_box(client_spec("web"))
+            .expect("the plan has an address for the box");
+        let written = std::fs::read(&path).expect("the registry file reads");
+        let file: RegistryFile =
+            serde_json_lenient::from_slice(&written).expect("the file parses whole");
+        assert_eq!(file.boxes.len(), 1);
+
+        let taken = block_replacement(&path);
+        registry
+            .register_client_box(client_spec("api"))
+            .expect("the plan has an address for the box");
+        assert_eq!(
+            std::fs::read(&path).expect("the registry file reads"),
+            written,
+            "a failed replacement leaves the file as it was"
+        );
+        unblock_replacement(taken);
+
+        registry
+            .register_client_box(client_spec("db"))
+            .expect("the plan has an address for the box");
+        let file: RegistryFile =
+            serde_json_lenient::from_slice(&std::fs::read(&path).expect("the file reads"))
+                .expect("the file parses whole");
+        assert_eq!(file.boxes.len(), 3);
+        assert!(
+            file_names(dir.path())
+                .iter()
+                .all(|name| !name.ends_with(".tmp")),
+            "no staging file is left: {:?}",
+            file_names(dir.path())
+        );
     }
 
     #[test]
@@ -11143,7 +10987,7 @@ mod tests {
 
         // The row leaves memory before the drainer writes the file.
         wait_until(
-            || matches!(persisted_creations(dir.path()).as_slice(), [web] if !web.standing),
+            || matches!(vmhost::names::persisted_creations(dir.path()).as_slice(), [web] if !web.standing),
             "the dormant creation is persisted",
         );
         let again = persisted_registry(&dir);
@@ -11223,10 +11067,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("a temp dir");
         let path = dir.path().join(REGISTRY_FILE);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, b"half a file").expect("a stale temporary file");
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
-            .expect("a world-readable stale file");
 
         let registry = persisted_registry(&dir);
         registry
@@ -11239,8 +11079,10 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600, "the registry is its owner's alone");
         assert!(
-            !tmp.exists(),
-            "the temporary file was renamed over the registry"
+            file_names(dir.path())
+                .iter()
+                .all(|name| !name.ends_with(".tmp")),
+            "the staging file was renamed over the registry"
         );
         let file: RegistryFile =
             serde_json_lenient::from_slice(&std::fs::read(&path).expect("the file reads"))
@@ -12635,6 +12477,37 @@ mod tests {
     }
 
     #[test]
+    fn hand_out_draws_never_drawn_before_returned() {
+        let registry = BoxRegistry::new(carved());
+        let drawn: Vec<_> = (0..2)
+            .map(|index| {
+                let row = register_carved(&registry, &format!("box{index}"))
+                    .expect("the carved run has free addresses");
+                registry.table().mark_attributed(row.switch_addr().octets());
+                row
+            })
+            .collect();
+        let returned = &drawn[0];
+        destroy(&registry, returned);
+        registry.advance_clock(SWITCH_REUSE_QUARANTINE);
+
+        let next = register_carved(&registry, "next").expect("the carved run has free addresses");
+        assert_ne!(
+            next.switch_addr(),
+            returned.switch_addr(),
+            "a returned address waits while never-drawn addresses remain"
+        );
+        assert!(
+            drawn
+                .iter()
+                .all(|row| row.switch_addr() != next.switch_addr()),
+            "the next address is one never drawn"
+        );
+        let (first, last) = hand_out_run(carved());
+        assert!((first..=last).contains(&u32::from(next.switch_addr())));
+    }
+
+    #[test]
     fn refused_registration_returns_its_switch_address() {
         let registry = BoxRegistry::new(SUBNET);
         let mut withdrawn = registry.table().subscribe_row_withdrawals();
@@ -13284,10 +13157,15 @@ mod tests {
             third.box_id() != first.box_id() && third.box_id() != second.box_id(),
             "a box on the same name and addresses is a new box with a new id"
         );
+        let held: Vec<BoxId> = attachments
+            .rows()
+            .iter()
+            .map(|attachment| attachment.box_id())
+            .collect();
         assert!(
-            !attachments.holds_id(first.box_id())
-                && attachments.holds_id(second.box_id())
-                && attachments.holds_id(third.box_id()),
+            !held.contains(&first.box_id())
+                && held.contains(&second.box_id())
+                && held.contains(&third.box_id()),
             "the live attachments carry the new ids; the withdrawn id is never handed out again"
         );
     }
@@ -14444,6 +14322,111 @@ mod tests {
         assert!(absent.revoke.is_err() && absent.forget.is_err());
     }
 
+    /// The proxy's box table, served at `path` by the proxy's own control socket on `runtime`.
+    fn proxy_table_at(
+        runtime: &tokio::runtime::Runtime,
+        path: &std::path::Path,
+    ) -> Arc<bep::boxes::Boxes> {
+        let boxes = Arc::new(bep::boxes::Boxes::new());
+        let control = runtime.block_on(async {
+            bep::control::Control::bind(path, Default::default(), Arc::clone(&boxes))
+                .expect("the proxy's control socket binds")
+        });
+        runtime.spawn(control.run());
+        boxes
+    }
+
+    #[test]
+    fn proxy_table_follows_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bep").join("control.sock");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let proxy = proxy_table_at(&runtime, &path);
+        let attachments = crate::bep_attach::Attachments::new();
+        let registry = BoxRegistry::new(SUBNET)
+            .feeding_proxy_attachments(attachments.clone())
+            .with_proxy_control(Some(path.clone()));
+        let credentialed = |name: &str| ClientBoxSpec {
+            credentialed_upstream: Some(boxes::CredentialedUpstream::default()),
+            ..client_spec(name)
+        };
+        let web = registry
+            .register_client_box(credentialed("web"))
+            .expect("the plan has an address for the first box");
+        let db = registry
+            .register_client_box(credentialed("db"))
+            .expect("the plan has an address for the second box");
+        let (web_hex, db_hex) = (box_id_hex(web.box_id()), box_id_hex(db.box_id()));
+        // The box's creator registers its declared egress, as `min` does at the box's start.
+        for id in [&web_hex, &db_hex] {
+            exchange_control(
+                &path,
+                "register_box",
+                &serde_json::json!({
+                    "op": "register_box",
+                    "box_id": id,
+                    "egress": ["api.github.com"],
+                    "stance": "own_ip",
+                }),
+            )
+            .expect("the proxy registers the box");
+        }
+        for (row, hex) in [(&web, &web_hex), (&db, &db_hex)] {
+            assert_eq!(
+                attachments
+                    .by_source(row.switch_addr().octets())
+                    .map(|attachment| box_id_hex(attachment.box_id())),
+                Some(hex.clone()),
+                "the host stamps the box's own id on a delivery from its address"
+            );
+            assert_eq!(
+                proxy.attribution(hex),
+                bep::redeem::Attribution::OwnIp(hex.clone()),
+                "the proxy's table holds the running box"
+            );
+        }
+
+        registry
+            .withdraw_client_box("web", web.switch_addr(), web.loopback_addr(), None)
+            .expect("the withdrawing client is the row's creator")
+            .expect("the box's row was live");
+        assert!(
+            attachments.by_source(web.switch_addr().octets()).is_none(),
+            "the ended box's address resolves to no box id"
+        );
+        let deadline = std::time::Instant::now() + DEADLINE;
+        while proxy.get(&web_hex).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the proxy's table still holds the destroyed box after {DEADLINE:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            proxy.attribution(&web_hex),
+            bep::redeem::Attribution::NoLiveBox,
+            "the proxy attributes the ended box's next request to no live box"
+        );
+        assert!(
+            proxy.egress(&web_hex).is_empty(),
+            "the ended box has no declared egress, so its next request is refused"
+        );
+        assert_eq!(
+            proxy.attribution(&db_hex),
+            bep::redeem::Attribution::OwnIp(db_hex.clone()),
+            "the running sibling stays in the proxy's table"
+        );
+        assert_eq!(
+            proxy
+                .kept()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            [db_hex],
+            "the proxy keeps only the running box for its next start"
+        );
+    }
+
     #[test]
     fn live_boxes_names_every_box_the_registry_holds() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14804,7 +14787,6 @@ mod tests {
         for source in [
             "running box",
             "stopped box that can resume",
-            "attachment",
             "revocation record",
         ] {
             assert!(text.contains(source), "the refusal names {source}: {text}");
@@ -15104,7 +15086,7 @@ mod tests {
         assert_eq!(binder.open(), vec![(node, web)]);
         assert_eq!(registry.node_mirror().bound_ports(), vec![web]);
 
-        for port in [proxy, crate::net::answerer::DEFAULT_ANSWERER_PORT] {
+        for port in [proxy, zoneanswerer::answerer::DEFAULT_ANSWERER_PORT] {
             assert_eq!(
                 registry.mirror_notice(listening(port)),
                 MirrorOutcome::RefusedInfrastructure,
@@ -15129,7 +15111,7 @@ mod tests {
         );
         assert!(
             !binder.calls().iter().any(|(call, _, port)| *call == "bind"
-                && *port == crate::net::answerer::DEFAULT_ANSWERER_PORT),
+                && *port == zoneanswerer::answerer::DEFAULT_ANSWERER_PORT),
             "the in-VM daemon's socket is never bound"
         );
     }
@@ -15840,14 +15822,11 @@ mod tests {
         assert!(before.admit_host_ip_box(retired, None));
         let path = dir.path().join(HOST_IP_RULES_FILE);
         assert!(path.exists(), "the admit persists the rules");
-        // A directory where the write puts its temporary file makes the
-        // write fail.
-        let blocker = path.with_extension("json.tmp");
-        std::fs::create_dir(&blocker).unwrap();
+        let taken = block_replacement(&path);
         assert!(before.retire_host_ip_box(retired, HostIpBoxEnd::Stopped));
         assert!(!path.exists(), "a failed write removes the stale file");
         drop(before);
-        std::fs::remove_dir(&blocker).unwrap();
+        unblock_replacement(taken);
 
         let after = persisted_registry(&dir);
         let outcome = after.reconcile_host_ip_boxes(
@@ -17211,5 +17190,249 @@ mod tests {
         registry.table().adopt_node_baseline(&mixed);
         assert_eq!(blocks(&mixed), 2);
         assert_eq!(kernel_of(&registry).config().baseline.len(), blocks(&mixed));
+    }
+
+    fn client_box(name: &str) -> ClientBoxSpec {
+        ClientBoxSpec {
+            name: name.into(),
+            ingress_ports: vec![],
+            egress: None,
+            credentialed_upstream: None,
+            dynamic_ingress: None,
+            dynamic_allowed_range: None,
+        }
+    }
+
+    fn own_rows(registry: &BoxRegistry) -> Vec<zone_answer::RegisteredRow> {
+        zoneanswerer::answerer::OwnRows::published_rows(registry)
+    }
+
+    /// The address `name.min.internal` answers from the node's own rows, `None` for a name the
+    /// rows hold with no address, which answers NODATA.
+    fn own_answer(registry: &BoxRegistry, name: &str) -> Option<Option<Ipv4Addr>> {
+        let view = zoneanswerer::answerer::own_zone_view(registry);
+        view.rows()
+            .find(|(held, _)| *held == zone_name(name))
+            .map(|(_, row)| row.address)
+    }
+
+    /// A withdrawn box whose creation the registry keeps publishes its loopback address as an
+    /// address-only row, so the name service keeps the address claimed for the box's resume.
+    #[test]
+    fn a_dormant_creation_keeps_its_loopback_in_the_zone_view() {
+        let registry = BoxRegistry::new(SUBNET);
+        let web = registry
+            .register_client_box(client_box("web"))
+            .expect("the plan has an address for the box");
+        assert!(registry.withdraw(web.switch_addr()).is_some());
+        assert!(registry.row_by_name("web").is_none(), "the row is gone");
+
+        let rows = own_rows(&registry);
+        assert!(
+            rows.contains(&zone_answer::RegisteredRow {
+                name: "web.min.internal".to_string(),
+                address: Some(web.loopback_addr()),
+                live: false,
+                address_only: true,
+                node_address: false,
+            }),
+            "{rows:?}"
+        );
+    }
+
+    /// A dormant creation's row claims its address and holds no name. A row that already carries
+    /// the address stops the claim, because two rows on one loopback address would each answer for
+    /// it.
+    #[test]
+    fn a_dormant_creation_claims_only_an_address_no_row_carries() {
+        let registry = BoxRegistry::new(SUBNET);
+        let web = registry
+            .register_client_box(client_box("web"))
+            .expect("the plan has an address for the box");
+        assert!(registry.withdraw(web.switch_addr()).is_some());
+        registry.hold_box_name("web", None);
+        let dormant = zone_answer::RegisteredRow {
+            name: "web.min.internal".to_string(),
+            address: Some(web.loopback_addr()),
+            live: false,
+            address_only: true,
+            node_address: false,
+        };
+        assert!(
+            own_rows(&registry).contains(&dormant),
+            "a name hold with no address does not stop the dormant claim"
+        );
+
+        registry
+            .register_client_box_at(client_box("peer"), web.loopback_addr())
+            .expect("a fresh box takes the dormant creation's address");
+        let rows = own_rows(&registry);
+        assert!(
+            !rows.contains(&dormant),
+            "a row that carries the address keeps it alone: {rows:?}"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.address == Some(web.loopback_addr()))
+                .count(),
+            1
+        );
+    }
+
+    /// After the creator renames a box, the rows the node publishes carry the box under the new
+    /// name at the same address, and the old name is gone.
+    #[test]
+    fn a_renamed_box_publishes_under_its_new_name() {
+        let registry = BoxRegistry::new(SUBNET);
+        let web = registry
+            .register_client_box(client_box("web"))
+            .expect("the plan has an address for the box");
+        registry
+            .rename_client_box(
+                "front",
+                web.switch_addr(),
+                web.loopback_addr(),
+                web.box_id(),
+            )
+            .expect("the creator's rename moves the row");
+
+        let rows = own_rows(&registry);
+        assert!(
+            rows.iter().any(|row| row.name == "front.min.internal"
+                && row.address == Some(web.loopback_addr())
+                && row.live
+                && !row.address_only),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().all(|row| row.name != "web.min.internal"),
+            "{rows:?}"
+        );
+    }
+
+    fn host_address_node() -> (BoxRegistry, Ipv4Addr) {
+        let registry =
+            BoxRegistry::new(SUBNET).with_mirror_binder(Arc::new(TestMirrorBinder::default()));
+        registry.register_node_namespace(7654);
+        (registry, Ipv4Addr::new(127, 0, 64, 200))
+    }
+
+    fn host_address_session(n: u8) -> boxes::SessionId {
+        boxes::SessionId::parse_str(&format!("00000000-0000-4000-8000-0000000001{n:02}"))
+            .expect("a session id")
+    }
+
+    #[test]
+    fn host_address_name_answers_node_loopback_on_vm_host() {
+        let (registry, node) = host_address_node();
+        let web = host_address_session(1);
+
+        registry.hold_box_name("web", Some(web));
+        assert_eq!(
+            own_answer(&registry, "web"),
+            Some(None),
+            "a held name whose box is not running answers NODATA",
+        );
+
+        assert!(registry.admit_host_ip_box(web, None));
+        assert_eq!(
+            own_answer(&registry, "web"),
+            Some(None),
+            "a running box whose node's binds are not mirrored answers NODATA",
+        );
+
+        registry.open_node_mirror(node).expect("the mirror opens");
+        assert_eq!(
+            own_answer(&registry, "web"),
+            Some(None),
+            "the binds are not mirrored until the range probe passes",
+        );
+        registry.node_mirror().set_range_probe(true);
+        assert_eq!(
+            own_answer(&registry, "web"),
+            Some(Some(node)),
+            "a running host-address box answers its node's address"
+        );
+
+        let rows = own_rows(&registry);
+        let row = rows
+            .iter()
+            .find(|row| row.name == "web.min.internal")
+            .expect("the held name publishes");
+        assert_eq!(row.address, Some(node));
+        assert!(row.live && row.node_address, "{row:?}");
+
+        // A failing probe pings a table change, so the installed service drops the node's address
+        // without waiting for a recheck.
+        let pings = registry.subscribe_table_pings();
+        registry.set_node_range_probe(false);
+        assert!(
+            pings.try_recv().is_ok(),
+            "a failing range probe pinged no table change"
+        );
+        assert_eq!(
+            own_answer(&registry, "web"),
+            Some(None),
+            "a failing range probe unbinds, so the name answers NODATA",
+        );
+        while pings.try_recv().is_ok() {}
+        registry.set_node_range_probe(false);
+        assert!(
+            pings.try_recv().is_err(),
+            "a repeated failing verdict changed nothing, yet pinged"
+        );
+        registry.set_node_range_probe(true);
+        assert!(
+            pings.try_recv().is_ok(),
+            "a passing range probe pinged no table change"
+        );
+        assert_eq!(own_answer(&registry, "web"), Some(Some(node)));
+
+        assert!(registry.retire_host_ip_box(web, HostIpBoxEnd::Destroyed));
+        assert_eq!(
+            own_answer(&registry, "web"),
+            Some(None),
+            "the node's last running host-address box ended, so its name answers NODATA",
+        );
+        let rows = own_rows(&registry);
+        let row = rows
+            .iter()
+            .find(|row| row.name == "web.min.internal")
+            .expect("the held name still publishes");
+        assert_eq!(row.address, None);
+        assert!(!row.node_address, "{row:?}");
+    }
+
+    #[test]
+    fn two_host_address_boxes_answer_one_node_address() {
+        let (registry, node) = host_address_node();
+        let (web, api) = (host_address_session(1), host_address_session(2));
+        registry.open_node_mirror(node).expect("the mirror opens");
+        registry.node_mirror().set_range_probe(true);
+        registry.hold_box_name("web", Some(web));
+        registry.hold_box_name("api", Some(api));
+        assert!(registry.admit_host_ip_box(web, None));
+        assert!(registry.admit_host_ip_box(api, None));
+
+        assert_eq!(own_answer(&registry, "web"), Some(Some(node)));
+        assert_eq!(own_answer(&registry, "api"), Some(Some(node)));
+        let rows = own_rows(&registry);
+        for name in ["web.min.internal", "api.min.internal"] {
+            assert!(
+                rows.iter().any(|row| row.name == name
+                    && row.address == Some(node)
+                    && row.live
+                    && row.node_address),
+                "{name} publishes the node's address: {rows:?}"
+            );
+        }
+
+        assert!(registry.retire_host_ip_box(web, HostIpBoxEnd::Destroyed));
+        assert_eq!(
+            own_answer(&registry, "web"),
+            Some(None),
+            "the ended box's name answers NODATA"
+        );
+        assert_eq!(own_answer(&registry, "api"), Some(Some(node)));
     }
 }

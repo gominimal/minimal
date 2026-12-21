@@ -17,12 +17,6 @@ license.workspace = true
 name = "min"
 path = "src/main.rs"
 
-[features]
-# Off by default: gates the `mesh` CLI subcommand. WireGuard mesh (UC7 / UC2b-A)
-# is deferred for now; the daemon-side `direct-tcpip` handler needs no feature
-# and is served in every build.
-remote-access = []
-
 [dependencies]
 anyhow.workspace = true
 async-compression.workspace = true
@@ -108,14 +102,13 @@ url.workspace = true
 uuid.workspace = true
 user-policy.workspace = true
 version.workspace = true
+# A VM's saved state, lifecycle states, saved box names, file names, stop and
+# the mirror collisions read, without the VM program.
+vmhost.workspace = true
 # Wipes the raw token reply `min auth login` reads from GitHub.
 zeroize.workspace = true
-
-# default-features = false drops minvmd's `libkrun` feature: the CLI only uses
-# the client helpers (sock/lifecycle) and calls no krun code, so it must not
-# inherit libkrun's `#[link]` load command (would make it unloadable without
-# libkrun).
-minvmd = { path = "../minvmd", default-features = false }
+# The box-name service's constants, channel path and status.
+zoneanswerer.workspace = true
 ot.workspace = true
 inquire.workspace = true
 
@@ -134,7 +127,6 @@ unicode-width.workspace = true
 # stands in for the user's terminal in the attach tests.
 insta.workspace = true
 nix = { workspace = true, features = ["term"] }
-minvmd = { path = "../minvmd", default-features = false, features = ["test-support"] }
 # The property test that no output mode writes a secret's value (BCLI-063).
 proptest.workspace = true
 # Minted CA certificates for the `trusted_cas` tests.

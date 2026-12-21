@@ -1,0 +1,338 @@
+[
+  {
+    "rules": [
+      "icmp only"
+    ],
+    "connections": [
+      "icmp 127.0.0.1",
+      "icmp 169.254.169.254"
+    ],
+    "today": "admit",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-001",
+    "why": "The box's compiled rules admit link-local and loopback addresses. The daemon's relay and hostname proxy decide by the shared decision, which refuses them for every box, whatever its rules allow."
+  },
+  {
+    "rules": [
+      "no policy",
+      "no egress section",
+      "allow all",
+      "deny only",
+      "credentialed upstream"
+    ],
+    "connections": [
+      "icmp 127.0.0.1",
+      "icmp 169.254.169.254",
+      "tcp 127.0.0.1:443",
+      "tcp 127.0.0.1:53",
+      "tcp 127.0.0.1:80",
+      "tcp 127.0.0.1:8118",
+      "tcp 169.254.169.254:443",
+      "tcp 169.254.169.254:53",
+      "tcp 169.254.169.254:80",
+      "tcp 169.254.169.254:8118",
+      "udp 127.0.0.1:123",
+      "udp 127.0.0.1:53",
+      "udp 169.254.169.254:123",
+      "udp 169.254.169.254:53"
+    ],
+    "today": "admit",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-001",
+    "why": "The box's compiled rules admit link-local and loopback addresses. The daemon's relay and hostname proxy decide by the shared decision, which refuses them for every box, whatever its rules allow."
+  },
+  {
+    "rules": [
+      "public web over tcp"
+    ],
+    "connections": [
+      "icmp 127.0.0.1",
+      "icmp 169.254.169.254",
+      "udp 127.0.0.1:123",
+      "udp 127.0.0.1:53",
+      "udp 169.254.169.254:123",
+      "udp 169.254.169.254:53"
+    ],
+    "today": "drop egress-undeclared-protocol",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-001",
+    "why": "The box's compiled rules refuse link-local and loopback addresses under their own rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses them first, as infrastructure."
+  },
+  {
+    "rules": [
+      "icmp only"
+    ],
+    "connections": [
+      "tcp 127.0.0.1:443",
+      "tcp 127.0.0.1:53",
+      "tcp 127.0.0.1:80",
+      "tcp 127.0.0.1:8118",
+      "tcp 169.254.169.254:443",
+      "tcp 169.254.169.254:53",
+      "tcp 169.254.169.254:80",
+      "tcp 169.254.169.254:8118",
+      "udp 127.0.0.1:123",
+      "udp 127.0.0.1:53",
+      "udp 169.254.169.254:123",
+      "udp 169.254.169.254:53"
+    ],
+    "today": "drop egress-undeclared-protocol",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-001",
+    "why": "The box's compiled rules refuse link-local and loopback addresses under their own rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses them first, as infrastructure."
+  },
+  {
+    "rules": [
+      "allow nothing",
+      "private lan with a denied block",
+      "the switch block"
+    ],
+    "connections": [
+      "icmp 127.0.0.1",
+      "icmp 169.254.169.254",
+      "tcp 127.0.0.1:443",
+      "tcp 127.0.0.1:53",
+      "tcp 127.0.0.1:80",
+      "tcp 127.0.0.1:8118",
+      "tcp 169.254.169.254:443",
+      "tcp 169.254.169.254:53",
+      "tcp 169.254.169.254:80",
+      "tcp 169.254.169.254:8118",
+      "udp 127.0.0.1:123",
+      "udp 127.0.0.1:53",
+      "udp 169.254.169.254:123",
+      "udp 169.254.169.254:53"
+    ],
+    "today": "drop egress-undeclared-subnet",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-001",
+    "why": "The box's compiled rules refuse link-local and loopback addresses under their own rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses them first, as infrastructure."
+  },
+  {
+    "rules": [
+      "public web over tcp"
+    ],
+    "connections": [
+      "tcp 127.0.0.1:443",
+      "tcp 127.0.0.1:53",
+      "tcp 127.0.0.1:80",
+      "tcp 127.0.0.1:8118",
+      "tcp 169.254.169.254:443",
+      "tcp 169.254.169.254:53",
+      "tcp 169.254.169.254:80",
+      "tcp 169.254.169.254:8118"
+    ],
+    "today": "drop egress-undeclared-subnet",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-001",
+    "why": "The box's compiled rules refuse link-local and loopback addresses under their own rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses them first, as infrastructure."
+  },
+  {
+    "rules": [
+      "icmp only"
+    ],
+    "connections": [
+      "icmp 100.100.0.1"
+    ],
+    "today": "admit",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-001",
+    "why": "The box's compiled rules decide an address in 100.64.0.0/10 outside the box network. The daemon's relay and hostname proxy decide by the shared decision, which refuses it for every box."
+  },
+  {
+    "rules": [
+      "no policy",
+      "no egress section",
+      "allow all",
+      "deny only",
+      "the switch block",
+      "credentialed upstream"
+    ],
+    "connections": [
+      "icmp 100.100.0.1",
+      "tcp 100.100.0.1:443",
+      "tcp 100.100.0.1:53",
+      "tcp 100.100.0.1:80",
+      "tcp 100.100.0.1:8118",
+      "udp 100.100.0.1:123",
+      "udp 100.100.0.1:53"
+    ],
+    "today": "admit",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-001",
+    "why": "The box's compiled rules decide an address in 100.64.0.0/10 outside the box network. The daemon's relay and hostname proxy decide by the shared decision, which refuses it for every box."
+  },
+  {
+    "rules": [
+      "public web over tcp"
+    ],
+    "connections": [
+      "icmp 100.100.0.1",
+      "udp 100.100.0.1:123",
+      "udp 100.100.0.1:53"
+    ],
+    "today": "drop egress-undeclared-protocol",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-001",
+    "why": "The box's compiled rules refuse an address in 100.64.0.0/10 outside the box network. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as infrastructure."
+  },
+  {
+    "rules": [
+      "icmp only"
+    ],
+    "connections": [
+      "tcp 100.100.0.1:443",
+      "tcp 100.100.0.1:53",
+      "tcp 100.100.0.1:80",
+      "tcp 100.100.0.1:8118",
+      "udp 100.100.0.1:123",
+      "udp 100.100.0.1:53"
+    ],
+    "today": "drop egress-undeclared-protocol",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-001",
+    "why": "The box's compiled rules refuse an address in 100.64.0.0/10 outside the box network. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as infrastructure."
+  },
+  {
+    "rules": [
+      "allow nothing",
+      "private lan with a denied block"
+    ],
+    "connections": [
+      "icmp 100.100.0.1",
+      "tcp 100.100.0.1:443",
+      "tcp 100.100.0.1:53",
+      "tcp 100.100.0.1:80",
+      "tcp 100.100.0.1:8118",
+      "udp 100.100.0.1:123",
+      "udp 100.100.0.1:53"
+    ],
+    "today": "drop egress-undeclared-subnet",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-001",
+    "why": "The box's compiled rules refuse an address in 100.64.0.0/10 outside the box network. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as infrastructure."
+  },
+  {
+    "rules": [
+      "public web over tcp"
+    ],
+    "connections": [
+      "tcp 100.100.0.1:443",
+      "tcp 100.100.0.1:53",
+      "tcp 100.100.0.1:80",
+      "tcp 100.100.0.1:8118"
+    ],
+    "today": "drop egress-undeclared-subnet",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-001",
+    "why": "The box's compiled rules refuse an address in 100.64.0.0/10 outside the box network. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as infrastructure."
+  },
+  {
+    "rules": [
+      "public web over tcp"
+    ],
+    "connections": [
+      "icmp 10.1.2.3",
+      "icmp 10.9.0.1",
+      "icmp 172.16.0.1",
+      "icmp 192.168.1.1",
+      "udp 10.1.2.3:123",
+      "udp 10.1.2.3:53",
+      "udp 10.9.0.1:123",
+      "udp 10.9.0.1:53",
+      "udp 172.16.0.1:123",
+      "udp 172.16.0.1:53",
+      "udp 192.168.1.1:123",
+      "udp 192.168.1.1:53"
+    ],
+    "today": "drop egress-undeclared-protocol",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-005",
+    "why": "The box's compiled rules refuse a private address its allowed subnets do not cover by the protocol or subnet rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as a private address."
+  },
+  {
+    "rules": [
+      "allow nothing",
+      "the switch block"
+    ],
+    "connections": [
+      "icmp 10.1.2.3",
+      "icmp 10.9.0.1",
+      "icmp 172.16.0.1",
+      "icmp 192.168.1.1",
+      "tcp 10.1.2.3:443",
+      "tcp 10.1.2.3:53",
+      "tcp 10.1.2.3:80",
+      "tcp 10.1.2.3:8118",
+      "tcp 10.9.0.1:443",
+      "tcp 10.9.0.1:53",
+      "tcp 10.9.0.1:80",
+      "tcp 10.9.0.1:8118",
+      "tcp 172.16.0.1:443",
+      "tcp 172.16.0.1:53",
+      "tcp 172.16.0.1:80",
+      "tcp 172.16.0.1:8118",
+      "tcp 192.168.1.1:443",
+      "tcp 192.168.1.1:53",
+      "tcp 192.168.1.1:80",
+      "tcp 192.168.1.1:8118",
+      "udp 10.1.2.3:123",
+      "udp 10.1.2.3:53",
+      "udp 10.9.0.1:123",
+      "udp 10.9.0.1:53",
+      "udp 172.16.0.1:123",
+      "udp 172.16.0.1:53",
+      "udp 192.168.1.1:123",
+      "udp 192.168.1.1:53"
+    ],
+    "today": "drop egress-undeclared-subnet",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-005",
+    "why": "The box's compiled rules refuse a private address its allowed subnets do not cover by the protocol or subnet rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as a private address."
+  },
+  {
+    "rules": [
+      "private lan with a denied block"
+    ],
+    "connections": [
+      "icmp 172.16.0.1",
+      "tcp 172.16.0.1:443",
+      "tcp 172.16.0.1:53",
+      "tcp 172.16.0.1:80",
+      "tcp 172.16.0.1:8118",
+      "udp 172.16.0.1:123",
+      "udp 172.16.0.1:53"
+    ],
+    "today": "drop egress-undeclared-subnet",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-005",
+    "why": "The box's compiled rules refuse a private address its allowed subnets do not cover by the protocol or subnet rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as a private address."
+  },
+  {
+    "rules": [
+      "public web over tcp"
+    ],
+    "connections": [
+      "tcp 10.1.2.3:443",
+      "tcp 10.1.2.3:53",
+      "tcp 10.1.2.3:80",
+      "tcp 10.1.2.3:8118",
+      "tcp 10.9.0.1:443",
+      "tcp 10.9.0.1:53",
+      "tcp 10.9.0.1:80",
+      "tcp 10.9.0.1:8118",
+      "tcp 172.16.0.1:443",
+      "tcp 172.16.0.1:53",
+      "tcp 172.16.0.1:80",
+      "tcp 172.16.0.1:8118",
+      "tcp 192.168.1.1:443",
+      "tcp 192.168.1.1:53",
+      "tcp 192.168.1.1:80",
+      "tcp 192.168.1.1:8118"
+    ],
+    "today": "drop egress-undeclared-subnet",
+    "shared": "drop egress-infrastructure-destination",
+    "requirement": "ORP-005",
+    "why": "The box's compiled rules refuse a private address its allowed subnets do not cover by the protocol or subnet rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as a private address."
+  }
+]
