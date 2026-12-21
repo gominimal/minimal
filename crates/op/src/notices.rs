@@ -3,7 +3,6 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use lcache::{Cache, LocalDir};
@@ -140,14 +139,10 @@ pub fn record(cache: &Cache<LocalDir>, source_sha256: &str, root: &Path) -> io::
         files: scan(root)?,
     };
     let json = serde_json_lenient::to_string_pretty(&notices).map_err(io::Error::other)?;
-    // Write then rename so a reader never sees a partial record. The temp name is unique per
-    // process and per write, so concurrent writers never share a temp file. A record that a
-    // racing writer already published is identical.
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &path)?;
+    // A reader never sees a partial record. A record that a racing writer already published is
+    // identical.
+    paths::replace::replace_file(&path, json.as_bytes(), 0o644)
+        .map_err(paths::replace::ReplaceError::into_io_error)?;
     Ok(path)
 }
 

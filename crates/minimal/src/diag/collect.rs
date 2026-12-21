@@ -21,7 +21,8 @@ pub struct DiagPaths {
     /// `<state>/minimal` (or the `--minimal-dir` override).
     pub state: PathBuf,
     pub cache: PathBuf,
-    /// Where `min mesh join` writes its enrolment file.
+    /// The mesh enrolment file. min writes none, so the bundle reads one only when an older install
+    /// left it.
     pub mesh_enrolment: PathBuf,
     /// The invoking directory (disk-full there breaks the bundle write).
     pub cwd: PathBuf,
@@ -311,7 +312,7 @@ async fn logs_with_audit(
             "run.log",
             "boot.log",
             BEP_LOG_FILE,
-            minvmd::diag::ZONE_TABLE_FILE,
+            vmhost::names::ZONE_TABLE_FILE,
         ] {
             let dest = format!("providers/{name}/{file_name}");
             match w
@@ -955,7 +956,7 @@ fn vm_of_entry(name: &str) -> Option<String> {
 /// `std::fs`), so callers run it on a blocking thread.
 fn host_status(vm: Option<&str>, dir: &Path) -> HostStatus {
     // `StateDir::new` runs `create_dir_all`, so probing a deleted host directory would recreate it.
-    let state_dir = minvmd::state::StateDir::open_existing(dir.to_path_buf());
+    let state_dir = vmhost::state::StateDir::open_existing(dir.to_path_buf());
     let (state, state_read_error) = match std::fs::read_to_string(state_dir.state_path()) {
         Ok(s) => match s.parse::<toml::Table>() {
             Ok(table) => (Some(table), None),

@@ -156,6 +156,74 @@ impl Hash for SandboxMapped {
     }
 }
 
+/// What a rootfs layer is, for link order: the package it comes from, the outputs of a subset of
+/// that package (none for the whole package), and an id that tells apart two layers agreeing on
+/// both, such as the layer's spec hash.
+///
+/// Layers are hardlinked into the rootfs first-writer-wins, so their order decides which file
+/// stays at a path that two layers ship. Named layers link in ascending `LayerName` order:
+/// package name, then outputs, then id. The order depends only on what the box declares, never on
+/// where a layer sits on the host, so the same inputs give the same box whether a dependency was
+/// cached, fetched or built in this run.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LayerName {
+    package: String,
+    outputs: Vec<String>,
+    id: String,
+}
+
+impl LayerName {
+    /// The name of a layer of `package`, or of the subset of it made of `outputs` when there are
+    /// any. The outputs are sorted, so their order in a declaration does not matter.
+    pub fn new<O, S>(package: impl Into<String>, outputs: O, id: impl Into<String>) -> Self
+    where
+        O: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut outputs: Vec<String> = outputs.into_iter().map(Into::into).collect();
+        outputs.sort();
+        outputs.dedup();
+        Self {
+            package: package.into(),
+            outputs,
+            id: id.into(),
+        }
+    }
+
+    /// The package the layer comes from.
+    #[must_use]
+    pub fn package(&self) -> &str {
+        &self.package
+    }
+
+    /// The outputs of the subset the layer is, sorted; empty for a whole package.
+    #[must_use]
+    pub fn outputs(&self) -> &[String] {
+        &self.outputs
+    }
+}
+
+impl std::fmt::Display for LayerName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.package)?;
+        if !self.outputs.is_empty() {
+            write!(f, "[{}]", self.outputs.join(","))?;
+        }
+        Ok(())
+    }
+}
+
+/// A layer of the rootfs. A set of them iterates in link order: unnamed layers first, by host
+/// path, then named layers by [`LayerName`].
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RootfsLayer {
+    /// What the layer is. `None` for a layer that only has a host path, such as a session's;
+    /// such a layer is ordered by that path.
+    pub name: Option<LayerName>,
+    /// Where the layer's contents are on the host.
+    pub mapped: SandboxMapped,
+}
+
 /// The different ways the working directory in the sandbox is to be setup.
 #[derive(Debug)]
 pub enum WdSetup {
@@ -341,11 +409,12 @@ pub struct Config {
     ///    given path are created but empty, and the given path is bind-mounted
     ///    into the sandbox.
     pub wd: WdSetup,
-    /// The set of files that should be mapped into the root filesystem of the sandbox.
+    /// The layers mapped into the root filesystem of the sandbox.
     ///
-    /// `BTreeSet`: iteration order is assembly order (entries are hardlinked
-    /// first-writer-wins), so it must be deterministic across processes.
-    pub rootfs: BTreeSet<SandboxMapped>,
+    /// Iteration order is link order: layers are hardlinked first-writer-wins, so the order
+    /// decides which layer's file stays where two ship the same path. Named layers are ordered
+    /// by [`LayerName`], not by host path (see [`RootfsLayer`]).
+    pub rootfs: BTreeSet<RootfsLayer>,
 
     /// Synthesize the host's resolver into the sandbox, when no provider
     /// decides the network; a provider's plan names its own.
@@ -735,14 +804,32 @@ impl Config {
         self
     }
 
-    /// Adds the set of [SandboxMapped] objects to the root fs.
+    /// Adds the set of [SandboxMapped] objects to the root fs as unnamed layers, which link in
+    /// host-path order before any named layer.
     pub fn with_rootfs<I: Iterator<Item = SandboxMapped>>(mut self, rootfs: I) -> Self {
-        self.rootfs.extend(rootfs);
+        self.rootfs
+            .extend(rootfs.map(|mapped| RootfsLayer { name: None, mapped }));
         self
     }
-    /// Adds the given [SandboxMapped] object to the root fs.
+    /// Adds the given [SandboxMapped] object to the root fs as an unnamed layer.
     pub fn with_add_rootfs(mut self, file: SandboxMapped) -> Self {
-        self.rootfs.insert(file);
+        self.rootfs.insert(RootfsLayer {
+            name: None,
+            mapped: file,
+        });
+        self
+    }
+    /// Adds named layers to the root fs. They link in [`LayerName`] order, whatever their host
+    /// paths, so a package build's box does not depend on where its dependencies sit on the host.
+    pub fn with_named_rootfs<I: IntoIterator<Item = (LayerName, SandboxMapped)>>(
+        mut self,
+        layers: I,
+    ) -> Self {
+        self.rootfs
+            .extend(layers.into_iter().map(|(name, mapped)| RootfsLayer {
+                name: Some(name),
+                mapped,
+            }));
         self
     }
     /// Sets what this sandbox's network looks like when no provider decides it.
@@ -1112,6 +1199,51 @@ fn fit_box_name(name: &str, budget: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A layer's place in link order comes from its name, never its host path: the same layers
+    /// at other temporary paths, added in another order, link in the same order. A subset's
+    /// outputs are one name in any order.
+    #[test]
+    fn named_layers_link_in_name_order_whatever_their_paths() {
+        let gawk_bin = |outputs: [&str; 2]| LayerName::new("gawk", outputs, "h3");
+        assert_eq!(gawk_bin(["man", "bin"]), gawk_bin(["bin", "man"]));
+        assert_eq!(gawk_bin(["man", "bin"]).to_string(), "gawk[bin,man]");
+
+        let layers = |paths: [&str; 3]| {
+            [
+                LayerName::new("gawk-bootstrap", std::iter::empty::<String>(), "h1"),
+                LayerName::new("gawk", std::iter::empty::<String>(), "h2"),
+                gawk_bin(["bin", "man"]),
+            ]
+            .into_iter()
+            .zip(paths.map(|p| SandboxMapped::Dir(PathBuf::from(p))))
+        };
+        let link_order = |config: &Config| -> Vec<String> {
+            config
+                .rootfs
+                .iter()
+                .map(|l| l.name.as_ref().expect("named").to_string())
+                .collect()
+        };
+        let cached = Config::new("a").with_named_rootfs(layers([
+            "/cache/0a1b",
+            "/cache/ff00",
+            "/cache/77aa",
+        ]));
+        let built_here = Config::new("b").with_named_rootfs(
+            layers([
+                "/built/temp/.tmpZZZ-1",
+                "/built/temp/.tmpAAA-2",
+                "/cache/0000",
+            ])
+            .rev(),
+        );
+        assert_eq!(
+            link_order(&cached),
+            ["gawk", "gawk[bin,man]", "gawk-bootstrap"]
+        );
+        assert_eq!(link_order(&cached), link_order(&built_here));
+    }
 
     #[test]
     fn copies_of_one_file_under_two_names_are_two_entries() {

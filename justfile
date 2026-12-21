@@ -635,6 +635,13 @@ metrics-diff BASE="" *args:
 metrics-layers:
     python3 scripts/metrics/layers.py --rules metrics/layers.toml
 
+# Seconds, no compile: the daemon's networking against the box parts in metrics/parts.toml.
+# Exit non-zero names the networking part, the box part and each import between them.
+#
+# Check that the daemon's networking imports no code that runs boxes.
+metrics-networking:
+    bash scripts/metrics_test.sh this_tree_keeps_networking_alone
+
 # HISTORY is a checkout of the `metrics-data` branch: one <date>-<sha7>.json per
 # nightly snapshot. The nightly job fetches origin/metrics-data into
 # .scratch/metrics/history (a later change adds that script); point HISTORY at

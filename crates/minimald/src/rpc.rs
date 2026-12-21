@@ -4,12 +4,11 @@ use minimald_rpc::{
     AbortSession, AbortSessionResponse, BoxControlReply, BoxControlRequest, CleanCacheRequest,
     CleanCacheUpdate, CreateSession, CreateSessionReply, DaemonRequest, DestroySession,
     DestroySessionResponse, Errorable, FinalizeSession, GetEffectiveSessionPolicy,
-    GetEffectiveSessionPolicyRequest, GetMeshStatus, GetSessionPolicy, GetSessionPolicyRequest,
-    GetSessionRecord, GetSessionRecordRequest, GetSessionRecordResponse, GetSessionScreen,
-    GetVersion, GetVersionResponse, ListSessions, ListSessionsEntry, ListSessionsResponse,
-    OneshotSshRpc, RenameSession, RenameSessionResponse, ResourcePool, SessionDelta,
-    SessionDeltaRequest, SessionDeltaResponse, Shutdown, ShutdownRequest, ShutdownResponse,
-    SubmitVerdict,
+    GetEffectiveSessionPolicyRequest, GetSessionPolicy, GetSessionPolicyRequest, GetSessionRecord,
+    GetSessionRecordRequest, GetSessionRecordResponse, GetSessionScreen, GetVersion,
+    GetVersionResponse, ListSessions, ListSessionsEntry, ListSessionsResponse, OneshotSshRpc,
+    RenameSession, RenameSessionResponse, ResourcePool, SessionDelta, SessionDeltaRequest,
+    SessionDeltaResponse, Shutdown, ShutdownRequest, ShutdownResponse, SubmitVerdict,
 };
 use russh::{
     Channel as RuChannel, ChannelId,
@@ -456,6 +455,14 @@ async fn serve_create_session(
             ) {
                 return Ok(CreateSessionReply::refused(refused.to_string()));
             }
+            // An approved task attachment names a path on the machine `min`
+            // runs on. In a guest the daemon's filesystem is another
+            // machine's, so the path would name something else.
+            if let Some(refused) =
+                host_entries_in_a_vm_reply(in_microvm, &req.config.host_task_attachments)
+            {
+                return Ok(refused);
+            }
             // Kept because the manager consumes the config.
             let egress = req.config.policy.egress.clone();
             req.config.attrs.remove(HOST_IP_ENFORCEMENT_ATTR);
@@ -642,6 +649,24 @@ async fn serve_create_session(
             })
         })
         .await
+}
+
+/// The `CreateSession` reply that refuses a create carrying a task attachment
+/// entry outside `~/` to be mounted, on a daemon in a VM
+/// ([`crate::task_attachments::refuse_host_entries_in_a_vm`]), or `None`.
+/// It ends the client with 3, the code the launch gives an entry outside
+/// `~/` that no run approved.
+fn host_entries_in_a_vm_reply(
+    in_microvm: bool,
+    held: &[boxes::HostTaskAttachment],
+) -> Option<CreateSessionReply> {
+    let refused = crate::task_attachments::refuse_host_entries_in_a_vm(in_microvm, held).err()?;
+    Some(CreateSessionReply::Err {
+        error: refused,
+        code: None,
+        exit_code: Some(3),
+        hint: None,
+    })
 }
 
 /// The `CreateSession` reply for an activation refused on a host with no
@@ -2357,15 +2382,6 @@ async fn serve_get_session_screen(
         .await
 }
 
-async fn serve_get_mesh_status(
-    s: ServerStateHandle,
-    c: RuChannel<Msg>,
-) -> Result<(), ConnectionError> {
-    GetMeshStatus
-        .handle_channel(c, async |_req| Ok(s.mesh_status().await))
-        .await
-}
-
 /// Serves [`CLEAN_CACHE_SUBSYSTEM`]: runs a cache clean and streams its progress as
 /// newline-delimited [`CleanCacheUpdate`]s.
 ///
@@ -3495,7 +3511,6 @@ pub async fn handle_ssh_rpc(
         DaemonRequest::GetSessionHooks => serve!(serve_get_session_hooks(s, channel)),
         DaemonRequest::SessionDelta => serve!(serve_session_delta(s, channel)),
         DaemonRequest::GetSessionScreen => serve!(serve_get_session_screen(s, channel)),
-        DaemonRequest::GetMeshStatus => serve!(serve_get_mesh_status(s, channel)),
         DaemonRequest::WorkspaceFilesTarZst => {
             serve!(serve_stream_workspace_files(s, config, channel))
         }

@@ -18,7 +18,7 @@ bep cover redeem::kani_proofs::kani_redeem_refuses_unbounded_member
 bep cover redeem::kani_proofs::kani_redeem_refuses_undecryptable
 bep cover redeem::kani_proofs::kani_redeem_requires_authority_in_both_sets
 bep cover redeem::kani_proofs::kani_redeem_requires_egress_admission
-boxes - core::egress::kani_proofs::kani_frame_verdict_admits_nothing_undeclared
+boxes - core::egress::kani_proofs::kani_listen_verdict_publishes_only_permitted_ports
 boxes - core::record::kani_proofs::restart_reaps_only_pending_or_materializing
 boxes - core::record::kani_proofs::state_is_exactly_one
 boxes - core::switch_request::kani_proofs::kani_switch_request_applied_iff_table_admits

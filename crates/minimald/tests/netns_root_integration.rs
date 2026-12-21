@@ -2482,8 +2482,9 @@ fn a_blocked_cohort_rejects_a_pre_flip_udp_443_socket() {
 const LANE_LEG: &str = "only_the_declaring_cohort_member_reaches_the_proxy_address";
 
 /// The stand-in proxy address: a loopback address of this network
-/// namespace that nothing else on the host listens on.
-const LANE_ADDRESS: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 0, 0, 2);
+/// namespace that no host service binds. A CI runner's outbound proxy
+/// listens on 127.0.0.2:443, so the address stays out of 127.0.0.0/24.
+const LANE_ADDRESS: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 77, 0, 2);
 
 /// One line per step of the lane leg, on the proof's own stderr.
 fn lane_step(text: &str) {

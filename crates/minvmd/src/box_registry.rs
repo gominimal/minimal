@@ -1446,12 +1446,12 @@ pub enum AllocationError {
     /// addresses.
     #[error("the address plan does not serve subnet {0}; no box address can be allocated")]
     UnplannedSubnet(SwitchSubnet),
-    /// The id minted for the registration is already held by a live row, a kept creation, an
-    /// attachment or a retained revocation record. It is refused, never re-minted, before any
+    /// The id minted for the registration is already held by a live row, a kept creation or a
+    /// retained revocation record. It is refused, never re-minted, before any
     /// address is spent.
     #[error(
-        "box id {} is already in use. A running box, a stopped box that can resume, a Box \
-         Egress Proxy attachment, or a revocation record of the Box Egress Proxy holds it",
+        "box id {} is already in use. A running box, a stopped box that can resume, or a \
+         revocation record of the Box Egress Proxy holds it",
         crate::bep_attach::BoxIdText(id)
     )]
     CollidingBoxId { id: BoxId },
@@ -2933,7 +2933,6 @@ enum IdHolder {
     LiveRow,
     /// A kept creation, live or dormant.
     KeptCreation,
-    Attachment,
     HostIpBox,
     /// A revocation record the proxy retains.
     RevocationRecord,
@@ -2950,7 +2949,6 @@ impl IdHolder {
         match self {
             IdHolder::LiveRow => "live row",
             IdHolder::KeptCreation => "kept creation",
-            IdHolder::Attachment => "attachment",
             IdHolder::HostIpBox => "host_ip box",
             IdHolder::RevocationRecord => "revocation record",
             IdHolder::AuditedRevocation { .. } => "revocation record in the audit log",
@@ -4366,7 +4364,6 @@ impl BoxRegistry {
             && record.switch_addr != self.subnet.daemon_ip()
         {
             attachments.issue(
-                &record.name(),
                 record.box_id(),
                 record.switch_addr,
                 record.loopback_addr,
@@ -4756,7 +4753,7 @@ impl BoxRegistry {
                 box_id = %crate::bep_attach::BoxIdText(&id),
                 held_by = holder.as_str(),
                 "refused a host_ip box registration whose id is already held: the check \
-                 reads live rows, kept creations, attachments and the proxy's revocation \
+                 reads live rows, kept creations, host_ip boxes and the proxy's revocation \
                  records"
             );
             return Err(AllocationError::CollidingBoxId { id });
@@ -4926,7 +4923,7 @@ impl BoxRegistry {
                 record,
                 audit,
                 "refused a box registration whose id is already held: the check reads live \
-                 rows, kept creations, attachments and the proxy's revocation records"
+                 rows, kept creations, host_ip boxes and the proxy's revocation records"
             );
             return Err(AllocationError::CollidingBoxId { id });
         }
@@ -5142,9 +5139,10 @@ impl BoxRegistry {
         )
     }
 
-    /// Which record already holds `id`, if any: a live row, a kept creation, an attachment, a
-    /// `host_ip` box, or a revocation record the Box Egress Proxy retains
-    /// ([`proxy_revoked_box_ids`]). Every client-driven registration runs it on the id it minted.
+    /// Which record already holds `id`, if any: a live row, a kept creation, a `host_ip` box, or a
+    /// revocation record the Box Egress Proxy retains ([`proxy_revoked_box_ids`]). A proxy
+    /// attachment is issued and withdrawn under the row lock with its row, so the live rows cover
+    /// every id an attachment carries. Every client-driven registration runs it on the id it minted.
     /// A dormant creation ([`Creation`]) holds its id while its creator may still resume it. An
     /// id is never reused because no client can present one and the mint never draws the same
     /// UUIDv7 twice, not because this check remembers spent ids.
@@ -5170,13 +5168,6 @@ impl BoxRegistry {
         }
         if self.host_ip_id_set().ids.contains(&id) {
             return Ok(Some(IdHolder::HostIpBox));
-        }
-        if self
-            .attachments
-            .as_ref()
-            .is_some_and(|attachments| attachments.holds_id(id))
-        {
-            return Ok(Some(IdHolder::Attachment));
         }
         let Some(path) = self.proxy_control.as_deref() else {
             return Ok(None);
@@ -9501,12 +9492,12 @@ mod tests {
     use std::time::Duration;
 
     use boxes::IpProto;
-    use boxes::core::egress::FrameVerdict;
     use switch::SwitchSubnet;
     use tokio::io::AsyncWriteExt;
 
     use crate::net::egress_gate::test_support::{
-        DEADLINE, arp_frame, expect_frame, expect_silence, gate_over, ipv4_frame, send_frame,
+        DEADLINE, arp_frame, expect_frame, expect_silence, gate_decides, gate_over, ipv4_frame,
+        send_frame,
     };
 
     use super::*;
@@ -9645,6 +9636,13 @@ mod tests {
 
         // Re-registering an address replaces the row with the newest declaration, even a wider one:
         // whether a re-declaration may widen is the registering side's contract, not the table's.
+        let outside = ipv4_frame(
+            Ipv4Addr::new(100, 64, 0, 9).octets(),
+            6,
+            [203, 0, 113, 7],
+            443,
+        );
+        assert!(gate_decides(&registry, &outside).is_err());
         let restated = registry.register(BoxRegistration::new(
             "web",
             Ipv4Addr::new(100, 64, 0, 9),
@@ -9660,21 +9658,8 @@ mod tests {
             restated_row.egress() != web.egress(),
             "the re-registration replaced the row the gate resolves"
         );
-        let outside = boxes::core::egress::summarize(&ipv4_frame(
-            Ipv4Addr::new(100, 64, 0, 9).octets(),
-            6,
-            [203, 0, 113, 7],
-            443,
-        ));
-        assert!(matches!(
-            boxes::core::egress::verdict(&outside, web.egress()),
-            FrameVerdict::Drop(_)
-        ));
         assert!(
-            matches!(
-                boxes::core::egress::verdict(&outside, restated_row.egress()),
-                FrameVerdict::Admit
-            ),
+            gate_decides(&registry, &outside).is_ok(),
             "the re-registration's reach is what the gate now decides by"
         );
     }
@@ -9700,16 +9685,8 @@ mod tests {
                     dynamic_allowed_range: None,
                 })
                 .expect("the default plan hands out a client box");
-            let outside = boxes::core::egress::summarize(&ipv4_frame(
-                row.switch_addr().octets(),
-                6,
-                dest,
-                443,
-            ));
-            matches!(
-                boxes::core::egress::verdict(&outside, row.egress()),
-                FrameVerdict::Admit
-            )
+            let outside = ipv4_frame(row.switch_addr().octets(), 6, dest, 443);
+            gate_decides(&registry, &outside).is_ok()
         };
         let reach = |phase, opt_out, egress| reach_to(phase, opt_out, egress, [203, 0, 113, 7]);
 
@@ -9935,10 +9912,12 @@ mod tests {
                 dynamic_allowed_range: None,
             })
             .expect("the plan has an address for the first box");
-        assert!(
-            attachments.holds_id(web.box_id()),
-            "the box's id is held by its row's attachment, the half of the live \
-             set a source's delivery resolves through"
+        assert_eq!(
+            attachments
+                .by_source(web.switch_addr().octets())
+                .map(|attachment| attachment.box_id()),
+            Some(web.box_id()),
+            "the box's address resolves to its id through its row's attachment"
         );
 
         let refused = registry
@@ -12498,6 +12477,37 @@ mod tests {
     }
 
     #[test]
+    fn hand_out_draws_never_drawn_before_returned() {
+        let registry = BoxRegistry::new(carved());
+        let drawn: Vec<_> = (0..2)
+            .map(|index| {
+                let row = register_carved(&registry, &format!("box{index}"))
+                    .expect("the carved run has free addresses");
+                registry.table().mark_attributed(row.switch_addr().octets());
+                row
+            })
+            .collect();
+        let returned = &drawn[0];
+        destroy(&registry, returned);
+        registry.advance_clock(SWITCH_REUSE_QUARANTINE);
+
+        let next = register_carved(&registry, "next").expect("the carved run has free addresses");
+        assert_ne!(
+            next.switch_addr(),
+            returned.switch_addr(),
+            "a returned address waits while never-drawn addresses remain"
+        );
+        assert!(
+            drawn
+                .iter()
+                .all(|row| row.switch_addr() != next.switch_addr()),
+            "the next address is one never drawn"
+        );
+        let (first, last) = hand_out_run(carved());
+        assert!((first..=last).contains(&u32::from(next.switch_addr())));
+    }
+
+    #[test]
     fn refused_registration_returns_its_switch_address() {
         let registry = BoxRegistry::new(SUBNET);
         let mut withdrawn = registry.table().subscribe_row_withdrawals();
@@ -13147,10 +13157,15 @@ mod tests {
             third.box_id() != first.box_id() && third.box_id() != second.box_id(),
             "a box on the same name and addresses is a new box with a new id"
         );
+        let held: Vec<BoxId> = attachments
+            .rows()
+            .iter()
+            .map(|attachment| attachment.box_id())
+            .collect();
         assert!(
-            !attachments.holds_id(first.box_id())
-                && attachments.holds_id(second.box_id())
-                && attachments.holds_id(third.box_id()),
+            !held.contains(&first.box_id())
+                && held.contains(&second.box_id())
+                && held.contains(&third.box_id()),
             "the live attachments carry the new ids; the withdrawn id is never handed out again"
         );
     }
@@ -14307,6 +14322,111 @@ mod tests {
         assert!(absent.revoke.is_err() && absent.forget.is_err());
     }
 
+    /// The proxy's box table, served at `path` by the proxy's own control socket on `runtime`.
+    fn proxy_table_at(
+        runtime: &tokio::runtime::Runtime,
+        path: &std::path::Path,
+    ) -> Arc<bep::boxes::Boxes> {
+        let boxes = Arc::new(bep::boxes::Boxes::new());
+        let control = runtime.block_on(async {
+            bep::control::Control::bind(path, Default::default(), Arc::clone(&boxes))
+                .expect("the proxy's control socket binds")
+        });
+        runtime.spawn(control.run());
+        boxes
+    }
+
+    #[test]
+    fn proxy_table_follows_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bep").join("control.sock");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let proxy = proxy_table_at(&runtime, &path);
+        let attachments = crate::bep_attach::Attachments::new();
+        let registry = BoxRegistry::new(SUBNET)
+            .feeding_proxy_attachments(attachments.clone())
+            .with_proxy_control(Some(path.clone()));
+        let credentialed = |name: &str| ClientBoxSpec {
+            credentialed_upstream: Some(boxes::CredentialedUpstream::default()),
+            ..client_spec(name)
+        };
+        let web = registry
+            .register_client_box(credentialed("web"))
+            .expect("the plan has an address for the first box");
+        let db = registry
+            .register_client_box(credentialed("db"))
+            .expect("the plan has an address for the second box");
+        let (web_hex, db_hex) = (box_id_hex(web.box_id()), box_id_hex(db.box_id()));
+        // The box's creator registers its declared egress, as `min` does at the box's start.
+        for id in [&web_hex, &db_hex] {
+            exchange_control(
+                &path,
+                "register_box",
+                &serde_json::json!({
+                    "op": "register_box",
+                    "box_id": id,
+                    "egress": ["api.github.com"],
+                    "stance": "own_ip",
+                }),
+            )
+            .expect("the proxy registers the box");
+        }
+        for (row, hex) in [(&web, &web_hex), (&db, &db_hex)] {
+            assert_eq!(
+                attachments
+                    .by_source(row.switch_addr().octets())
+                    .map(|attachment| box_id_hex(attachment.box_id())),
+                Some(hex.clone()),
+                "the host stamps the box's own id on a delivery from its address"
+            );
+            assert_eq!(
+                proxy.attribution(hex),
+                bep::redeem::Attribution::OwnIp(hex.clone()),
+                "the proxy's table holds the running box"
+            );
+        }
+
+        registry
+            .withdraw_client_box("web", web.switch_addr(), web.loopback_addr(), None)
+            .expect("the withdrawing client is the row's creator")
+            .expect("the box's row was live");
+        assert!(
+            attachments.by_source(web.switch_addr().octets()).is_none(),
+            "the ended box's address resolves to no box id"
+        );
+        let deadline = std::time::Instant::now() + DEADLINE;
+        while proxy.get(&web_hex).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the proxy's table still holds the destroyed box after {DEADLINE:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            proxy.attribution(&web_hex),
+            bep::redeem::Attribution::NoLiveBox,
+            "the proxy attributes the ended box's next request to no live box"
+        );
+        assert!(
+            proxy.egress(&web_hex).is_empty(),
+            "the ended box has no declared egress, so its next request is refused"
+        );
+        assert_eq!(
+            proxy.attribution(&db_hex),
+            bep::redeem::Attribution::OwnIp(db_hex.clone()),
+            "the running sibling stays in the proxy's table"
+        );
+        assert_eq!(
+            proxy
+                .kept()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            [db_hex],
+            "the proxy keeps only the running box for its next start"
+        );
+    }
+
     #[test]
     fn live_boxes_names_every_box_the_registry_holds() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14667,7 +14787,6 @@ mod tests {
         for source in [
             "running box",
             "stopped box that can resume",
-            "attachment",
             "revocation record",
         ] {
             assert!(text.contains(source), "the refusal names {source}: {text}");

@@ -482,6 +482,11 @@ fn create_session_request_round_trips() {
                 variable: "GH_TOKEN".into(),
                 sealed: "sealed-value".into(),
             }],
+            host_task_attachments: vec![boxes::HostTaskAttachment {
+                path: "/work/build-cache".into(),
+                file: false,
+                decision: boxes::HostTaskAttachmentDecision::ReadWrite,
+            }],
             root_certificate: Some("-----BEGIN CERTIFICATE-----".into()),
             host_trusted_cas: Vec::new(),
             creating_verb: CreatingVerb::Task,
@@ -554,6 +559,7 @@ fn create_request_constructor_round_trips() {
                 ends_with_run: false,
                 attrs: Default::default(),
                 sealed_deliveries: Vec::new(),
+                host_task_attachments: Vec::new(),
                 root_certificate: None,
                 host_trusted_cas: Vec::new(),
                 creating_verb: CreatingVerb::Session,
@@ -2514,7 +2520,6 @@ fn wire_messages() -> Vec<(&'static str, &'static str, Reencode)> {
         GetSessionRuntimeFacts,
         GetSessionHooks,
         DynamicPortMap,
-        GetMeshStatus,
     ];
     messages.extend([
         (
@@ -2688,7 +2693,6 @@ fn request_names_are_unique_and_unchanged() {
             "minimald-v1-GetSessionHooks",
             "minimald-v1-SessionDelta",
             "minimald-v1-GetSessionScreen",
-            "minimald-v1-GetMeshStatus",
             "minimald-v1-WorkspaceFilesTarZst",
             "minimald-v1-WorkspaceAttachmentsTarZst",
             "minimald-v1-WorkspaceHookScriptsTarZst",

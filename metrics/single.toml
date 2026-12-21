@@ -1,0 +1,133 @@
+# The internals that have one implementation each, read by
+# scripts/metrics/single.py.
+#
+# Each [[item]] names the file that holds the implementation (`owner`) and the
+# `markers`: regular expressions, matched across lines, for the code an
+# implementation of the item is made of. `within`, when set, limits the files
+# the item reads to these path prefixes. The check reads the non-test Rust
+# source under crates/*/src. A file other than the owner where a marker
+# matches is a second implementation, and fails the check unless a
+# [[item.copy]] lists its path with the reason it stays. A copy whose markers
+# no longer match fails too, so the list stays current.
+schema = 1
+
+[[item]]
+name = "control of the network switch"
+owner = "crates/switch/src/control.rs"
+# The head of a POST to the switch's HTTP control API.
+markers = ['"POST \{\w+\} HTTP/1\.1']
+
+[[item]]
+name = "line-by-line JSON over a socket"
+owner = "crates/minimald-rpc/src/lines.rs"
+# A value serialised, ended with a newline and written to a stream.
+markers = [
+    '''to_(?:string|vec)\w*\([^;]*\)[^;]*;\s*\w+\.push\(b?'\\n'\);(?:[^;]*;){0,2}?\s*(?:stream|socket|conn\w*|write|writer)\.write_all\(''',
+]
+
+[[item.copy]]
+path = "crates/bep/src/control.rs"
+reason = """\
+The credential proxy is its own program and links no minimald-rpc, which \
+would bring the boxes crate into it. It writes its control socket replies \
+with serde_json on a tokio write half."""
+
+[[item]]
+name = "reading the host's table of open sockets"
+owner = "crates/switch/src/sockets.rs"
+# The socket inode read from a /proc/<pid>/fd link.
+markers = ['strip_prefix\("socket:\["\)']
+
+[[item.copy]]
+path = "crates/diagnostics/src/procs.rs"
+reason = """\
+The support bundle joins each open descriptor to its row in /proc/net/unix \
+as well as the tcp and udp tables, and keeps the row as the kernel wrote it. \
+switch::sockets parses only the tcp and udp tables, into addresses."""
+
+[[item]]
+name = "HTTP parsing in the hostname proxy"
+owner = "crates/bep/src/http.rs"
+within = ["crates/bep/src/http.rs", "crates/minimald/src/net/"]
+# The end of a head, and a header found by its name.
+markers = [
+    'b"\\r\\n\\r\\n"',
+    '(?i)eq_ignore_ascii_case\(b"(?:host|content-length|transfer-encoding|upgrade|connection)"\)',
+]
+
+[[item.copy]]
+path = "crates/minimald/src/net/proxy.rs"
+reason = """\
+The hostname proxy routes on bep::http::read_request, and forwards the head \
+the box wrote with only an h2c upgrade removed and an absolute-form target \
+rewritten. That edit works on the header lines as written. bep::http \
+re-serialises every header in its canonical form."""
+
+[[item]]
+name = "safe replacement of a file"
+owner = "crates/paths/src/replace.rs"
+# A public replace function, a staging file that is written and then renamed
+# over its target, or a tmp or temp path written and renamed in one
+# statement. A function is not matched by its name, because a wrapper named
+# for an atomic write that calls the owner is not a copy.
+markers = [
+    'pub fn replace_file\(',
+    'fs::write\(\s*&?\s*\w*(?:tmp|temp)\w*\b[^;]*?fs::rename\(',
+    '(?:tmp|temp|staging|staged)\w*\b[^\n]*\n(?:[^\n]*\n){0,15}?[^\n]*(?:write_all|fs::write|\.write)\([^\n]*\n(?:[^\n]*\n){0,15}?[^\n]*(?:fs::rename|renameat2?|\.persist)\(',
+]
+
+[[item.copy]]
+path = "crates/minimal/src/completions.rs"
+reason = """\
+The writability probe creates the staging file before the shim is \
+rendered, so an unwritable completions directory is reported first. The \
+staging file is <target>.tmp.<pid>, the name scripts/install.sh also uses, \
+and the shim gets 0o666 less the umask. paths::replace names its own \
+staging file and sets one given mode."""
+
+[[item.copy]]
+path = "crates/minimald/src/box_actor/bep_git_helper.rs"
+reason = """\
+The helper directory is one the box can write. The helper is written \
+through an open descriptor of that directory, with O_EXCL and O_NOFOLLOW, \
+so a link the box put there is not followed. paths::replace takes a path."""
+
+[[item.copy]]
+path = "crates/mfile/src/lib.rs"
+reason = """\
+An edit of the project file keeps the mode of the file it replaces, and a \
+new file gets 0o666 less the umask. paths::replace sets one given mode \
+whatever the umask."""
+
+[[item.copy]]
+path = "crates/sandbox/src/lib.rs"
+reason = """\
+replace_closure_report runs in the forked child on every box start. \
+paths::replace would add a file sync, a directory sync and a directory \
+scan there."""
+
+[[item.copy]]
+path = "crates/stdlib/src/lib.rs"
+reason = """\
+The standard library is a directory of files, staged whole and renamed into \
+place. paths::replace replaces one file."""
+
+[[item]]
+name = "the daemon's access to its box store"
+owner = "crates/minimald/src/store.rs"
+# The loader of the box records on disk, which the store task owns.
+markers = ['\bDiskLoader::new\(']
+
+[[item]]
+name = "the table of boxes that the credential proxy reads"
+owner = "crates/bep/src/boxes.rs"
+within = ["crates/bep/", "crates/minvmd/"]
+# A map whose values are boxes' registrations or attachments.
+markers = ['(?:Hash|BTree)Map<[^\n]*\b(?:BoxEgress|Entry|Attachment)>']
+
+[[item.copy]]
+path = "crates/minvmd/src/bep_attach.rs"
+reason = """\
+This is the lookup from a box's switch address to its box id. The proxy \
+runs as its own program and never sees the switch, so the host writes the \
+box id into each delivered connection from this lookup."""
