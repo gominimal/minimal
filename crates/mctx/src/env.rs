@@ -6,10 +6,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::commands::{self, BoxKind, InBoxCommand, TaskRunArgs, TaskRunRequest};
 use crate::{AddDepMode, Context, Error};
 use futures::stream::StreamExt;
 use graph::{BuildSpecRef, Graph, SetupForPackages, Transitives, TransitivesDep};
-use mfile::{EnvPatches, EnvVarValue};
+use mfile::{EnvAttachments, EnvVarValue};
 use op::Runnable;
 use ot::OpTracker;
 #[cfg(target_os = "linux")]
@@ -36,10 +37,12 @@ impl EnvChannel<'_> {
         stream: &mut UnixStream,
         rootfs: &Path,
     ) {
+        let names: Vec<&str> = pkgs.iter().map(|t| t.0).collect();
         if pkgs
             .iter()
             .all(|(_n, bsr)| self.graph.top_levels.contains(bsr))
         {
+            writeln!(stream, "{}", already_installed(&names)).ok();
             return;
         }
 
@@ -49,74 +52,68 @@ impl EnvChannel<'_> {
                 new_graph.top_levels.push(*bsr);
             }
         });
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        if let Err(e) = rt.block_on(self.ctx.build_graph(&new_graph, false, None)) {
-            writeln!(stream, "error: {}", e).ok();
-            return;
-        };
-
         let transitives = Transitives::for_toplevels(
             &new_graph,
             pkgs.iter().map(|(_n, bsr)| *bsr).collect(),
             false,
         );
-        match SetupForPackages::build(
+        let setup = match SetupForPackages::build(
             &new_graph,
             transitives
                 .keys()
                 .filter(|bsr| !self.has_packages.contains(bsr)),
         ) {
-            Ok(setup) => {
-                if !setup.fs_mappings.dir.is_empty() || !setup.fs_mappings.file.is_empty() {
-                    writeln!(stream, "msg:Error: A package needed for this install requires files from your host to be patched in,").ok();
-                    writeln!(
-                        stream,
-                        "msg:which cannot be performed within an existing session."
-                    )
-                    .ok();
-                    writeln!(stream, "msg:").ok();
-                    writeln!(stream, "msg:Exit the session, add the package yourself, and then restart your session to work around this.").ok();
-                    writeln!(stream, "error: Failed installation.").ok();
+            Ok(setup) => setup,
+            Err(e) => {
+                writeln!(stream, "{}", install_failed(&names, &e)).ok();
+                return;
+            }
+        };
+        if let Some(refusal) = host_attachment_refusal(&names, &setup) {
+            for line in refusal {
+                writeln!(stream, "{line}").ok();
+            }
+            return;
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        if let Err(e) = rt.block_on(self.ctx.build_graph(&new_graph, false, None)) {
+            writeln!(stream, "{}", install_failed(&names, &e)).ok();
+            return;
+        };
+
+        for want_dir in setup.state_dirs {
+            if let Err(e) = std::fs::create_dir_all(self.state_dir.join(want_dir)) {
+                writeln!(stream, "{}", install_failed(&names, &e)).ok();
+                return;
+            }
+        }
+        let env_vars = setup.env_vars;
+        for bsr in transitives.keys() {
+            if !self.has_packages.insert(*bsr) {
+                continue;
+            }
+            let dir = match self.ctx.daemon.cache.read_dir(&new_graph.spec_hash(bsr)) {
+                Ok(entry) => entry.path().to_path_buf(),
+                Err(e) => {
+                    writeln!(stream, "{}", install_failed(&names, &e)).ok();
                     return;
                 }
-
-                for want_dir in setup.state_dirs {
-                    std::fs::create_dir_all(self.state_dir.join(want_dir)).unwrap();
-                }
-                setup.env_vars.iter().for_each(|(k, v)| {
-                    writeln!(stream, "set_env:{}:{}", k, v).ok();
-                });
-            }
-            Err(e) => {
-                writeln!(stream, "error: {}", e).ok();
+            };
+            if let Err(e) = common::hardlink_dir_contents(&dir, rootfs) {
+                let error = format!("hardlinking: {e}");
+                writeln!(stream, "{}", install_failed(&names, &error)).ok();
                 return;
             }
         }
-        for bsr in transitives.keys() {
-            if self.has_packages.insert(*bsr)
-                && let Err(e) = common::hardlink_dir_contents(
-                    self.ctx
-                        .daemon
-                        .cache
-                        .read_dir(&new_graph.spec_hash(bsr))
-                        .unwrap()
-                        .path(),
-                    rootfs,
-                )
-            {
-                writeln!(stream, "error: {}", e).ok();
-                return;
-            }
+        for (k, v) in &env_vars {
+            let line = set_env_line(k, v).unwrap_or_else(|refusal| refusal);
+            writeln!(stream, "{line}").ok();
         }
-        writeln!(
-            stream,
-            "msg:Installed {}",
-            pkgs.iter().map(|t| t.0).collect::<Vec<_>>().join(", ")
-        )
-        .ok();
+        writeln!(stream, "{}", installed(&names)).ok();
         *self.graph = new_graph;
     }
 
@@ -129,99 +126,73 @@ impl EnvChannel<'_> {
             .collect()
     }
 
-    fn write_error(e: Error, stream: &mut UnixStream) {
-        let mut buf = codespan_reporting::term::termcolor::NoColor::new(Vec::with_capacity(512));
-        e.report_to(&mut buf);
-        for line in buf.into_inner().split(|c| *c == b'\n') {
-            stream.write_all(b"msg:").ok();
-            stream.write_all(line).ok();
-            stream.write_all(b"\n").ok();
-        }
-        writeln!(stream, "error: sandbox command failed.").ok();
-    }
-
     fn run_check(&mut self, stream: &mut UnixStream, _rootfs: &Path, args: &str) {
-        let mut flag_packages = false;
-        let mut flag_stacks = false;
-        let mut fix = false;
-        let mut filter_names: Vec<String> = Vec::new();
-
-        for token in args.split_whitespace() {
-            match token {
-                "--packages" => flag_packages = true,
-                "--stacks" => flag_stacks = true,
-                "--fix" => fix = true,
-                _ => filter_names.push(token.to_string()),
+        let args = match CheckArgs::parse(args) {
+            Ok(args) => args,
+            Err(refusal) => {
+                write_error_end(stream, &refusal.to_string());
+                return;
             }
-        }
-
-        let check_all = !flag_packages && !flag_stacks;
-
+        };
         let mut check_ctx = match self.ctx.cloned_reinit() {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return write_check_end(stream, false, &e.to_string()),
             Ok(ctx) => ctx,
         };
+        let Some(upstream_dir) = check_ctx.minimal_file().dir_path().map(Path::to_path_buf) else {
+            return write_check_end(stream, false, CHECK_NO_PROJECT);
+        };
         let graph = match check_ctx.graph_from_all_packages() {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return write_check_end(stream, false, &e.to_string()),
             Ok(g) => g,
         };
 
-        let upstream_dir = check_ctx.minimal_file().dir_path().unwrap().to_path_buf();
-
-        let mut checks_stream = match check::run_checks(
-            if check_all || flag_packages {
-                Some(upstream_dir.join("packages"))
-            } else {
-                None
-            },
-            if check_all || flag_stacks {
-                Some(upstream_dir.join("stacks"))
-            } else {
-                None
-            },
+        let checks_stream = check::run_checks(
+            args.packages.then(|| upstream_dir.join("packages")),
+            args.stacks.then(|| upstream_dir.join("stacks")),
             check::CheckCtx::new(
-                filter_names,
+                args.names,
                 vec![],
-                fix,
+                args.fix,
                 Some(std::sync::Arc::new(tokio::sync::RwLock::new(graph))),
                 check_ctx.stdlib_dir().to_path_buf(),
                 check_ctx.local_cache(),
                 self.ot.clone(),
                 self.daemon_id.clone(),
             ),
-        ) {
-            Err(e) => return EnvChannel::write_error(e.into(), stream),
+        );
+        let mut checks_stream = match checks_stream {
+            Err(e) => return write_check_end(stream, false, &check_failed(&e)),
             Ok(res_stream) => res_stream,
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
-        if let Err(e) = rt.block_on(async {
-            while let Some((heading, result)) = checks_stream.next().await {
-                let checks = result?;
-                writeln!(stream, "msg:").ok();
-                writeln!(stream, "msg:{}", heading).ok();
-                for check in checks {
-                    writeln!(stream, "msg:{}...{}", check.check, check.verdict).ok();
-                    for err in check.err {
-                        writeln!(stream, "msg:\t{}", err).ok();
-                    }
-                }
+        let outcome = rt.block_on(async {
+            let mut failed = false;
+            while let Some((object, result)) = checks_stream.next().await {
+                let results = result?;
+                failed |= results
+                    .iter()
+                    .any(|r| matches!(r.verdict, check::CheckVerdict::Fail));
+                write_msg_lines(stream, check_object_lines(&object, &results));
             }
-            Ok::<(), check::Error>(())
-        }) {
-            writeln!(stream, "error: {}", e).ok();
+            Ok::<bool, check::Error>(failed)
+        });
+        match outcome {
+            Ok(false) => write_check_end(stream, true, CHECK_PASSED),
+            Ok(true) => write_check_end(stream, false, CHECK_SOME_FAILED),
+            Err(e) => write_check_end(stream, false, &check_failed(&e)),
         }
     }
 
     fn run_patched_pkg(&mut self, stream: &mut UnixStream, _rootfs: &Path, pkg_name: &str) {
         let mut build_ctx = match self.ctx.cloned_reinit() {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return commands::write_error_tagged(&e, stream, "msg"),
             Ok(ctx) => ctx,
         };
         let graph = match build_ctx.graph_from_package_names([pkg_name]) {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return commands::write_error_tagged(&e, stream, "msg"),
             Ok(g) => g,
         };
 
@@ -290,20 +261,42 @@ impl EnvChannel<'_> {
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             Ok::<(), anyhow::Error>(())
         }) {
-            writeln!(stream, "error: {:#}", e).ok();
+            writeln!(
+                stream,
+                "{}",
+                patched_build_failed(pkg_name, &format!("{e:#}"))
+            )
+            .ok();
             return;
         };
         writeln!(
             stream,
-            "msg:Written to cache with hash {}",
-            graph.spec_hash(&bsr).patched_slot().0
+            "{}",
+            patched_build_written(&graph.spec_hash(&bsr).patched_slot().0)
         )
         .ok();
     }
 
-    fn run_task(&mut self, stream: &mut UnixStream, _rootfs: &Path, task_name: &str, args: &str) {
+    /// Runs a task from the project for the in-box `min task run`, and ends
+    /// with an `exit:` line that carries its exit code, as every kind of box
+    /// does.
+    fn run_task(&mut self, stream: &mut UnixStream, request: TaskRunRequest) {
+        let task_name = request.task.as_str();
+        let relays = request.relays_exit();
+        // A relaying helper prints `err:` lines on stderr, and an older one
+        // prints only `msg:` lines.
+        let note_tag = if relays { "err" } else { "msg" };
+        let refuse = |stream: &mut UnixStream, e: &Error| {
+            commands::write_error_tagged(e, stream, note_tag);
+            commands::relay_refusal_exit(stream, relays, task_name, commands::refusal_exit_code(e));
+        };
+        let refuse_usage = |stream: &mut UnixStream, line: &str| {
+            writeln!(stream, "{line}").ok();
+            commands::relay_refusal_exit(stream, relays, task_name, commands::EXIT_USAGE);
+        };
+
         let mut build_ctx = match self.ctx.cloned_reinit() {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return refuse(stream, &e),
             Ok(ctx) => ctx,
         };
 
@@ -313,132 +306,243 @@ impl EnvChannel<'_> {
         if let Some(task) = build_ctx.minimal_file().task(task_name)
             && task.action.as_echo().is_some()
         {
+            if relays && request.invalid_arg {
+                return refuse_usage(stream, &commands::invalid_arg_refusal(task_name));
+            }
             let parsed_args = if task.args.is_empty() {
                 None
             } else {
-                match task.args.parse(args) {
-                    Err(e) => {
-                        for line in format!("{}", e.render().ansi()).lines() {
-                            writeln!(stream, "msg:{}", line).ok();
+                match parse_run_args(&task.args, task_name, &request.args) {
+                    Err(lines) => {
+                        for line in lines {
+                            writeln!(stream, "{note_tag}:{line}").ok();
                         }
-                        writeln!(stream, "error: failed parsing arguments for task").ok();
-                        return;
+                        return refuse_usage(stream, "error: failed parsing arguments for task");
                     }
                     Ok(args) => Some(args),
                 }
             };
             match crate::interpolate_task_strings(&task, parsed_args.as_ref()) {
-                Err(e) => return EnvChannel::write_error(e, stream),
+                Err(e) => refuse(stream, &e),
                 // `msg:` framing matches how task stdout lines reach the client.
-                Ok(t) => writeln!(stream, "msg:{}", t.action.as_echo().unwrap_or_default()).ok(),
-            };
+                Ok(t) => {
+                    writeln!(stream, "msg:{}", t.action.as_echo().unwrap_or_default()).ok();
+                    commands::end_task_run(stream, relays, note_tag, task_name, Ok(true), None);
+                }
+            }
             return;
         }
 
         let graph = match build_ctx.graph_from_all_packages() {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return refuse(stream, &e),
             Ok(g) => g,
         };
         let task = match build_ctx.task(graph, task_name) {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return refuse(stream, &e),
             Ok(v) => v,
         };
         let (task, mut graph) = match task {
             None => {
-                writeln!(stream, "error: no such task '{}'", task_name).ok();
-                return;
+                writeln!(stream, "{}", commands::no_such_task(task_name)).ok();
+                return commands::relay_refusal_exit(
+                    stream,
+                    relays,
+                    task_name,
+                    commands::EXIT_NOT_FOUND,
+                );
             }
             Some((t, g)) => (t, g),
         };
-        // The same `[patches]` gate `mip run <task>` applies, before the task's patches reach
+        // The same `[patches]` gate `mip run <task>` applies, before the task's attachments reach
         // `make_env`. A nested `run` is another way to run a project task by name, so without
         // the gate it would get past the policy.
-        let task = match crate::gate_task_patches(&build_ctx, task_name, task) {
-            Err(e) => return EnvChannel::write_error(e, stream),
+        let mut task = match crate::gate_task_attachments(&build_ctx, task_name, task) {
+            Err(e) => return refuse(stream, &e),
             Ok(gated) => {
                 if let Some(notice) = gated.ignored_notice(task_name) {
-                    writeln!(stream, "msg:{notice}").ok();
+                    writeln!(stream, "{note_tag}:{notice}").ok();
                 }
                 gated.task
             }
         };
+        // Checked once the task is found, so a missing task is refused as
+        // missing whatever its arguments hold.
+        if relays && request.invalid_arg {
+            return refuse_usage(stream, &commands::invalid_arg_refusal(task_name));
+        }
         let parsed_args = if !task.args.is_empty() {
-            Some(match task.args.parse(args) {
-                Err(e) => {
-                    for line in format!("{}", e.render().ansi()).lines() {
-                        writeln!(stream, "msg:{}", line).ok();
+            Some(match parse_run_args(&task.args, task_name, &request.args) {
+                Err(lines) => {
+                    for line in lines {
+                        writeln!(stream, "{note_tag}:{line}").ok();
                     }
-                    writeln!(stream, "error: failed parsing arguments for task").ok();
-                    return;
+                    return refuse_usage(stream, "error: failed parsing arguments for task");
                 }
                 Ok(args) => args,
             })
         } else {
             None
         };
+        // The caller's own values fill the task's `inherit` variables, as in
+        // every kind of box.
+        if relays
+            && let Err(name) =
+                commands::inherit_from_caller(&mut task.vars, &request.env, &request.invalid_env)
+        {
+            return refuse_usage(stream, &commands::inherit_refusal(task_name, &name));
+        }
+        let start_dir = if task.inherit_cwd {
+            let root = std::env::current_dir().ok();
+            match (root, request.cwd.as_deref()) {
+                (Some(root), Some(cwd)) => match start_dir_in_task_box(cwd, &root) {
+                    Ok(dir) => Some(dir),
+                    Err(notice) => {
+                        writeln!(stream, "{note_tag}:{notice}").ok();
+                        Some(root)
+                    }
+                },
+                (root, _) => root,
+            }
+        } else {
+            None
+        };
+        let forward_stdin = relays && request.stdin;
+        tracing::info!(
+            task = %task_name,
+            stdin_forwarded = forward_stdin,
+            "in-box task run starts",
+        );
+        let started: StartedStdin = std::sync::Arc::new(std::sync::Mutex::new(None));
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
-        let result: Result<(), Error> = rt.block_on(async {
+        let result: Result<bool, Error> = rt.block_on(async {
             let mut env = build_ctx
                 .make_env(
                     task_name,
                     &mut graph,
-                    if task.inherit_cwd {
-                        Some(std::env::current_dir().unwrap())
-                    } else {
-                        None
-                    },
+                    start_dir,
                     task.state_key.as_ref(),
-                    Some(&task.patch),
+                    Some(&task.attachment),
                     Some(&task.vars),
                     task.packages.clone(),
                     // A nested `min task` inside a bound-dir sandbox: paths are mirrored
                     // one-for-one and `sandbox` gave this process the outer environment's
                     // `HOME`, so the ambient home is the outer home.
-                    PatchHome::Ambient,
+                    AttachmentHome::Ambient,
                 )
                 .await?;
 
             let (interactive, invocations) =
                 env.task_invocations(&task, parsed_args.as_ref()).await?;
             if interactive {
-                return Err(Error::Other(anyhow::anyhow!(
-                    "cannot run interactive tasks from within an environment"
-                )));
+                refuse_usage(
+                    stream,
+                    "error: cannot run interactive tasks from within an environment",
+                );
+                return Ok(false);
             }
 
-            let (stdout_writer, stderr_writer) = StreamWriter::pair(stream);
-            env.run(invocations, Some(stdout_writer), Some(stderr_writer))
-                .await
+            let options = sandbox::RunOptions {
+                stdin: if forward_stdin {
+                    Some(forwarded_stdin_slot(stream, started.clone())?)
+                } else {
+                    None
+                },
+                ..sandbox::RunOptions::default()
+            };
+            let (mut stdout_writer, mut stderr_writer) =
+                StreamWriter::pair_tagged(stream, note_tag);
+            let ran = env
+                .run_with_options(
+                    invocations,
+                    Some(&mut stdout_writer),
+                    Some(&mut stderr_writer),
+                    options,
+                )
+                .await;
+            stdout_writer.finish_line();
+            stderr_writer.finish_line();
+            ran.map(|()| true)
         });
 
-        if let Err(e) = result {
-            EnvChannel::write_error(e, stream)
+        let mut forwarded = match started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            Some(Ok(stdin)) => {
+                // The task ended, so a read of the forwarded stdin that
+                // fails now does not fail the run.
+                stdin.task_ended();
+                Some(stdin)
+            }
+            Some(Err(e)) => {
+                let result = Err(commands::forwarded_stdin_error(&e));
+                return commands::end_task_run(stream, relays, note_tag, task_name, result, None);
+            }
+            None => None,
+        };
+        commands::end_task_run(
+            stream,
+            relays,
+            note_tag,
+            task_name,
+            result,
+            forwarded.as_mut(),
+        );
+        if let Some(forwarded) = forwarded {
+            forwarded.finish(commands::FORWARDED_STDIN_CLOSE_WAIT);
         }
     }
 }
 
 impl sandbox::Channel for EnvChannel<'_> {
     fn handle(&mut self, stream: &mut UnixStream, line: &str, rootfs: &Path) {
-        // handle, eg: echo 'add-ephemeral%mermaid-ascii' | socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock
+        self.handle_raw(stream, line, None, rootfs);
+    }
 
-        let add_dep = match line.split_once("%") {
-            Some(("add-session", pkgs)) => match self.parse_pkgs_line(pkgs) {
+    fn handle_lossy(&mut self, stream: &mut UnixStream, line: &str, raw: &[u8], rootfs: &Path) {
+        self.handle_raw(stream, line, Some(raw), rootfs);
+    }
+}
+
+impl EnvChannel<'_> {
+    /// Answers one request line. `raw` is the line as the box sent it, when
+    /// `line` is its lossy decode.
+    fn handle_raw(
+        &mut self,
+        stream: &mut UnixStream,
+        line: &str,
+        raw: Option<&[u8]>,
+        rootfs: &Path,
+    ) {
+        // A box of a task records no telemetry of its own, so the prefix is
+        // only removed.
+        let line = InBoxRequest::split(line).request;
+        let (command, data) = match commands::parse(line, BoxKind::Task) {
+            Ok(request) => request,
+            Err(refusal) => {
+                writeln!(stream, "{refusal}").ok();
+                return;
+            }
+        };
+        let add_dep = match command {
+            InBoxCommand::AddSession => match self.parse_pkgs_line(data) {
                 Err(n) => {
-                    writeln!(stream, "error: no such package '{}'", n).ok();
+                    writeln!(stream, "{}", no_such_package(n)).ok();
                     None
                 }
                 Ok(pkgs) => {
                     self.install(&pkgs, stream, rootfs);
-                    None
+                    Some((AddDepMode::SessionPackages, pkgs))
                 }
             },
-            Some(("add-build", pkgs)) => match self.parse_pkgs_line(pkgs) {
+            InBoxCommand::AddBuild => match self.parse_pkgs_line(data) {
                 Err(n) => {
-                    writeln!(stream, "error: no such package '{}'", n).ok();
+                    writeln!(stream, "{}", no_such_package(n)).ok();
                     None
                 }
                 Ok(pkgs) => {
@@ -446,9 +550,9 @@ impl sandbox::Channel for EnvChannel<'_> {
                     Some((AddDepMode::BuildPackages, pkgs))
                 }
             },
-            Some(("add-runtime", pkgs)) => match self.parse_pkgs_line(pkgs) {
+            InBoxCommand::AddRuntime => match self.parse_pkgs_line(data) {
                 Err(n) => {
-                    writeln!(stream, "error: no such package '{}'", n).ok();
+                    writeln!(stream, "{}", no_such_package(n)).ok();
                     None
                 }
                 Ok(pkgs) => {
@@ -456,9 +560,9 @@ impl sandbox::Channel for EnvChannel<'_> {
                     Some((AddDepMode::RuntimePackages, pkgs))
                 }
             },
-            Some(("add-task", pkgs)) => match self.parse_pkgs_line(pkgs) {
+            InBoxCommand::AddTask => match self.parse_pkgs_line(data) {
                 Err(n) => {
-                    writeln!(stream, "error: no such package '{}'", n).ok();
+                    writeln!(stream, "{}", no_such_package(n)).ok();
                     None
                 }
                 Ok(pkgs) => {
@@ -471,54 +575,37 @@ impl sandbox::Channel for EnvChannel<'_> {
                     ))
                 }
             },
-            Some(("search", term)) => {
-                self.graph
-                    .fuzzy_name_search(term, 8)
-                    .iter()
-                    .for_each(|(bsr, m)| {
-                        let b = self.graph.get(bsr).unwrap();
-                        let name = &b.name;
-                        if name.ends_with(" (prebuilt)") {
-                            return;
-                        }
-
-                        write!(stream, "msg: * {}", name).ok();
-                        if let Some(v) = b.upstream_version() {
-                            write!(stream, " (version {})", v).ok();
-                        }
-                        if !m.outputs.is_empty() {
-                            write!(
-                                stream,
-                                " [provides {}]",
-                                m.outputs.keys().cloned().collect::<Vec<_>>().join(",")
-                            )
-                            .ok();
-                        }
-                        writeln!(stream).ok();
-                    });
+            InBoxCommand::Search => {
+                write_search(self.graph, data, stream);
                 None
             }
-            Some(("check", args)) => {
-                self.run_check(stream, rootfs, args);
+            InBoxCommand::Check => {
+                self.run_check(stream, rootfs, data);
 
                 None
             }
-            Some(("patched-pkg", name)) => {
-                self.run_patched_pkg(stream, rootfs, name);
+            InBoxCommand::PatchedPkg => {
+                self.run_patched_pkg(stream, rootfs, data);
 
                 None
             }
-            Some(("run", args)) => {
-                let (name, rest) = match args.split_once(" ") {
-                    Some(v) => v,
-                    None => (args, ""),
-                };
-                self.run_task(stream, rootfs, name, rest);
-
+            InBoxCommand::Run => {
+                let mut request = TaskRunRequest::parse(data);
+                if let Some(data) = raw
+                    .map(request_bytes)
+                    .and_then(|raw| raw.splitn(2, |b| *b == b'%').nth(1))
+                {
+                    request.mark_invalid_bytes(data);
+                }
+                self.run_task(stream, request);
                 None
             }
-            _ => {
-                writeln!(stream, "error: unhandled input '{}'", line).ok();
+            InBoxCommand::AddTransient
+            | InBoxCommand::Build
+            | InBoxCommand::Materialize
+            | InBoxCommand::NetExpose
+            | InBoxCommand::NetExposePublic => {
+                writeln!(stream, "{}", commands::unknown_command(line, BoxKind::Task)).ok();
                 None
             }
         };
@@ -530,7 +617,7 @@ impl sandbox::Channel for EnvChannel<'_> {
                 add_mode,
             )
         {
-            writeln!(stream, "error: {}", e).ok();
+            write_error_end(stream, &e.to_string());
         }
     }
 }
@@ -610,10 +697,10 @@ pub struct EnvArgs<'a> {
     /// How the working directory is laid out; see [`WdLayout`].
     pub wd_layout: WdLayout,
     /// Any additional pinhole bind mounts / file mappings.
-    pub patches: Option<&'a EnvPatches>,
-    /// The home directory `~/`-rooted patch paths expand against, and that
+    pub attachments: Option<&'a EnvAttachments>,
+    /// The home directory `~/`-rooted attachment paths expand against, and that
     /// the sandbox reports as `$HOME`.
-    pub home: PatchHome,
+    pub home: AttachmentHome,
 
     /// Environment variables to set.
     pub env_vars: Option<&'a BTreeMap<String, EnvVarValue>>,
@@ -766,7 +853,9 @@ pub struct RunCommand {
 }
 
 impl RunCommand {
-    fn into_invocation(self) -> Invocation {
+    /// The command as one sandbox invocation.
+    #[must_use]
+    pub fn into_invocation(self) -> Invocation {
         let mut argv = self.argv.into_iter();
         Invocation {
             executable: argv.next().unwrap_or_default(),
@@ -818,7 +907,7 @@ pub fn task_run_command(
             })?;
         Some(parsed)
     };
-    match run_command_parsed(task, parsed.as_ref()).map_err(RunCommandError::Other)? {
+    match task_command(task, parsed.as_ref()).map_err(RunCommandError::Other)? {
         None => Err(RunCommandError::Steps),
         Some(command)
             if command
@@ -838,9 +927,14 @@ fn with_args_refusal(rendered: &str) -> String {
     lines.join("\n")
 }
 
-/// The interpolated argv of `task`, with a `bash` action's argument
-/// variables. `None` for `cmdcmd`. An empty program is returned as is.
-fn run_command_parsed(
+/// The interpolated argv of `task` for arguments already parsed, with a
+/// `bash` action's argument variables. `None` for `cmdcmd`. An empty program
+/// is returned as is.
+///
+/// # Errors
+///
+/// The action's strings do not evaluate, or its argument variables collide.
+pub fn task_command(
     task: &mfile::Task,
     parsed_args: Option<&args::ArgsSet>,
 ) -> Result<Option<RunCommand>, Error> {
@@ -1020,8 +1114,8 @@ fn eval_task_string(var_ctx: &common::ncl_eval::VarCtx, s: &str) -> Result<Strin
     })
 }
 
-/// Names the package that declared a patch path, or the task when the path came from the task's
-/// own `patch` table.
+/// Names the package that declared an attachment path, or the task when the path came from the task's
+/// own `attachment` table.
 fn declared_by(packages: &BTreeMap<String, String>, declared: &str, task: &str) -> String {
     match packages.get(declared) {
         Some(p) => format!("package `{p}`"),
@@ -1029,55 +1123,58 @@ fn declared_by(packages: &BTreeMap<String, String>, declared: &str, task: &str) 
     }
 }
 
-/// A patch path in the session home that passes through a symbolic link.
+/// An attachment path in the session home that passes through a symbolic link.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SymlinkedPatch {
-    /// The link, relative to the home: the patch path itself or a parent.
+pub(crate) struct SymlinkedAttachment {
+    /// The link, relative to the home: the attachment path itself or a parent.
     pub(crate) link: PathBuf,
     /// Where the link points, when it could be read.
     pub(crate) target: Option<PathBuf>,
 }
 
-/// Why a patch path in the session home is refused.
+/// Why an attachment path in the session home is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum UnsafePatch {
+pub(crate) enum UnsafeAttachment {
     ParentDir,
-    Symlink(SymlinkedPatch),
+    Symlink(SymlinkedAttachment),
 }
 
-/// Finds why the patch at `path` cannot be mounted from the session `home`,
+/// Finds why the attachment at `path` cannot be mounted from the session `home`,
 /// or `None` when nothing on it is unsafe.
 ///
 /// A path with a `..` component is refused wherever it points. The link walk
-/// in [`find_symlinked_patch`] checks the path as written and stops at the
+/// in [`find_symlinked_attachment`] checks the path as written and stops at the
 /// first missing component, while the sandbox creates that component and the
 /// kernel then resolves the `..` after it, and any link beyond, itself.
-pub(crate) fn find_unsafe_patch(home: &Path, path: &Path) -> std::io::Result<Option<UnsafePatch>> {
+pub(crate) fn find_unsafe_attachment(
+    home: &Path,
+    path: &Path,
+) -> std::io::Result<Option<UnsafeAttachment>> {
     if path
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Ok(Some(UnsafePatch::ParentDir));
+        return Ok(Some(UnsafeAttachment::ParentDir));
     }
-    Ok(find_symlinked_patch(home, path)?.map(UnsafePatch::Symlink))
+    Ok(find_symlinked_attachment(home, path)?.map(UnsafeAttachment::Symlink))
 }
 
 /// Finds the first symbolic link on `path` below `home`, walking one component at a time
-/// without following any link. `path` has no `..` component, because [`find_unsafe_patch`]
+/// without following any link. `path` has no `..` component, because [`find_unsafe_attachment`]
 /// refuses one first.
 ///
 /// A link that stays inside the home is refused too, because the sandbox resolves the mount
 /// point through it against a different root than the bind source. A path outside `home` is not
 /// the box's to change and is not checked. The walk stops at the first component that does not
-/// exist, since a read-write patch creates the rest. It stops too at a component below a regular
-/// file, and the sandbox then fails that patch with an error that names who declared it.
+/// exist, since a read-write attachment creates the rest. It stops too at a component below a regular
+/// file, and the sandbox then fails that attachment with an error that names who declared it.
 ///
 /// The check runs before the sandbox mounts, so it does not catch a link the box makes between
 /// this walk and the mount.
-pub(crate) fn find_symlinked_patch(
+pub(crate) fn find_symlinked_attachment(
     home: &Path,
     path: &Path,
-) -> std::io::Result<Option<SymlinkedPatch>> {
+) -> std::io::Result<Option<SymlinkedAttachment>> {
     let Ok(rel) = path.strip_prefix(home) else {
         return Ok(None);
     };
@@ -1088,7 +1185,7 @@ pub(crate) fn find_symlinked_patch(
         link.push(component);
         match std::fs::symlink_metadata(&at) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Ok(Some(SymlinkedPatch {
+                return Ok(Some(SymlinkedAttachment {
                     link,
                     target: std::fs::read_link(&at).ok(),
                 }));
@@ -1108,9 +1205,13 @@ pub(crate) fn find_symlinked_patch(
     Ok(None)
 }
 
-/// The refusal for a patch through a symbolic link. The box chose the link target, so its
+/// The refusal for an attachment through a symbolic link. The box chose the link target, so its
 /// control characters are escaped.
-pub(crate) fn symlinked_patch_refusal(found: &SymlinkedPatch, declared: &str, by: &str) -> String {
+pub(crate) fn symlinked_attachment_refusal(
+    found: &SymlinkedAttachment,
+    declared: &str,
+    by: &str,
+) -> String {
     let link = found.link.display();
     let target = found
         .target
@@ -1118,17 +1219,43 @@ pub(crate) fn symlinked_patch_refusal(found: &SymlinkedPatch, declared: &str, by
         .map(|t| format!(" to `{}`", printable(&t.to_string_lossy())))
         .unwrap_or_default();
     format!(
-        "refused the patch `{declared}` from {by}: `~/{link}` in the session's home is a \
-         symbolic link{target}. A patch is never mounted through a symbolic link. Replace \
+        "refused the attachment `{declared}` from {by}: `~/{link}` in the session's home is a \
+         symbolic link{target}. An attachment is never mounted through a symbolic link. Replace \
          `~/{link}` in the session with a real directory or file."
     )
 }
 
-pub(crate) fn parent_dir_patch_refusal(declared: &str, by: &str) -> String {
+pub(crate) fn parent_dir_attachment_refusal(declared: &str, by: &str) -> String {
     format!(
-        "refused the patch `{declared}` from {by}: the path contains `..`. A patch path \
-         cannot contain `..`. Declare the patch without `..`."
+        "refused the attachment `{declared}` from {by}: the path contains `..`. An attachment path \
+         cannot contain `..`. Declare the attachment without `..`."
     )
+}
+
+/// The directory a nested task with `inherit_cwd` starts in, when the caller
+/// ran it from `cwd`. Paths in a task box are the host's own, and the start
+/// directory is bound read-write into the nested sandbox. So `cwd` is accepted
+/// only when it resolves to a directory under `root`, the directory this box
+/// runs in. A symlink the box made can point out of `root`, so both paths are
+/// resolved before the check.
+///
+/// # Errors
+///
+/// Returns the notice to print when `cwd` is not a directory under `root`.
+/// The task then starts in `root`.
+fn start_dir_in_task_box(cwd: &str, root: &Path) -> Result<PathBuf, String> {
+    let notice = || {
+        format!(
+            "{} is not a directory under {}, so the task runs in {}.",
+            printable(cwd),
+            printable(&root.to_string_lossy()),
+            printable(&root.to_string_lossy()),
+        )
+    };
+    match (root.canonicalize(), Path::new(cwd).canonicalize()) {
+        (Ok(root_dir), Ok(dir)) if dir.starts_with(&root_dir) && dir.is_dir() => Ok(dir),
+        _ => Err(notice()),
+    }
 }
 
 /// `text` with each control character escaped (`\n`, `\u{1b}`), so a link
@@ -1148,10 +1275,10 @@ fn printable(text: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-/// Refuses the first patch whose path in the session home has a `..`
-/// component or passes through a symbolic link, naming the patch as it was
+/// Refuses the first attachment whose path in the session home has a `..`
+/// component or passes through a symbolic link, naming the attachment as it was
 /// declared.
-fn refuse_unsafe_patches(
+fn refuse_unsafe_attachments(
     home: &Path,
     fs_mappings: &[common::FsMapping],
     declarations: &BTreeMap<String, Vec<DeclaredMapping<'_>>>,
@@ -1160,9 +1287,9 @@ fn refuse_unsafe_patches(
 ) -> Result<(), Error> {
     for mapping in fs_mappings {
         let path = Path::new(&mapping.host_path);
-        let found = find_unsafe_patch(home, path).map_err(|e| {
+        let found = find_unsafe_attachment(home, path).map_err(|e| {
             Error::IO(
-                "checking a patch path for symbolic links",
+                "checking an attachment path for symbolic links",
                 path.to_path_buf(),
                 e,
             )
@@ -1174,18 +1301,22 @@ fn refuse_unsafe_patches(
             .map_or(mapping.host_path.as_str(), |d| d.declared.as_str());
         let by = declared_by(packages, declared, task);
         let refusal = match &found {
-            UnsafePatch::ParentDir => {
-                tracing::warn!(task, patch = declared, "refusing a patch path with `..`");
-                parent_dir_patch_refusal(declared, &by)
-            }
-            UnsafePatch::Symlink(link) => {
+            UnsafeAttachment::ParentDir => {
                 tracing::warn!(
                     task,
-                    patch = declared,
-                    link = %link.link.display(),
-                    "refusing a patch through a symbolic link in the session home"
+                    attachment = declared,
+                    "refusing an attachment path with `..`"
                 );
-                symlinked_patch_refusal(link, declared, &by)
+                parent_dir_attachment_refusal(declared, &by)
+            }
+            UnsafeAttachment::Symlink(link) => {
+                tracing::warn!(
+                    task,
+                    attachment = declared,
+                    link = %link.link.display(),
+                    "refusing an attachment through a symbolic link in the session home"
+                );
+                symlinked_attachment_refusal(link, declared, &by)
             }
         };
         return Err(Error::Other(anyhow::anyhow!("{refusal}")));
@@ -1193,7 +1324,7 @@ fn refuse_unsafe_patches(
     Ok(())
 }
 
-/// One declared patch entry, among possibly several that expand to the same host path.
+/// One declared attachment entry, among possibly several that expand to the same host path.
 ///
 /// A directory mapping and a file mapping can expand to the same path. `Config::validate`
 /// processes directories first, so a missing read-write directory is created there and a later
@@ -1205,29 +1336,29 @@ struct DeclaredMapping<'a> {
     read_only: bool,
 }
 
-/// Expanded path → the declaration(s) of `patch` behind it, with `~/`
+/// Expanded path → the declaration(s) of `attachment` behind it, with `~/`
 /// expanded against `home`. A declaration that does not expand is left out.
-fn patch_declarations<'a>(
-    patch: &'a EnvPatches,
+fn attachment_declarations<'a>(
+    attachment: &'a EnvAttachments,
     home: Option<&Path>,
 ) -> BTreeMap<String, Vec<DeclaredMapping<'a>>> {
-    patch
+    attachment
         .dir
         .iter()
         .map(|(declared, setting)| (declared, false, setting))
         .chain(
-            patch
+            attachment
                 .file
                 .iter()
                 .map(|(declared, setting)| (declared, true, setting)),
         )
         .filter_map(|(declared, is_file, setting)| {
             Some((
-                EnvPatches::expand_home(declared, home).ok()?,
+                EnvAttachments::expand_home(declared, home).ok()?,
                 DeclaredMapping {
                     declared,
                     is_file,
-                    read_only: matches!(setting, mfile::PatchSetting::ReadOnly),
+                    read_only: matches!(setting, mfile::AttachmentSetting::ReadOnly),
                 },
             ))
         })
@@ -1237,31 +1368,31 @@ fn patch_declarations<'a>(
         })
 }
 
-/// The mappings of task `task`'s own `patch` table for a box in the session
+/// The mappings of task `task`'s own `attachment` table for a box in the session
 /// layout, as [`Env::build`] mounts them for a task it runs there: `~/`
 /// expands against the box's `home`, and a mapping inside `home` or
 /// `working` lands at the matching path under `/home` or `/workbench`. A
-/// patch path with a `..` component or through a symbolic link in the home
+/// attachment path with a `..` component or through a symbolic link in the home
 /// is refused, as there.
 ///
 /// # Errors
 ///
 /// A path that does not expand, or one that is refused, named as declared.
-pub fn session_patch_mappings(
+pub fn session_attachment_mappings(
     task: &str,
-    patch: &EnvPatches,
+    attachment: &EnvAttachments,
     home: &Path,
     working: &Path,
 ) -> Result<Vec<common::FsMapping>, Error> {
     let none = BTreeMap::new();
-    let fs_mappings = patch.to_fs_mappings(Some(home)).map_err(|e| {
+    let fs_mappings = attachment.to_fs_mappings(Some(home)).map_err(|e| {
         Error::Other(anyhow::anyhow!(
             "{e} (declared by {})",
             declared_by(&none, &e.declared, task)
         ))
     })?;
-    let declarations = patch_declarations(patch, Some(home));
-    refuse_unsafe_patches(home, &fs_mappings, &declarations, &none, task)?;
+    let declarations = attachment_declarations(attachment, Some(home));
+    refuse_unsafe_attachments(home, &fs_mappings, &declarations, &none, task)?;
     Ok(fs_mappings
         .into_iter()
         .map(|m| session_mapping(m, home, working))
@@ -1269,15 +1400,15 @@ pub fn session_patch_mappings(
 }
 
 /// Attributes a sandbox build failure `e` to the entry of task `task`'s own
-/// `patch` table behind it, as [`Env::build`] does: a missing read-only
+/// `attachment` table behind it, as [`Env::build`] does: a missing read-only
 /// source names the entry as declared. `None` when no entry is behind it.
-pub fn session_patch_error(
+pub fn session_attachment_error(
     e: &sandbox::Error,
     task: &str,
-    patch: &EnvPatches,
+    attachment: &EnvAttachments,
     home: &Path,
 ) -> Option<Error> {
-    let declarations = patch_declarations(patch, Some(home));
+    let declarations = attachment_declarations(attachment, Some(home));
     attribute_fs_mapping_error(e, &declarations, &BTreeMap::new(), task)
 }
 
@@ -1315,21 +1446,23 @@ fn attribute_fs_mapping_error(
     let by = declared_by(fs_mapping_packages, declared, task);
     let msg = match *op {
         "fs mapping" => {
-            format!("{e}; read-only patch source `{declared}` does not exist (declared by {by})")
+            format!(
+                "{e}; read-only attachment source `{declared}` does not exist (declared by {by})"
+            )
         }
         _ => format!("{e}; mapped in by {by}, which declares it as `{declared}`"),
     };
     Some(Error::Other(anyhow::anyhow!(msg)))
 }
 
-/// The home directory this environment's `~/`-rooted patch paths expand against, and that its
+/// The home directory this environment's `~/`-rooted attachment paths expand against, and that its
 /// sandbox reports as `$HOME`.
 ///
 /// The ambient home is wrong inside the guest, where `minimald` is pid 1 with `HOME=/`.
 /// Expanding against it puts package-declared files at the root of a read-only rootfs, failing
 /// with `EROFS`. So the caller names the home.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum PatchHome {
+pub enum AttachmentHome {
     /// The home of the process building the environment (`$HOME`).
     ///
     /// The sandbox mirrors host paths one-for-one (`WdSetup::BoundDir`), so the home a package
@@ -1343,7 +1476,7 @@ pub enum PatchHome {
     Session(paths::DaemonAbsPath),
 }
 
-impl PatchHome {
+impl AttachmentHome {
     /// The directory to expand `~/` against, or `None` when there is no home
     /// to be had (an [`Ambient`](Self::Ambient) home with `HOME` unset).
     #[must_use]
@@ -1371,7 +1504,7 @@ impl<'a> Env<'a> {
         let base_dir = ctx.daemon.config.task_base_dir();
 
         let SetupForPackages {
-            fs_mappings: mut patch,
+            fs_mappings: mut attachment,
             fs_mapping_packages,
             state_dirs,
             env_vars: mut pkg_env_vars,
@@ -1379,8 +1512,8 @@ impl<'a> Env<'a> {
         } = SetupForPackages::build(graph, args.transitives.keys())
             .map_err(|e| Error::IO("package setup", "".into(), e))?;
 
-        if let Some(p) = args.patches {
-            patch.union(p);
+        if let Some(p) = args.attachments {
+            attachment.union(p);
         }
         if let Some(vars) = args.env_vars {
             pkg_env_vars.extend(
@@ -1402,34 +1535,34 @@ impl<'a> Env<'a> {
             );
         }
 
-        // `~/`-rooted patch paths expand against the home the caller named (see [`PatchHome`]),
+        // `~/`-rooted attachment paths expand against the home the caller named (see [`AttachmentHome`]),
         // and the same home goes on to the sandbox as `$HOME` so a mapped-in `~/.claude.json`
         // lands where the process will look for it. A home that cannot hold the file, notably
         // `/` for `minimald` as pid 1 in the guest, is refused with the package named instead of
         // landing the file at the root of a read-only rootfs.
         let home = args.home.resolve();
-        let fs_mappings = patch.to_fs_mappings(home.as_deref()).map_err(|e| {
+        let fs_mappings = attachment.to_fs_mappings(home.as_deref()).map_err(|e| {
             Error::Other(anyhow::anyhow!(
                 "{e} (declared by {})",
                 declared_by(&fs_mapping_packages, &e.declared, args.name)
             ))
         })?;
         // `sandbox` sees only the expanded path, so its fs-mapping failures name a path nobody
-        // wrote down. Every declaration at a path is kept, from the merged patch set including
-        // the task's own `patch` table, for [`attribute_fs_mapping_error`] to name the declared
+        // wrote down. Every declaration at a path is kept, from the merged attachment set including
+        // the task's own `attachment` table, for [`attribute_fs_mapping_error`] to name the declared
         // form.
-        let declarations = patch_declarations(&patch, home.as_deref());
+        let declarations = attachment_declarations(&attachment, home.as_deref());
 
         // A box owns its home, so code it runs can turn any path there into a symbolic link. The
         // sandbox follows such a link for the bind source and resolves the mount point through it
-        // as well, so a patch through a link is mounted somewhere other than where it was
-        // declared, or the task fails to start with nothing said. A `..` in a patch path is
+        // as well, so an attachment through a link is mounted somewhere other than where it was
+        // declared, or the task fails to start with nothing said. A `..` in an attachment path is
         // refused too, since the walk cannot see past it. Only a session home is the box's. An
         // ambient home is the invoking user's own.
-        if matches!(args.home, PatchHome::Session(_))
+        if matches!(args.home, AttachmentHome::Session(_))
             && let Some(home) = home.as_deref()
         {
-            refuse_unsafe_patches(
+            refuse_unsafe_attachments(
                 home,
                 &fs_mappings,
                 &declarations,
@@ -1518,7 +1651,7 @@ impl<'a> Env<'a> {
         task: &mfile::Task,
         parsed_args: Option<&args::ArgsSet>,
     ) -> Result<(bool, Vec<Invocation>), Error> {
-        if let Some(command) = run_command_parsed(task, parsed_args)? {
+        if let Some(command) = task_command(task, parsed_args)? {
             return Ok((task.interactive, vec![command.into_invocation()]));
         }
         let mapped_task = interpolate_task_strings(task, parsed_args)?;
@@ -1640,7 +1773,10 @@ fn install_min_helpers(rootfs: PathBuf) -> Result<(), std::io::Error> {
     let usr_bin = rootfs.join("usr").join("bin");
     std::fs::create_dir_all(&usr_bin)?;
 
-    std::fs::write(usr_bin.join("min"), MIN_SCRIPT)?;
+    std::fs::write(
+        usr_bin.join("min"),
+        min_helper(BoxKind::Task, mfile::legacy::this_release()),
+    )?;
     std::fs::set_permissions(
         rootfs.join("usr").join("bin").join("min"),
         Permissions::from_mode(0o0755),
@@ -1652,36 +1788,430 @@ fn install_min_helpers(rootfs: PathBuf) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-const MIN_SCRIPT: &str = include_str!("min_helper.sh");
+/// The line of the `min` helper that [`min_helper`] fills in with the kind of box.
+const BOX_KIND_LINE: &str = "__min_box_kind=__MIN_BOX_KIND__\n";
+
+/// The `min` helper script for a box of `kind`, as `release` installs it.
+#[must_use]
+pub fn min_helper(kind: BoxKind, release: &str) -> String {
+    let kind = match kind {
+        BoxKind::Session => "session",
+        BoxKind::Task => "task",
+    };
+    commands::helper_for_release(commands::MIN_HELPER, release).replacen(
+        BOX_KIND_LINE,
+        &format!("__min_box_kind={kind}\n"),
+        1,
+    )
+}
+
+/// One request line from the `min` helper, split from the telemetry prefix
+/// the helper may write before it.
+///
+/// The helper writes `otel%<value>%<method>%<data>` when the box has
+/// `MINIMAL_OTEL=off`, else `traceparent%<context>%<method>%<data>` when the
+/// box has a `TRACEPARENT`, else the bare `<method>%<data>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InBoxRequest<'a> {
+    /// The W3C trace context of a `traceparent%` prefix.
+    pub traceparent: Option<&'a str>,
+    /// The value of an `otel%` prefix.
+    pub otel: Option<&'a str>,
+    /// The `<method>%<data>` request after the prefix.
+    pub request: &'a str,
+}
+
+impl<'a> InBoxRequest<'a> {
+    /// Splits `line` into its telemetry prefix and its request.
+    #[must_use]
+    pub fn split(line: &'a str) -> Self {
+        let bare = Self {
+            traceparent: None,
+            otel: None,
+            request: line,
+        };
+        let Some((name, rest)) = line.split_once('%') else {
+            return bare;
+        };
+        if name != "traceparent" && name != "otel" {
+            return bare;
+        }
+        let Some((value, request)) = rest.split_once('%') else {
+            return Self {
+                request: rest,
+                ..bare
+            };
+        };
+        if name == "traceparent" {
+            Self {
+                traceparent: Some(value),
+                request,
+                ..bare
+            }
+        } else {
+            Self {
+                otel: Some(value),
+                request,
+                ..bare
+            }
+        }
+    }
+}
+
+/// The `<method>%<data>` bytes of a raw request line, after the prefix that
+/// [`InBoxRequest::split`] removes.
+#[must_use]
+pub fn request_bytes(raw: &[u8]) -> &[u8] {
+    let split = |bytes: &'_ [u8]| -> Option<(usize, usize)> {
+        let at = bytes.iter().position(|b| *b == b'%')?;
+        Some((at, at + 1))
+    };
+    let Some((name_end, rest_at)) = split(raw) else {
+        return raw;
+    };
+    let name = &raw[..name_end];
+    if name != b"traceparent" && name != b"otel" {
+        return raw;
+    }
+    let rest = &raw[rest_at..];
+    match split(rest) {
+        Some((_, request_at)) => &rest[request_at..],
+        None => rest,
+    }
+}
+
+/// The line an in-box `min add` sends back for a package name the project
+/// does not have.
+#[must_use]
+pub fn no_such_package(name: &str) -> String {
+    format!("error: no such package '{name}'")
+}
+
+/// The line an in-box `min add` sends when every package of `names` is
+/// already in the box.
+#[must_use]
+pub fn already_installed(names: &[&str]) -> String {
+    format!("msg:Already installed: {}", names.join(", "))
+}
+
+/// The line an in-box `min add` sends once it has installed `names`.
+#[must_use]
+pub fn installed(names: &[&str]) -> String {
+    format!("msg:Installed {}", names.join(", "))
+}
+
+/// The line that ends an in-box `min add` whose install of `names` stopped on
+/// `error`. The helper exits 1 on it.
+#[must_use]
+pub fn install_failed(names: &[&str], error: &dyn std::fmt::Display) -> String {
+    error_end_lines(&format!("could not install {}: {error}", names.join(", "))).join("\n")
+}
+
+/// The lines an in-box `min add` of `names` sends instead of installing them,
+/// when `setup` needs files attached from the host. A running box cannot gain
+/// an attachment, so the install stops before it links anything. The last
+/// line is an [`install_failed`] line, so the helper exits 1. Returns `None`
+/// when `setup` needs no attachment.
+#[must_use]
+pub fn host_attachment_refusal(names: &[&str], setup: &SetupForPackages) -> Option<Vec<String>> {
+    if setup.fs_mappings.dir.is_empty() && setup.fs_mappings.file.is_empty() {
+        return None;
+    }
+    Some(vec![
+        "msg:Error: A package needed for this install requires files from your host to be attached,".to_string(),
+        "msg:which cannot be performed within a running box.".to_string(),
+        "msg:".to_string(),
+        format!(
+            "msg:Exit the box, run min add {} in the project, and then start the box again.",
+            names.join(" ")
+        ),
+        install_failed(names, &"it needs files attached from the host"),
+    ])
+}
+
+/// The line an in-box `min add` sends to set `key` to `value` in the box's
+/// shell.
+///
+/// # Errors
+///
+/// Returns the `msg:` line that refuses the variable. Bash evaluates the
+/// subscript of a declared name, so a name that is not a plain variable name
+/// runs commands in the shell. The helper refuses a value that starts with
+/// `(`, because the shell reads it as an array.
+pub fn set_env_line(key: &str, value: &str) -> Result<String, String> {
+    if !graph::is_valid_env_var_name(key) {
+        return Err(format!(
+            "msg:min: refusing to export environment variable with an invalid name: {}",
+            commands::one_line(key)
+        ));
+    }
+    if value.starts_with('(') {
+        return Err(format!(
+            "msg:min: refusing to export {key}: a value starting with ( would be read as an array"
+        ));
+    }
+    Ok(format!("set_env:{key}:{value}"))
+}
+
+/// The line an in-box `min package patched-build` sends once the patched
+/// build is in the cache under `hash`.
+#[must_use]
+pub fn patched_build_written(hash: &dyn std::fmt::Display) -> String {
+    format!("msg:Written to cache with hash {hash}")
+}
+
+/// The line that ends an in-box `min package patched-build` of `package`
+/// that stopped on `error`. The helper exits 1 on it.
+#[must_use]
+pub fn patched_build_failed(package: &str, error: &dyn std::fmt::Display) -> String {
+    error_end_lines(&format!("could not build {package}: {error}")).join("\n")
+}
+
+/// Writes the answer to an in-box `min package search <term>`: the eight
+/// packages whose names are closest to `term`.
+pub fn write_search(graph: &Graph, term: &str, stream: &mut impl Write) {
+    for (bsr, m) in graph.fuzzy_name_search(term, 8).iter() {
+        let Some(b) = graph.get(bsr) else {
+            continue;
+        };
+        let name = &b.name;
+        if name.ends_with(" (prebuilt)") {
+            continue;
+        }
+        let mut line = format!("msg: * {name}");
+        if let Some(v) = b.upstream_version() {
+            line.push_str(&format!(" (version {v})"));
+        }
+        if !m.outputs.is_empty() {
+            let outputs = m.outputs.keys().cloned().collect::<Vec<_>>().join(",");
+            line.push_str(&format!(" [provides {outputs}]"));
+        }
+        writeln!(stream, "{line}").ok();
+    }
+}
+
+/// What an in-box `min check` checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckArgs {
+    /// Check the project's packages.
+    pub packages: bool,
+    /// Check the project's stacks.
+    pub stacks: bool,
+    /// Fix what a checker can fix.
+    pub fix: bool,
+    /// The packages and stacks to check. Empty checks every one.
+    pub names: Vec<String>,
+}
+
+impl CheckArgs {
+    /// Reads the arguments of `min check`. With neither `--packages` nor
+    /// `--stacks`, both are checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal, without its `error: ` tag, for an argument that
+    /// starts with `-` and is not a flag of `min check`. As a name it would
+    /// match nothing, and the check would pass without checking anything.
+    pub fn parse(args: &str) -> Result<Self, String> {
+        let mut parsed = Self {
+            packages: false,
+            stacks: false,
+            fix: false,
+            names: Vec::new(),
+        };
+        for token in args.split_whitespace() {
+            match token {
+                "--packages" => parsed.packages = true,
+                "--stacks" => parsed.stacks = true,
+                "--fix" => parsed.fix = true,
+                flag if flag.starts_with('-') => {
+                    return Err(format!(
+                        "min check has no flag '{}'. Run min check --help to see its flags.",
+                        flag.escape_debug()
+                    ));
+                }
+                name => parsed.names.push(name.to_string()),
+            }
+        }
+        if !parsed.packages && !parsed.stacks {
+            parsed.packages = true;
+            parsed.stacks = true;
+        }
+        Ok(parsed)
+    }
+}
+
+/// The last line of an in-box `min check` that checked everything and found
+/// no failure.
+pub const CHECK_PASSED: &str = "check finished";
+/// The last line of an in-box `min check` that found a failing check.
+pub const CHECK_SOME_FAILED: &str = "some checks failed";
+/// The last line of an in-box `min check` in a project with no `minimal.toml`.
+pub const CHECK_NO_PROJECT: &str = "no minimal.toml in workbench";
+
+/// The last line of an in-box `min check` that stopped on `error`.
+#[must_use]
+pub fn check_failed(error: &dyn std::fmt::Display) -> String {
+    format!("check failed: {error}")
+}
+
+/// The lines an in-box `min check` prints for one checked package or stack:
+/// a blank line, the object, then each check with its verdict and errors.
+#[must_use]
+pub fn check_object_lines(
+    object: &dyn std::fmt::Display,
+    results: &[check::CheckResult],
+) -> Vec<String> {
+    let mut lines = vec![String::new(), object.to_string()];
+    for result in results {
+        lines.push(format!("{}...{}", result.check, result.verdict));
+        lines.extend(result.err.iter().map(|err| format!("\t{err}")));
+    }
+    lines
+}
+
+/// Sends `lines` to the `min` helper, which prints each one on stdout.
+pub fn write_msg_lines<S: std::fmt::Display>(
+    stream: &mut impl Write,
+    lines: impl IntoIterator<Item = S>,
+) {
+    for line in lines {
+        writeln!(stream, "msg:{line}").ok();
+    }
+}
+
+/// Sends the last line of an in-box `min check`. A run that is not `ok` ends
+/// with an `error:` line, so the helper exits 1.
+pub fn write_check_end(stream: &mut impl Write, ok: bool, message: &str) {
+    if ok {
+        write_msg_lines(stream, message.lines());
+    } else {
+        write_error_end(stream, message);
+    }
+}
+
+/// Sends the lines that end an in-box command on the error `message`, so the
+/// helper prints every line of it to stderr and exits 1.
+pub fn write_error_end(stream: &mut impl Write, message: &str) {
+    for line in error_end_lines(message) {
+        writeln!(stream, "{line}").ok();
+    }
+}
+
+/// The lines that end an in-box command on the error `message`. The helper
+/// stops reading at its first `error:` line, so each line of `message` after
+/// the first is sent before it as an `err:` line, which the helper prints to
+/// stderr, and the first line is the `error:` line that comes last.
+#[must_use]
+pub fn error_end_lines(message: &str) -> Vec<String> {
+    let mut lines = message.lines();
+    let headline = lines.next().unwrap_or_default();
+    let mut sent: Vec<String> = lines.map(|line| format!("err:{line}")).collect();
+    sent.push(format!("error: {headline}"));
+    sent
+}
+
+/// Where the stdin slot of a run leaves the forwarded stdin it started, or
+/// the error that stopped it.
+type StartedStdin =
+    std::sync::Arc<std::sync::Mutex<Option<std::io::Result<commands::ForwardedStdin>>>>;
+
+/// The stdin slot of a run whose helper forwards its stdin. The slot gets
+/// the first invocation's stdin pipe, starts the copy of the forwarded stdin
+/// to it, and sends the helper `stdin:`. The helper sends its stdin only
+/// after this line, so the request line the channel read is all it read.
+fn forwarded_stdin_slot(
+    stream: &UnixStream,
+    started: StartedStdin,
+) -> Result<sandbox::StdinSlot, Error> {
+    let connection = stream
+        .try_clone()
+        .map_err(|e| Error::IO("creating writers", Default::default(), e))?;
+    Ok(Box::new(move |pipe: std::fs::File| {
+        let result = commands::ForwardedStdin::start(&connection, pipe);
+        let failure = result.as_ref().err().map(ToString::to_string);
+        if result.is_ok() {
+            // The sandbox reads no output of the task before the slot
+            // returns, so no output line comes before this one.
+            writeln!(&connection, "stdin:").ok();
+        }
+        *started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+        match failure {
+            Some(e) => Err(std::io::Error::other(e)),
+            None => Ok(()),
+        }
+    }))
+}
+
+/// Parses a `run` request's arguments against the arguments a task declares.
+/// An error comes back as the lines of its report.
+fn parse_run_args(
+    declared: &args::ArgsSpec,
+    task_name: &str,
+    args: &TaskRunArgs,
+) -> Result<args::ArgsSet, Vec<String>> {
+    match args {
+        TaskRunArgs::Line(line) => declared.parse(line),
+        TaskRunArgs::Argv(argv) => {
+            declared.parse_argv_named(&format!("min task run {task_name}"), argv.iter())
+        }
+    }
+    .map_err(|e| {
+        format!("{}", e.render().ansi())
+            .lines()
+            .map(str::to_string)
+            .collect()
+    })
+}
 
 /// An [`tokio::io::AsyncWrite`] implementation that writes complete lines
-/// as `msg:` prefixed messages to a [`UnixStream`].
+/// as `<tag>:` prefixed messages to a [`UnixStream`].
 ///
 /// A pair shares one stream behind a mutex, so stdout and stderr lines do not interleave.
 struct StreamWriter {
     stream: std::sync::Arc<std::sync::Mutex<UnixStream>>,
     buf: Vec<u8>,
+    tag: &'static str,
 }
 
 impl StreamWriter {
+    /// A stdout and a stderr writer that both send `msg:` lines.
     fn pair(stream: &UnixStream) -> (Self, Self) {
+        Self::pair_tagged(stream, "msg")
+    }
+
+    /// A stdout writer that sends `msg:` lines, and a stderr writer that
+    /// sends `<err_tag>:` lines.
+    fn pair_tagged(stream: &UnixStream, err_tag: &'static str) -> (Self, Self) {
         let shared = std::sync::Arc::new(std::sync::Mutex::new(stream.try_clone().unwrap()));
         (
             Self {
                 stream: shared.clone(),
                 buf: Vec::new(),
+                tag: "msg",
             },
             Self {
                 stream: shared,
                 buf: Vec::new(),
+                tag: err_tag,
             },
         )
+    }
+
+    /// Sends the text after the last newline as a line of its own.
+    fn finish_line(&mut self) {
+        if !self.buf.is_empty() {
+            self.buf.push(b'\n');
+            self.emit_lines();
+        }
     }
 
     fn emit_lines(&mut self) {
         while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
             let line = String::from_utf8_lossy(&self.buf[..pos]);
-            writeln!(self.stream.lock().unwrap(), "msg:{}", line).ok();
+            writeln!(self.stream.lock().unwrap(), "{}:{}", self.tag, line).ok();
             self.buf.drain(..=pos);
         }
     }
@@ -1716,31 +2246,66 @@ impl tokio::io::AsyncWrite for StreamWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ConfigBuilder, TaskPatchPolicy};
+    use crate::{ConfigBuilder, TaskAttachmentPolicy};
     use sandbox::Channel;
     use std::io::{BufRead, BufReader};
     use tempfile::tempdir;
+
+    #[test]
+    fn a_task_box_run_starts_only_under_its_own_directory() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let canon = |p: &Path| p.canonicalize().unwrap();
+
+        assert_eq!(
+            start_dir_in_task_box(sub.to_str().unwrap(), &root),
+            Ok(canon(&sub))
+        );
+        assert_eq!(
+            start_dir_in_task_box(root.to_str().unwrap(), &root),
+            Ok(canon(&root))
+        );
+        for refused in [
+            outside.clone(),
+            root.join("link"),
+            sub.join("../../outside"),
+            root.join("missing"),
+            PathBuf::from("/"),
+        ] {
+            let notice = start_dir_in_task_box(refused.to_str().unwrap(), &root).unwrap_err();
+            assert!(notice.contains("so the task runs in"), "{notice}");
+        }
+    }
 
     /// The daemon's ambient home is `/` in the guest, where `~/.claude.json` would land on a
     /// read-only rootfs. A session home expands, and `/` is still refused.
     #[test]
     fn a_session_home_expands_where_the_ambient_one_is_refused() {
-        let patches = EnvPatches {
-            file: [("~/.claude.json".to_string(), mfile::PatchSetting::ReadWrite)].into(),
+        let attachments = EnvAttachments {
+            file: [(
+                "~/.claude.json".to_string(),
+                mfile::AttachmentSetting::ReadWrite,
+            )]
+            .into(),
             ..Default::default()
         };
 
-        let session = PatchHome::Session(
+        let session = AttachmentHome::Session(
             paths::DaemonAbsPath::try_new("/var/lib/minimal/sessions/s1/home").unwrap(),
         );
         let home = session.resolve().expect("a session always has a home");
         assert_eq!(
-            patches.to_fs_mappings(Some(&home)).unwrap()[0].host_path,
+            attachments.to_fs_mappings(Some(&home)).unwrap()[0].host_path,
             "/var/lib/minimal/sessions/s1/home/.claude.json",
         );
 
         assert!(
-            patches.to_fs_mappings(Some(Path::new("/"))).is_err(),
+            attachments.to_fs_mappings(Some(Path::new("/"))).is_err(),
             "a pid-1 daemon with no session home to offer must still refuse `/`"
         );
     }
@@ -1759,21 +2324,24 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_directory_patch_is_not_refused() {
+    fn a_plain_directory_attachment_is_not_refused() {
         let home = linked_home();
         let h = home.path();
-        assert_eq!(find_symlinked_patch(h, &h.join("plain")).unwrap(), None);
         assert_eq!(
-            find_symlinked_patch(h, &h.join("plain/inner")).unwrap(),
+            find_symlinked_attachment(h, &h.join("plain")).unwrap(),
             None
         );
         assert_eq!(
-            find_symlinked_patch(h, &h.join("plain/missing/deeper")).unwrap(),
+            find_symlinked_attachment(h, &h.join("plain/inner")).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_symlinked_attachment(h, &h.join("plain/missing/deeper")).unwrap(),
             None,
             "a path that does not exist yet has no link on it"
         );
         assert_eq!(
-            find_symlinked_patch(h, Path::new("/etc/hostname")).unwrap(),
+            find_symlinked_attachment(h, Path::new("/etc/hostname")).unwrap(),
             None,
             "a path outside the home is not the box's and is not checked"
         );
@@ -1784,8 +2352,8 @@ mod tests {
         let home = linked_home();
         let h = home.path();
         assert_eq!(
-            find_symlinked_patch(h, &h.join("e810")).unwrap(),
-            Some(SymlinkedPatch {
+            find_symlinked_attachment(h, &h.join("e810")).unwrap(),
+            Some(SymlinkedAttachment {
                 link: "e810".into(),
                 target: Some("/etc".into())
             })
@@ -1796,14 +2364,14 @@ mod tests {
     fn a_symlinked_parent_is_refused() {
         let home = linked_home();
         let h = home.path();
-        let found = find_symlinked_patch(h, &h.join("l810/out810p-1")).unwrap();
+        let found = find_symlinked_attachment(h, &h.join("l810/out810p-1")).unwrap();
         assert_eq!(
             found,
-            Some(SymlinkedPatch {
+            Some(SymlinkedAttachment {
                 link: "l810".into(),
                 target: Some("/tmp".into())
             }),
-            "the link named is the parent, not the patch path"
+            "the link named is the parent, not the attachment path"
         );
     }
 
@@ -1811,7 +2379,7 @@ mod tests {
     fn a_symlink_inside_the_home_is_still_refused() {
         let home = linked_home();
         let h = home.path();
-        let found = find_symlinked_patch(h, &h.join("h810")).unwrap();
+        let found = find_symlinked_attachment(h, &h.join("h810")).unwrap();
         assert_eq!(
             found.map(|f| f.link),
             Some(PathBuf::from("h810")),
@@ -1824,56 +2392,56 @@ mod tests {
         let home = linked_home();
         let h = home.path();
         assert_eq!(
-            find_unsafe_patch(h, &h.join("new810/../l810/out810p-2")).unwrap(),
-            Some(UnsafePatch::ParentDir),
+            find_unsafe_attachment(h, &h.join("new810/../l810/out810p-2")).unwrap(),
+            Some(UnsafeAttachment::ParentDir),
             "`new810` is missing, so the walk alone would stop before `l810`"
         );
         assert!(!h.join("new810").exists(), "the check creates nothing");
         assert_eq!(
-            find_unsafe_patch(h, &h.join("plain/../plain")).unwrap(),
-            Some(UnsafePatch::ParentDir),
+            find_unsafe_attachment(h, &h.join("plain/../plain")).unwrap(),
+            Some(UnsafeAttachment::ParentDir),
             "`..` is refused even where it resolves to a plain directory"
         );
         assert_eq!(
-            find_unsafe_patch(h, &h.join("l810/out")).unwrap(),
-            Some(UnsafePatch::Symlink(SymlinkedPatch {
+            find_unsafe_attachment(h, &h.join("l810/out")).unwrap(),
+            Some(UnsafeAttachment::Symlink(SymlinkedAttachment {
                 link: "l810".into(),
                 target: Some("/tmp".into())
             }))
         );
-        assert_eq!(find_unsafe_patch(h, &h.join("plain")).unwrap(), None);
+        assert_eq!(find_unsafe_attachment(h, &h.join("plain")).unwrap(), None);
     }
 
     #[test]
-    fn the_refusal_names_the_patch_and_the_link() {
-        let found = SymlinkedPatch {
+    fn the_refusal_names_the_attachment_and_the_link() {
+        let found = SymlinkedAttachment {
             link: "l810".into(),
             target: Some("/tmp".into()),
         };
         assert_eq!(
-            symlinked_patch_refusal(&found, "~/l810/out810p-1", "task `parent`"),
-            "refused the patch `~/l810/out810p-1` from task `parent`: `~/l810` in the session's \
-             home is a symbolic link to `/tmp`. A patch is never mounted through a symbolic \
+            symlinked_attachment_refusal(&found, "~/l810/out810p-1", "task `parent`"),
+            "refused the attachment `~/l810/out810p-1` from task `parent`: `~/l810` in the session's \
+             home is a symbolic link to `/tmp`. An attachment is never mounted through a symbolic \
              link. Replace `~/l810` in the session with a real directory or file."
         );
     }
 
     #[test]
-    fn refuse_unsafe_patches_names_the_declaration() {
+    fn refuse_unsafe_attachments_names_the_declaration() {
         let home = linked_home();
         let h = home.path();
-        let patches = EnvPatches {
+        let attachments = EnvAttachments {
             dir: [
-                ("~/plain".to_string(), mfile::PatchSetting::ReadOnly),
+                ("~/plain".to_string(), mfile::AttachmentSetting::ReadOnly),
                 (
                     "~/l810/out810p-1".to_string(),
-                    mfile::PatchSetting::ReadWrite,
+                    mfile::AttachmentSetting::ReadWrite,
                 ),
             ]
             .into(),
             ..Default::default()
         };
-        let mappings = patches.to_fs_mappings(Some(h)).unwrap();
+        let mappings = attachments.to_fs_mappings(Some(h)).unwrap();
         let declared = "~/l810/out810p-1".to_string();
         let declarations = BTreeMap::from([(
             format!("{}/l810/out810p-1", h.display()),
@@ -1883,11 +2451,12 @@ mod tests {
                 read_only: false,
             }],
         )]);
-        let err = refuse_unsafe_patches(h, &mappings, &declarations, &BTreeMap::new(), "parent")
-            .unwrap_err()
-            .to_string();
+        let err =
+            refuse_unsafe_attachments(h, &mappings, &declarations, &BTreeMap::new(), "parent")
+                .unwrap_err()
+                .to_string();
         assert!(
-            err.contains("refused the patch `~/l810/out810p-1` from task `parent`")
+            err.contains("refused the attachment `~/l810/out810p-1` from task `parent`")
                 && err.contains("`~/l810`")
                 && err.contains("symbolic link"),
             "got: {err}"
@@ -1895,45 +2464,50 @@ mod tests {
     }
 
     #[test]
-    fn session_patch_mappings_land_under_the_box_home() {
+    fn session_attachment_mappings_land_under_the_box_home() {
         let home = linked_home();
         let h = home.path();
         let working = tempdir().unwrap();
-        let patches = EnvPatches {
-            file: [("~/.e2e-p-patch".to_string(), mfile::PatchSetting::ReadWrite)].into(),
+        let attachments = EnvAttachments {
+            file: [(
+                "~/.e2e-p-attachment".to_string(),
+                mfile::AttachmentSetting::ReadWrite,
+            )]
+            .into(),
             ..Default::default()
         };
         assert_eq!(
-            session_patch_mappings("e2e-p-patch", &patches, h, working.path()).unwrap(),
+            session_attachment_mappings("e2e-p-attachment", &attachments, h, working.path())
+                .unwrap(),
             vec![common::FsMapping {
-                host_path: format!("{}/.e2e-p-patch", h.display()),
-                sandbox_path: Some("/home/.e2e-p-patch".to_string()),
+                host_path: format!("{}/.e2e-p-attachment", h.display()),
+                sandbox_path: Some("/home/.e2e-p-attachment".to_string()),
                 read_only: false,
                 is_file: true,
                 create_if_missing: true,
             }]
         );
 
-        let linked = EnvPatches {
-            dir: [("~/l810/x".to_string(), mfile::PatchSetting::ReadWrite)].into(),
+        let linked = EnvAttachments {
+            dir: [("~/l810/x".to_string(), mfile::AttachmentSetting::ReadWrite)].into(),
             ..Default::default()
         };
-        let err = session_patch_mappings("peek", &linked, h, working.path())
+        let err = session_attachment_mappings("peek", &linked, h, working.path())
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("refused the patch `~/l810/x` from task `peek`"),
+            err.contains("refused the attachment `~/l810/x` from task `peek`"),
             "got: {err}"
         );
     }
 
     #[test]
     fn the_refusal_escapes_control_characters_in_the_link_target() {
-        let found = SymlinkedPatch {
+        let found = SymlinkedAttachment {
             link: "l810".into(),
             target: Some("/tmp/\u{1b}[2J\nfake".into()),
         };
-        let refusal = symlinked_patch_refusal(&found, "~/l810/out", "task `parent`");
+        let refusal = symlinked_attachment_refusal(&found, "~/l810/out", "task `parent`");
         assert!(
             refusal.contains("to `/tmp/\\u{1b}[2J\\nfake`"),
             "got: {refusal}"
@@ -1941,41 +2515,47 @@ mod tests {
         assert!(!refusal.chars().any(char::is_control), "got: {refusal:?}");
     }
 
-    /// A patch below a regular file is left to the sandbox, whose error
+    /// An attachment below a regular file is left to the sandbox, whose error
     /// names who declared it, rather than failing the walk unattributed.
     #[test]
-    fn a_patch_below_a_regular_file_is_not_a_walk_error() {
+    fn an_attachment_below_a_regular_file_is_not_a_walk_error() {
         let home = linked_home();
         let h = home.path();
         std::fs::write(h.join("file810"), "").unwrap();
         assert_eq!(
-            find_symlinked_patch(h, &h.join("file810/sub")).unwrap(),
+            find_symlinked_attachment(h, &h.join("file810/sub")).unwrap(),
             None
         );
-        let patches = EnvPatches {
-            dir: [("~/file810/sub".to_string(), mfile::PatchSetting::ReadWrite)].into(),
-            ..Default::default()
-        };
-        let mappings = patches.to_fs_mappings(Some(h)).unwrap();
-        refuse_unsafe_patches(h, &mappings, &BTreeMap::new(), &BTreeMap::new(), "parent").unwrap();
-    }
-
-    #[test]
-    fn refuse_unsafe_patches_refuses_a_parent_dir() {
-        let home = linked_home();
-        let h = home.path();
-        let patches = EnvPatches {
+        let attachments = EnvAttachments {
             dir: [(
-                "~/new810/../l810/out810p-2".to_string(),
-                mfile::PatchSetting::ReadWrite,
+                "~/file810/sub".to_string(),
+                mfile::AttachmentSetting::ReadWrite,
             )]
             .into(),
             ..Default::default()
         };
-        let mappings = patches.to_fs_mappings(Some(h)).unwrap();
-        let err = refuse_unsafe_patches(h, &mappings, &BTreeMap::new(), &BTreeMap::new(), "parent")
-            .unwrap_err()
-            .to_string();
+        let mappings = attachments.to_fs_mappings(Some(h)).unwrap();
+        refuse_unsafe_attachments(h, &mappings, &BTreeMap::new(), &BTreeMap::new(), "parent")
+            .unwrap();
+    }
+
+    #[test]
+    fn refuse_unsafe_attachments_refuses_a_parent_dir() {
+        let home = linked_home();
+        let h = home.path();
+        let attachments = EnvAttachments {
+            dir: [(
+                "~/new810/../l810/out810p-2".to_string(),
+                mfile::AttachmentSetting::ReadWrite,
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let mappings = attachments.to_fs_mappings(Some(h)).unwrap();
+        let err =
+            refuse_unsafe_attachments(h, &mappings, &BTreeMap::new(), &BTreeMap::new(), "parent")
+                .unwrap_err()
+                .to_string();
         assert!(
             err.contains("from task `parent`: the path contains `..`"),
             "got: {err}"
@@ -1994,7 +2574,7 @@ mod tests {
         assert_eq!(
             declared_by(&packages, "~/.npmrc", "test"),
             "task `test`",
-            "a path no package declared came from the task's own patch table"
+            "a path no package declared came from the task's own attachment table"
         );
     }
 
@@ -2096,12 +2676,12 @@ mod tests {
                 .expect("a missing read-only source must be attributed")
         );
         assert!(
-            msg.contains("read-only patch source `~/.aws` does not exist"),
+            msg.contains("read-only attachment source `~/.aws` does not exist"),
             "missing read-only source must be named, got: {msg}"
         );
         assert!(
             msg.contains("declared by task `deploy`"),
-            "task-own patch entry must be attributed to the task, got: {msg}"
+            "task-own attachment entry must be attributed to the task, got: {msg}"
         );
 
         let create = sandbox::Error::IO(
@@ -2724,6 +3304,35 @@ mod tests {
         (state, ctx, graph)
     }
 
+    /// A context whose project file is a copy in a temporary directory, for a
+    /// request that records packages in it.
+    fn setup_writable_ctx_and_graph() -> (TempDir, TempDir, Context, Graph) {
+        let state = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let manifest_dir =
+            std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).to_path_buf();
+        std::fs::write(
+            project.path().join("minimal.toml"),
+            format!(
+                "[upstream]\ndir = \"{}\"\n",
+                manifest_dir.join("testdata").join("fakepkgs").display()
+            ),
+        )
+        .unwrap();
+        let config = ConfigBuilder::new()
+            .with_state_dir(state.path().to_path_buf())
+            .with_repo_dir(project.path().to_path_buf())
+            .with_stdlib_dir(manifest_dir.join("../stdlib/minimal-ncl"))
+            .with_no_fetch(true)
+            .build()
+            .unwrap();
+
+        let mut ctx = Context::new(config).unwrap();
+        let mut graph = ctx.graph_from_all_packages().unwrap();
+        graph.top_levels = vec![];
+        (state, project, ctx, graph)
+    }
+
     fn read_lines(stream: &std::os::unix::net::UnixStream) -> Vec<String> {
         stream
             .set_nonblocking(true)
@@ -2740,7 +3349,7 @@ mod tests {
         ignore: &'static str,
     }
 
-    impl crate::TaskPatchGate for TestGate {
+    impl crate::TaskAttachmentGate for TestGate {
         fn gate(
             &self,
             _ctx: &Context,
@@ -2748,17 +3357,17 @@ mod tests {
             mut task: mfile::Task,
         ) -> Result<crate::GatedTask, Error> {
             let declares =
-                |p: &EnvPatches, e: &str| p.dir.contains_key(e) || p.file.contains_key(e);
-            if declares(&task.patch, self.deny) {
+                |p: &EnvAttachments, e: &str| p.dir.contains_key(e) || p.file.contains_key(e);
+            if declares(&task.attachment, self.deny) {
                 return Err(Error::Other(anyhow::anyhow!(
                     "task `{task_name}` declares `{}`: policy denied it (test gate)",
                     self.deny
                 )));
             }
             let mut ignored = Vec::new();
-            if declares(&task.patch, self.ignore) {
-                task.patch.dir.remove(self.ignore);
-                task.patch.file.remove(self.ignore);
+            if declares(&task.attachment, self.ignore) {
+                task.attachment.dir.remove(self.ignore);
+                task.attachment.file.remove(self.ignore);
                 ignored.push(self.ignore.to_owned());
             }
             Ok(crate::GatedTask { task, ignored })
@@ -2768,13 +3377,13 @@ mod tests {
     /// The fixture's denied entry, which task `peek-denied` declares.
     const DENIED: &str = "/min-test-1128-denied";
 
-    fn test_gate(deny: &'static str, ignore: &'static str) -> TaskPatchPolicy {
-        TaskPatchPolicy::Gated(std::sync::Arc::new(TestGate { deny, ignore }))
+    fn test_gate(deny: &'static str, ignore: &'static str) -> TaskAttachmentPolicy {
+        TaskAttachmentPolicy::Gated(std::sync::Arc::new(TestGate { deny, ignore }))
     }
 
     /// A Context over the `patchrepo` fixture built with `policy`. Returns the state dir, which
     /// must outlive the context.
-    fn setup_patchrepo_ctx(policy: TaskPatchPolicy) -> (TempDir, Context) {
+    fn setup_patchrepo_ctx(policy: TaskAttachmentPolicy) -> (TempDir, Context) {
         let state = tempdir().unwrap();
         let manifest_dir =
             std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).to_path_buf();
@@ -2783,14 +3392,14 @@ mod tests {
             .with_repo_dir(manifest_dir.join("testdata").join("patchrepo"))
             .with_stdlib_dir(manifest_dir.join("../stdlib/minimal-ncl"))
             .with_no_fetch(true)
-            .with_task_patch_policy(policy)
+            .with_task_attachment_policy(policy)
             .build()
             .unwrap();
         (state, Context::new(config).unwrap())
     }
 
     #[test]
-    fn env_channel_nested_run_refuses_a_denied_patch() {
+    fn env_channel_nested_run_refuses_a_denied_attachment() {
         let (state_dir, mut ctx) = setup_patchrepo_ctx(test_gate(DENIED, ""));
         let mut graph = ctx.graph_from_all_packages().unwrap();
         graph.top_levels = vec![];
@@ -2822,20 +3431,68 @@ mod tests {
         );
     }
 
+    /// A `run` request in the argv form ends with an `exit:` line, as the
+    /// session box's channel sends it: 4 for a task the project does not
+    /// declare.
     #[test]
-    fn the_task_patch_gate_follows_the_context_policy() {
+    fn env_channel_run_of_a_missing_task_ends_with_its_exit_code() {
+        let (state_dir, mut ctx) = setup_patchrepo_ctx(test_gate(DENIED, ""));
+        let mut graph = ctx.graph_from_all_packages().unwrap();
+        graph.top_levels = vec![];
+        let mut chan = EnvChannel {
+            graph: &mut graph,
+            ctx: &mut ctx,
+            task_name: "outer".to_string(),
+            state_dir: state_dir.path().to_path_buf(),
+            has_packages: HashSet::new(),
+            ot: None,
+            daemon_id: None,
+        };
+
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let rootfs = tempdir().unwrap();
+        chan.handle(&mut ours, "run%/tmp\u{1e}no-such\u{1e}", rootfs.path());
+        drop(ours);
+
+        assert_eq!(
+            read_lines(&theirs),
+            [
+                commands::no_such_task("no-such"),
+                format!("exit:{}", commands::EXIT_NOT_FOUND)
+            ]
+        );
+
+        // An argument that is not valid UTF-8 does not change the refusal
+        // of a missing task, as in a session box.
+        let raw = b"run%/tmp\x1eno-such\x1fbad\xff\x1e";
+        let line = String::from_utf8_lossy(raw).into_owned();
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        chan.handle_raw(&mut ours, &line, Some(raw), rootfs.path());
+        drop(ours);
+
+        assert_eq!(
+            read_lines(&theirs),
+            [
+                commands::no_such_task("no-such"),
+                format!("exit:{}", commands::EXIT_NOT_FOUND)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_task_attachment_gate_follows_the_context_policy() {
         for (policy, refused) in [
-            (TaskPatchPolicy::Ungated, false),
+            (TaskAttachmentPolicy::Ungated, false),
             (test_gate(DENIED, ""), true),
         ] {
             let (_state, mut ctx) = setup_patchrepo_ctx(policy.clone());
             let graph = ctx.graph_from_all_packages().unwrap();
             let (task, graph) = ctx.task(graph, "peek-denied").unwrap().unwrap();
-            let declared = task.patch.clone();
-            match crate::gate_task_patches(&ctx, "peek-denied", task) {
+            let declared = task.attachment.clone();
+            match crate::gate_task_attachments(&ctx, "peek-denied", task) {
                 Ok(gated) => {
-                    assert!(!refused, "{policy:?} let a denied patch through");
-                    assert_eq!(gated.task.patch, declared);
+                    assert!(!refused, "{policy:?} let a denied attachment through");
+                    assert_eq!(gated.task.attachment, declared);
                     assert!(gated.ignored.is_empty());
                 }
                 Err(e) => {
@@ -2843,16 +3500,16 @@ mod tests {
                     assert!(format!("{e}").contains("policy denied"), "{e}");
                 }
             }
-            let (task, _) = ctx.task(graph, "no-patches").unwrap().unwrap();
-            let gated = crate::gate_task_patches(&ctx, "no-patches", task).unwrap();
-            assert!(gated.task.patch.dir.is_empty() && gated.task.patch.file.is_empty());
+            let (task, _) = ctx.task(graph, "no-attachments").unwrap().unwrap();
+            let gated = crate::gate_task_attachments(&ctx, "no-attachments", task).unwrap();
+            assert!(gated.task.attachment.dir.is_empty() && gated.task.attachment.file.is_empty());
         }
 
         let (_state, mut ctx) = setup_patchrepo_ctx(test_gate("", DENIED));
         let graph = ctx.graph_from_all_packages().unwrap();
         let (task, _) = ctx.task(graph, "peek-denied").unwrap().unwrap();
-        let gated = crate::gate_task_patches(&ctx, "peek-denied", task).unwrap();
-        assert!(!gated.task.patch.dir.contains_key(DENIED));
+        let gated = crate::gate_task_attachments(&ctx, "peek-denied", task).unwrap();
+        assert!(!gated.task.attachment.dir.contains_key(DENIED));
         assert_eq!(gated.ignored, vec![DENIED.to_owned()]);
         let notice = gated.ignored_notice("peek-denied").unwrap();
         assert!(notice.contains(DENIED), "{notice}");
@@ -2879,7 +3536,7 @@ mod tests {
         let lines = read_lines(&theirs);
         assert_eq!(lines.len(), 1);
         assert!(
-            lines[0].contains("error: unhandled input 'garbage-input'"),
+            lines[0].starts_with("error: this box has no min command for 'garbage-input'."),
             "unexpected output: {:?}",
             lines
         );
@@ -2941,7 +3598,7 @@ mod tests {
 
     #[test]
     fn env_channel_add_session() {
-        let (state_dir, mut ctx, mut graph) = setup_ctx_and_graph();
+        let (state_dir, project, mut ctx, mut graph) = setup_writable_ctx_and_graph();
         let rootfs = ctx.daemon.cache.temp_dir().unwrap();
         let mut chan = EnvChannel {
             graph: &mut graph,
@@ -2971,12 +3628,302 @@ mod tests {
             HashSet::from_iter([*chan.graph.by_name("uroot").unwrap()])
         );
         assert!(std::fs::exists(rootfs.path().join("bin")).unwrap());
+        let recorded = std::fs::read_to_string(project.path().join("minimal.toml")).unwrap();
+        assert!(
+            recorded.contains("[defaults.session]\npackages = [\"uroot\"]"),
+            "{recorded}"
+        );
+    }
+
+    #[test]
+    fn task_box_serves_every_listed_command() {
+        let (state_dir, _project, mut ctx, mut graph) = setup_writable_ctx_and_graph();
+        let mut chan = EnvChannel {
+            graph: &mut graph,
+            ctx: &mut ctx,
+            task_name: "test-task".to_string(),
+            state_dir: state_dir.path().to_path_buf(),
+            has_packages: HashSet::new(),
+            ot: None,
+            daemon_id: None,
+        };
+        let rootfs = tempdir().unwrap();
+
+        let mut served = 0;
+        for method in commands::methods(BoxKind::Task) {
+            let line = format!("{method}%");
+            let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            chan.handle(&mut ours, &line, rootfs.path());
+            drop(ours);
+            let reply = read_lines(&theirs);
+            assert!(
+                !reply.iter().any(|l| l.contains("has no min command")),
+                "the task box refused '{line}', which the list offers it: {reply:?}"
+            );
+            served += 1;
+        }
+        assert!(served > 0);
+
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        chan.handle(&mut ours, "net-expose%8080", rootfs.path());
+        drop(ours);
+        assert_eq!(
+            read_lines(&theirs),
+            [commands::unknown_command("net-expose%8080", BoxKind::Task)]
+        );
+    }
+
+    /// Runs the task box's `min` helper with `args` and a `socat` stand-in
+    /// that answers `reply`. Returns stdout, stderr and the exit code, or
+    /// `None` when the host has no bash.
+    fn run_task_helper(args: &[&str], reply: &[String]) -> Option<(String, String, i32)> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempdir().unwrap();
+        let helper = tmp.path().join("min");
+        std::fs::write(
+            &helper,
+            min_helper(BoxKind::Task, mfile::legacy::this_release()),
+        )
+        .unwrap();
+        let reply_file = tmp.path().join("reply");
+        let mut text = reply.join("\n");
+        text.push('\n');
+        std::fs::write(&reply_file, text).unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let socat = bin.join("socat");
+        std::fs::write(
+            &socat,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\ncat '{}'\n",
+                reply_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&socat, Permissions::from_mode(0o755)).unwrap();
+        let out = std::process::Command::new("bash")
+            .arg(&helper)
+            .args(args)
+            .env_remove("TRACEPARENT")
+            .env_remove("MINIMAL_OTEL")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .output()
+            .map_err(|e| eprintln!("no bash to run the min helper with, skipping: {e}"))
+            .ok()?;
+        Some((
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code().unwrap_or(-1),
+        ))
+    }
+
+    /// The helper script carries the line that [`min_helper`] fills in, so
+    /// each kind of box gets a script that names its own kind.
+    #[test]
+    fn min_helper_fills_in_the_box_kind() {
+        let release = mfile::legacy::this_release();
+        assert!(
+            commands::helper_for_release(commands::MIN_HELPER, release).contains(BOX_KIND_LINE)
+        );
+        for (kind, name) in [(BoxKind::Session, "session"), (BoxKind::Task, "task")] {
+            let script = min_helper(kind, release);
+            assert!(!script.contains("__MIN_BOX_KIND__"), "{name}");
+            assert!(
+                script.contains(&format!("\n__min_box_kind={name}\n")),
+                "{name}"
+            );
+        }
+    }
+
+    /// The shared in-box commands answer through the shared lines, and the
+    /// task box's `min` exits 0 for an answer that ends well and 1 for one
+    /// that ends with an `error:` line.
+    #[cfg(unix)]
+    #[test]
+    fn shared_commands_keep_their_exit_codes() {
+        let (state_dir, _project, mut ctx, mut graph) = setup_writable_ctx_and_graph();
+        let mut chan = EnvChannel {
+            graph: &mut graph,
+            ctx: &mut ctx,
+            task_name: "test-task".to_string(),
+            state_dir: state_dir.path().to_path_buf(),
+            has_packages: HashSet::new(),
+            ot: None,
+            daemon_id: None,
+        };
+        let rootfs = tempdir().unwrap();
+        let answer = |chan: &mut EnvChannel<'_>, line: &str| {
+            let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            chan.handle(&mut ours, line, rootfs.path());
+            drop(ours);
+            read_lines(&theirs)
+        };
+
+        let refused = answer(&mut chan, "check%--bogus");
+        assert_eq!(
+            refused,
+            error_end_lines(&CheckArgs::parse("--bogus").unwrap_err().to_string())
+        );
+
+        let checked = answer(&mut chan, "check%");
+        let last = checked.last().expect("min check sends a last line");
+        assert!(
+            [
+                format!("msg:{CHECK_PASSED}"),
+                format!("error: {CHECK_SOME_FAILED}")
+            ]
+            .contains(last)
+                || last.starts_with("error: check failed: "),
+            "{checked:?}"
+        );
+
+        let searched = answer(&mut chan, "search%uroot");
+        let mut expected = Vec::new();
+        write_search(chan.graph, "uroot", &mut expected);
+        assert_eq!(
+            searched.join("\n") + "\n",
+            String::from_utf8(expected).unwrap()
+        );
+        assert_eq!(
+            answer(
+                &mut chan,
+                "traceparent%00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01%search%uroot"
+            ),
+            searched,
+            "a request with a trace prefix is answered as the bare request"
+        );
+        assert_eq!(answer(&mut chan, "otel%off%search%uroot"), searched);
+
+        let missing = answer(&mut chan, "add-session%nonexistent-pkg-xyz");
+        assert_eq!(missing, [no_such_package("nonexistent-pkg-xyz")]);
+
+        let uroot = *chan.graph.by_name("uroot").expect("fakerepo has uroot");
+        chan.graph.top_levels = vec![uroot];
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        chan.install(&vec![("uroot", uroot)], &mut ours, rootfs.path());
+        drop(ours);
+        let already = read_lines(&theirs);
+        assert_eq!(already, [already_installed(&["uroot"])]);
+
+        let unbuilt = answer(&mut chan, "patched-pkg%nonexistent-pkg-xyz");
+        assert_eq!(
+            unbuilt.last().map(String::as_str),
+            Some("error: sandbox command failed."),
+            "{unbuilt:?}"
+        );
+
+        let passed = vec![format!("msg:{CHECK_PASSED}")];
+        let failed = vec![format!("error: {CHECK_SOME_FAILED}")];
+        let install_refused = vec![install_failed(&["uroot"], &"no space left")];
+        let written = vec![patched_build_written(&"0123abcd")];
+        let build_failed = vec![patched_build_failed("uroot", &"no space left")];
+        let detailed = error_end_lines(&check_failed(
+            &"the project has errors\n  packages/a.ncl: bad",
+        ));
+        assert_eq!(
+            detailed,
+            [
+                "err:  packages/a.ncl: bad".to_string(),
+                "error: check failed: the project has errors".to_string()
+            ]
+        );
+        let cases: [(&[&str], &[String], i32); 12] = [
+            (&["check"], &detailed, 1),
+            (&["check", "--bogus"], &refused, 1),
+            (&["check"], &passed, 0),
+            (&["check"], &failed, 1),
+            (&["check"], &checked, i32::from(last.starts_with("error:"))),
+            (&["package", "search", "uroot"], &searched, 0),
+            (&["add", "nonexistent-pkg-xyz"], &missing, 1),
+            (&["add", "uroot"], &already, 0),
+            (&["add", "uroot"], &install_refused, 1),
+            (
+                &["package", "patched-build", "nonexistent-pkg-xyz"],
+                &unbuilt,
+                1,
+            ),
+            (&["package", "patched-build", "uroot"], &written, 0),
+            (&["package", "patched-build", "uroot"], &build_failed, 1),
+        ];
+        for (args, reply, code) in cases {
+            let Some((out, err, exit)) = run_task_helper(args, reply) else {
+                return;
+            };
+            assert_eq!(exit, code, "min {args:?} answered {reply:?}: {out} {err}");
+        }
+        let Some((out, err, _)) = run_task_helper(&["check"], &failed) else {
+            return;
+        };
+        assert_eq!(
+            (out.as_str(), err.as_str()),
+            ("", "error: some checks failed\n")
+        );
+        let Some((out, err, _)) = run_task_helper(&["check"], &detailed) else {
+            return;
+        };
+        assert_eq!(
+            (out.as_str(), err.as_str()),
+            (
+                "",
+                "  packages/a.ncl: bad\nerror: check failed: the project has errors\n"
+            )
+        );
+    }
+
+    /// From release 0.9.0 the task box's `min add --session` prints the `min add --box` command
+    /// to run, exits 2, and sends no request, as the session box's helper does.
+    #[cfg(unix)]
+    #[test]
+    fn task_box_refuses_add_session_from_0_9() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempdir().unwrap();
+        let helper = tmp.path().join("min_helper.sh");
+        std::fs::write(&helper, min_helper(BoxKind::Task, "0.9.0")).unwrap();
+        let sent = tmp.path().join("sent");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let socat = bin.join("socat");
+        std::fs::write(
+            &socat,
+            format!("#!/bin/sh\ncat > '{}'\nprintf 'done:\\n'\n", sent.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        let out = std::process::Command::new("bash")
+            .arg(&helper)
+            .args(["add", "--session", "jq", "ripgrep"])
+            .env("PATH", &path)
+            .output();
+        let Ok(out) = out else {
+            eprintln!("no bash to run the min helper with — skipping");
+            return;
+        };
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "min add --session is now --box. Run min add --box jq ripgrep\n"
+        );
+        assert!(!sent.exists(), "the helper sent a request");
     }
 
     /// A `set_env:` variable name began as package metadata. Bash evaluates the name of a
     /// `declare`d variable for array subscripts, so a crafted one such as
-    /// `X[$(touch /tmp/pwned)]` would run in the user's live shell. `minimald`'s
-    /// `env_min_helper.sh` has the same guard and the same test.
+    /// `X[$(touch /tmp/pwned)]` would run in the user's live shell.
     #[cfg(unix)]
     #[test]
     fn a_set_env_line_with_a_crafted_name_is_refused_not_evaluated() {
@@ -2984,7 +3931,11 @@ mod tests {
 
         let tmp = tempdir().unwrap();
         let helper = tmp.path().join("min_helper.sh");
-        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        std::fs::write(
+            &helper,
+            min_helper(BoxKind::Task, mfile::legacy::this_release()),
+        )
+        .unwrap();
 
         // The crafted name would `touch` this if bash evaluated the subscript.
         let marker = tmp.path().join("pwned");
@@ -3049,7 +4000,11 @@ mod tests {
 
         let tmp = tempdir().unwrap();
         let helper = tmp.path().join("min_helper.sh");
-        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        std::fs::write(
+            &helper,
+            min_helper(BoxKind::Task, mfile::legacy::this_release()),
+        )
+        .unwrap();
 
         // Created only if the parenthesised value were expanded.
         let marker = tmp.path().join("ran");
@@ -3140,7 +4095,11 @@ mod tests {
 
         let tmp = tempdir().unwrap();
         let helper = tmp.path().join("min_helper.sh");
-        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        std::fs::write(
+            &helper,
+            min_helper(BoxKind::Task, mfile::legacy::this_release()),
+        )
+        .unwrap();
         let bin = tmp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let pidfile = tmp.path().join("socat.pid");
@@ -3253,7 +4212,11 @@ mod tests {
     fn min_helper_run_acts_on_a_signal_held_back_while_socat_starts() {
         let tmp = tempdir().unwrap();
         let helper = tmp.path().join("min_helper.sh");
-        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        std::fs::write(
+            &helper,
+            min_helper(BoxKind::Task, mfile::legacy::this_release()),
+        )
+        .unwrap();
         let pidfile = tmp.path().join("socat.pid");
         let alive = |pid: u32| {
             std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -3328,60 +4291,111 @@ mod tests {
         }
     }
 
-    /// A nested `min task run` whose connection fails says so and exits
-    /// non-zero. The daemon sends no end line for a run, so socat's own
-    /// status is the only sign. A run that ends well prints nothing extra.
-    #[test]
-    fn min_helper_run_reports_a_failed_connection() {
+    /// A stand-in for socat that fails to connect, as socat does when the
+    /// host socket is missing. It exits without reading the request.
+    const SOCAT_CONNECT_FAILS: &str = "#!/bin/sh\necho 'socat[1] E connect(5, AF=1 \"/run/minenv_sock\", 18): No such file or directory' >&2\nexit 1\n";
+
+    /// Runs `min task run build` with `args` through the helper with
+    /// `stand_in` as socat and stdin from /dev/null, and returns its exit
+    /// code, stdout and stderr, or `None` when there is no bash to run it
+    /// with.
+    fn run_helper_with_socat(
+        dir: &std::path::Path,
+        stand_in: &str,
+        args: &[&str],
+    ) -> Option<(Option<i32>, String, String)> {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let tmp = tempdir().unwrap();
-        let helper = tmp.path().join("min_helper.sh");
-        std::fs::write(&helper, MIN_SCRIPT).unwrap();
-        let bin = tmp.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
+        let helper = dir.join("min_helper.sh");
+        std::fs::write(
+            &helper,
+            min_helper(BoxKind::Task, mfile::legacy::this_release()),
+        )
+        .unwrap();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
         let socat = bin.join("socat");
+        std::fs::write(&socat, stand_in).unwrap();
+        std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!(
             "{}:{}",
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
+        let out = std::process::Command::new("bash")
+            .arg(&helper)
+            .args(["task", "run", "build"])
+            .args(args)
+            .env("PATH", &path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        Some((
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
+    }
 
+    /// A nested `min task run` whose connection fails before the `exit:`
+    /// line says so and exits 125, as in a session box. A run that ends with
+    /// its `exit:` line prints nothing extra.
+    #[test]
+    fn min_helper_run_reports_a_failed_connection() {
+        let tmp = tempdir().unwrap();
         for (stand_in, want_code, want_stdout, want_stderr) in [
             (
-                "#!/bin/sh\necho 'socat[1] E connect(5, AF=1 \"/run/minenv_sock\", 18): No such file or directory' >&2\nexit 1\n",
-                1,
+                SOCAT_CONNECT_FAILS,
+                125,
                 "",
-                "No such file or directory",
+                "error: the connection closed before the task reported its exit status",
             ),
             (
-                "#!/bin/sh\nIFS= read -r line\necho 'msg:task output'\n",
+                "#!/bin/sh\nIFS= read -r line\necho 'msg:task output'\necho 'exit:0'\n",
                 0,
                 "task output\n",
                 "",
             ),
         ] {
-            std::fs::write(&socat, stand_in).unwrap();
-            std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let Ok(out) = std::process::Command::new("bash")
-                .arg(&helper)
-                .args(["task", "run", "build"])
-                .env("PATH", &path)
-                .stdin(std::process::Stdio::null())
-                .output()
+            let Some((code, stdout, stderr)) = run_helper_with_socat(tmp.path(), stand_in, &[])
             else {
                 eprintln!("no bash to run the min helper with — skipping");
                 return;
             };
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(out.status.code(), Some(want_code), "{stand_in}: {stderr}");
+            assert_eq!(code, Some(want_code), "{stand_in}: {stderr}");
             assert_eq!(stdout, want_stdout, "{stand_in}");
             if want_stderr.is_empty() {
                 assert!(stderr.is_empty(), "{stand_in}: {stderr}");
             } else {
                 assert!(stderr.contains(want_stderr), "{stand_in}: {stderr}");
             }
+        }
+    }
+
+    /// A request write that finds socat gone reports the closed connection
+    /// and exits 125 on every run, and never dies from SIGPIPE. The request
+    /// carries an argument larger than a pipe buffer (64 KiB on Linux), so
+    /// the write blocks until the stand-in exits without reading and then
+    /// fails, whichever process the scheduler runs first.
+    #[test]
+    fn min_helper_run_reports_a_failed_connection_on_every_run() {
+        let tmp = tempdir().unwrap();
+        let large = "x".repeat(100_000);
+        for run in 0..200 {
+            let Some((code, stdout, stderr)) =
+                run_helper_with_socat(tmp.path(), SOCAT_CONNECT_FAILS, &[&large])
+            else {
+                eprintln!("no bash to run the min helper with — skipping");
+                return;
+            };
+            assert_eq!(code, Some(125), "run {run}: {stderr}");
+            assert_eq!(stdout, "", "run {run}");
+            assert!(
+                stderr.contains(
+                    "error: the connection closed before the task reported its exit status"
+                ),
+                "run {run}: {stderr}"
+            );
         }
     }
 }

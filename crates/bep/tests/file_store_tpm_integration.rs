@@ -1,39 +1,8 @@
 //! Minimal's encrypted file store against a TPM.
 //!
-//! Each test starts an `swtpm` of its own, so it needs `swtpm` on `PATH`.
-//! No test needs `tpm2-tools` or the `tpm2-tss` libraries. The tests are
-//! ignored by default. `just test-tpm-seal` runs them.
-//!
-//! * `the_tpm_seals_the_store_key_and_opens_it_after_a_restart` stores an
-//!   item, and reads it from a second store over the same files, before
-//!   and after the TPM restarts.
-//! * `a_tpm_with_an_owner_password_is_one_minimal_cannot_use` gives a
-//!   TPM with no persistent storage key an owner password, and checks that
-//!   a new store keeps its key in a file and that a store with a sealed key
-//!   is refused.
-//! * `a_persistent_storage_key_seals_the_store_key_with_an_owner_password`
-//!   puts a storage key at the persistent handle, and checks that the key
-//!   is sealed under it, opens after a restart, and still opens and is
-//!   made once the owner hierarchy has a password.
-//! * `a_store_whose_persistent_parent_is_gone_or_changed_is_refused`
-//!   removes the persistent storage key and puts another there, checks
-//!   each refusal and that no key in a file is made, and that the store
-//!   opens again once the same key is back.
-//! * `a_key_sealed_before_its_parent_was_recorded_still_opens` rewrites a
-//!   sealed key in the earlier format, and reads it, also once a
-//!   persistent storage key is there.
-//! * `a_copy_of_the_store_does_not_open_on_another_tpm` reads the same
-//!   files against a second TPM, and checks that the read fails, that the
-//!   key file stays, and that no key in a file is made.
-//! * `processes_that_write_at_once_make_one_key` starts writers as
-//!   separate processes, some with the TPM and some with none, and checks
-//!   that they make one key and that each writer that can open it wrote
-//!   an item that reads.
-//! * `a_writer_killed_at_any_moment_leaves_a_store_that_reads` kills a
-//!   writer process at different moments, and checks that the store still
-//!   reads and takes a write.
-//!
-//! The last two run this test binary again as the writers.
+//! Each test starts its own `swtpm`, so `swtpm` must be on `PATH`. The tests are ignored by
+//! default and `just test-tpm-seal` runs them. The two process tests run this test binary again
+//! as the writers.
 
 #![cfg(target_os = "linux")]
 
@@ -64,7 +33,6 @@ use tpm2_protocol::frame::{
 
 const ITEM: [(&str, &str); 2] = [("service", "dev.minimal.test"), ("account", "item")];
 
-/// The persistent handle of the owner hierarchy's storage key.
 const PERSISTENT: u32 = bep::sealed_tpm::PERSISTENT_STORAGE;
 
 /// The start of a sealed key in the format that records its parent, and
@@ -73,7 +41,6 @@ const MAGIC: &[u8] = b"MINSEAL2";
 const DERIVED: u8 = 0;
 const PERSISTENT_PARENT: u8 = 1;
 
-/// An `swtpm` that only one test uses. Dropping it stops the `swtpm`.
 struct OwnTpm {
     child: Child,
     state: PathBuf,
@@ -81,10 +48,9 @@ struct OwnTpm {
 }
 
 impl OwnTpm {
-    /// Starts an `swtpm` over the state in `state`, and waits until it
-    /// seals a key. The ports are free when they are chosen, and another
-    /// test can take one before `swtpm` binds it. An `swtpm` that exits
-    /// before it answers is started again on other ports.
+    /// Starts an `swtpm` over the state in `state`, and waits until it seals a key. The ports are
+    /// free when they are chosen and another test can take one before `swtpm` binds it, so an
+    /// `swtpm` that exits before it answers is started again on other ports.
     fn start(state: &Path) -> Self {
         const ATTEMPTS: usize = 5;
         for attempt in 1..=ATTEMPTS {
@@ -96,8 +62,6 @@ impl OwnTpm {
         panic!("swtpm exited before it answered, {ATTEMPTS} times");
     }
 
-    /// [`start`](Self::start) on one pair of ports. `None` when `swtpm`
-    /// exits before it answers.
     fn try_start(state: &Path) -> Option<Self> {
         let port = free_port_pair();
         let child = Command::new("swtpm")
@@ -139,9 +103,8 @@ impl OwnTpm {
         }
     }
 
-    /// Gives the owner hierarchy of this TPM a password, as an
-    /// administrator who takes ownership does. The command is
-    /// `TPM2_HierarchyChangeAuth`, written out as its bytes.
+    /// Gives the owner hierarchy of this TPM a password by sending `TPM2_HierarchyChangeAuth`,
+    /// written out as its bytes.
     fn set_owner_password(&self, password: &[u8]) {
         use std::io::{Read as _, Write as _};
 
@@ -270,7 +233,6 @@ impl OwnTpm {
         );
     }
 
-    /// Removes the key at the persistent handle.
     fn evict_storage_key(&self) {
         let _: TpmEvictControlResponse = self.run(
             &TpmEvictControlCommand {
@@ -325,7 +287,6 @@ fn free_port_pair() -> u16 {
     panic!("no two free local ports in a row");
 }
 
-/// One host: the directory of the file store, and the files beside it.
 struct Host {
     dir: TempDir,
 }
@@ -352,7 +313,6 @@ impl Host {
         state
     }
 
-    /// A store over this host's files and `tpm`, as a new process has.
     fn store(&self, tpm: &OwnTpm) -> FileItems<HostKeys<HostTpm>> {
         FileItems::new(self.secrets(), HostKeys::new(&self.secrets(), tpm.tpm()))
     }
@@ -380,7 +340,6 @@ fn the_tpm_seals_the_store_key_and_opens_it_after_a_restart() {
     );
     let sealed = fs::read(&key_file).expect("read the key file");
 
-    // A second process finds the item, and names where it is.
     let second = host.store(&tpm);
     assert_eq!(
         second
@@ -395,8 +354,6 @@ fn the_tpm_seals_the_store_key_and_opens_it_after_a_restart() {
         Some(Place::FileStoreTpm)
     );
 
-    // The sealed key is an object of the TPM's owner hierarchy, so the
-    // same TPM opens it after a restart.
     let tpm = tpm.restart();
     assert_eq!(
         host.store(&tpm)
@@ -420,8 +377,6 @@ fn a_copy_of_the_store_does_not_open_on_another_tpm() {
     let key_file = host.key_file(TPM_KEY_FILE);
     let sealed = fs::read(&key_file).expect("read the key file");
 
-    // The same files, as a copied home directory has them, on a machine
-    // with another TPM.
     let other = OwnTpm::start(&host.tpm_state("other-tpm"));
     let detail = match host.store(&other).lookup(&ITEM) {
         Err(Cause::Files(detail)) => detail,
@@ -437,8 +392,6 @@ fn a_copy_of_the_store_does_not_open_on_another_tpm() {
         "{detail}"
     );
 
-    // A write does not replace the key that the first TPM sealed, and
-    // makes no key in a file.
     assert!(matches!(
         host.store(&other).store("an item", &ITEM, b"other"),
         Err(Cause::Files(_))
@@ -446,7 +399,6 @@ fn a_copy_of_the_store_does_not_open_on_another_tpm() {
     assert_eq!(fs::read(&key_file).expect("read the key file"), sealed);
     assert!(!host.key_file(FILE_KEY_FILE).exists());
 
-    // The first TPM still opens it.
     assert_eq!(
         host.store(&tpm)
             .lookup(&ITEM)
@@ -457,10 +409,6 @@ fn a_copy_of_the_store_does_not_open_on_another_tpm() {
     );
 }
 
-// A TPM whose owner hierarchy has a password refuses the storage key that
-// Minimal asks for with the empty password. That TPM is one Minimal cannot
-// use, as an absent one is: a new store keeps its key in a file. A store
-// whose key the TPM sealed before does not fall back, and keeps its key.
 #[test]
 #[ignore = "needs swtpm on PATH: run `just test-tpm-seal`"]
 fn a_tpm_with_an_owner_password_is_one_minimal_cannot_use() {
@@ -478,7 +426,6 @@ fn a_tpm_with_an_owner_password_is_one_minimal_cannot_use() {
     // the first session, and nothing else.
     assert_eq!(tpm.tpm().seal(&[0; 32]), Err(TpmFailure::OwnerPassword));
 
-    // A new store on this host keeps its key in a file.
     let new = Host::new();
     new.store(&tpm)
         .store("an item", &ITEM, b"value")
@@ -490,7 +437,6 @@ fn a_tpm_with_an_owner_password_is_one_minimal_cannot_use() {
         Some(Place::FileStoreFile)
     );
 
-    // The store whose key the TPM sealed is refused, and keeps its key.
     let detail = match sealed_before.store(&tpm).lookup(&ITEM) {
         Err(Cause::Files(detail)) => detail,
         other => panic!("the store opened, or failed another way: {other:?}"),
@@ -516,10 +462,8 @@ fn a_tpm_with_an_owner_password_is_one_minimal_cannot_use() {
     assert!(!sealed_before.key_file(FILE_KEY_FILE).exists());
 }
 
-// A TPM that keeps a usable storage key at the persistent handle seals
-// the key under it. Using that key needs no owner authorization, so the
-// store still opens, and a new one is still sealed, once the owner
-// hierarchy has a password.
+// Using the persistent storage key needs no owner authorization, so the store still opens, and
+// a new one is still sealed, once the owner hierarchy has a password.
 #[test]
 #[ignore = "needs swtpm on PATH: run `just test-tpm-seal`"]
 fn a_persistent_storage_key_seals_the_store_key_with_an_owner_password() {
@@ -534,7 +478,6 @@ fn a_persistent_storage_key_seals_the_store_key_with_an_owner_password() {
     assert_eq!(sealed[MAGIC.len()], PERSISTENT_PARENT);
     assert!(!host.key_file(FILE_KEY_FILE).exists());
 
-    // A persistent key stays across a restart, and so does the store.
     let tpm = tpm.restart();
     let read = |host: &Host, tpm: &OwnTpm| {
         host.store(tpm)
@@ -556,9 +499,6 @@ fn a_persistent_storage_key_seals_the_store_key_with_an_owner_password() {
     assert_eq!(read(&new, &tpm), b"new");
 }
 
-// A store whose persistent parent is gone, or replaced by another key, is
-// refused, keeps its key, and makes no key in a file. It opens again once
-// the same key is back at the handle.
 #[test]
 #[ignore = "needs swtpm on PATH: run `just test-tpm-seal`"]
 fn a_store_whose_persistent_parent_is_gone_or_changed_is_refused() {
@@ -618,9 +558,6 @@ fn a_store_whose_persistent_parent_is_gone_or_changed_is_refused() {
     );
 }
 
-// A key sealed before the blob recorded its parent is a key under the
-// derived storage key. It opens, also once the TPM keeps a persistent
-// storage key, which a new store would use.
 #[test]
 #[ignore = "needs swtpm on PATH: run `just test-tpm-seal`"]
 fn a_key_sealed_before_its_parent_was_recorded_still_opens() {
@@ -654,13 +591,11 @@ fn a_key_sealed_before_its_parent_was_recorded_still_opens() {
 /// between them.
 const WRITER: &str = "BEP_FILE_STORE_WRITER";
 
-/// The test that the writers run, by name.
 const RACE: &str = "processes_that_write_at_once_make_one_key";
 
 /// The TCTI of a TPM device that no host has.
 const NO_TPM: &str = "device:/nonexistent/tpmrm0";
 
-/// The length of each value that a killed writer writes.
 const VALUE_LEN: usize = 4096;
 
 /// The account of a writer that writes until it is killed.
@@ -680,7 +615,6 @@ fn write_as_a_process(spec: &str) {
     let dir = PathBuf::from(dir);
     let store = FileItems::new(dir.clone(), HostKeys::new(&dir, HostTpm::at(tcti)));
     let attributes = [("service", "dev.minimal.test"), ("account", account)];
-    // Writes one item again and again, until the test kills it.
     if account == KILLED {
         for round in 0u64.. {
             // A fixed width, so a part of one round's value is never a
@@ -698,11 +632,8 @@ fn write_as_a_process(spec: &str) {
     }
 }
 
-// `min` and the proxy are separate processes that share one store, and
-// either can make its key. Processes that write their first items at the
-// same moment make one key between them, when some of them can use the
-// TPM and the others cannot. The lock is `flock`, so separate processes
-// are the case it is for. Each round is a new store.
+// `min` and the proxy are separate processes that share one store, and either can make its key.
+// The lock is `flock`, so the test uses separate processes.
 #[test]
 #[ignore = "needs swtpm on PATH: run `just test-tpm-seal`"]
 fn processes_that_write_at_once_make_one_key() {
@@ -805,12 +736,7 @@ fn processes_that_write_at_once_make_one_key() {
     eprintln!("{sealed} of {ROUNDS} rounds sealed the key with the TPM");
 }
 
-// A process can die at any moment: a killed `min`, or a proxy that its
-// supervisor stops. A writer that is killed while it makes the key or
-// writes an item leaves a store that reads: the key opens, and the item
-// is absent or holds a whole value that the writer wrote. A temporary
-// file that it leaves is not read. This kills the process. It does not
-// cut the power, which the syncs are for.
+// This kills the process. It does not cut the power, which the syncs are for.
 #[test]
 #[ignore = "needs swtpm on PATH: run `just test-tpm-seal`"]
 fn a_writer_killed_at_any_moment_leaves_a_store_that_reads() {
@@ -892,7 +818,6 @@ fn a_writer_killed_at_any_moment_leaves_a_store_that_reads() {
             }
             Err(cause) => panic!("kill {kill}: the store does not read: {cause}"),
         }
-        // The store takes a write after the kill.
         store
             .store("an item", &attributes, b"after")
             .unwrap_or_else(|cause| panic!("kill {kill}: no write after the kill: {cause}"));

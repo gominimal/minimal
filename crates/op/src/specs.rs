@@ -306,17 +306,27 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
 }
 
 /// The [LayerName] of the dependency layer `bsr` gives a build: the package's name, the outputs
-/// of a subset of it, and the layer's spec hash (a subset's own hash), which only tells apart two
-/// layers of the same name and outputs. A build's rootfs layers link in this name's order, never
-/// in the order of their host paths, which depend on what was in the cache and on temporary
-/// directory names.
+/// of a subset of it, and `hash`, a spec hash that is the same on every run for the same layer
+/// (a subset's own hash, or the hash of the package it is taken from). The hash only tells apart
+/// two layers of the same name and outputs, and the loader refuses two packages of one name. A
+/// build's rootfs layers link in this name's order, never in the order of their host paths, which
+/// depend on what was in the cache and on temporary directory names.
+///
+/// # Panics
+///
+/// If `bsr` is not in `graph`. A caller passes the graph the build was planned from, which holds
+/// every build spec the build's layers come from.
 pub fn layer_name(
     graph: &graph::Graph,
     bsr: &BuildSpecRef,
     outputs: Option<&[String]>,
     hash: &common::SpecHash,
 ) -> LayerName {
-    let package = graph.get(bsr).map_or_else(String::new, |b| b.name.clone());
+    let package = graph
+        .get(bsr)
+        .expect("a layer's build spec is in the graph its build was planned from")
+        .name
+        .clone();
     LayerName::new(
         package,
         outputs.unwrap_or_default().iter().cloned(),
@@ -554,9 +564,13 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
 
             let mut unmatched: Vec<&str> =
                 output_globs.iter().map(|(name, _)| name.as_str()).collect();
-            for entry in walkdir::WalkDir::new(out_dir.path()) {
-                let entry = entry
-                    .map_err(|e| Error::Other(anyhow!("failed to walk output directory: {}", e)))?;
+            for entry in common::walk::new(out_dir.path()) {
+                let entry = entry.map_err(|e| {
+                    Error::Other(anyhow!(
+                        "failed to walk output directory: {}",
+                        common::walk::error_text(&e)
+                    ))
+                })?;
                 if entry.file_type().is_dir() {
                     continue;
                 }

@@ -621,8 +621,14 @@
     },
     {
      "kind": null,
-     "name": "boxes",
-     "path": "<root>/crates/boxes",
+     "name": "boxtypes",
+     "path": "<root>/crates/boxtypes",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "client-config",
+     "path": "<root>/crates/client-config",
      "source": null
     },
     {
@@ -680,6 +686,12 @@
   },
   {
    "dependencies": [
+    {
+     "kind": null,
+     "name": "boxtypes",
+     "path": "<root>/crates/boxtypes",
+     "source": null
+    },
     {
      "kind": null,
      "name": "camino",
@@ -773,6 +785,55 @@
    "id": "path+file:///workbench/minimal/crates/boxes#0.0.1",
    "manifest_path": "<root>/crates/boxes/Cargo.toml",
    "name": "boxes"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "client-config",
+     "path": "<root>/crates/client-config",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "uuid",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "indoc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "proptest",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "toml",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "Types that a project file and a box share: the box id, the Box Type names, the network mode and egress section, the checks on a project name, the credential grants and checks, and the service library. Depends on no session-plane crate.",
+   "id": "path+file:///workbench/minimal/crates/boxtypes#0.0.1",
+   "manifest_path": "<root>/crates/boxtypes/Cargo.toml",
+   "name": "boxtypes"
   },
   {
    "dependencies": [
@@ -1248,11 +1309,298 @@
    "name": "netcore"
   },
   {
+   "dependencies": [
+    {
+     "kind": "dev",
+     "name": "proptest",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "The pure planning kernel of a box launch: who a box is in kernel terms, the order its mounts are made in, the order its credentials are dropped in, and how the daemon reads a launch's progress. No I/O; every function is total and its intended theorem is stated beside it.",
+   "id": "path+file:///workbench/minimal/crates/boxplan#0.0.1",
+   "manifest_path": "<root>/crates/boxplan/Cargo.toml",
+   "name": "boxplan"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "boxplan",
+     "path": "<root>/crates/boxplan",
+     "source": null
+    }
+   ],
+   "description": "The launch protocol between the daemon, the launcher and the box, built on boxplan's own transitions: explored and certified by crates/fv-boxplan, and checked by Kani in the proofs.",
+   "id": "path+file:///workbench/minimal/crates/boxplan-model#0.0.1",
+   "manifest_path": "<root>/crates/boxplan-model/Cargo.toml",
+   "name": "boxplan-model"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "Checks, on the running kernel, the facts about Linux that crates/boxplan assumes, one line for each axiom of crates/boxplan/axioms/AXIOMS.md, and runs its design experiments.",
+   "id": "path+file:///workbench/minimal/crates/boxplan-probe#0.0.1",
+   "manifest_path": "<root>/crates/boxplan-probe/Cargo.toml",
+   "name": "boxplan-probe"
+  },
+  {
+   "dependencies": [],
+   "description": null,
+   "id": "path+file:///workbench/minimal/crates/fv-model#0.9.0",
+   "manifest_path": "<root>/crates/fv-model/Cargo.toml",
+   "name": "fv-model"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "fv-model",
+     "path": "<root>/crates/fv-model",
+     "source": null
+    }
+   ],
+   "description": null,
+   "id": "path+file:///workbench/minimal/crates/fv-explore#0.9.0",
+   "manifest_path": "<root>/crates/fv-explore/Cargo.toml",
+   "name": "fv-explore"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "fv-model",
+     "path": "<root>/crates/fv-model",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-explore",
+     "path": "<root>/crates/fv-explore",
+     "source": null
+    }
+   ],
+   "description": null,
+   "id": "path+file:///workbench/minimal/crates/fv-cert#0.9.0",
+   "manifest_path": "<root>/crates/fv-cert/Cargo.toml",
+   "name": "fv-cert"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "fv-cert",
+     "path": "<root>/crates/fv-cert",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "fv-model",
+     "path": "<root>/crates/fv-model",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-explore",
+     "path": "<root>/crates/fv-explore",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-recheck",
+     "path": "<root>/crates/fv-recheck",
+     "source": null
+    }
+   ],
+   "description": null,
+   "id": "path+file:///workbench/minimal/crates/fv-certfile#0.9.0",
+   "manifest_path": "<root>/crates/fv-certfile/Cargo.toml",
+   "name": "fv-certfile"
+  },
+  {
+   "dependencies": [],
+   "description": null,
+   "id": "path+file:///workbench/minimal/crates/fv-recheck#0.9.0",
+   "manifest_path": "<root>/crates/fv-recheck/Cargo.toml",
+   "name": "fv-recheck"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "boxplan-model",
+     "path": "<root>/crates/boxplan-model",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "fv-model",
+     "path": "<root>/crates/fv-model",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "boxplan",
+     "path": "<root>/crates/boxplan",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-cert",
+     "path": "<root>/crates/fv-cert",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-certfile",
+     "path": "<root>/crates/fv-certfile",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-explore",
+     "path": "<root>/crates/fv-explore",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-recheck",
+     "path": "<root>/crates/fv-recheck",
+     "source": null
+    }
+   ],
+   "description": "The launch model (crates/boxplan-model) held to the launch kernel's tables and recorded runs: every row of model/expected.tsv, a certificate of every instance, the recorded runs of model/replay.tsv and of model/traces.tsv.",
+   "id": "path+file:///workbench/minimal/crates/fv-boxplan#0.0.1",
+   "manifest_path": "<root>/crates/fv-boxplan/Cargo.toml",
+   "name": "fv-boxplan"
+  },
+  {
    "dependencies": [],
    "description": "Shared build-time version identity for min, mip, minimald, and minvmd.",
    "id": "path+file:///workbench/minimal/crates/version#0.8.0",
    "manifest_path": "<root>/crates/version/Cargo.toml",
    "name": "version"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "fd-lock",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "toml",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "What the min CLI needs to know about a VM without compiling the VM program: its saved state file, its locks and its lifecycle states.",
+   "id": "path+file:///workbench/minimal/crates/vmhost#0.8.0",
+   "manifest_path": "<root>/crates/vmhost/Cargo.toml",
+   "name": "vmhost"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "boxes",
+     "path": "<root>/crates/boxes",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "hickory-proto",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "minimald-rpc",
+     "path": "<root>/crates/minimald-rpc",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "switch",
+     "path": "<root>/crates/switch",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "vmhost",
+     "path": "<root>/crates/vmhost",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tracing-subscriber",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "The host's box-name service for `*.min.internal`: the DNS answerer, the channel nodes publish their rows on, and the address book, linked without the VM program.",
+   "id": "path+file:///workbench/minimal/crates/zoneanswerer#0.8.0",
+   "manifest_path": "<root>/crates/zoneanswerer/Cargo.toml",
+   "name": "zoneanswerer"
   },
   {
    "dependencies": [
@@ -2644,6 +2992,12 @@
     },
     {
      "kind": null,
+     "name": "bep",
+     "path": "<root>/crates/bep",
+     "source": null
+    },
+    {
+     "kind": null,
      "name": "boxes",
      "path": "<root>/crates/boxes",
      "source": null
@@ -2657,6 +3011,24 @@
      "kind": null,
      "name": "clap_complete",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "client-config",
+     "path": "<root>/crates/client-config",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "common",
+     "path": "<root>/crates/common",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "diagnostics",
+     "path": "<root>/crates/diagnostics",
+     "source": null
     },
     {
      "kind": null,
@@ -2770,6 +3142,18 @@
      "source": null
     },
     {
+     "kind": null,
+     "name": "vmhost",
+     "path": "<root>/crates/vmhost",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "zoneanswerer",
+     "path": "<root>/crates/zoneanswerer",
+     "source": null
+    },
+    {
      "kind": "dev",
      "name": "camino",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -2814,6 +3198,12 @@
      "kind": "dev",
      "name": "tracing-opentelemetry",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "zoneanswerer",
+     "path": "<root>/crates/zoneanswerer",
+     "source": null
     }
    ],
    "description": "Host daemon that boots Linux microVMs via libkrun and bridges host UDS to in-VM vsock.",
@@ -3248,9 +3638,19 @@
     },
     {
      "kind": null,
-     "name": "minvmd",
-     "path": "<root>/crates/minvmd",
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "minimald-rpc",
+     "path": "<root>/crates/minimald-rpc",
      "source": null
+    },
+    {
+     "kind": null,
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
      "kind": null,
@@ -3268,6 +3668,17 @@
      "name": "version",
      "path": "<root>/crates/version",
      "source": null
+    },
+    {
+     "kind": null,
+     "name": "zoneanswerer",
+     "path": "<root>/crates/zoneanswerer",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
     }
    ],
    "description": "The host's box-name service (DNS and addresses for boxes), linked without libkrun, that the privileged step installs.",
@@ -3325,6 +3736,7 @@
   "path+file:///workbench/minimal/crates/checkouts#0.0.1",
   "path+file:///workbench/minimal/crates/mfile#0.0.1",
   "path+file:///workbench/minimal/crates/boxes#0.0.1",
+  "path+file:///workbench/minimal/crates/boxtypes#0.0.1",
   "path+file:///workbench/minimal/crates/paths#0.0.1",
   "path+file:///workbench/minimal/crates/decode#0.0.1",
   "path+file:///workbench/minimal/crates/stdlib#0.0.22",
@@ -3332,7 +3744,18 @@
   "path+file:///workbench/minimal/crates/check#0.0.1",
   "path+file:///workbench/minimal/crates/mlog#0.0.1",
   "path+file:///workbench/minimal/crates/netcore#0.0.1",
+  "path+file:///workbench/minimal/crates/boxplan#0.0.1",
+  "path+file:///workbench/minimal/crates/boxplan-model#0.0.1",
+  "path+file:///workbench/minimal/crates/boxplan-probe#0.0.1",
+  "path+file:///workbench/minimal/crates/fv-model#0.9.0",
+  "path+file:///workbench/minimal/crates/fv-explore#0.9.0",
+  "path+file:///workbench/minimal/crates/fv-cert#0.9.0",
+  "path+file:///workbench/minimal/crates/fv-certfile#0.9.0",
+  "path+file:///workbench/minimal/crates/fv-recheck#0.9.0",
+  "path+file:///workbench/minimal/crates/fv-boxplan#0.0.1",
   "path+file:///workbench/minimal/crates/version#0.8.0",
+  "path+file:///workbench/minimal/crates/vmhost#0.8.0",
+  "path+file:///workbench/minimal/crates/zoneanswerer#0.8.0",
   "path+file:///workbench/minimal/crates/op#0.0.1",
   "path+file:///workbench/minimal/crates/sandbox#0.0.1",
   "path+file:///workbench/minimal/crates/diagnostics#0.0.1",

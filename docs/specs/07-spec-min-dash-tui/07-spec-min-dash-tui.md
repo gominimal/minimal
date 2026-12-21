@@ -87,9 +87,10 @@ on detach.)
   not remote session RPC. No remote daemon transport exists yet (see Possible
   Future Work).
 - N3: Multi-round session creation wizard. The `SessionCreate`/`SubmitVerdict`/
-  `SessionAbort` RPCs exist in `minimald-rpc` but the daemon-side composition
-  flow is not wired (`COMPOSITION.md:44-51`). The TUI's create form uses the
-  simple `CreateSession` RPC until the multi-round flow lands (see Possible
+  `SessionAbort` RPCs exist in `minimald-rpc` and the daemon side of the
+  composition flow is wired (`crates/boxes/docs/COMPOSITION.md`), but the TUI
+  has no step that gates pending items. Its create form refuses a project
+  that needs approvals until the multi-round flow lands (see Possible
   Future Work).
 - N4: Customizable keybindings. The initial keybind set is fixed.
 - N5: Windows support. The SSH transport is UDS-based; the TUI targets the
@@ -410,7 +411,7 @@ gives. A `$HOME` that declares lifecycle hooks fails the create, as it does on
 the CLI. The create composes its activation inputs
 through the CLI's own helper against the session's project path, so
 `default_loadouts`, the user policy, loadout hook scripts, and the
-composition's patches apply to dashboard-created sessions too.
+composition's attachments apply to dashboard-created sessions too.
 
 ### Unit 7 — Last-session memory
 
@@ -486,9 +487,10 @@ runs the policy and prompts the user, and sends back per-item verdicts.
 
 This is a natural fit for a TUI wizard: the `ContributionResponse` becomes a
 checklist the user approves/denies, and the TUI sends a `ContributionVerdict`.
-However, the daemon-side flow is not yet wired — `SessionComposer::compose`
-errors with `HookRequired` instead of batching pending items
-(`COMPOSITION.md:44-51`). This is blocked on daemon-side work.
+The daemon batches the pending items and waits for the verdict
+(`crates/boxes/docs/COMPOSITION.md`). The TUI does not run that round yet: a
+`ConfigureLoadout` that comes back `Pending` ends the create with a message
+that names `min session start`.
 
 ### F4: Streaming session events
 

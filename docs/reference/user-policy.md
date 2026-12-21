@@ -1,18 +1,18 @@
 ---
 title: User policy
-description: "The user_policy.toml reference: the allow, deny and ignore lists for variables, patches and hooks, the credential rules, where the file lives, how min checks loadout and project contributions against it, and how prompts write rules back."
+description: "The user_policy.toml reference: the allow, deny and ignore lists for variables, attachments and hooks, the credential rules, where the file lives, how min checks loadout and project contributions against it, and how prompts write rules back."
 ---
 
 # User policy
 
-Your user policy decides which environment variables and file patches may
-enter a box. When `min` starts a box, it gathers the variables and patches that your
+Your user policy decides which environment variables and file attachments may
+enter a box. When `min` starts a box, it gathers the variables and attachments that your
 [loadouts](./loadouts.md) and the project's
 [`minimal.toml`](./minimal-dot-toml.md) contribute. It checks each one
 against `user_policy.toml` before the box starts. This page calls that
 step activation. The policy records a decision once, so you do not choose
 again on every activation. For example, it can reject every variable named
-`AWS_*`, or let patches read only under `~/.config`. The `allow` lists do not
+`AWS_*`, or let attachments read only under `~/.config`. The `allow` lists do not
 apply to what your own loadouts contribute. The `deny` and `ignore` lists do.
 
 Only the client enforces the policy, never the daemon (see
@@ -20,8 +20,8 @@ Only the client enforces the policy, never the daemon (see
 `[patches]` section for the task it runs. It gates three domains:
 
 - Variables, matched by variable name.
-- Patches, matched by the source file paths a patch enumerates on the host.
-  The patch's `dest` is never matched.
+- Attachments, matched by the source file paths an attachment enumerates on the host.
+  The attachment's `dest` is never matched.
 - Lifecycle hooks, matched by the root path of the project that declared
   them.
 
@@ -36,13 +36,13 @@ they are your own files.
 The file can also hold a [`[credential-rules]`](#credential-rules) table,
 which decides whether a box may hold a credential in a project.
 
-A patch is also execution when its `dest` is a file something reads at
-startup. The [attach shell](./loadouts.md#session-shell) sources a patched
+An attachment is also execution when its `dest` is a file something reads at
+startup. The [attach shell](./loadouts.md#session-shell) sources an attached
 `~/.bashrc`, `~/.zshrc` or `config.fish` on every attach. If you allow a
-project's patch to such a destination, you allow that project's code to run
+project's attachment to such a destination, you allow that project's code to run
 in your shell. Weigh the `dest` as well as the source.
 
-Packages need little from the policy. A package cannot supply file patches,
+Packages need little from the policy. A package cannot supply file attachments,
 lifecycle hooks, or environment variables that carry host data (values
 inherited from your shell). So a package cannot move host data into a box or
 ask to run code. A variable that a package sets to a fixed value still goes
@@ -120,20 +120,22 @@ deny   = ["AWS_*", "*_TOKEN"]
 ignore = ["_*"]
 ```
 
-### `[patches]` - File-patch rules
+### `[patches]` - File attachment rules
 
-Patterns match against the source file paths a patch enumerates on the
-host, checked per file after the patch's glob is walked. A patch's `dest`
+The section keeps the name `[patches]` in the policy file.
+
+Patterns match against the source file paths an attachment enumerates on the
+host, checked per file after the attachment's glob is walked. An attachment's `dest`
 inside the box is never matched.
 
 | Key | Matches source paths that… |
 |-----|----------------------------|
-| `allow` | the project may read from. Loadout-origin patches auto-pass this step |
-| `deny` | no patch may read from, regardless of origin |
+| `allow` | the project may read from. Loadout-origin attachments auto-pass this step |
+| `deny` | no attachment may read from, regardless of origin |
 | `ignore` | are silently dropped without prompting, regardless of origin |
 
-Only the project and your loadouts can contribute patches. Packages cannot,
-so this section decides project patches and checks your loadouts' patches
+Only the project and your loadouts can contribute attachments. Packages cannot,
+so this section decides project attachments and checks your loadouts' attachments
 against `deny` and `ignore`.
 
 Patterns are path globs. At activation they expand against the box's
@@ -146,34 +148,46 @@ resolved variables:
   to any one loadout. A reference to it fails the activation. Write the path
   out, or match with a glob.
 
-Unlike a loadout patch source, a policy pattern need not be absolute. It is a
+Unlike a loadout attachment source, a policy pattern need not be absolute. It is a
 matcher, not a starting point for a walk, so a bare `**/*.pem` matches any
-`.pem` path at any depth. Patch patterns are stored as written and compiled
+`.pem` path at any depth. Attachment patterns are stored as written and compiled
 after variable substitution. A glob that is invalid on its own but valid once
 a `$VAR` is substituted is not rejected when the file loads.
 
-When a patch source traverses a symlink, `min` checks the resolved target
+When an attachment source traverses a symlink, `min` checks the resolved target
 path and the link path on their own. The most restrictive outcome wins.
 
-`mip run` applies this section to the `patch.dir` and `patch.file` entries of
+`mip run` applies this section to the `attachments.dir` and `attachments.file` entries of
 the task it runs, reading the same file (it has no `--config-dir` flag, so the
 default location). The same check applies to a task a `mip run` sandbox runs
-in turn with the in-sandbox `min run <task>` helper. The sandbox mounts each
-entry whole, so `mip` decides an entry as one path: the declared path with
-`~/` expanded, and the path it resolves to through a symlink, must both pass.
+in turn with the in-sandbox `min run <task>` helper. `min task run` and
+`min box run` apply the same check to each entry of the task that is not
+under `~/`, before they create a box (see
+[`attachments`](./tasks.md#attachments---map-in-filesdirectories-from-the-system)).
+Each entry is mounted whole, so the check decides an entry as one path: the
+declared path with `~/` expanded, and the path it resolves to through a
+symlink, must both pass.
 When a `deny` pattern can match inside a directory (`**/*.pem` can match in
-any directory, `~/.ssh/**` only under `~/.ssh`), `mip` checks the part of the
+any directory, `~/.ssh/**` only under `~/.ssh`), the check reads the part of the
 directory it can reach. It refuses the entry when it finds a path the rule
-names, or more than 10,000 entries to check. `mip` also checks a symlink in
+names, or more than 10,000 entries to check. A `deny` pattern with no glob
+character names one path and covers everything under it, so `~/.ssh`,
+`~/.ssh/` and `~/.ssh/**` refuse the same entries. An entry is checked as
+the path it names, so a repeated or trailing `/` in it changes nothing.
+The check also reads a symlink in
 the directory that leads elsewhere in it under the link's name, since the
 sandbox sees it there. With `~/.ssh` a link to `~/dotfiles/ssh`,
-`**/.ssh/**` refuses a home with a key in it. `mip` mounts a directory that
-no `deny` pattern can reach inside without the check. `$NAME` references
-expand against the environment `mip` runs in. `mip` does not prompt. An
-entry that no rule allows refuses the run, and `mip` prints the
-`[patches] allow` snippet that would approve it. `mip` leaves an entry that
-an `ignore` rule matches out of the sandbox, with a warning naming it. This
-check does not cover mappings that packages declare.
+`**/.ssh/**` refuses a home with a key in it. A directory that no `deny`
+pattern can reach inside is mounted without the check. A file entry cannot
+name a directory. `$NAME` references expand against the environment of the
+command that runs the check. An entry that an `ignore` rule matches is left
+out, with a warning naming it. `mip` does not prompt: an entry that no rule
+allows refuses the run, and `mip` prints the `[patches] allow` snippet that
+would approve it. `min task run` and `min box run` ask about such an entry on
+a terminal, and with no terminal to ask on they refuse it with the same snippet. They
+also refuse an entry inside a read-write directory entry of the same task,
+and a box in a VM cannot mount an entry outside `~/` at all. This check does
+not cover mappings that packages declare.
 
 ```toml
 [patches]
@@ -199,7 +213,7 @@ This section decides only the project's hooks. Your loadouts' hooks are your
 own files and run without it. Packages cannot declare hooks, and `min` denies
 any package hook that appears.
 
-Patterns expand the same way patch patterns do (`~/`, `$NAME`, `${NAME}`).
+Patterns expand the same way attachment patterns do (`~/`, `$NAME`, `${NAME}`).
 They are globs, so a path that contains glob metacharacters must be escaped
 to match itself. The prompt escapes the path when you choose a permanent
 rule. Keep a hand-written entry to a plain path.
@@ -216,7 +230,7 @@ deny  = ["/tmp/**"]
 
 ## How `min` decides a contribution
 
-`min` checks every variable, every patch source, and every project that
+`min` checks every variable, every attachment source, and every project that
 declares lifecycle hooks against the matching section in a fixed order:
 
 1. `deny`: if it matches, the composition fails. `deny` takes precedence over
@@ -237,9 +251,9 @@ on it:
 - Every other item must match an `allow` pattern to pass. If none matches,
   the item is undecided and goes to an interactive prompt, or aborts under
   `--no-input` as described below. In practice the other contributor is the
-  project, which can contribute both patches and variables. A package
+  project, which can contribute both attachments and variables. A package
   reaches this step only with a variable set to a fixed value. `min` drops a
-  package's patches and host-inherited variables before the check.
+  package's attachments and host-inherited variables before the check.
 
 Composing several loadouts does not compose policy. The policy is one file
 about what you let other sources contribute, separate from what your
@@ -361,9 +375,11 @@ again at each creation. Without a terminal, or with `--no-input`, an `ask`
 refuses the creation with exit code 2.
 
 In two cases `min` leaves a credential out instead of refusing. The box
-starts without it and keeps the service's hosts. In the first case, a task
-run cannot ask, and the tables decide `ask` for a credential that only a
-service gives, through `network.uses` or a selected loadout. The run prints
+starts without it and keeps the service's hosts. In the first case, the
+box has no terminal, as a task run's box has none, and `min` cannot ask,
+because `min` itself has no terminal or runs with `--no-input`. The
+tables decide `ask` for a credential that only a
+service gives, through `network.uses` or a selected loadout. The command prints
 a note that says why. When no rule speaks and a rule can name the project,
 the note also gives the rule to add. In the second case, only a selected
 loadout's service asks for your GitHub sign-in. A `deny`, the answer `No`,
@@ -394,7 +410,9 @@ the key. Only the organization configuration keeps `action` in its
 - `min` support bundles include a redacted copy of the file,
   `config/user_policy.toml.redacted`.
 - `min` reads all of `user_policy.toml`. `mip run` reads only its
-  `[patches]` section. `minimald` and `minvmd` do not read the file, so a
-  task the daemon runs may patch in only paths under `~/`, the box's own
-  home, and is refused for any other entry (see
-  [tasks](./tasks.md#patches---map-in-filesdirectories-from-the-system)).
+  `[patches]` section. `minimald` and `minvmd` do not read the file. For
+  `min task run` and `min box run`, `min` judges each entry outside `~/`
+  before it creates the box, and the daemon mounts one only as that
+  judgement recorded it. A task run from inside a box is a process of that
+  box: it attaches nothing, and is refused when it declares an entry (see
+  [tasks](./tasks.md#attachments---map-in-filesdirectories-from-the-system)).

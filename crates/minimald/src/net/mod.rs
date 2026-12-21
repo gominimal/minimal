@@ -8,6 +8,10 @@ pub mod dns;
 pub mod listeners;
 pub mod loopback;
 pub mod policy;
+pub mod shared_decision;
+
+#[cfg(test)]
+mod decision_compare;
 pub mod proxy;
 pub mod switch;
 
@@ -24,9 +28,6 @@ pub mod guest_dns;
 // start-time fact of whether this host can decide egress per box. Not
 // `#[cfg(not(test))]`, because its unit tests run over a stand-in tree.
 pub mod classifier;
-
-#[cfg(feature = "networking-wg")]
-pub mod wg;
 
 use std::collections::VecDeque;
 use std::io;
@@ -1086,6 +1087,140 @@ pub(crate) async fn hostname_proxy_serving_port(
         }
         drop(switch);
         tokio::time::sleep(HOSTNAME_PROXY_SERVE_POLL).await;
+    }
+}
+
+/// Whether this host can decide a host-address box's egress verdict per box,
+/// and the cause while it cannot. One fact for the whole node, because it
+/// rests on the host's cgroup tree, its mount table and the loaded table's
+/// effect, none of which belongs to a box.
+///
+/// The daemon's start-up read sets it before any server exists, and each
+/// host-address launch re-reads it, so it is a process-global cell and not
+/// a field of the server's state.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HostIpEnforcementFact {
+    /// The state itself, in the enum the listing's entries carry.
+    pub(crate) enforcement: minimald_rpc::HostIpEnforcement,
+    /// Why the host cannot decide per box. `None` while it can, and before
+    /// any read has set the fact.
+    pub(crate) cause: Option<classifier::Cause>,
+}
+
+impl HostIpEnforcementFact {
+    /// The fact as a [`classifier::Decision`]. A `per_box` state is a decided
+    /// verdict, a cause carries its own state, and a cause-less `none` state
+    /// (the default before any read) is no decision at all.
+    pub(crate) fn decision(&self) -> Option<classifier::Decision> {
+        match (self.enforcement, self.cause) {
+            (minimald_rpc::HostIpEnforcement::PerBox, _) => Some(classifier::Decision::decided()),
+            (_, Some(cause)) => Some(classifier::Decision::undecidable(cause)),
+            (_, None) => None,
+        }
+    }
+
+    /// Whether the host can decide a host-address box's egress verdict per
+    /// box. The default before any read answers `false`.
+    pub(crate) fn can_decide_per_box(&self) -> bool {
+        self.enforcement == minimald_rpc::HostIpEnforcement::PerBox
+    }
+}
+
+/// The node's one [`HostIpEnforcementFact`], `none` with no cause until a
+/// read sets it.
+static HOST_IP_ENFORCEMENT_FACT: std::sync::Mutex<HostIpEnforcementFact> =
+    std::sync::Mutex::new(HostIpEnforcementFact {
+        enforcement: minimald_rpc::HostIpEnforcement::None,
+        cause: None,
+    });
+
+/// Sets the node's fact from a decision the classifier read. `pub` because
+/// the daemon binary's start-up read sets it before any server exists.
+pub fn set_host_ip_enforcement_fact(decision: &classifier::Decision) {
+    let mut fact = HOST_IP_ENFORCEMENT_FACT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fact.enforcement = if decision.can_decide_per_box() {
+        minimald_rpc::HostIpEnforcement::PerBox
+    } else {
+        minimald_rpc::HostIpEnforcement::None
+    };
+    fact.cause = decision.cause();
+}
+
+/// The node's fact as it stands. The lock is held for the copy alone.
+pub(crate) fn host_ip_enforcement_fact() -> HostIpEnforcementFact {
+    *HOST_IP_ENFORCEMENT_FACT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Puts the fact back to its start-up default, so a test that set a fact
+/// leaves the process as it found it.
+#[cfg(test)]
+pub(crate) fn clear_host_ip_enforcement_fact() {
+    let mut fact = HOST_IP_ENFORCEMENT_FACT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fact.enforcement = minimald_rpc::HostIpEnforcement::None;
+    fact.cause = None;
+}
+
+/// Names the running host-address box whose PID namespace is a given
+/// `(device, inode)`, or `None` when no such box runs in it.
+pub(crate) type BoxInNamespace = fn((u64, u64)) -> Option<boxes::BoxId>;
+
+/// The lookup the part of the daemon that runs boxes installs when it records
+/// a host-address box's PID namespace.
+static BOX_IN_NAMESPACE: std::sync::OnceLock<BoxInNamespace> = std::sync::OnceLock::new();
+
+/// Installs the lookup [`box_in_namespace`] answers with. The first lookup
+/// installed stays.
+pub(crate) fn set_box_in_namespace(lookup: BoxInNamespace) {
+    let _ = BOX_IN_NAMESPACE.set(lookup);
+}
+
+/// The running host-address box whose PID namespace is `namespace`. `None`
+/// before any lookup is installed, because no box has recorded a namespace
+/// then.
+pub(crate) fn box_in_namespace(namespace: (u64, u64)) -> Option<boxes::BoxId> {
+    BOX_IN_NAMESPACE.get().and_then(|lookup| lookup(namespace))
+}
+
+/// The deepest PID namespace nesting the kernel allows, plus the daemon's own.
+const MAX_PID_NAMESPACE_DEPTH: usize = 33;
+
+/// The `(device, inode)` of process `pid`'s PID namespace and of each of its
+/// parents, innermost first, up to the daemon's own. A process in a box that
+/// makes a nested PID namespace (`unshare -p`, a container in the box) runs in
+/// a namespace no box recorded, and its box's namespace is one of the parents.
+/// `None` when `/proc` does not show the namespace or the kernel refuses to
+/// name a parent.
+pub(crate) fn pid_namespaces_of(pid: u32) -> Option<Vec<(u64, u64)>> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::fs::MetadataExt as _;
+    // `_IO(0xb7, 0x2)` from `<linux/nsfs.h>`.
+    const NS_GET_PARENT: u32 = 0xb702;
+    let mut current = std::fs::File::open(format!("/proc/{pid}/ns/pid")).ok()?;
+    let mut lineage = Vec::new();
+    loop {
+        let meta = current.metadata().ok()?;
+        lineage.push((meta.dev(), meta.ino()));
+        if lineage.len() > MAX_PID_NAMESPACE_DEPTH {
+            return None;
+        }
+        // SAFETY: `current` is an open namespace file for the whole call,
+        // and `NS_GET_PARENT` takes no argument.
+        // The request is `c_ulong` on glibc and `c_int` on musl.
+        let parent = unsafe { libc::ioctl(current.as_raw_fd(), NS_GET_PARENT as _) };
+        if parent < 0 {
+            // EPERM: the parent lies outside the daemon's own namespace, or
+            // there is none. The walk is complete.
+            return (std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+                .then_some(lineage);
+        }
+        // SAFETY: the ioctl returned a new descriptor that nothing else owns.
+        current = unsafe { std::fs::File::from_raw_fd(parent) };
     }
 }
 

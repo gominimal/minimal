@@ -191,6 +191,12 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
 
             (dep_layers, breaker_build, cost, depended_on_by)
         };
+        // Dropping the guard hands the lock to the next waiter and wakes it into this worker's
+        // LIFO slot, which no other worker steals, so it runs only once this poll returns. What
+        // follows (input hydrate, sandbox setup) can run synchronously for seconds to minutes
+        // before its first await parks, so yield first: otherwise every build queued on the lock,
+        // and every finished build waiting to mark itself complete, waits behind this hydrate.
+        tokio::task::yield_now().await;
         let (override_deps, action_key_layers) =
             named_dep_layers(shared_hnd, dep_layers, record_action_key).await;
 
@@ -389,6 +395,8 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                 },
             )
         };
+        // As in build: let the lock's next waiter run before the synchronous subset copy.
+        tokio::task::yield_now().await;
 
         let shared_hnd2 = shared_hnd.clone();
         let subset2 = subset.clone();

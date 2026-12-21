@@ -8,29 +8,19 @@ pub mod status;
 pub mod stop;
 pub mod vmm_child;
 
-/// vsock port used by the VMM child to signal the parent that the guest is up.
-///
-/// The guest's init writes `READY\n` to this vsock port; libkrun forwards the
-/// connection to the host UNIX socket registered by the parent before spawning
-/// the VMM child. The parent reads `READY` to confirm boot (R2.4).
-///
-/// Must match the guest rootfs's READY/agent port. The canonical value is
-/// `7350` — both the guest rootfs manifest (`etc/microvm/manifest`:
-/// `vsock_port_ready=7350`) and the reference impl (min-ctl: cold boot to a TCP
-/// connection on `127.0.0.1:7350`) use it. The host previously used `9799`,
-/// which no guest emits on, so the READY marker never arrived.
+/// vsock port the guest's init writes `READY\n` to. libkrun forwards the connection to the host
+/// UNIX socket the parent registered before spawning the VMM child. It must match the guest
+/// rootfs's `vsock_port_ready` (`etc/microvm/manifest`).
 pub const VSOCK_MARKER_PORT: u32 = 7350;
 
 /// Environment variable that carries the host-side UNIX socket path for the
 /// READY marker from the parent to the VMM child.
 pub const MARKER_SOCK_ENV: &str = "MINVMD_MARKER_SOCK";
 
-/// Environment variable selecting an own-IP VM. When set to a truthy value
-/// (`1`/`true`/`yes`/`on`, case-insensitive), the supervisor spawns the host gvproxy switch and
-/// the VMM child registers the per-PTask shuttle vsock bridge + sets the VM's
-/// network mode to `OwnIp`. Read by both the parent supervisor (to decide
-/// whether to spawn gvproxy) and the VMM child (to configure the VM), so the two
-/// processes stay consistent. Unset/false ⇒ a `HostNet` VM with no host gvproxy.
+/// Environment variable selecting an own-IP VM when set to a truthy value (`1`/`true`/`yes`/`on`,
+/// case-insensitive). The parent supervisor (to spawn the host gvproxy switch) and the VMM child
+/// (to set the network mode to `OwnIp`) both read it, so they must agree. Unset or false gives a
+/// `HostNet` VM with no host gvproxy.
 pub const OWN_IP_ENV: &str = "MINVMD_VM_OWN_IP";
 
 /// Whether [`OWN_IP_ENV`] requests an own-IP VM.
@@ -44,18 +34,10 @@ pub fn own_ip_requested() -> bool {
     })
 }
 
-/// The one-per-stop info line: it names the VM being stopped and
-/// its state directory, so a stop in the log answers "which VM?" at a glance.
-///
-/// Every stop funnels here, but only the process that observes the VM die
-/// logs it: the `run` supervisor and a foreground `boot`, when the VMM child
-/// exits — which is where a `min stop` (a Shutdown RPC the guest answers by
-/// powering off) surfaces, since only the supervisor sees that stop happen.
-/// The `minvmd stop` CLI does not: whenever it stops something, the
-/// supervisor is alive and watching (it holds the alive lock `stop`
-/// requires), so a CLI line too would log one stop twice — and a no-op stop
-/// would log a stop that never happened. One definition of the line, so the
-/// fields cannot drift between the witnesses that log it.
+/// The info line naming the VM being stopped and its state directory. Only the process that
+/// observes the VM die logs it (the `run` supervisor and a foreground `boot`, when the VMM child
+/// exits), not the `minvmd stop` CLI: a supervisor is alive whenever `stop` stops something, so a
+/// CLI line would log one stop twice, or log a no-op stop that never happened.
 pub fn log_stopping_vm(state_dir: &std::path::Path) {
     tracing::info!(
         vm = %crate::state::vm_name(),
@@ -68,17 +50,13 @@ pub fn log_stopping_vm(state_dir: &std::path::Path) {
 /// the guest `READY` marker.
 pub const READY_TIMEOUT_ENV: &str = "MINVMD_READY_TIMEOUT_SECS";
 
-/// Default seconds `boot`/`run` wait for the guest to write its `READY` marker
-/// (R2.4). A cold boot of a multi-GiB VM on the generic guest kernel — early
-/// kernel bring-up, a large driver-probe phase, then the in-VM minimald init
-/// (mount, pivot_root, networking) — was observed at ~22–28s and is slower
-/// under host load, so the default carries generous margin. Override with
-/// [`READY_TIMEOUT_ENV`] for slower hosts, or to fail faster on fast ones.
+/// Default seconds `boot`/`run` wait for the guest to write its `READY` marker. A cold boot of a
+/// multi-GiB VM takes about 22-28 s, more under host load.
 pub const DEFAULT_READY_TIMEOUT_SECS: u64 = 60;
 
-/// The READY-marker wait, overridable via [`READY_TIMEOUT_ENV`]. A non-numeric,
-/// empty, or zero value falls back to [`DEFAULT_READY_TIMEOUT_SECS`] — a zero
-/// wait would make `recv_timeout` return instantly and every boot "time out".
+/// The READY-marker wait, overridable via [`READY_TIMEOUT_ENV`]. A non-numeric, empty, or zero
+/// value falls back to [`DEFAULT_READY_TIMEOUT_SECS`], because a zero wait makes `recv_timeout`
+/// return instantly.
 #[must_use]
 pub fn ready_timeout() -> std::time::Duration {
     let secs = std::env::var(READY_TIMEOUT_ENV)
@@ -95,21 +73,15 @@ pub const VM_RAM_MIB_ENV: &str = "MINVMD_VM_RAM_MIB";
 /// Environment variable overriding the [`DEFAULT_VM_VCPUS`] guest vcpu count.
 pub const VM_VCPUS_ENV: &str = "MINVMD_VM_VCPUS";
 
-/// Default guest vcpu count. 2 is the v0.1 baseline; stay below the guest
-/// kernel's `CONFIG_NR_CPUS`. Overridable via [`VM_VCPUS_ENV`] or persisted
-/// resource config (see [`effective_vcpus`]).
+/// Default guest vcpu count. It stays below the guest kernel's `CONFIG_NR_CPUS`.
 pub const DEFAULT_VM_VCPUS: u8 = 2;
 
 /// Logical cores backed off from the vcpu ceiling for the host side: the VMM
 /// and its worker threads, plus whatever else the machine is running.
 pub const VCPU_HOST_RESERVE: u32 = 2;
 
-/// Upper bound on guest vcpus for a host with `logical_cores` logical CPUs:
-/// the core count minus [`VCPU_HOST_RESERVE`], floored at [`DEFAULT_VM_VCPUS`]
-/// so small hosts keep the baseline, saturated to the `u8` vcpu type. The
-/// ceiling is host-derived rather than a fixed cap so a many-core host can run
-/// a wide VM; the generic guest kernel's `CONFIG_NR_CPUS` (typically ≥ 64) is
-/// assumed not to be the binding constraint.
+/// Upper bound on guest vcpus for a host with `logical_cores` logical CPUs: the core count minus
+/// [`VCPU_HOST_RESERVE`], floored at [`DEFAULT_VM_VCPUS`] and saturated to the `u8` vcpu type.
 #[must_use]
 pub fn max_vm_vcpus(logical_cores: u32) -> u8 {
     u8::try_from(logical_cores.saturating_sub(VCPU_HOST_RESERVE))
@@ -125,22 +97,17 @@ pub(crate) fn host_logical_cores() -> u32 {
         .unwrap_or(1)
 }
 
-/// Default guest RAM in MiB. 512 MiB is the floor to reach userspace; the extra
-/// headroom feeds the in-VM session build, whose package cache lives on a tmpfs
-/// (`/run/minimal/cache`) sized from RAM (1024 MiB overflowed `StorageFull`
-/// unpacking large packages) — a stop-gap until the seeded cache disk lands.
+/// Default guest RAM in MiB. 512 MiB is the floor to reach userspace. The extra headroom feeds the
+/// in-VM session build, whose package cache is a tmpfs (`/run/minimal/cache`) sized from RAM (1024
+/// MiB overflowed with `StorageFull` unpacking large packages).
 ///
-/// The default is **arch-conditional** because libkrun boots a same-arch guest,
-/// so the minvmd binary's `target_arch` is the guest's arch. On x86_64 a guest
-/// sized at 4096 MiB straddles the 32-bit MMIO/PCI hole (~3–4 GiB), which
-/// mis-places the initramfs so the kernel finds no `/init` and panics in
-/// `prepare_namespace` ("VFS: cannot open root device"). aarch64 has no such low
-/// hole. So x86_64 defaults to a hole-safe 2048 MiB (CI-proven) and aarch64 to
-/// 4096; either can be raised via [`VM_RAM_MIB_ENV`] (x86_64 to a hole-safe size,
-/// i.e. ≤3072 or ≥6144).
+/// The default depends on the arch because libkrun boots a same-arch guest. On x86_64 a guest sized
+/// at 4096 MiB straddles the 32-bit MMIO/PCI hole (about 3-4 GiB), which mis-places the initramfs
+/// so the kernel finds no `/init` and panics in `prepare_namespace`. aarch64 has no such hole. A
+/// [`VM_RAM_MIB_ENV`] override on x86_64 must be hole-safe: at most 3072 or at least 6144.
 #[cfg(target_arch = "x86_64")]
 pub const DEFAULT_VM_RAM_MIB: u32 = 2048;
-/// See the x86_64 variant for the full rationale (the MMIO-hole caveat).
+/// See the x86_64 variant for the MMIO-hole caveat.
 #[cfg(not(target_arch = "x86_64"))]
 pub const DEFAULT_VM_RAM_MIB: u32 = 4096;
 
@@ -167,10 +134,8 @@ pub(crate) fn env_vcpus() -> Option<u8> {
     positive_env(VM_VCPUS_ENV)
 }
 
-/// The persisted resource config from the host dir. A missing file yields
-/// the all-`None` default; a malformed file is logged — so a boot that silently
-/// falls back to built-in defaults is at least diagnosable — and also treated as
-/// the default, so an unreadable file never blocks boot (R9.7).
+/// The persisted resource config from the host dir. A missing file yields the all-`None` default. A
+/// malformed file is logged and also yields the default, so an unreadable file never blocks boot.
 pub(crate) fn persisted_resource_config() -> crate::config::ResourceConfig {
     match crate::config::ResourceConfig::read(&crate::state::host_dir()) {
         Ok(cfg) => cfg,
@@ -198,17 +163,7 @@ fn clamp_vcpus(vcpus: u8) -> u8 {
     }
 }
 
-/// The effective guest RAM in MiB, resolved as
-/// `env override ?? persisted config ?? default` (R9.7). The
-/// [`VM_RAM_MIB_ENV`] override still wins so power users keep a per-boot escape
-/// hatch; `minvmd config set --ram-mib` supplies the persisted layer beneath it.
-///
-/// Note: the RAM stop-gap is *not* reduced when the cache moves to the writable
-/// volume. A reduced baseline is only safe once a failed volume mount is fatal
-/// (no silent tmpfs fallback) and the floor is measured against real in-VM build
-/// memory pressure; reducing it here would leave a mount-failed VM at half RAM
-/// with the cache still on the tmpfs. Out of scope for this feature — deferred to
-/// a separate memory-pressure spec.
+/// The effective guest RAM in MiB, resolved as `env override ?? persisted config ?? default`.
 #[must_use]
 pub fn effective_ram_mib() -> u32 {
     env_ram_mib()
@@ -216,9 +171,8 @@ pub fn effective_ram_mib() -> u32 {
         .unwrap_or(DEFAULT_VM_RAM_MIB)
 }
 
-/// The effective guest vcpu count, resolved as
-/// `env override ?? persisted config ?? default` (R9.7) and clamped to this
-/// host's [`max_vm_vcpus`] so an over-large env/config value cannot brick the
+/// The effective guest vcpu count, resolved as `env override ?? persisted config ?? default` and
+/// clamped to this host's [`max_vm_vcpus`] so an over-large env or config value cannot brick the
 /// boot.
 #[must_use]
 pub fn effective_vcpus() -> u8 {
@@ -304,11 +258,9 @@ pub fn resolve_bep_per_box_cap(env: Option<u32>, persisted: Option<u32>) -> (usi
     }
 }
 
-/// The effective per-box cap on Box Egress Proxy connections — each
-/// registered box's share of the proxy listener pool (spec NET-132) —
-/// with the layer it came from, resolved as
-/// `env override ?? persisted config ?? default`. Read once at boot, so a
-/// `minvmd config set --bep-per-box-cap` takes effect on the next boot.
+/// The effective per-box cap on Box Egress Proxy connections, each registered box's share of the
+/// proxy listener pool, with the layer it came from: `env override ?? persisted config ?? default`.
+/// Read once at boot, so a `minvmd config set --bep-per-box-cap` takes effect on the next boot.
 #[must_use]
 pub fn effective_bep_per_box_cap() -> (usize, CapSource) {
     let env = env_bep_per_box_cap();
@@ -330,18 +282,15 @@ pub fn effective_bep_per_box_cap() -> (usize, CapSource) {
     resolved
 }
 
-/// Verify the host hypervisor backend is accessible before booting a VM (R2.4).
+/// Verifies the host hypervisor backend is accessible before booting a VM.
 ///
-/// On Linux, libkrun drives KVM, which needs a readable `/dev/kvm`. Probe it
-/// with an `O_RDONLY` open so `boot`/`run` fail fast with an actionable message
-/// instead of an opaque libkrun error from `krun_start_enter`.
+/// On Linux, libkrun drives KVM, so this probes `/dev/kvm` with an `O_RDONLY` open to fail fast
+/// with an actionable message instead of an opaque libkrun error from `krun_start_enter`.
 ///
-/// On macOS, libkrun drives Hypervisor.framework, which a Mac that is itself a
-/// virtual machine without nested virtualization does not have. libkrun only
-/// finds that out in the VMM child, after the supervisor has detached, so the
-/// caller waited out the whole spawn timeout before a vague failure.
-/// Read `kern.hv_support` here instead and refuse at
-/// once when it is a clear 0 ([`hv_support_refusal`]).
+/// On macOS, libkrun drives Hypervisor.framework, which a Mac that is itself a virtual machine
+/// without nested virtualization lacks. libkrun only finds that out in the VMM child, after the
+/// supervisor has detached, so the caller would wait out the whole spawn timeout. This reads
+/// `kern.hv_support` and refuses at once on a clear 0 ([`hv_support_refusal`]).
 #[cfg(minvmd_libkrun)]
 pub(crate) fn ensure_hypervisor_accessible() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
@@ -368,12 +317,10 @@ pub(crate) fn ensure_hypervisor_accessible() -> anyhow::Result<()> {
 /// The refusal for a macOS host whose `kern.hv_support` sysctl reads `value`,
 /// or `None` to go on with the boot.
 ///
-/// Only a clear 0 refuses: the kernel says this Mac has no hypervisor, and no
-/// VM can start on it. A 1 goes on, and so does a value that could not be
-/// read (`None`) or one this code does not know: an unreadable sysctl is not
-/// evidence that the hypervisor is missing, and libkrun still reports a real
-/// failure later. Kept platform-independent so the decision and its wording
-/// are unit-tested on every host, though only macOS calls it.
+/// Only a clear 0 refuses. A 1 goes on, and so does a value that could not be read or is unknown,
+/// because an unreadable sysctl is not evidence that the hypervisor is missing and libkrun still
+/// reports a real failure later. Platform-independent so the decision and its wording are
+/// unit-tested on every host.
 #[cfg(any(test, all(minvmd_libkrun, target_os = "macos")))]
 fn hv_support_refusal(value: Option<i32>) -> Option<&'static str> {
     match value {
@@ -407,13 +354,10 @@ fn read_hv_support() -> Option<i32> {
     (rc == 0 && size == std::mem::size_of::<libc::c_int>()).then_some(value)
 }
 
-/// Map a `/dev/kvm` open failure to an actionable, user-facing error (R2.4).
-///
-/// `ENOENT` → the KVM module is not loaded / the host has no hardware
-/// virtualization; `EACCES` → the caller is not in the `kvm` group. Other
-/// errors are wrapped verbatim. Kept platform-independent (so it is exercised
-/// by unit tests on every libkrun build) even though it is only invoked on
-/// Linux.
+/// Maps a `/dev/kvm` open failure to an actionable, user-facing error: `ENOENT` means the KVM
+/// module is not loaded or the host has no hardware virtualization, `EACCES` means the caller is
+/// not in the `kvm` group. Other errors are wrapped verbatim. Platform-independent so unit tests
+/// cover it on every libkrun build.
 #[cfg(minvmd_libkrun)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn kvm_access_error(err: &std::io::Error) -> anyhow::Error {
@@ -440,36 +384,29 @@ pub(crate) fn default_vm_known_hosts_path() -> std::path::PathBuf {
     crate::state::host_dir().join(paths::KNOWN_HOSTS_FILE)
 }
 
-/// Outcome of the guest boot beacon (R2.4/R2.5): the guest either reached
-/// READY, or refused with `MOUNT_FAILED\n<reason>\n` because the data volume
-/// could not be mounted, or refused with `STATE_REFUSED\n<reason>\n` because
-/// a newer build wrote the box state on the volume.
+/// Outcome of the guest boot beacon: READY, `MOUNT_FAILED\n<reason>\n` when the data volume could
+/// not be mounted, or `STATE_REFUSED\n<reason>\n` when a newer build wrote the box state on the
+/// volume.
 #[cfg(any(minvmd_libkrun, test))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum BootBeacon {
-    /// The guest is up and serving.
     Ready,
-    /// The guest refused READY: the data volume mount failed (R2.5).
     MountFailed {
         /// One-line failure cause relayed from the guest (capped there).
         reason: String,
     },
-    /// The guest refused READY: the data volume mounted, but a newer build
-    /// wrote the box state on it. The guest changed nothing on it.
+    /// The guest changed nothing on the volume.
     StateRefused {
         /// The guest's one-line refusal text (capped there).
         reason: String,
     },
 }
 
-/// Read the boot beacon from `reader`. For a `READY` beacon, if a valid SSH
-/// public key is on the second line, record it in `known_hosts_path`
-/// (R2.1–R2.4); for a `MOUNT_FAILED` beacon, carry the guest's one-line
-/// reason (R2.5).
+/// Reads the boot beacon from `reader`. For a `READY` beacon, a valid SSH public key on the second
+/// line is recorded in `known_hosts_path`.
 ///
-/// Returns `Err` only when the first line is neither marker. Key parse
-/// failures and known_hosts write errors are logged as warnings and do not
-/// abort boot (R2.3).
+/// Returns `Err` only when the first line is neither marker. Key parse failures and known_hosts
+/// write errors are logged as warnings and do not abort boot.
 #[cfg(any(minvmd_libkrun, test))]
 pub(crate) fn read_ready_beacon<R: std::io::BufRead>(
     reader: &mut R,
@@ -517,9 +454,8 @@ pub(crate) fn read_ready_beacon<R: std::io::BufRead>(
         return Err(format!("expected READY on marker socket, got {trimmed:?}"));
     }
 
-    // Try to read the optional second line: SSH host public key (R2.1).
-    // Cap the read at 4097 bytes so the allocation ceiling is enforced at the
-    // I/O layer rather than after the fact.
+    // Optional second line: the SSH host public key. The read is capped at 4097 bytes so the
+    // allocation ceiling holds at the I/O layer.
     let mut pubkey_line = String::new();
     match std::io::Read::take(reader.by_ref(), 4097).read_line(&mut pubkey_line) {
         Err(e) => {
@@ -535,7 +471,6 @@ pub(crate) fn read_ready_beacon<R: std::io::BufRead>(
                 return Ok(BootBeacon::Ready);
             }
             if !key_str.is_empty() {
-                // R2.4: create the directory hierarchy before writing.
                 if let Some(parent) = known_hosts_path.parent()
                     && let Err(e) = std::fs::create_dir_all(parent)
                 {
@@ -546,18 +481,14 @@ pub(crate) fn read_ready_beacon<R: std::io::BufRead>(
                     );
                     return Ok(BootBeacon::Ready);
                 }
-                // R2.2: parse and record the key.
                 match russh::keys::ssh_key::PublicKey::from_openssh(key_str) {
                     Err(e) => {
                         tracing::warn!(error = %e, "failed to parse SSH host key from beacon");
                     }
                     Ok(pubkey) => {
-                        // Key the known_hosts entry on the alias ssh connects
-                        // with (`local-minvmd0` for the default VM,
-                        // `<vm>.local-minvmd0` for a named VM) rather than a
-                        // fixed host name. The path is always
-                        // `<host dir>/known_hosts`, so a missing alias is
-                        // a programming error.
+                        // Key the entry on the alias ssh connects with (`local-minvmd0` for the
+                        // default VM, `<vm>.local-minvmd0` for a named VM). The path is always
+                        // `<host dir>/known_hosts`, so a missing alias is a programming error.
                         let host_alias = known_hosts_path.parent().and_then(paths::ssh_host_alias);
                         debug_assert!(
                             host_alias.is_some(),
@@ -571,11 +502,9 @@ pub(crate) fn read_ready_beacon<R: std::io::BufRead>(
                             );
                             return Ok(BootBeacon::Ready);
                         };
-                        // `learn_known_hosts_path` appends unconditionally; drop
-                        // any prior entry for this host first so the file records
-                        // exactly one current key instead of growing a line per
-                        // spawn (#782). Best-effort: a prune failure must not
-                        // abort boot (R2.3).
+                        // `learn_known_hosts_path` appends unconditionally, so prune any prior
+                        // entry first or the file grows a line per spawn. A prune failure must not
+                        // abort boot.
                         if let Err(e) =
                             paths::prune_known_hosts_entries(known_hosts_path, &host_alias, 22)
                         {
@@ -606,12 +535,9 @@ pub(crate) fn read_ready_beacon<R: std::io::BufRead>(
     Ok(BootBeacon::Ready)
 }
 
-/// Build the user-facing error for a guest `MOUNT_FAILED` boot (R2.5 host
-/// half). Fatality follows from whether the volume image pre-existed this
-/// boot: a pre-existing image may hold session data, so it is left untouched
-/// and the message points at repair; a freshly provisioned blank one is
-/// removed so the next boot does not misclassify the failed blank as prior
-/// state.
+/// Builds the user-facing error for a guest `MOUNT_FAILED` boot. A pre-existing volume image may
+/// hold session data, so it is left untouched and the message points at repair. A freshly
+/// provisioned blank one is removed so the next boot does not misclassify it as prior state.
 #[cfg(minvmd_libkrun)]
 pub(crate) fn mount_failed_error(
     reason: &str,
@@ -664,23 +590,17 @@ impl std::fmt::Display for StateRefusedError {
 #[cfg(any(minvmd_libkrun, test))]
 impl std::error::Error for StateRefusedError {}
 
-/// Whether the data-volume image already exists before this boot provisions
-/// it — the input to the R2.5 fatality decision. A stat error counts as
-/// **pre-existing**: the failure disposition for a pre-existing image is
-/// "never touch it", so doubt must land on the safe side rather than let a
-/// transient stat failure send a data-bearing image down the delete branch.
+/// Whether the data-volume image exists before this boot provisions it. A stat error counts as
+/// pre-existing, so a transient failure cannot send a data-bearing image down the delete branch.
 #[cfg(minvmd_libkrun)]
 pub(crate) fn volume_preexists(volume_path: &std::path::Path) -> bool {
     volume_path.try_exists().unwrap_or(true)
 }
 
-/// Disposition of the data-volume image after a failed boot (R2.5 host half):
-/// an image that pre-existed this boot may hold session data and is never
-/// touched; a blank one freshly provisioned by this boot holds nothing and is
-/// removed. Runs on **every** failed-boot arm — mount failure, beacon read
-/// error, READY timeout — because a blank stranded by a timeout would be
-/// misclassified as "pre-existing, may hold session data" on the next boot,
-/// wedging all subsequent boots behind a scary message about an empty file.
+/// Disposition of the data-volume image after a failed boot: a pre-existing image is never touched,
+/// and a blank one this boot provisioned is removed. Runs on every failed-boot arm (mount failure,
+/// beacon read error, READY timeout), because a blank stranded by a timeout would be misclassified
+/// as pre-existing on the next boot and wedge every later boot.
 #[cfg(minvmd_libkrun)]
 pub(crate) fn discard_fresh_volume_image(volume_path: &std::path::Path, volume_preexisted: bool) {
     if volume_preexisted {
@@ -796,8 +716,6 @@ mod beacon_tests {
         let mut reader = Cursor::new(beacon.into_bytes());
 
         let tmp = tempfile::tempdir().unwrap();
-        // Default-VM layout: the known_hosts file sits directly in the
-        // host dir, so the alias is its basename.
         let known_hosts_path = tmp
             .path()
             .join("providers")
@@ -831,9 +749,6 @@ mod beacon_tests {
         let mut reader = Cursor::new(beacon.into_bytes());
 
         let tmp = tempfile::tempdir().unwrap();
-        // Named-VM layout: the known_hosts file sits in the per-name
-        // subdirectory, so the alias is the VM name namespaced under the
-        // host name.
         let known_hosts_path = tmp
             .path()
             .join("providers")
@@ -869,8 +784,6 @@ mod beacon_tests {
 
     #[test]
     fn read_ready_beacon_rejects_oversized_pubkey_line() {
-        // A pubkey line longer than 4096 bytes must be skipped gracefully
-        // without writing known_hosts.
         let oversized = "x".repeat(5000);
         let beacon = format!("READY\n{oversized}\n");
         let mut reader = Cursor::new(beacon.into_bytes());
@@ -969,10 +882,8 @@ mod beacon_tests {
         let tmp = tempfile::tempdir().unwrap();
         let known_hosts_path = tmp.path().join("known_hosts");
 
-        // Two spawns, each carrying a freshly generated host key — the VM guest
-        // regenerates its key on every boot (its key lives on tmpfs). The file
-        // must record only the latest key on a single line, not grow by a line
-        // per spawn (#782).
+        // The guest regenerates its host key on every boot (it lives on tmpfs), so the file must
+        // record only the latest key on a single line.
         let mut latest = String::new();
         for _ in 0..2 {
             let key = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap();
@@ -1048,7 +959,6 @@ mod bep_cap_tests {
 
     #[test]
     fn effective_bep_per_box_cap_default_admits_one_pulumi_preview() {
-        // Sixty parallel CONNECTs from one box must all get a share.
         let (cap, source) = resolve_bep_per_box_cap(None, None);
         assert_eq!(source, CapSource::Default);
         assert!(cap >= 60, "the default cap {cap} resets a Pulumi preview");

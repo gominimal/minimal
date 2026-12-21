@@ -59,10 +59,10 @@
 # `min session activate --no-hooks` skips the question and the
 # hooks entirely, for the run where you just want the box.
 #
-# `claude-code` also contributes a patch source that resolves to
+# `claude-code` also contributes an attachment source that resolves to
 # `~/.claude`. If you don't have that directory the client emits a
 # synthetic `Ignored` verdict so the daemon doesn't reject the
-# whole activation with "verdict missing entry for pending patch".
+# whole activation with "verdict missing entry for pending attachment".
 
 [upstream]
 repo = "https://github.com/gominimal/pkgs"
@@ -85,7 +85,7 @@ use = "shell"
 # `GOMODCACHE`). Adding it demonstrates a package contributing
 # vars to the session automatically — the composer reads them off
 # the package's build attrs and routes them through the same
-# `PatchPolicy`/`VarsPolicy` gate every other contribution goes
+# `AttachmentPolicy`/`VarsPolicy` gate every other contribution goes
 # through.
 packages = ["mermaid-ascii", "go"]
 

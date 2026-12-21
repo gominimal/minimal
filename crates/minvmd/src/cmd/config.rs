@@ -1,10 +1,5 @@
-//! `minvmd config` subcommand (#747, R9.5, R9.6).
-//!
-//! `config show` prints the effective per-VM resource configuration; `config
-//! set` validates resource parameters against host capacity and persists them to
-//! `config.toml` for consumption at the next boot (R9.7). Validation rejects
-//! structurally invalid values and *warns* (non-fatally) on over-allocation —
-//! the proactive half of #747's warnings pillar.
+//! `minvmd config` subcommand: `show` prints the effective per-VM resource configuration and
+//! `set` validates resource parameters against host capacity and persists them to `config.toml`.
 
 use anyhow::{Context as _, Result, bail};
 
@@ -68,7 +63,7 @@ pub fn format_ram(mib: u32) -> String {
     }
 }
 
-/// Host resource capacity used to gate `config set` (R9.6).
+/// Host resource capacity used to gate `config set`.
 #[derive(Debug, Clone, Copy)]
 pub struct HostCapacity {
     /// Logical CPU count.
@@ -95,10 +90,7 @@ impl HostCapacity {
     }
 }
 
-/// Validate requested resource parameters against `host` (R9.6). Returns the
-/// (possibly empty) list of non-fatal over-allocation warnings, or an error for
-/// a structurally invalid value. Pure — capacity is injected so it is testable
-/// without probing the real host.
+/// Returns the non-fatal over-allocation warnings, or an error for a structurally invalid value.
 fn validate_resources(
     vcpus: Option<u8>,
     ram_mib: Option<u32>,
@@ -119,9 +111,7 @@ fn validate_resources(
                 crate::cmd::VCPU_HOST_RESERVE
             );
         }
-        // Reachable only when the DEFAULT_VM_VCPUS floor lifts the ceiling
-        // above the core count (tiny hosts); otherwise the ceiling rejects
-        // oversubscription before this warning can fire.
+        // Reachable only when the DEFAULT_VM_VCPUS floor lifts the ceiling above the core count.
         if u32::from(v) > host.logical_cores {
             warnings.push(format!(
                 "requested {v} vcpus exceeds the host's {} logical cores; the VM will \
@@ -146,9 +136,8 @@ fn validate_resources(
                 format_ram(host.total_mib)
             ));
         }
-        // The x86_64 guest RAM must avoid the 32-bit MMIO/PCI hole (~3–4 GiB),
-        // which mis-places the initramfs and panics the kernel (see
-        // DEFAULT_VM_RAM_MIB). aarch64 has no such low hole.
+        // RAM that straddles the 32-bit MMIO/PCI hole mis-places the initramfs and panics the
+        // kernel (see `DEFAULT_VM_RAM_MIB`). aarch64 has no such hole.
         #[cfg(target_arch = "x86_64")]
         if (3073..=6143).contains(&m) {
             warnings.push(format!(
@@ -190,10 +179,8 @@ pub fn run_set(
     let warnings = validate_resources(vcpus, ram_mib, HostCapacity::probe())?;
 
     let dir = host_dir();
-    // `StateDir::new` creates the host dir (a `config set` can precede any
-    // lifecycle command, so it may not exist yet). Serialize the whole
-    // read-modify-write under the shared lifecycle lock so two concurrent
-    // `config set`s cannot lose one field's update to a last-writer-wins rename.
+    // `StateDir::new` creates the host dir, which may not exist before the first lifecycle
+    // command. The lock keeps two concurrent `config set`s from losing one update.
     let state_dir = crate::state::StateDir::new(dir.clone()).context("opening state dir")?;
     let mut lock = state_dir
         .lifecycle_lock()
@@ -275,15 +262,13 @@ fn source(from_env: bool, from_config: bool) -> &'static str {
 mod tests {
     use super::*;
 
-    // 8 logical cores → a host-derived vcpu ceiling of 6 (cores minus the
-    // 2-core host reserve), so the over-ceiling *rejection* is testable.
+    // The vcpu ceiling here is 6: 8 cores minus the 2-core host reserve.
     const HOST: HostCapacity = HostCapacity {
         logical_cores: 8,
         total_mib: 16384,
     };
 
-    // Small enough that the DEFAULT_VM_VCPUS floor lifts the ceiling above the
-    // core count, keeping the oversubscription *warning* path reachable.
+    // The DEFAULT_VM_VCPUS floor lifts the ceiling above the core count here.
     const TINY_HOST: HostCapacity = HostCapacity {
         logical_cores: 1,
         total_mib: 16384,
@@ -316,8 +301,6 @@ mod tests {
 
     #[test]
     fn over_core_and_over_mem_warn_but_succeed() {
-        // 2 vcpus on a 1-core host: within the floored ceiling (2) but above
-        // the core count, so it warns instead of rejecting.
         let warns = validate_resources(Some(2), Some(65536), TINY_HOST).expect("warn, not error");
         assert!(
             warns.iter().any(|w| w.contains("vcpus")),
