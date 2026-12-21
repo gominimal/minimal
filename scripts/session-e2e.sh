@@ -9500,9 +9500,13 @@ cc_command() {
   esac
 }
 # Whether a client's exit code ($2) and stderr file ($3) name a resolve failure.
+# A timeout counts as one: a gate that never answers the question leaves curl
+# to exit 28 at --max-time and the others to exit 124 at `timeout`, often with
+# no resolve error on stderr. The control has already reached the network.
 cc_lookup_failed() {
+  [ "$2" -eq 124 ] && return 0
   case "$1" in
-    curl) [ "$2" -eq 6 ] ;;
+    curl) [ "$2" -eq 6 ] || [ "$2" -eq 28 ] ;;
     git) grep -qi "could not resolve host" "$3" ;;
     npm) grep -qE "ENOTFOUND|EAI_AGAIN" "$3" ;;
     pip) grep -qiE "NameResolutionError|Name or service not known|Temporary failure in name resolution|Failed to resolve" "$3" ;;
@@ -9532,9 +9536,10 @@ cc_lookup() {
   done
   return 1
 }
-# Runs curl on example.com in the box up to three times while it fails to
-# resolve (6) or times out (28). Leaves the last exit code in cc_rc and
-# returns 1 when no attempt succeeded.
+# Runs curl on example.com in the box up to three times while it times out
+# (28). Leaves the last exit code in cc_rc and returns 1 when no attempt
+# succeeded. A resolve failure (6) ends the retries, because example.com is
+# in the allow list and its lookup must be answered.
 cc_control() {
   local try
   for try in 1 2 3; do
@@ -9543,7 +9548,7 @@ cc_control() {
     cc_rc=$?
     echo "exec: min box exec $CC_SID -- curl https://example.com (attempt $try) -> exit $cc_rc"
     [ "$cc_rc" -eq 0 ] && return 0
-    [ "$cc_rc" -ne 6 ] && [ "$cc_rc" -ne 28 ] && return 1
+    [ "$cc_rc" -ne 28 ] && return 1
     [ "$try" -lt 3 ] && sleep "$((try * 3))"
   done
   return 1
@@ -9591,13 +9596,21 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
 
   cc_proven=""
   if ! cc_control; then
-    if [ "$cc_rc" -ne 6 ] && [ "$cc_rc" -ne 28 ]; then
-      echo "::error::the box exited $cc_rc on https://example.com $(cc_lane), and its allow list holds that name: not a resolve failure (6) or a timeout (28), so not weather"
+    if [ "$cc_rc" -eq 6 ]; then
+      echo "::error::curl could not look up example.com $(cc_lane), and the box's allow list holds it: curl exited 6 (could not resolve host)"
+      cat "$WORK/cc-control.err" 2>/dev/null || true
+      echo "--- daemon log lines that name example.com ---"
+      cc_log_lines example.com || true
+      cc_cleanup
+      fail
+    fi
+    if [ "$cc_rc" -ne 28 ]; then
+      echo "::error::the box exited $cc_rc on https://example.com $(cc_lane), and its allow list holds that name: not a timeout (28), so not weather"
       cat "$WORK/cc-control.err" 2>/dev/null || true
       cc_cleanup
       fail
     fi
-    echo "::warning::the box could not reach https://example.com, the control in its allow list, in 3 attempts $(cc_lane) (last exit $cc_rc); the client lookups are skipped as weather"
+    echo "::warning::the box timed out on https://example.com, the control in its allow list, in 3 attempts $(cc_lane) (exit 28); the client lookups are skipped as weather"
     cat "$WORK/cc-control.err" 2>/dev/null || true
   else
     for cc_c in $CC_CLIENTS; do
@@ -9621,7 +9634,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   if [ -n "$cc_proven" ]; then
     echo "common clients proof OK (curl, git, npm and pip each looked up an allowed name $(cc_lane))"
   else
-    not_run common_clients_resolve_an_allowed_name "example.com, the control in the allow list, did not answer, so the client lookups did not run"
+    not_run common_clients_resolve_an_allowed_name "https://example.com, the control in the allow list, timed out, so the client lookups did not run"
   fi
   echo "::endgroup::"
   fi
