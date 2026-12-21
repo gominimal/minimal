@@ -640,15 +640,6 @@ impl PlannedBox {
         self
     }
 
-    /// The same box, whose classifier leaf holds no process but its own:
-    /// ending the box ends every process in the leaf at once
-    /// (`LaunchSpec::with_shared_cgroup`).
-    #[must_use]
-    pub fn owning_its_leaf(mut self) -> Self {
-        self.spec = self.spec.with_shared_cgroup(false);
-        self
-    }
-
     /// The same box, with its program run under an init
     /// (`LaunchSpec::with_init`), as the hakoniwa path's
     /// [`crate::Container::run_program_under_init`] runs it. The init
@@ -927,15 +918,6 @@ impl<C: Channel> Sandbox<C> {
         }
         check_mount_points(&translation.mounts)?;
 
-        // The files the box reads from its read-only `/etc`, written as
-        // `new_container` writes them.
-        let rootfs = self.rootfs();
-        if let Some(name) = &translation.hostname {
-            crate::write_etc_hostname(&rootfs, name)?;
-        }
-        crate::write_resolv_conf(&rootfs, plan.resolver())?;
-        crate::write_hosts(&rootfs, plan.hosts(), crate::ipv6_disabled())?;
-
         tracing::info!(
             uid = config::BOX_UID,
             gid = config::BOX_GID,
@@ -1081,16 +1063,10 @@ impl<C: Channel> Sandbox<C> {
             spec = spec.with_id_range(base, len);
         }
         // Every process of the box is born in its classifier leaf,
-        // the supervisor first, so none of them is ever outside it. The
-        // leaf is another box's too until the caller says otherwise
-        // ([`PlannedBox::owning_its_leaf`]): a task's box is born in the
-        // leaf of the box that started it.
+        // the supervisor first, so none of them is ever outside it.
         if let Some(leaf) = &translation.leaf {
             let opened = open_cgroup(leaf)?;
-            spec = spec
-                .with_cgroup(opened.as_fd())
-                .map_err(planning)?
-                .with_shared_cgroup(true);
+            spec = spec.with_cgroup(opened.as_fd()).map_err(planning)?;
         }
 
         let tap_moved_in = translation.network == BoxNetwork::MovedIn;
@@ -1133,6 +1109,18 @@ impl<C: Channel> Sandbox<C> {
             }
             BoxStreams::Terminal => return Err(Refusal::Terminal.into()),
         };
+
+        // The files the box reads from its read-only `/etc`, written as
+        // `new_container` writes them, once nothing above can fail: the
+        // rootfs's `/etc` is bound whole, so the box sees them. The resolver
+        // is written last: named servers replace the file, and a later plan
+        // on the host's resolver keeps a file it finds.
+        let rootfs = self.rootfs();
+        if let Some(name) = &translation.hostname {
+            crate::write_etc_hostname(&rootfs, name)?;
+        }
+        crate::write_hosts(&rootfs, plan.hosts(), crate::ipv6_disabled())?;
+        crate::write_resolv_conf(&rootfs, plan.resolver())?;
 
         Ok(PlannedBox {
             spec,
@@ -1324,9 +1312,21 @@ impl<C: Channel> Sandbox<C> {
         })?;
         let mut staged = BTreeMap::new();
         for (mapping, target) in &split.by_path {
-            if target.starts_with(session_bind::STAGE) {
+            // A stage is a place `session_bind::plan` chose for a source
+            // outside the trees; a mapping of the user's keeps its own target.
+            if *target != mapping.path_in_sandbox() {
                 staged.insert(target.clone(), PathBuf::from(&mapping.host_path));
                 continue;
+            }
+            if Path::new("/").join(target).starts_with(session_bind::STAGE) {
+                return Err(Refusal::AttachmentPath {
+                    target: target.clone(),
+                    why: format!(
+                        "lies in {}, where the session stages its attachments",
+                        session_bind::STAGE
+                    ),
+                }
+                .into());
             }
             let target = if target.starts_with('/') {
                 target.clone()
@@ -1677,8 +1677,8 @@ fn place_tree_attachments(
                 (open_source(host, attachment.is_file, true)?, host.clone())
             }
         };
-        if is_directory(source.as_fd()).map_err(|e| failed(attachment, Step::Source, e))?
-            == attachment.is_file
+        if !is_kind(source.as_fd(), attachment.is_file)
+            .map_err(|e| failed(attachment, Step::Source, e))?
         {
             return Err(Refusal::AttachmentSource {
                 host: host.display().to_string(),
@@ -1910,13 +1910,24 @@ fn lies_below(path: &str, above: &str) -> bool {
 
 /// Whether what `fd` names is a directory.
 fn is_directory(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    Ok(kind_of(fd)? == libc::S_IFDIR)
+}
+
+/// Whether `fd` names a regular file when `file` is set and a directory
+/// when it is not, as [`open_source`] requires of a host source.
+fn is_kind(fd: BorrowedFd<'_>, file: bool) -> io::Result<bool> {
+    Ok(kind_of(fd)? == if file { libc::S_IFREG } else { libc::S_IFDIR })
+}
+
+/// The file type bits of what `fd` names.
+fn kind_of(fd: BorrowedFd<'_>) -> io::Result<libc::mode_t> {
     let mut found = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: fstat writes one `stat` into memory of that size on this stack.
     if unsafe { libc::fstat(fd.as_raw_fd(), found.as_mut_ptr()) } == -1 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: fstat succeeded, so it filled the structure.
-    Ok(unsafe { found.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFDIR)
+    Ok(unsafe { found.assume_init() }.st_mode & libc::S_IFMT)
 }
 
 /// The path the kernel gives for what `fd` names: no component of it is a
@@ -2669,6 +2680,47 @@ mod tests {
         );
     }
 
+    /// A plan that fails at the rootfs's `/etc/hosts` leaves the resolver
+    /// file as it found it.
+    #[test]
+    fn a_plan_that_fails_at_its_hosts_file_leaves_the_resolver() {
+        let (_tmp, sandbox) = make_sandbox(Config::new("plan-etc-order"), |_| {});
+        let etc = sandbox.rootfs().join("etc");
+        fs::create_dir_all(etc.join("hosts")).unwrap();
+        fs::write(etc.join("resolv.conf"), "nameserver 192.0.2.1\n").unwrap();
+        let plan = NetPlan::none()
+            .with_resolver(crate::network::Resolver::Nameservers(vec![
+                "198.51.100.7".parse().unwrap(),
+            ]))
+            .with_hosts_entry("peer", "192.0.2.9".parse().unwrap());
+        let result = sandbox.boxlaunch_spec(
+            &plan,
+            "probe",
+            [""; 0],
+            [("", ""); 0],
+            None,
+            BoxStreams::Null,
+        );
+        if let Some(refused) = ids_refused() {
+            assert!(
+                matches!(result, Err(PlanError::Refused(Refusal::Ids(error))) if error == refused),
+                "a daemon whose ids the planner refuses is refused first"
+            );
+            return;
+        }
+        assert!(
+            matches!(
+                result,
+                Err(PlanError::Sandbox(Error::IO("reading /etc/hosts", ..)))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(etc.join("resolv.conf")).unwrap(),
+            "nameserver 192.0.2.1\n"
+        );
+    }
+
     /// The box end of a terminal the daemon made is planned as the box's
     /// streams; the master end, the daemon's own, is refused by the launcher.
     #[test]
@@ -3356,6 +3408,42 @@ mod tests {
         ));
     }
 
+    /// A tree's source mapped as a file is a regular file, as a host
+    /// source is: a pipe there is refused.
+    #[test]
+    fn a_pipe_in_the_home_mapped_as_a_file_is_refused() {
+        let (_dirs, _tmp, sandbox, _home) = session(
+            "plan-attachment-pipe",
+            |home| {
+                let pipe = CString::new(home.join("pipe").as_os_str().as_bytes()).unwrap();
+                // SAFETY: mkfifo with a NUL-terminated path that outlives the call.
+                assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+                fs::write(home.join("app.conf"), "").unwrap();
+            },
+            |home| vec![mapping(&home.join("pipe"), "/home/app.conf", true)],
+        );
+        assert!(matches!(
+            attachment_refusal(placed(&sandbox)),
+            Refusal::AttachmentSource { .. }
+        ));
+    }
+
+    /// A mapping of the user's into the place the session stages its
+    /// attachments is refused, and not taken for a stage.
+    #[test]
+    fn an_attachment_in_the_stage_is_refused() {
+        let source = tempfile::TempDir::new().unwrap();
+        let (_dirs, config) = session_config(
+            "plan-attachment-stage",
+            vec![mapping(source.path(), "/.minimal-patch/0", false)],
+        );
+        let (_tmp, sandbox) = make_sandbox(config, |_| {});
+        assert!(matches!(
+            refusal(translate(&sandbox, &NetPlan::none())),
+            Refusal::AttachmentPath { target, .. } if target == "/.minimal-patch/0"
+        ));
+    }
+
     #[test]
     fn of_two_attachments_at_one_target_the_later_is_bound() {
         let first = tempfile::TempDir::new().unwrap();
@@ -3816,11 +3904,11 @@ int main(int argc, char **argv) {
         })
     }
 
-    /// Spawns `planned` and drives it to its program; `None` after saying
-    /// why this host refused the launch.
-    fn launched(name: &str, planned: &mut PlannedBox) -> Option<Launching> {
-        let mut launching = match planned.spawn() {
-            Ok(launching) => launching,
+    /// Spawns `planned`; `None` after saying why this host refused the
+    /// launch. Any other failure of the spawn fails the test.
+    fn spawned(name: &str, planned: &mut PlannedBox) -> Option<Launching> {
+        match planned.spawn() {
+            Ok(launching) => Some(launching),
             Err(e)
                 if matches!(
                     e.raw_os_error(),
@@ -3831,10 +3919,16 @@ int main(int argc, char **argv) {
                     name,
                     &format!("this host refuses clone3 with a new user namespace: {e}"),
                 );
-                return None;
+                None
             }
             Err(e) => panic!("spawning the box: {e}"),
-        };
+        }
+    }
+
+    /// Spawns `planned` and drives it to its program; `None` after saying
+    /// why this host refused the launch.
+    fn launched(name: &str, planned: &mut PlannedBox) -> Option<Launching> {
+        let mut launching = spawned(name, planned)?;
         let mut events: Vec<String> = Vec::new();
         let reading = launching.drive(&mut events).expect("driving the launch");
         assert_eq!(reading, boxplan::status::Launch::Started, "{events:?}");
@@ -4319,12 +4413,8 @@ int main(int argc, char **argv) {
             Ok(planned) => planned,
         };
         let ends = planned.take_pipe_ends().expect("the pipe ends");
-        let mut launching = match planned.spawn() {
-            Ok(launching) => launching,
-            Err(e) => {
-                skip(name, &format!("this host refuses the spawn: {e}"));
-                return;
-            }
+        let Some(mut launching) = spawned(name, &mut planned) else {
+            return;
         };
         let mut events: Vec<String> = Vec::new();
         let reading = launching.drive(&mut events).expect("driving the launch");
@@ -4370,12 +4460,8 @@ int main(int argc, char **argv) {
         fs::create_dir(&source).unwrap();
         fs::copy(secret.join("key"), source.join("key")).unwrap();
         let ends = planned.take_pipe_ends().expect("the pipe ends");
-        let mut launching = match planned.spawn() {
-            Ok(launching) => launching,
-            Err(e) => {
-                skip(name, &format!("this host refuses the spawn: {e}"));
-                return;
-            }
+        let Some(mut launching) = spawned(name, &mut planned) else {
+            return;
         };
         let mut events: Vec<String> = Vec::new();
         let reading = launching.drive(&mut events).expect("driving the launch");
@@ -4452,12 +4538,8 @@ int main(int argc, char **argv) {
         fs::remove_file(home.join("at")).unwrap();
         std::os::unix::fs::symlink(&outside, home.join("at")).unwrap();
         let ends = planned.take_pipe_ends().expect("the pipe ends");
-        let mut launching = match planned.spawn() {
-            Ok(launching) => launching,
-            Err(e) => {
-                skip(name, &format!("this host refuses the spawn: {e}"));
-                return;
-            }
+        let Some(mut launching) = spawned(name, &mut planned) else {
+            return;
         };
         let mut events: Vec<String> = Vec::new();
         let reading = launching.drive(&mut events).expect("driving the launch");

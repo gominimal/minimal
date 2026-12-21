@@ -3264,6 +3264,11 @@ answerer_copy_differs() {
 # (finalize_install.rs NAMES_LABEL). The card words that item itself.
 fi_names_label='DNS names for boxes (<box>.min.internal) in every program on this machine'
 
+# The label `min finalize-install` gives the box network rules item
+# (finalize_install.rs CLASSIFIER_LABEL). The card words that item itself
+# while the probe's facts say the rules are out of date.
+fi_rules_label="deny-all egress enforcement for boxes that share this machine's address (--network host_ip with --deny-all-egress)"
+
 # fi_card_lines <names-state> — the probe's summary on stdin, as card lines:
 # the items that are not done. The summary's heading and its ✓ lines are left
 # out, because the card shows what is still to do. One fact goes in each
@@ -3281,10 +3286,14 @@ fi_names_label='DNS names for boxes (<box>.min.internal) in every program on thi
 # - missing otherwise: a one-time setup;
 # - an item no script can fix keeps the probe's cause, like every other.
 #
+# The box network rules item, with <rules-state> `stale` (the probe's facts
+# name rules from an older version, or DNS servers that changed): the card
+# says the rules need an update, then the probe's facts.
+#
 # Any other missing item says it needs setup, then the probe's facts.
 fi_card_lines() {
     awk -v mark="$bad" -v wait="$note" -v arrow="$arrow" -v names="$fi_names_label" \
-        -v fimin="$_fi_min" -v state="$1" '
+        -v fimin="$_fi_min" -v state="$1" -v rules="$fi_rules_label" -v rstate="$2" '
         $0 == "install status on this machine:" { next }
         /^  ✓ / { skip = 0; next }
         /^  ✗ / {
@@ -3293,6 +3302,8 @@ fi_card_lines() {
             if (index(item, names) == 1 && index(item, " — waiting on a daemon") > 0) {
                 print "  " wait "Box names (<box>.min.internal) need one more step."
                 print "    " arrow " after your first min, run " fimin " finalize-install"
+            } else if (item == rules && rstate == "stale") {
+                print "  " mark "Box network rules (--network host_ip) need an update."
             } else if (index(item, " — ") > 0) {
                 print "  " mark item
             } else if (item == names) {
@@ -3328,6 +3339,22 @@ fi_ran_lines() {
     '
 }
 
+# fi_rules_state — "stale" when the probe summary on stdin lists the rules
+# item as missing and its indented facts name the box network rules, and
+# "current" otherwise. Facts are joined with spaces, so a phrase the probe
+# wraps across two lines still matches.
+fi_rules_state() {
+    awk -v rules="$fi_rules_label" '
+        /^  (✓|✗) / { inblock = ($0 == "  ✗ " rules); next }
+        /^   / { if (inblock) facts = facts " " $0; next }
+        { inblock = 0 }
+        END {
+            gsub(/[ \t]+/, " ", facts)
+            print (index(facts, "box network rules") > 0 ? "stale" : "current")
+        }
+    '
+}
+
 offer_finalize_install() {
     [ -x "$bindir/min" ] || return 0
     _fi_summary="$tmpdir/finalize-summary"
@@ -3350,7 +3377,11 @@ offer_finalize_install() {
     fi
     # The probe's own warnings (a broken named VM it skipped) are not the
     # summary; the installer prints the status lines and nothing else.
-    grep -v '^warning: ' "$_fi_summary" | fi_card_lines "$_fi_names" >&2 || true
+    # Rules from an older release, or rules made for other DNS servers, are
+    # out of date: the probe's facts under the missing rules item, and under
+    # no other item, name the box network rules.
+    _fi_rules="$(fi_rules_state <"$_fi_summary")"
+    grep -v '^warning: ' "$_fi_summary" | fi_card_lines "$_fi_names" "$_fi_rules" >&2 || true
     [ -s "$_fi_script" ] || return 0
     _fi_tty="${MINIMAL_OVERRIDE_TTY:-/dev/tty}"
     if (exec <"$_fi_tty") 2>/dev/null; then

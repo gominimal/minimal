@@ -16,6 +16,7 @@ tokio-util.workspace = true
 
 common.workspace = true
 hex.workspace = true
+paths.workspace = true
 sha2.workspace = true
 # Shell-quotes the paths the mip AppArmor remedy spells as a command.
 shlex.workspace = true

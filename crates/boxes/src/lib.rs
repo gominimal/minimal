@@ -168,6 +168,31 @@ impl HostIpEnforcement {
     }
 }
 
+/// A task attachment entry outside `~/`, as the creating client judged it against the user's
+/// `[patches]` policy on its own machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostTaskAttachment {
+    /// The entry's key as the task declares it: an absolute path.
+    pub path: String,
+    /// Whether it is an `attachments.file` entry, not an `attachments.dir` one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file: bool,
+    /// What the policy decided for it.
+    pub decision: HostTaskAttachmentDecision,
+}
+
+/// What the user's `[patches]` policy decided for a [`HostTaskAttachment`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostTaskAttachmentDecision {
+    /// Allowed, for a task that declares it read-only.
+    ReadOnly,
+    /// Allowed, for a task that declares it read-write.
+    ReadWrite,
+    /// Matched by an `ignore` rule: the box starts without it.
+    Ignored,
+}
+
 /// One grant's sealed value, delivered into the box: the box's
 /// environment holds `sealed` in the variable `variable`. The value is
 /// sealed to this host's Box Egress Proxy key, so it is not a credential
@@ -323,6 +348,12 @@ pub struct Record {
     /// no grant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sealed_deliveries: Vec<SealedDelivery>,
+
+    /// The task attachment entries outside `~/` the creating client judged against the user's
+    /// `[patches]` policy. A launch of the box's task mounts an allowed one and leaves an ignored
+    /// one out. Any other entry outside `~/` refuses the launch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_task_attachments: Vec<HostTaskAttachment>,
 
     /// The CAs the box's provider added that no stored spec holds, each PEM-encoded: the Box Egress
     /// Proxy's interception anchor of a box created with no spec. A box created with a spec holds
@@ -1710,6 +1741,7 @@ mod tests {
             bound_ports: std::collections::BTreeSet::new(),
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
+            host_task_attachments: Vec::new(),
             infrastructure_cas: Vec::new(),
             host_trusted_cas: Vec::new(),
             box_type: None,
@@ -1969,22 +2001,14 @@ mod tests {
     /// reading of the absent list, and allow-all is written out as `0.0.0.0/0`.
     #[test]
     fn absent_destination_lists_grant_nothing_once_merged() {
-        use crate::core::egress::{DropReason, EgressRules, FrameVerdict, summarize, verdict};
+        use crate::core::egress::EgressRules;
 
         let resolver = [100, 64, 0, 1];
         let lease = [100, 64, 0, 9];
-        // A TCP SYN from the lease to a public address, port 443: the direct
-        // connection a name allow list does not grant.
-        let direct_to_ip = {
-            let mut frame = vec![0u8; 14 + 20 + 20];
-            frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-            frame[14] = 0x45;
-            frame[23] = 6;
-            frame[26..30].copy_from_slice(&lease);
-            frame[30..34].copy_from_slice(&[203, 0, 113, 7]);
-            frame[36..38].copy_from_slice(&443u16.to_be_bytes());
-            summarize(&frame)
-        };
+        // A public address: the direct connection a name allow list does not grant.
+        let public = [203, 0, 113, 7];
+        // Whether the compiled address dimension covers the public address. A frame to an
+        // address it does not cover is refused as an undeclared subnet.
         let reach_on = |section: &EgressPolicy, network: NetworkMode, opt_out: bool| {
             let EffectiveEgress::Declared(merged) =
                 effective_egress(Some(section), network, EgressDefaultPhase::InForce, opt_out)
@@ -1992,13 +2016,16 @@ mod tests {
                 panic!("a declared section stays declared");
             };
             let rules = EgressRules::from_policy(Some(&merged), resolver, lease);
-            (merged, verdict(&direct_to_ip, &rules))
+            let covered = rules
+                .allow_subnets()
+                .is_none_or(|allow| allow.iter().any(|cidr| cidr.contains(public)));
+            (merged, covered)
         };
         let reach =
             |section: &EgressPolicy, opt_out: bool| reach_on(section, NetworkMode::OwnIp, opt_out);
 
         // Names only: the absent `allow_subnets` resolves to present and empty, and the direct
-        // connection drops on the subnet dimension. That is the one drop a DNS pin lifts, so the
+        // connection is not covered by the subnet dimension. That is the one drop a DNS pin lifts, so the
         // name grant still works. `allow_protocols` is a filter, not a grant, and stays as
         // declared.
         let names_only = EgressPolicy {
@@ -2017,14 +2044,8 @@ mod tests {
             "an absent destination list is present and empty once merged",
         );
         assert!(
-            matches!(
-                direct,
-                FrameVerdict::Drop(DropReason::UndeclaredSubnet {
-                    dst: [203, 0, 113, 7],
-                    ..
-                })
-            ),
-            "a name allow list grants no direct-to-address reach: {direct:?}",
+            !direct,
+            "a name allow list grants no direct-to-address reach"
         );
         assert!(
             !merged.admits_nothing(),
@@ -2038,11 +2059,8 @@ mod tests {
             "a host-address declaration resolves the same"
         );
         assert!(
-            matches!(
-                direct,
-                FrameVerdict::Drop(DropReason::UndeclaredSubnet { .. })
-            ),
-            "names-only on a host-address box grants no direct-to-address reach: {direct:?}",
+            !direct,
+            "names-only on a host-address box grants no direct-to-address reach"
         );
 
         let (opted_out, direct) = reach(&names_only, true);
@@ -2050,7 +2068,7 @@ mod tests {
             opted_out, names_only,
             "the opt-out leaves the section as declared"
         );
-        assert_eq!(direct, FrameVerdict::Admit, "the opt-out keeps allow-all");
+        assert!(direct, "the opt-out keeps allow-all");
 
         let written_out = EgressPolicy {
             allow_subnets: Some(vec!["0.0.0.0/0".into(), "::/0".into()]),
@@ -2066,11 +2084,51 @@ mod tests {
             Some(Vec::new()),
             "the names the written-out box did not list grant nothing",
         );
-        assert_eq!(
-            direct,
-            FrameVerdict::Admit,
-            "`0.0.0.0/0` admits every address"
-        );
+        assert!(direct, "`0.0.0.0/0` covers every address");
+    }
+
+    /// Every case of the published table of network decisions declares its box rules in a form
+    /// the rule compiler keeps whole: each subnet parses as an IPv4 block and each protocol is
+    /// compiled, so the table's answers are for the rules it shows. The relay on a native host and
+    /// the check outside a VM each run the cases' answers against the shared decision.
+    #[test]
+    fn box_rules_still_parse_every_declared_entry() {
+        use crate::core::egress::EgressRules;
+
+        const TABLE: &str = include_str!("../testdata/network-decisions.json");
+        let table: serde_json_lenient::Value =
+            serde_json_lenient::from_str(TABLE).expect("the table of network decisions is JSON");
+        let cases = table["cases"]
+            .as_array()
+            .expect("the table holds a list of cases");
+        assert!(!cases.is_empty(), "the table holds cases");
+        let resolver = [100, 64, 0, 1];
+        let lease = [100, 64, 0, 9];
+        for case in cases {
+            let name = case["case"].as_str().expect("every case is named");
+            let egress: EgressPolicy = serde_json_lenient::from_value(case["egress"].clone())
+                .unwrap_or_else(|err| panic!("case {name:?}: its egress rules do not read: {err}"));
+            let rules = EgressRules::from_policy(Some(&egress), resolver, lease);
+            let declared = |list: &Option<Vec<String>>| list.as_ref().map(Vec::len);
+            assert_eq!(
+                rules.allow_subnets().map(<[_]>::len),
+                declared(&egress.allow_subnets),
+                "case {name:?}: an allow_subnets entry does not parse: {:?}",
+                egress.allow_subnets,
+            );
+            assert_eq!(
+                rules.deny_subnets().map(<[_]>::len),
+                declared(&egress.deny_subnets),
+                "case {name:?}: a deny_subnets entry does not parse: {:?}",
+                egress.deny_subnets,
+            );
+            assert_eq!(
+                rules.allow_protocols().map(<[_]>::len),
+                egress.allow_protocols.as_ref().map(Vec::len),
+                "case {name:?}: an allow_protocols entry is not compiled: {:?}",
+                egress.allow_protocols,
+            );
+        }
     }
 
     #[test]
