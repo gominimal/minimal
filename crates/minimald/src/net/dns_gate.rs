@@ -960,6 +960,7 @@ pub(crate) mod tests {
     use hickory_proto::op::{Message, MessageType, OpCode, Query};
     use hickory_proto::rr::rdata::A;
     use hickory_proto::rr::{Name, RData, Record};
+    use hickory_proto::serialize::binary::{BinEncodable, BinEncoder, NameEncoding};
     use std::io;
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
@@ -2711,6 +2712,30 @@ pub(crate) mod tests {
             assert!(line.contains(expected), "{expected} in {line}");
         }
 
+        // A zone query whose second name points at the first one's suffix uses compression too.
+        let mut zone = Message::query();
+        for name in ["host.min.internal.", "x.min.internal."] {
+            zone.add_query(Query::query(Name::from_utf8(name).unwrap(), RecordType::A));
+        }
+        let compressed = zone.to_vec().unwrap();
+        assert_ne!(
+            compressed,
+            uncompressed(&zone),
+            "the encoder used a pointer"
+        );
+        let reply = gate
+            .intercept_query(&resolver, &compressed)
+            .expect("a compressed zone query is refused");
+        assert_eq!(
+            Message::from_vec(&reply).unwrap().metadata.response_code,
+            ResponseCode::FormErr
+        );
+        assert!(
+            gate.intercept_query(&resolver, &uncompressed(&zone))
+                .is_none(),
+            "the same questions without compression are decided as before"
+        );
+
         // Ordinary lookups are decided as before.
         assert!(
             gate.intercept_query(&resolver, &dns_query("github.com.", RecordType::A))
@@ -3233,7 +3258,7 @@ pub(crate) mod tests {
             RecordType::A,
         ));
         let reply = gate
-            .intercept_query(&SocketAddrV4::new(RESOLVER, 53), &query.to_vec().unwrap())
+            .intercept_query(&SocketAddrV4::new(RESOLVER, 53), &uncompressed(&query))
             .expect("a query carrying an outside name is answered at the gate");
         let reply = Message::from_vec(&reply).unwrap();
         assert_eq!(reply.metadata.response_code, ResponseCode::NXDomain);
@@ -3266,7 +3291,7 @@ pub(crate) mod tests {
         ));
         let id = query.metadata.id;
         let reply = gate
-            .intercept_query(&SocketAddrV4::new(RESOLVER, 53), &query.to_vec().unwrap())
+            .intercept_query(&SocketAddrV4::new(RESOLVER, 53), &uncompressed(&query))
             .expect("a zone query carrying a non-A question is answered at the gate");
         let reply = Message::from_vec(&reply).unwrap();
         assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
@@ -3284,7 +3309,7 @@ pub(crate) mod tests {
             RecordType::A,
         ));
         let reply = gate
-            .intercept_query(&SocketAddrV4::new(RESOLVER, 53), &query.to_vec().unwrap())
+            .intercept_query(&SocketAddrV4::new(RESOLVER, 53), &uncompressed(&query))
             .expect("a query carrying an outside name is answered at the gate");
         let reply = Message::from_vec(&reply).unwrap();
         assert_eq!(reply.metadata.response_code, ResponseCode::NXDomain);
@@ -3389,6 +3414,16 @@ pub(crate) mod tests {
         );
     }
 
+    /// The query's wire form with no compression pointer. `Message::to_vec` points a later question's name at an
+    /// earlier one's suffix, and the gate refuses that.
+    fn uncompressed(query: &Message) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = BinEncoder::new(&mut bytes);
+        encoder.set_name_encoding(NameEncoding::Uncompressed);
+        query.emit(&mut encoder).unwrap();
+        bytes
+    }
+
     /// Built with `Name::from_ascii`, which keeps the case as given (`dns_query` goes through IDNA, which lowercases).
     fn multi_query(questions: &[(&str, RecordType)]) -> Message {
         let mut query = Message::query();
@@ -3399,8 +3434,7 @@ pub(crate) mod tests {
     }
 
     fn rcode_of(gate: &DnsGate, query: &Message) -> Option<ResponseCode> {
-        let reply =
-            gate.intercept_query(&SocketAddrV4::new(RESOLVER, 53), &query.to_vec().unwrap())?;
+        let reply = gate.intercept_query(&SocketAddrV4::new(RESOLVER, 53), &uncompressed(query))?;
         let reply = Message::from_vec(&reply).expect("the gate's reply parses");
         assert_eq!(reply.metadata.message_type, MessageType::Response);
         assert_eq!(reply.metadata.id, query.metadata.id, "the id is echoed");
@@ -3411,7 +3445,7 @@ pub(crate) mod tests {
 
     /// Whether the gate's reply cites the root-owned SOA, the mark of the allow-list refusal.
     fn cites_root_soa(gate: &DnsGate, query: &Message) -> bool {
-        gate.intercept_query(&SocketAddrV4::new(RESOLVER, 53), &query.to_vec().unwrap())
+        gate.intercept_query(&SocketAddrV4::new(RESOLVER, 53), &uncompressed(query))
             .map(|reply| Message::from_vec(&reply).expect("the gate's reply parses"))
             .is_some_and(|reply| {
                 reply
@@ -3932,7 +3966,7 @@ pub(crate) mod tests {
             RecordType::A,
         ));
         let reply = gate
-            .intercept_query(&SocketAddrV4::new(RESOLVER, 53), &query.to_vec().unwrap())
+            .intercept_query(&SocketAddrV4::new(RESOLVER, 53), &uncompressed(&query))
             .expect("a mixed query is answered at the gate");
         let reply = Message::from_vec(&reply).unwrap();
         assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
@@ -3949,7 +3983,7 @@ pub(crate) mod tests {
                 RecordType::A,
             ));
             query.add_query(Query::query(Name::from_utf8("github.com.").unwrap(), other));
-            let bytes = query.to_vec().unwrap();
+            let bytes = uncompressed(&query);
             for live in [false, true] {
                 listener.set_live(live);
                 let reply = gate
