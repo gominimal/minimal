@@ -262,7 +262,7 @@ edit = [{file = "../../scripts/kani-harnesses.txt", text = "boxplan cover creds:
 id = "067"
 what = "the Kani script ends before its lane"
 expect = "changed"
-edit = [{file = "../../scripts/kani.sh", text = "        for crate in boxes rcache mlog minvmd bep boxplan boxplan-model; do\n", replacement = "        exit 0\n        for crate in boxes rcache mlog minvmd bep boxplan boxplan-model; do\n"}]
+edit = [{file = "../../scripts/kani.sh", text = "        for crate in boxtypes boxes boxinit rcache mlog minvmd bep boxplan boxplan-model; do\n", replacement = "        exit 0\n        for crate in boxtypes boxes boxinit rcache mlog minvmd bep boxplan boxplan-model; do\n"}]
 [[refusal]]
 id = "068"
 what = "a line separator that is not a line feed"
