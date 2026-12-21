@@ -75,7 +75,10 @@ mod tests {
             let (stream, _) = listener.accept().await.expect("accepts");
             let mut stream = tokio::io::BufReader::new(stream);
             let mut line = String::new();
-            stream.read_line(&mut line).await.expect("reads the request");
+            stream
+                .read_line(&mut line)
+                .await
+                .expect("reads the request");
             let _ = tx.send(line);
             match reply {
                 Some(reply) => stream
@@ -104,7 +107,10 @@ mod tests {
     #[tokio::test]
     async fn mirror_read_is_none_without_a_socket() {
         let dir = tempfile::TempDir::new().expect("temp dir");
-        assert_eq!(read_mirror_collisions(&dir.path().join("absent.sock")).await, None);
+        assert_eq!(
+            read_mirror_collisions(&dir.path().join("absent.sock")).await,
+            None
+        );
     }
 
     #[tokio::test]

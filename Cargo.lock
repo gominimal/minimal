@@ -4126,7 +4126,9 @@ dependencies = [
  "url",
  "uuid",
  "version",
+ "vmhost",
  "zeroize",
+ "zoneanswerer",
 ]
 
 [[package]]
