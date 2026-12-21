@@ -140,6 +140,10 @@
 #                                    its xn-- form looks it up and connects
 #                                    to it; example.com in the same list
 #                                    tells weather from a refusal
+#   same_connection_same_answer      a box opens the same three connections
+#                                    on native Linux and in a VM, and each
+#                                    is refused with the reason name the
+#                                    table of network decisions gives it
 #   box_start_attaches_a_box_entry   an attached min box start of a
 #                                    [boxes.*] entry, plain and with exec,
 #                                    reaches the box's shell
@@ -563,6 +567,10 @@ PT_SEED_DIR="" # seeded by the project-Box-Type network proof below; removed on 
 PT_SIDS="" # the boxes the project-Box-Type network proof started; removed on teardown
 XN_SEED_DIR="" # seeded by the allowed xn-- name proof below; removed on teardown
 XN_SID="" # the box the allowed xn-- name proof started; removed on teardown
+SCSA_SEED_DIR="" # seeded by the same-connection proof below; removed on teardown
+SCSA_SID="" # the box the same-connection proof started; removed on teardown
+SCSA_NAME="e2e-scsa" # the name that box is started with
+SCSA_LEASE="" # that box's switch address, read from inside it
 PK_SEED_DIR="" # seeded by the project task Box Type proof below; removed on teardown
 TN_LISTENER_PID="" # the task-network proof's host-side http.server; killed on teardown
 HOOK_SEED_DIR="" # seeded by the lifecycle-hooks proof below; removed on teardown
@@ -1436,6 +1444,8 @@ teardown() {
   [ -n "$PT_SEED_DIR" ] && rm -rf "$PT_SEED_DIR"
   [ -n "$XN_SID" ] && mnl box rm --force "$XN_SID" >/dev/null 2>&1 || true
   [ -n "$XN_SEED_DIR" ] && rm -rf "$XN_SEED_DIR"
+  [ -n "$SCSA_SID" ] && mnl box rm --force "$SCSA_SID" >/dev/null 2>&1 || true
+  [ -n "$SCSA_SEED_DIR" ] && rm -rf "$SCSA_SEED_DIR"
   if [ -n "$PK_SEED_DIR" ]; then
     for pk_box in e2e-pk-run e2e-pk-start; do mnl box rm --force "$pk_box" </dev/null >/dev/null 2>&1 || true; done
     rm -rf "$PK_SEED_DIR"
@@ -9446,6 +9456,145 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   else
     not_run allowed_xn_name_connects "example.com, the control in the allow list, did not answer, so the $XN_NAME lookup did not run"
   fi
+  echo "::endgroup::"
+  fi
+fi
+}
+
+# ---------------------------------------------------------------------------
+# A box opens the same connections on native Linux and in a VM and gets the
+# same answer, with the same reason name in the log. The box allows
+# 10.0.0.0/8 and denies 10.1.0.0/16. Each connection is a case of
+# crates/boxes/testdata/network-decisions.json, so both lanes are held to the
+# one answer that table gives:
+#   tcp 203.0.113.7:443      refused, egress-undeclared-subnet
+#   tcp 10.1.2.3:443         refused, egress-denied-subnet
+#   tcp 169.254.169.254:80   refused, egress-infrastructure-destination
+# A refused frame is dropped, so curl ends on its timeout whatever the answer.
+# The answer is the refusal line: a lane passes a connection only when a new
+# line with its reason name appears in that lane's logs after the box opens
+# it. A native lane reads minimald's file log. A VM lane reads minvmd's file
+# log and the boot log, which carries the guest daemon's lines. A file log
+# writes the reason as "rule_matched":"<reason>", the boot console as
+# rule_matched="<reason>", and the case accepts either form.
+SCSA_CONNECTIONS="203.0.113.7:443:egress-undeclared-subnet 10.1.2.3:443:egress-denied-subnet 169.254.169.254:80:egress-infrastructure-destination"
+scsa_cleanup() {
+  [ -n "$SCSA_SID" ] && { mnl box rm --force "$SCSA_SID" >/dev/null 2>&1 || true; }
+  SCSA_SID=""; SCSA_LEASE=""
+  rm -rf "$SCSA_SEED_DIR"; SCSA_SEED_DIR=""
+}
+# The host this lane runs boxes on, as the failure lines name it.
+scsa_host() {
+  if [ -n "$E2E_VM" ]; then echo "a VM (minvmd)"; else echo "native Linux (minimald)"; fi
+}
+# Every log line on this lane that names a refusal reason, ANSI stripped.
+# A file log is JSON and writes the field as "rule_matched":"<reason>". The
+# boot console writes rule_matched="<reason>" with colour codes around it.
+scsa_lane_lines() {
+  if [ -n "$E2E_VM" ]; then
+    find "$XDG_STATE_HOME/minimal/logs" -name 'minvmd.log.*' -type f \
+      -exec cat {} + 2>/dev/null
+    cat "${MINVMD_BOOT_LOG:-$XDG_STATE_HOME/minimal/providers/local-minvmd0/boot.log}" 2>/dev/null
+  else
+    find "$XDG_STATE_HOME/minimal/logs" -name 'minimald.log.*' -type f \
+      -exec cat {} + 2>/dev/null
+  fi | sed 's/\x1b\[[0-9;]*m//g' | grep -F 'rule_matched' || true
+}
+# scsa_reason_lines <reason> <addr> <port>: every log line on this lane that
+# carries the refusal reason, the connection's destination and the box, in
+# either log form. minimald writes the destination as remote_addr=<addr>:<port>
+# and names the box by box=<name> and session_id=<lease>. minvmd writes
+# destination=<addr> and port=<port>, and names the box by box=<name> or by
+# source=<lease>. Lines from other boxes never change the count, and a rotated
+# or pruned file drops only lines older than this box.
+scsa_reason_lines() {
+  scsa_lane_lines | SCSA_R="$1" SCSA_D="$2" SCSA_P="$3" SCSA_N="$SCSA_NAME" SCSA_L="$SCSA_LEASE" awk '
+    BEGIN {
+      r = ENVIRON["SCSA_R"]; d = ENVIRON["SCSA_D"]; p = ENVIRON["SCSA_P"]
+      n = ENVIRON["SCSA_N"]; l = ENVIRON["SCSA_L"]
+      gsub(/\./, "[.]", d); gsub(/\./, "[.]", l)
+      end = "([\",} ]|$)"
+    }
+    $0 !~ ("rule_matched(\":|=)\"" r "\"") { next }
+    !($0 ~ ("remote_addr(\":|=)\"?" d ":" p end) ||
+      ($0 ~ ("destination(\":|=)\"?" d end) && $0 ~ ("[\" ]port(\":|=)\"?" p end))) { next }
+    $0 ~ ("[\" ]box(\":|=)\"" n "\"") { print; next }
+    l != "" && ($0 ~ ("session_id(\":|=)\"?" l end) || $0 ~ ("source(\":|=)\"?" l end)) { print }
+  ' || true
+}
+# The newest refusal lines on this lane, for the failure output.
+scsa_refusal_lines() {
+  scsa_lane_lines | tail -n 20
+}
+proof_same_connection_same_answer() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  if [ -z "${MINVMD_GVPROXY_BIN:-}" ] && [ -z "$E2E_NATIVE_SWITCH" ]; then
+    not_run same_connection_same_answer "no switch staged: neither MINVMD_GVPROXY_BIN (VM) nor E2E_NATIVE_SWITCH (native) is set"
+  else
+  echo "::group::same connection, same answer proof on $(scsa_host)"
+  native_switch_daemon
+  SCSA_SEED_DIR="$(hook_mktemp /tmp/mnlscsa.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[box_types.scsasess]\nextends = "session"\n'
+    printf '\n[box_types.scsasess.defaults.network]\nmode = "own_ip"\negress = { allow_subnets = ["10.0.0.0/8"], deny_subnets = ["10.1.0.0/16"] }\n'
+    printf '\n[boxes.e2e-scsa]\ntype = "scsasess"\n'
+  } > "$SCSA_SEED_DIR/minimal.toml"
+  mkdir "$SCSA_SEED_DIR/.git"
+
+  SCSA_SID="$(cd "$SCSA_SEED_DIR" && mnl box start e2e-scsa --detach --no-input --name "$SCSA_NAME" \
+    2>"$WORK/scsa-start.err")" || {
+    echo "::error::'min box start e2e-scsa' did not start a box on $(scsa_host)"
+    echo "--- stderr ---"; cat "$WORK/scsa-start.err" 2>/dev/null || true
+    SCSA_SID=""
+    scsa_cleanup
+    fail
+  }
+  SCSA_SID="$(printf '%s\n' "$SCSA_SID" | tail -n1 | tr -d '\r')"
+  echo "min box start e2e-scsa: box $SCSA_SID"
+
+  if ! mnl box exec "$SCSA_SID" -- sh -c 'command -v curl' >"$WORK/scsa-curl.out" 2>"$WORK/scsa-curl.err"; then
+    echo "::error::'min box exec $SCSA_SID -- sh -c \"command -v curl\"' failed: the box cannot run a command, or has no curl"
+    cat "$WORK/scsa-curl.err" 2>/dev/null || true
+    scsa_cleanup
+    fail
+  fi
+  # A session rootfs has no iproute2, so the address is read from fib_trie.
+  if mnl box exec "$SCSA_SID" -- sh -c 'cat /proc/net/fib_trie' >"$WORK/scsa-fib.out" 2>"$WORK/scsa-fib.err"; then
+    SCSA_LEASE="$(awk '/\|--/ { addr = $2 }
+      /\/32 host LOCAL/ && addr !~ /^127\./ { print addr; exit }' "$WORK/scsa-fib.out")"
+  fi
+  echo "box $SCSA_SID: name $SCSA_NAME, switch address ${SCSA_LEASE:-unknown}"
+
+  local conn addr port reason before after i scsa_failed=""
+  for conn in $SCSA_CONNECTIONS; do
+    addr="${conn%%:*}"
+    port="${conn#*:}"; port="${port%%:*}"
+    reason="${conn##*:}"
+    before="$(scsa_reason_lines "$reason" "$addr" "$port" | wc -l)"
+    mnl box exec "$SCSA_SID" -- curl -sS --max-time 5 -o /dev/null "http://$addr:$port/" \
+      >/dev/null 2>"$WORK/scsa-$addr.err"
+    echo "exec: min box exec $SCSA_SID -- curl http://$addr:$port/ -> exit $?"
+    after="$before"
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      after="$(scsa_reason_lines "$reason" "$addr" "$port" | wc -l)"
+      [ "$after" -gt "$before" ] && break
+      sleep 1
+    done
+    if [ "$after" -gt "$before" ]; then
+      echo "tcp $addr:$port refused on $(scsa_host) with reason $reason:"
+      scsa_reason_lines "$reason" "$addr" "$port" | tail -n "$((after - before))" | sed 's/^/  /'
+    else
+      echo "::error::host $(scsa_host), connection tcp $addr:$port from box $SCSA_SID: no new log line has rule_matched=$reason (the reason the table of network decisions gives this connection), remote_addr=$addr:$port or destination=$addr with port=$port, and box=$SCSA_NAME or session_id/source=${SCSA_LEASE:-<address not read>}"
+      echo "--- curl stderr ---"; cat "$WORK/scsa-$addr.err" 2>/dev/null || true
+      echo "--- the refusal lines on this lane, newest last ---"
+      scsa_refusal_lines
+      scsa_failed=1
+    fi
+  done
+  scsa_cleanup
+  [ -n "$scsa_failed" ] && fail
+  echo "same connection, same answer proof OK on $(scsa_host) (each connection refused with the table's reason name)"
   echo "::endgroup::"
   fi
 fi
@@ -35995,6 +36144,7 @@ case "${1:-}" in
     proof_task_network_inherits_session
     proof_project_box_type_network
     proof_allowed_xn_name_connects
+    proof_same_connection_same_answer
     proof_box_start_attaches_a_box_entry
     proof_box_exit_names_the_exit
     proof_project_task_box_type
@@ -36124,7 +36274,7 @@ case "${1:-}" in
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
   lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | attached_box_runs_past_its_timeout | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | in_box_task_run_interrupt | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
-    | project_box_type_network | allowed_xn_name_connects | box_start_attaches_a_box_entry | box_exit_names_the_exit | project_task_box_type \
+    | project_box_type_network | allowed_xn_name_connects | same_connection_same_answer | box_start_attaches_a_box_entry | box_exit_names_the_exit | project_task_box_type \
     | started_box_matches_its_preview \
     | shell_exit_keeps_unpushed_commits \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
@@ -36210,7 +36360,7 @@ case "${1:-}" in
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
     echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop attached_box_runs_past_its_timeout session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity in_box_task_run_interrupt box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
-    echo "         project_box_type_network allowed_xn_name_connects box_start_attaches_a_box_entry box_exit_names_the_exit project_task_box_type"
+    echo "         project_box_type_network allowed_xn_name_connects same_connection_same_answer box_start_attaches_a_box_entry box_exit_names_the_exit project_task_box_type"
     echo "         started_box_matches_its_preview"
     echo "         shell_exit_keeps_unpushed_commits"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"

@@ -1,5 +1,6 @@
-//! Runs the relay's egress verdict and the shared kernel's decision on the same frames, and lists
-//! each frame the two answer differently. The frames are generated ones, decided for a set of box
+//! Runs the replaced egress verdict and the shared kernel's decision on the same frames, and lists
+//! each frame the two answer differently. The replaced verdict is kept here, and nowhere in the
+//! daemon, as the comparison's reference. The frames are generated ones, decided for a set of box
 //! rules, and the connections in `testdata/recorded_frames.json`, each decided for the egress rules
 //! of the session end-to-end box that opens it. Those frames are built by hand from the commands
 //! the end-to-end proofs run, not captured from a run, so the file holds no user's traffic.
@@ -11,15 +12,23 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::io::Write;
 use std::net::Ipv4Addr;
 
-use boxes::core::egress::{self, FrameVerdict};
+use boxes::core::egress::{
+    self, DropReason, EgressRules, FrameFamily, FrameSummary, FrameVerdict, IPPROTO_UDP,
+    PROXY_DIRECT_TLS_PORT,
+};
 use boxes::{CredentialedUpstream, EgressPolicy, IpProto};
 use serde::Deserialize;
 
 use super::SwitchSubnet;
 use super::shared_decision::{SharedRules, shared_verdict};
 use super::switch::compiled_egress;
+use super::switch::tests::{
+    LEASE, RelayHarness, arp_frame as sentinel_frame, read_framed, spawn_test_relay,
+};
+use crate::test_harness::CaptureWriter;
 
 const EXPECTED: &str = include_str!("testdata/expected_differences.json");
 
@@ -185,7 +194,8 @@ fn arp_frame(sender: Ipv4Addr, target: Ipv4Addr) -> Vec<u8> {
     frame
 }
 
-fn connections() -> Vec<Connection> {
+/// The generated connections, each sent by a box at `lease`.
+fn connections(lease: Ipv4Addr) -> Vec<Connection> {
     let base = u32::from(SUBNET.network());
     let destinations = [
         SUBNET.gateway(),
@@ -224,7 +234,7 @@ fn connections() -> Vec<Connection> {
             };
             out.push(Connection {
                 words,
-                frame: ipv4_frame(lease(), dst, proto, port),
+                frame: ipv4_frame(lease, dst, proto, port),
             });
         }
     }
@@ -235,7 +245,7 @@ fn connections() -> Vec<Connection> {
     });
     out.push(Connection {
         words: format!("arp for {}", SUBNET.gateway()),
-        frame: arp_frame(lease(), SUBNET.gateway()),
+        frame: arp_frame(lease, SUBNET.gateway()),
     });
     out.push(Connection {
         words: format!("arp for {} from {}", SUBNET.gateway(), foreign()),
@@ -251,7 +261,7 @@ fn connections() -> Vec<Connection> {
         0x02, 0, 0, 0, 0, 1, 0x02, 0, 0, 0, 0, 2, 0x81, 0x00, 0, 1, 0x08, 0x00,
     ];
     vlan.extend_from_slice(
-        ipv4_frame(lease(), public, PROTO_TCP, 443)
+        ipv4_frame(lease, public, PROTO_TCP, 443)
             .get(14..)
             .expect("a whole frame"),
     );
@@ -259,7 +269,7 @@ fn connections() -> Vec<Connection> {
         words: "vlan-tagged tcp 203.0.113.7:443".to_owned(),
         frame: vlan,
     });
-    let short = ipv4_frame(lease(), public, PROTO_TCP, 443);
+    let short = ipv4_frame(lease, public, PROTO_TCP, 443);
     out.push(Connection {
         words: "ipv4 cut before its addresses".to_owned(),
         frame: short.get(..24).expect("a whole frame").to_vec(),
@@ -332,7 +342,7 @@ fn generated_cases() -> Vec<Case> {
             rules: rules.name.to_owned(),
             source: "generated".to_owned(),
             policy: rules.policy,
-            connections: connections(),
+            connections: connections(lease()),
         })
         .collect()
 }
@@ -364,6 +374,74 @@ impl fmt::Display for Difference {
     }
 }
 
+/// The port of the resolver Minimal owns for the box.
+const DNS_PORT: u16 = 53;
+
+/// The replaced verdict for one frame against one box's compiled rules. The checks run in this
+/// order: the lease, the frame's family, the resolver at its port, the credential proxy's listener
+/// for a box that declared a credentialed upstream, every other frame to the proxy's address, the
+/// switch's own addresses, then `allow_protocols`, `deny_subnets` and `allow_subnets`.
+fn replaced_verdict(summary: &FrameSummary, rules: &EgressRules) -> FrameVerdict {
+    if let Some(reason) = egress::foreign_source(summary, rules.lease()) {
+        return FrameVerdict::Drop(reason);
+    }
+    match summary.family() {
+        FrameFamily::Arp => FrameVerdict::Admit,
+        FrameFamily::Ipv6 => FrameVerdict::Drop(DropReason::Ipv6),
+        FrameFamily::UndeclaredFamily(ethertype) => {
+            FrameVerdict::Drop(DropReason::UndeclaredFamily(ethertype))
+        }
+        FrameFamily::Truncated => FrameVerdict::Drop(DropReason::Truncated),
+        FrameFamily::Ipv4 => replaced_verdict_ipv4(summary, rules),
+    }
+}
+
+fn replaced_verdict_ipv4(summary: &FrameSummary, rules: &EgressRules) -> FrameVerdict {
+    let (Some(dst), Some(proto)) = (summary.destination(), summary.protocol()) else {
+        return FrameVerdict::Drop(DropReason::Truncated);
+    };
+    let port = summary.destination_port();
+    if proto == IPPROTO_UDP && dst == rules.resolver() && port == DNS_PORT {
+        return FrameVerdict::Admit;
+    }
+    if let Some(listener) = rules.proxy() {
+        let lane = rules.credentialed_upstream()
+            && dst == listener.addr
+            && proto == listener.proto
+            && (port == listener.port || port == PROXY_DIRECT_TLS_PORT);
+        if lane {
+            return FrameVerdict::Admit;
+        }
+        if dst == listener.addr {
+            return FrameVerdict::Drop(DropReason::UncredentialedProxyDestination { dst, proto });
+        }
+    }
+    if let Some(own) = rules.switch_own()
+        && let Some(reason) = own.drop_reason(port, dst, proto, rules.proxy())
+    {
+        return FrameVerdict::Drop(reason);
+    }
+    if let Some(allow) = rules.allow_protocols()
+        && !allow.contains(&proto)
+    {
+        return FrameVerdict::Drop(DropReason::UndeclaredProtocol { proto });
+    }
+    if let Some(deny) = rules.deny_subnets()
+        && deny.iter().any(|cidr| cidr.contains(dst))
+    {
+        return FrameVerdict::Drop(DropReason::DeniedSubnet { dst, proto });
+    }
+    if let Some(allow) = rules.allow_subnets()
+        && !allow.iter().any(|cidr| cidr.contains(dst))
+        && !rules
+            .switch_own()
+            .is_some_and(|own| own.passes_host_alias_on(dst))
+    {
+        return FrameVerdict::Drop(DropReason::UndeclaredSubnet { dst, proto });
+    }
+    FrameVerdict::Admit
+}
+
 fn answer(verdict: FrameVerdict) -> String {
     match verdict {
         FrameVerdict::Admit => "admit".to_owned(),
@@ -378,7 +456,7 @@ fn differences(cases: &[Case]) -> Vec<Difference> {
         let shared = SharedRules::new(case.policy.as_ref(), SUBNET, lease(), false)
             .expect("the default subnet holds the switch's addresses");
         for connection in &case.connections {
-            let today = answer(egress::verdict(
+            let today = answer(replaced_verdict(
                 &egress::summarize(&connection.frame),
                 &today,
             ));
@@ -796,7 +874,7 @@ fn host_address_caller_shared_decision_matches_verdict() {
             for target in targets {
                 for port in ports {
                     let frame = ipv4_frame(node, target, PROTO_TCP, port);
-                    let old = answer(egress::verdict(&egress::summarize(&frame), &today));
+                    let old = answer(replaced_verdict(&egress::summarize(&frame), &today));
                     let new = host_address_refusal(&caller, target, port).map_or_else(
                         || "admit".to_owned(),
                         |refusal| format!("drop {}", refusal.rule),
@@ -831,4 +909,101 @@ fn host_address_caller_shared_decision_matches_verdict() {
             "no compared request was refused as {rule}: {refused:?}"
         );
     }
+}
+
+/// What the running relay does with one frame its box sends: `admit` when the frame comes out on
+/// the switch side, `refuse` when a sentinel written after it comes out first.
+async fn relay_answer(harness: &mut RelayHarness, frame: &[u8]) -> &'static str {
+    let sentinel = sentinel_frame(LEASE);
+    harness
+        .box_end
+        .write_all(frame)
+        .expect("the box end takes the frame");
+    harness
+        .box_end
+        .write_all(&sentinel)
+        .expect("the box end takes the sentinel");
+    let first = tokio::time::timeout(RELAY_DEADLINE, read_framed(&mut harness.switch))
+        .await
+        .expect("the relay passes the sentinel to the switch")
+        .expect("the switch side stays open");
+    if first == frame {
+        "admit"
+    } else {
+        assert_eq!(
+            first, sentinel,
+            "the relay sent a frame that was never written"
+        );
+        "refuse"
+    }
+}
+
+/// How long a frame the relay admits takes at most to come out of it.
+const RELAY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Every generated connection the replaced and the shared decision answer differently goes
+/// through a running relay for its box's rules. The relay must give the shared answer, and log
+/// the shared reason for a refusal. A relay that still asked the replaced verdict would give the
+/// other answer.
+#[tokio::test]
+async fn running_daemon_asks_only_the_shared_decision() {
+    let log = CaptureWriter::default();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let mut sent = 0;
+    let mut failures = Vec::new();
+    for rules in box_rules() {
+        let Some(policy) = rules.policy else {
+            continue;
+        };
+        let today = compiled_egress(Some(&policy), SUBNET, LEASE, None);
+        let shared = SharedRules::new(Some(&policy), SUBNET, LEASE, false)
+            .expect("the default subnet holds the switch's addresses");
+        let differing: Vec<(Connection, String, String)> = connections(LEASE)
+            .into_iter()
+            .filter_map(|connection| {
+                let replaced = answer(replaced_verdict(
+                    &egress::summarize(&connection.frame),
+                    &today,
+                ));
+                let shared = answer(shared_verdict(&shared, &connection.frame));
+                (replaced != shared).then_some((connection, replaced, shared))
+            })
+            .collect();
+        for (connection, replaced, shared) in differing {
+            // A relay logs one refusal per rule, so each connection gets a relay of its own.
+            let mut harness = spawn_test_relay(&policy);
+            sent += 1;
+            let start = log.contents().len();
+            let relay = relay_answer(&mut harness, &connection.frame).await;
+            let logged = log.contents().get(start..).unwrap_or_default().to_owned();
+            let held = match shared.strip_prefix("drop ") {
+                None => relay == "admit",
+                Some(rule) => {
+                    relay == "refuse" && logged.contains(&format!("rule_matched=\"{rule}\""))
+                }
+            };
+            if !held {
+                failures.push(format!(
+                    "host: native Linux daemon\n  box rules: {}\n  connection: {}\n  shared:   {shared}\n  replaced: {replaced}\n  the relay answered {relay} and logged: {}",
+                    rules.name,
+                    connection.words,
+                    if logged.trim().is_empty() { "nothing" } else { logged.trim() }
+                ));
+            }
+        }
+    }
+    assert!(
+        sent > 0,
+        "no generated connection is answered differently by the two decisions"
+    );
+    assert!(
+        failures.is_empty(),
+        "the running relay did not give the shared decision's answer:\n{}",
+        failures.join("\n")
+    );
 }

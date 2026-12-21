@@ -4366,7 +4366,6 @@ dependencies = [
  "minimal-client",
  "minimald",
  "minimald-rpc",
- "minvmd",
  "mlog",
  "nix 0.32.0",
  "op",
@@ -4394,7 +4393,9 @@ dependencies = [
  "url",
  "uuid",
  "version",
+ "vmhost",
  "zeroize",
+ "zoneanswerer",
 ]
 
 [[package]]

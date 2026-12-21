@@ -16797,6 +16797,70 @@ async fn until_complete_ends_on_entrypoint_return_without_client_then_a_run_read
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_in_a_box_whose_actor_ended_reads_exited() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(&mut client, &["/bin/sh", "-c", "exit 0"]).await;
+    let manager = server.state.box_manager().await;
+    let handle = manager
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the task box resolves");
+    let first = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.exec(
+            &[(crate::MINIMAL_SESSION_ID_ENV, &id.to_string())],
+            false,
+            &task_box_run_request(),
+            b"",
+        ),
+    )
+    .await
+    .expect("the run ends when the entrypoint returns")
+    .expect("the daemon takes the run");
+    assert_eq!(first.exit_status, Some(0), "{first:?}");
+    record_once_exited(&manager, id).await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while handle.record().await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the actor of an exited box ends");
+    assert!(handle.record_handle().await.is_err(), "the actor is gone");
+    assert!(
+        crate::exec::ExecBox::of(&handle).await.is_err(),
+        "the actor is gone"
+    );
+
+    let refusal = crate::exec::actor_ended_refusal(&manager, id)
+        .await
+        .expect("the record reads")
+        .expect("an exited box keeps its record");
+    assert!(
+        refusal.contains("is exited"),
+        "the refusal names the exited box: {refusal:?}"
+    );
+    assert!(
+        !refusal.contains("removed"),
+        "an exited box is not removed: {refusal:?}"
+    );
+
+    let unknown = crate::exec::actor_ended_refusal(&manager, BoxId::from_bytes([0x7e; 16]))
+        .await
+        .expect("the lookup answers");
+    assert!(unknown.is_none(), "a box with no record reads as removed");
+
+    let stale = crate::exec::actor_ended_message("b", boxes::BoxState::Active);
+    assert!(
+        !stale.contains("is running") && !stale.contains("removed"),
+        "a record that still says running does not read as running: {stale:?}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn until_complete_ends_on_entrypoint_return_without_client_refuses_a_run_behind_a_hook_shell()

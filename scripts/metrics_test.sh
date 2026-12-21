@@ -250,8 +250,9 @@ report_is_byte_stable() {
     grep -q '"generated"' "$tmp/report-stable1/meta.json" && ok "the report's time lives in its meta.json" || bad "no time in report meta"
 }
 
-forbidden_edge_is_reported() {
-    # The fixture tree is clean; seed a session->build style edge: common (leaf) -> graph.
+# The fixture tree is clean. This writes $tmp/bad-meta.json with a forbidden
+# edge common (leaf) -> graph and a dev-dependency decode -> mip.
+seed_bad_meta() {
     python3 - "$data/small-metadata.json" "$tmp/bad-meta.json" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))
@@ -259,11 +260,15 @@ next(p for p in m["packages"] if p["name"] == "common")["dependencies"].append({
 next(p for p in m["packages"] if p["name"] == "decode")["dependencies"].append({"name": "mip", "kind": "dev"})
 json.dump(m, open(sys.argv[2], "w"))
 PY
+}
+
+forbidden_edge_is_reported() {
+    seed_bad_meta
     local status=0 out
     out="$(python3 "$layers" --rules "$data/small-layers.toml" --metadata "$tmp/bad-meta.json" --json)" || status=$?
     [ "$status" -eq 2 ] && ok "a forbidden edge exits 2" || bad "exit $status for a forbidden edge"
-    echo "$out" | grep -q '"from": "common"' && ok "the edge is named with its crates" || bad "edge not reported"
-    echo "$out" | grep -q '"to": "mip"' && bad "a dev-dependency counted as an edge" || ok "dev-dependencies are not edges"
+    grep -q '"from": "common"' <<<"$out" && ok "the edge is named with its crates" || bad "edge not reported"
+    grep -q '"to": "mip"' <<<"$out" && bad "a dev-dependency counted as an edge" || ok "dev-dependencies are not edges"
     status=0
     python3 "$layers" --rules "$data/small-layers.toml" --metadata "$data/small-metadata.json" >/dev/null || status=$?
     [ "$status" -eq 0 ] && ok "the clean fixture exits 0" || bad "clean fixture exit $status"
@@ -274,6 +279,7 @@ PY
 }
 
 excepted_edge_is_counted_not_failed() {
+    seed_bad_meta
     cat > "$tmp/exc-layers.toml" <<'EOF'
 schema = 1
 [layers]
@@ -296,10 +302,10 @@ EOF
     [ "$status" -eq 0 ] && ok "an excepted edge does not fail the gate" || bad "excepted edge exit $status"
     [ "$(echo "$out" | python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["exceptions"], s["unexcepted"])')" = "1 0" ] \
         && ok "it counts toward exceptions, not unexcepted" || bad "exception counts"
-    echo "$out" | grep -q '"issue": "fixture#1"' && ok "the exception's issue is carried" || bad "issue not carried"
+    grep -q '"issue": "fixture#1"' <<<"$out" && ok "the exception's issue is carried" || bad "issue not carried"
     status=0
     out="$(python3 "$layers" --rules "$tmp/exc-layers.toml" --metadata "$data/small-metadata.json" --json)" || status=$?
-    echo "$out" | grep -q '"common -> graph"' && ok "a stale exception is reported" || bad "stale exception not reported"
+    grep -q '"common -> graph"' <<<"$out" && ok "a stale exception is reported" || bad "stale exception not reported"
     [ "$status" -eq 2 ] && ok "a stale exception exits 2" || bad "stale exception exit $status"
 }
 
@@ -356,7 +362,7 @@ EOF
     local status=0 out
     out="$(python3 "$layers" --rules "$tmp/un-layers.toml" --metadata "$data/small-metadata.json" --json)" || status=$?
     [ "$status" -eq 2 ] && ok "a member in no layer exits 2" || bad "unassigned exit $status"
-    echo "$out" | grep -q '"mip"' && ok "the unassigned crate is named" || bad "unassigned not named"
+    grep -q '"mip"' <<<"$out" && ok "the unassigned crate is named" || bad "unassigned not named"
     run_collect "$tmp/un" "${standard[@]}" --rules "$tmp/un-layers.toml" >/dev/null 2>&1 || status=$?
     [ "$(py "$tmp/un/snapshot.json" "s['gates']['ceiling:layers.unassigned']['result']")" = "fail" ] \
         && ok "the layers.unassigned gate fails in the snapshot" || bad "unassigned gate"
@@ -837,7 +843,7 @@ PY
     local status=0 out
     out="$(cd "$repo" && PATH="$fake:$PATH" bash scripts/metrics/run.sh gate main --out "$repo/.scratch/exit" 2>"$tmp/exit.err")" || status=$?
     grep -q 'size FAILED' "$tmp/exit.err" && ok "the fixture loses a collector" || { bad "tokei did not fail: $(tail -n3 "$tmp/exit.err")"; return; }
-    printf '%s\n' "$out" | tail -n1 | grep -q '^quality-gate: fail ' && ok "the fixture fails a gate" || { bad "verdict: $(printf '%s\n' "$out" | tail -n1)"; return; }
+    grep -q '^quality-gate: fail ' < <(tail -n1 <<<"$out") && ok "the fixture fails a gate" || { bad "verdict: $(printf '%s\n' "$out" | tail -n1)"; return; }
     [ "$status" -eq 2 ] && ok "a failed gate exits 2 even when the snapshot is incomplete" || bad "exit $status with a failed gate and a lost collector"
 }
 
@@ -894,7 +900,7 @@ PY
     git -C "$remote" rev-parse --verify -q refs/heads/metrics-data >/dev/null && ok "metrics-data exists on the remote" || bad "no metrics-data on the remote"
     [ "$(git -C "$remote" rev-parse main)" = "$main_before" ] && ok "main on the remote is untouched" || bad "main moved"
     [ "$(git -C "$remote" rev-list --count metrics-data)" = "1" ] && ok "the data branch is an orphan with one commit" || bad "data branch history: $(git -C "$remote" rev-list --count metrics-data)"
-    git -C "$remote" ls-tree --name-only -r metrics-data | grep -qx "history/2026-10-14-$head7.json" && ok "the snapshot is named by date and sha7 under history/" || bad "tree: $(git -C "$remote" ls-tree --name-only -r metrics-data)"
+    grep -qx "history/2026-10-14-$head7.json" < <(git -C "$remote" ls-tree --name-only -r metrics-data) && ok "the snapshot is named by date and sha7 under history/" || bad "tree: $(git -C "$remote" ls-tree --name-only -r metrics-data)"
     [ "$(git -C "$repo" rev-parse --abbrev-ref HEAD)" = "main" ] && [ -z "$(git -C "$repo" status --porcelain)" ] && ok "the working checkout is left on its branch, clean" || bad "working checkout disturbed"
     # Second publish appends; same snapshot twice is a no-op.
     status=0
@@ -964,18 +970,18 @@ nightly_budget_is_declared() {   # the nightly job's wall clock is bounded by it
     local collector publisher
     collector="$(awk '/^  metrics:$/{p=1} /^  publish:$/{p=0} p' "$wf")"
     publisher="$(awk '/^  publish:$/{p=1} p' "$wf")"
-    printf '%s\n' "$collector" | grep -q 'continue-on-error: true' && ok "the job is non-blocking" || bad "metrics job blocks"
-    awk '/^  metrics:$/{p=1} p' "$wf" | grep -q 'publish-snapshot.sh' && ok "the job publishes through the script" || bad "no publish step"
+    grep -q 'continue-on-error: true' <<<"$collector" && ok "the job is non-blocking" || bad "metrics job blocks"
+    grep -q 'publish-snapshot.sh' < <(awk '/^  metrics:$/{p=1} p' "$wf") && ok "the job publishes through the script" || bad "no publish step"
     # The collector runs untrusted code, so the write token lives only in
     # `publish`, which runs on main alone.
-    ! printf '%s\n' "$collector" | grep -q 'contents: write' && ! printf '%s\n' "$collector" | grep -q 'persist-credentials: true' \
+    ! grep -q 'contents: write' <<<"$collector" && ! grep -q 'persist-credentials: true' <<<"$collector" \
         && ok "the collector job holds no write token and persists none" || bad "the collector job can write"
-    printf '%s\n' "$publisher" | grep -q 'contents: write' && printf '%s\n' "$publisher" | grep -q "github.ref == 'refs/heads/main'" \
-        && printf '%s\n' "$publisher" | grep -q 'publish-snapshot.sh' \
+    grep -q 'contents: write' <<<"$publisher" && grep -q "github.ref == 'refs/heads/main'" <<<"$publisher" \
+        && grep -q 'publish-snapshot.sh' <<<"$publisher" \
         && ok "publish alone holds the write token, on main only" || bad "publish job shape"
     # The tools build from crates.io sources, and only main writes the
     # cache of them that every run restores.
-    ! printf '%s\n' "$collector" | grep -q 'cargo-binstall@' \
+    ! grep -q 'cargo-binstall@' <<<"$collector" \
         && ok "the collector installs its tools from source" || bad "the collector installs cargo-binstall"
     # Every save step, not just one: the line before each `uses:` is its `if:`.
     local saves guarded
@@ -985,8 +991,8 @@ nightly_budget_is_declared() {   # the nightly job's wall clock is bounded by it
         && ok "every cache save in the collector runs on main only" || bad "cache saves: $saves, guarded to main: $guarded"
     grep -q '^  workflow_dispatch:' "$wf" && grep -q '^  workflow_call:' "$wf" && ok "the workflow runs alone and when called" || bad "metrics.yml lacks workflow_dispatch or workflow_call"
     [ -f "$nightly" ] || { echo "skip - no nightly workflow in this tree"; return; }
-    awk '/^  metrics:$/{p=1} /^  notify:$/{p=0} p' "$nightly" | grep -q 'uses: ./.github/workflows/metrics.yml' && ok "the nightly calls metrics.yml" || bad "nightly-tests does not call metrics.yml"
-    awk '/^  notify:$/{p=1} p' "$nightly" | grep -q 'needs:.*metrics' && bad "notify depends on metrics (it must not while non-blocking)" || ok "notify does not depend on metrics"
+    grep -q 'uses: ./.github/workflows/metrics.yml' < <(awk '/^  metrics:$/{p=1} /^  notify:$/{p=0} p' "$nightly") && ok "the nightly calls metrics.yml" || bad "nightly-tests does not call metrics.yml"
+    grep -q 'needs:.*metrics' < <(awk '/^  notify:$/{p=1} p' "$nightly") && bad "notify depends on metrics (it must not while non-blocking)" || ok "notify does not depend on metrics"
 }
 
 summary_is_appended_for_a_snapshot() {   # the nightly's glance: summary.md beside the snapshot, appended to the step summary
@@ -1266,7 +1272,7 @@ gate_runs_without_rustc() {
     [ "$status" -eq 0 ] && ok "the gate exits 0 with rustc and cargo-clippy unusable" || bad "gate exit $status: $(tail -n3 "$tmp/gate-norustc.err")"
     [ ! -s "$fake/invoked.log" ] && ok "neither rustc nor cargo-clippy was invoked" || bad "compiler invoked: $(cat "$fake/invoked.log")"
     local last; last="$(printf '%s\n' "$out" | tail -n1)"
-    if printf '%s' "$last" | grep -qE '^quality-gate: (pass|warn|fail) report=.+ sha256=[0-9a-f]{64}$'; then
+    if grep -qE '^quality-gate: (pass|warn|fail) report=.+ sha256=[0-9a-f]{64}$' <<<"$last"; then
         ok "stdout ends with the verdict, the report path and its sha256"
     else
         bad "last line: $last"; return
@@ -1297,7 +1303,7 @@ darwin_scope_lists_uncovered_crates_in_report() {   # the report side
     [ -f "$out/report.json" ] || { bad "no darwin report"; return; }
     [ "$(py "$out/report.json" "s['scope_uncovered']")" = "['decode']" ] \
         && ok "the changed crate the pinned scope left out is listed" || bad "scope_uncovered: $(py "$out/report.json" "s['scope_uncovered']")"
-    grep -A3 '^### Scope' "$out/report.md" | grep -q 'scoped to `graph`' && ok "the report names the pinned scope" || bad "scope not named"
+    grep -q 'scoped to `graph`' < <(grep -A3 '^### Scope' "$out/report.md") && ok "the report names the pinned scope" || bad "scope not named"
     grep -q '^- `decode`$' "$out/report.md" && ok "the report lists decode under Scope" || bad "decode not listed"
     [ "$(py "$out/report.json" "[r['new_strict_hits'] for r in s['changed_crates'] if r['crate']=='decode']")" = "[None]" ] \
         && ok "an uncovered crate's strict hits read as not measured, not zero" || bad "uncovered crate hits"
@@ -1316,7 +1322,7 @@ gate_fits_probe_budget() {
     elapsed=$(( $(date +%s) - start ))
     [ "$elapsed" -lt 300 ] && ok "the gate over the real tree took ${elapsed}s, inside the 300 s probe budget" || bad "gate took ${elapsed}s"
     [ "$status" -ne 1 ] && ok "the gate wrote its report (exit $status)" || bad "gate crashed: $(tail -n3 "$tmp/gate-budget.out")"
-    tail -n1 "$tmp/gate-budget.out" | grep -q '^quality-gate: ' && ok "the evidence line is last on stdout" || bad "no evidence line"
+    grep -q '^quality-gate: ' < <(tail -n1 "$tmp/gate-budget.out") && ok "the evidence line is last on stdout" || bad "no evidence line"
 }
 
 clippy_strict_unchanged() {   # the refactor onto changed-lines.sh keeps the gate's contract
@@ -1348,7 +1354,7 @@ PY
     canned "$tmp/canned-hit.json" 10
     out="$(cd "$repo" && CANNED="$tmp/canned-hit.json" PATH="$fake:$PATH" bash "$root/scripts/clippy-strict.sh" 2>"$tmp/strict-hit.err")" || status=$?
     [ "$status" -eq 2 ] && ok "a strict hit on a changed line exits 2" || bad "hit exit $status: $(cat "$tmp/strict-hit.err")"
-    printf '%s\n' "$out" | grep -q '^crates/graph/src/lib.rs:10: used `unwrap()` on a `Result` \[clippy::unwrap_used\]$' \
+    grep -q '^crates/graph/src/lib.rs:10: used `unwrap()` on a `Result` \[clippy::unwrap_used\]$' <<<"$out" \
         && ok "the hit is printed as path:line: message [code]" || bad "hit output: $out"
     grep -q 'diagnostic(s) on the lines your branch changed' "$tmp/strict-hit.err" && ok "the guidance follows on stderr" || bad "no guidance"
     grep -q '^clippy-strict: scope -p graph$' "$tmp/strict-hit.err" && ok "the scope is derived from the changed crate" || bad "scope: $(grep scope "$tmp/strict-hit.err")"
@@ -1358,7 +1364,7 @@ PY
     [ "$status" -eq 0 ] && [ "$out" = "clippy-strict: clean" ] && ok "a hit on an unchanged line is clean, exit 0" || bad "clean: exit $status, '$out'"
     status=0
     out="$(cd "$repo" && CANNED="$tmp/canned-hit.json" PATH="$fake:$PATH" bash "$root/scripts/clippy-strict.sh" HEAD 2>/dev/null)" || status=$?
-    [ "$status" -eq 0 ] && printf '%s' "$out" | grep -q '^clippy-strict: no Rust changes since ' && ok "no changes since BASE exits 0 before cargo runs" || bad "no-change: exit $status, '$out'"
+    [ "$status" -eq 0 ] && grep -q '^clippy-strict: no Rust changes since ' <<<"$out" && ok "no changes since BASE exits 0 before cargo runs" || bad "no-change: exit $status, '$out'"
     # The pinned-scope message names what the scope leaves out, as before.
     status=0
     (cd "$repo" && CANNED="$tmp/canned-clean.json" PATH="$fake:$PATH" bash "$root/scripts/clippy-strict.sh" "" -p other >/dev/null 2>"$tmp/strict-pinned.err") || status=$?
@@ -1435,6 +1441,77 @@ EOF
     out="$(cd "$tmp" && python3 "$parts" --rules parts-unknown.toml --root parts-crate/lib.rs 2>&1)" || status=$?
     [ "$status" -eq 1 ] && grep -qF "parts-unknown.toml: [box_running].kept_from names 'dns', which is not in [named]" <<<"$out" \
         && ok "an unknown part in kept_from is named with its file" || bad "unknown kept_from exit $status: $out"
+}
+
+# Prints the networking findings of a parts.py JSON report as the text report shows them: the
+# parts, then the file and line of each import between them. A networking module that the crate
+# does not have is a finding too, because the check then guards nothing.
+networking_findings() {
+    python3 - "$1" "$2" <<'PY'
+import json, sys, tomllib
+s = json.load(open(sys.argv[1]))
+with open(sys.argv[2], "rb") as fh:
+    net = tomllib.load(fh).get("named", {}).get("networking")
+if net is None:
+    print(f"parts: {sys.argv[2]} names no networking part in [named]")
+elif net in s["missing"] or net not in s["parts"]:
+    print(f"parts: `{net}` is named in metrics/parts.toml, but the crate has no top-level module with that name")
+for f in s["forbidden"]:
+    if f["from_name"] != "networking":
+        continue
+    print(f"parts: `{f['from']}` (networking) imports `{f['to']}`, a part that creates, runs or ends boxes")
+    for site in f["sites"]:
+        print(f"  {site}: `{f['from']}` imports `{f['to']}`")
+for f in s["named_in_cycle"]:
+    if f["name"] != "networking":
+        continue
+    print(f"parts: `{f['part']}` (networking) is in the daemon's largest import cycle, "
+          f"with {len(f['cycle'])} parts: " + ", ".join(f"`{p}`" for p in f["cycle"]))
+    for imp in f["imports"]:
+        more = len(imp["sites"]) - 1
+        tail = f" (and {more} more)" if more else ""
+        print(f"  {imp['sites'][0]}: `{imp['from']}` imports `{imp['to']}`{tail}")
+PY
+}
+
+this_tree_keeps_networking_alone() {   # parts.py over the daemon in this checkout
+    local status=0 out found
+    out="$(cd "$root" && python3 "$parts" --json 2>&1 > "$tmp/tree-parts.json")" || status=$?
+    if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
+        bad "the parts check could not read this tree (exit $status): $out"
+        return
+    fi
+    found="$(networking_findings "$tmp/tree-parts.json" "$root/metrics/parts.toml")"
+    [ -z "$found" ] && ok "the daemon's networking imports no box part and is in no import cycle" \
+        || bad "the daemon's networking reaches into box code:"$'\n'"$found"
+
+    # The same check over a copy of the daemon whose networking imports a box part.
+    local copy="$tmp/tree-copy"
+    mkdir -p "$copy/crates/minimald" "$copy/metrics"
+    cp -R "$root/crates/minimald/src" "$copy/crates/minimald/src"
+    cp "$root/metrics/parts.toml" "$copy/metrics/parts.toml"
+    local entry=crates/minimald/src/net/mod.rs
+    [ -f "$copy/$entry" ] || entry=crates/minimald/src/net.rs
+    printf '\npub fn reaches_back() {\n    let _ = crate::box_runtime::Unused;\n}\n' >> "$copy/$entry"
+    local line
+    line="$(grep -n 'crate::box_runtime::Unused' "$copy/$entry" | cut -d: -f1)"
+    status=0
+    out="$(cd "$copy" && python3 "$parts" --json 2>&1 > "$tmp/copy-parts.json")" || status=$?
+    [ "$status" -eq 2 ] && ok "a networking import of a box part fails the check on this tree" \
+        || bad "copy exit $status: $out"
+    found="$(networking_findings "$tmp/copy-parts.json" "$copy/metrics/parts.toml")"
+    grep -qxF 'parts: `net` (networking) imports `box_runtime`, a part that creates, runs or ends boxes' <<<"$found" \
+        && ok "the report names the networking part and the box part" || bad "parts not named: $found"
+    grep -qxF "  $entry:$line: \`net\` imports \`box_runtime\`" <<<"$found" \
+        && ok "the report shows the added import with its file and line" || bad "no site for $entry:$line: $found"
+
+    # The same check when metrics/parts.toml names a networking module the daemon does not have.
+    sed -i.bak 's/^networking = "net"$/networking = "net_gone"/' "$copy/metrics/parts.toml"
+    status=0
+    out="$(cd "$copy" && python3 "$parts" --json 2>&1 > "$tmp/gone-parts.json")" || status=$?
+    found="$(networking_findings "$tmp/gone-parts.json" "$copy/metrics/parts.toml")"
+    grep -qxF 'parts: `net_gone` is named in metrics/parts.toml, but the crate has no top-level module with that name' <<<"$found" \
+        && ok "a networking module the daemon does not have fails the check" || bad "missing module not reported (exit $status): $found"
 }
 
 nested_inline_modules_are_not_parts() {   # an inline module inside another inline module
@@ -1864,9 +1941,9 @@ EOF
     printf 'fn write_widget() {}\n' > "$fixture/crates/other/src/main.rs"
     status=0
     out="$(python3 "$single" --root "$fixture" --rules "$fixture/rules.toml" 2>&1)" || status=$?
-    [ "$status" -eq 2 ] && printf '%s\n' "$out" | grep -qx 'the widget writer:' \
-        && printf '%s\n' "$out" | grep -qx '  crates/owner/src/lib.rs:1: the owner' \
-        && printf '%s\n' "$out" | grep -qx '  crates/other/src/main.rs:1: a second implementation, with no reason listed' \
+    [ "$status" -eq 2 ] && grep -qx 'the widget writer:' <<<"$out" \
+        && grep -qx '  crates/owner/src/lib.rs:1: the owner' <<<"$out" \
+        && grep -qx '  crates/other/src/main.rs:1: a second implementation, with no reason listed' <<<"$out" \
         && ok "a second implementation with no reason fails and names the item and both places" \
         || bad "unlisted copy (exit $status): '$out'"
     printf '[[item.copy]]\npath = "crates/other/src/main.rs"\nreason = "It runs before the owner crate is built."\n' \
@@ -1878,7 +1955,7 @@ EOF
     status=0
     out="$(python3 "$single" --root "$fixture" --rules "$fixture/rules.toml" 2>&1)" || status=$?
     [ "$status" -eq 2 ] \
-        && printf '%s\n' "$out" | grep -q '  crates/other/src/main.rs: listed as a copy, and no implementation is found there' \
+        && grep -q '  crates/other/src/main.rs: listed as a copy, and no implementation is found there' <<<"$out" \
         && ok "a listed copy that is gone is reported" || bad "stale copy (exit $status): '$out'"
 
     # The file replacement item as this repository lists it, without its
@@ -1899,9 +1976,188 @@ PY
     status=0
     out="$(python3 "$single" --root "$replace" --rules "$replace/rules.toml" 2>&1)" || status=$?
     [ "$status" -eq 2 ] \
-        && printf '%s\n' "$out" | grep -qx '  crates/other/src/lib.rs:2: a second implementation, with no reason listed' \
+        && grep -qx '  crates/other/src/lib.rs:2: a second implementation, with no reason listed' <<<"$out" \
         && ok "a write and a rename of a temp path in one statement is a file replacement" \
         || bad "one-line file replacement (exit $status): '$out'"
+}
+
+network_rule_tests_start_no_box() {   # the proxy and answerer tests over values
+    # Lists each line in a file's `mod tests` block that names a box start, as `<file>:<line>:
+    # <function> names <name>, which needs a daemon that can start a box`, and exits 2 on any.
+    local check="$tmp/box-start-names.py"
+    cat > "$check" <<'CHECK'
+import re, sys
+
+STARTS = ["TestServer", "ServerStateHandle::new", "CreateSession", "create_session_req",
+          "open_shell"]
+found = 0
+for path in sys.argv[1:]:
+    inside, function = False, None
+    for number, line in enumerate(open(path, encoding="utf-8"), 1):
+        if re.match(r"mod tests \{", line):
+            inside = True
+            continue
+        if not inside:
+            continue
+        if line.startswith("}"):
+            break
+        named = re.match(r"    (?:pub(?:\([a-z]+\))? )?(?:async )?fn (\w+)", line)
+        if named:
+            function = named.group(1)
+        for name in STARTS:
+            if name in line:
+                found += 1
+                print(f"{path}:{number}: {function or 'the module'} names {name}, "
+                      "which needs a daemon that can start a box")
+if found:
+    sys.exit(2)
+CHECK
+    local status=0 out
+    local net=crates/minimald/src/net
+    out="$(cd "$root" && python3 "$check" "$net/proxy.rs" "$net/answerer.rs" 2>&1)" || status=$?
+    [ "$status" -eq 0 ] && ok "the proxy and answerer tests name no box start" \
+        || bad "a network rule test needs a running box (exit $status): $out"
+
+    local sample="$tmp/box-start-sample.rs"
+    cat > "$sample" <<'EOF'
+pub fn serve() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn answers_over_values() {
+        serve();
+    }
+
+    #[tokio::test]
+    async fn answers_a_started_box() {
+        let server = crate::test_harness::TestServer::new().await;
+        server.connect().await;
+    }
+}
+
+fn outside_the_tests() {
+    let _ = TestServer::new();
+}
+EOF
+    status=0
+    out="$(python3 "$check" "$sample" 2>&1)" || status=$?
+    [ "$status" -eq 2 ] && ok "a test that names a box start exits 2" || bad "sample exit $status: $out"
+    local wanted="$sample:14: answers_a_started_box names TestServer, which needs a daemon that can start a box"
+    grep -qxF "$wanted" <<<"$out" \
+        && ok "the report names the test that needs a running box" || bad "test not named: $out"
+    grep -q 'answers_over_values\|outside_the_tests' <<<"$out" \
+        && bad "a line outside the box-starting test was reported: $out" \
+        || ok "only the test that names a box start is reported"
+}
+
+vm_program_paths() {   # prints each dependency path from the CLI or the name service to the VM program
+    # Reads `cargo metadata --no-deps` JSON and walks the workspace path dependencies of
+    # `minimal` and `minzoned`: every kind from the crate itself, because building and testing
+    # it compiles its normal, build and dev dependencies, and normal and build dependencies
+    # below that. Prints one line per path that reaches `minvmd` and exits 2 on any.
+    python3 - "$1" <<'CHECK'
+import json, sys
+
+ROOTS = ["minimal", "minzoned"]
+TARGET = "minvmd"
+meta = json.load(open(sys.argv[1]))
+members = {p["name"]: p for p in meta["packages"] if p["id"] in meta["workspace_members"]}
+
+def internal(dep):
+    return dep["name"] in members and dep.get("source") is None
+
+found = 0
+for root in ROOTS:
+    seen = {root}
+    queue = [(root, [root])]
+    while queue:
+        name, path = queue.pop(0)
+        for dep in members[name]["dependencies"]:
+            if not internal(dep) or (name != root and dep["kind"] == "dev"):
+                continue
+            step = dep["name"] if dep["kind"] is None else f"{dep['name']} ({dep['kind']})"
+            if dep["name"] == TARGET:
+                found += 1
+                print(f"{' -> '.join(path + [step])}: {path[-1]} brings in {TARGET}")
+            elif dep["name"] not in seen:
+                seen.add(dep["name"])
+                queue.append((dep["name"], path + [step]))
+if found:
+    sys.exit(2)
+CHECK
+}
+
+cli_and_name_service_build_without_the_vm_program() {
+    local status=0 out
+    out="$(vm_program_paths "$data/cargo-metadata.json" 2>&1)" || status=$?
+    [ "$status" -eq 0 ] && ok "minimal and minzoned reach minvmd through no dependency" \
+        || bad "the VM program is compiled with the CLI or the name service (exit $status): $out"
+
+    python3 - "$data/cargo-metadata.json" "$tmp/vm-meta.json" <<'SEED'
+import json, sys
+m = json.load(open(sys.argv[1]))
+by = {p["name"]: p for p in m["packages"]}
+vm = {"name": "minvmd", "path": "<root>/crates/minvmd", "source": None}
+by["vmhost"]["dependencies"].append(dict(vm, kind="build"))
+by["minzoned"]["dependencies"].append({"name": "boxes", "kind": "dev", "path": "<root>/crates/boxes", "source": None})
+by["boxes"]["dependencies"].append(dict(vm, kind="dev"))
+json.dump(m, open(sys.argv[2], "w"))
+SEED
+    status=0
+    out="$(vm_program_paths "$tmp/vm-meta.json" 2>&1)" || status=$?
+    [ "$status" -eq 2 ] && ok "a path to minvmd exits 2" || bad "seeded exit $status: $out"
+    grep -qxF "minimal -> vmhost -> minvmd (build): vmhost brings in minvmd" <<<"$out" \
+        && ok "the report names the dependency that brings minvmd in" || bad "path not named: $out"
+    grep -qF 'minvmd (dev)' <<<"$out" \
+        && bad "a dev-dependency of a dependency was followed: $out" \
+        || ok "a dependency's own dev-dependencies are not followed"
+}
+
+layer_exceptions() {   # prints each [[exception]] in a layers table as `from -> to` and exits 2 on any
+    python3 - "$1" <<'CHECK'
+import sys, tomllib
+
+rules = tomllib.load(open(sys.argv[1], "rb"))
+listed = rules.get("exception", [])
+for e in listed:
+    print(f"{sys.argv[1]}: exception {e['from']} -> {e['to']}")
+if listed:
+    sys.exit(2)
+CHECK
+}
+
+layer_report_has_no_exceptions() {
+    local status=0 out
+    out="$(layer_exceptions "$root/metrics/layers.toml" 2>&1)" || status=$?
+    [ "$status" -eq 0 ] && ok "metrics/layers.toml lists no exception" \
+        || bad "metrics/layers.toml lists exceptions (exit $status): $out"
+    status=0
+    out="$(cd "$root" && python3 "$layers" --metadata "$data/cargo-metadata.json" --json)" || status=$?
+    [ "$status" -eq 0 ] && ok "the layer report passes on the committed metadata" || bad "layers exit $status: $out"
+    [ "$(python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["exceptions"], s["unexcepted"], len(s["stale_exceptions"]))' <<<"$out")" = "0 0 0" ] \
+        && ok "the layer report counts no exception" || bad "exception counts: $out"
+
+    cat > "$tmp/one-exception.toml" <<'EOF'
+schema = 1
+[layers]
+leaf = ["common"]
+[allowed]
+leaf = []
+[[exception]]
+from = "common"
+to = "graph"
+reason = "fixture"
+since = "2026-10-14"
+issue = "fixture#1"
+EOF
+    status=0
+    out="$(layer_exceptions "$tmp/one-exception.toml" 2>&1)" || status=$?
+    [ "$status" -eq 2 ] && ok "a table with an exception exits 2" || bad "exception table exit $status: $out"
+    grep -qxF "$tmp/one-exception.toml: exception common -> graph" <<<"$out" \
+        && ok "the report names the exception" || bad "exception not named: $out"
 }
 
 # -------------------------------------------------------------------- run
@@ -1955,12 +2211,16 @@ all_cases=(
     clippy_strict_unchanged
     named_parts_stay_outside_the_largest_cycle
     networking_imports_no_box_running_part
+    this_tree_keeps_networking_alone
     nested_inline_modules_are_not_parts
     box_name_messages_have_one_definition
     allowed_name_rule_has_one_definition
     proof_list_names_the_crate_that_holds_each_proof
     no_mesh_build_option
     listed_internals_have_one_implementation
+    network_rule_tests_start_no_box
+    cli_and_name_service_build_without_the_vm_program
+    layer_report_has_no_exceptions
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")

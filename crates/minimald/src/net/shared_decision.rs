@@ -3,21 +3,28 @@
 //! refusal. The relay and the hostname proxy decide a box's own connections here.
 //!
 //! The question is the one the kernel's stateless arms answer: the frame's facts, the box's lease
-//! and the rules compiled from its policy. Nothing here reads a table, so replies to inbound flows,
-//! DNS admissions and box names are not part of the answer. The relay applies those to the
-//! undeclared-subnet refusal this answers.
+//! and the rules compiled from its policy. Nothing in that decision reads a table, so replies to
+//! inbound flows, DNS admissions and box names are not part of the answer. The relay applies those
+//! to the undeclared-subnet refusal this answers.
+//!
+//! [`BoxPins`] holds one box's DNS admissions in the kernel's proved table: the questions the box
+//! sent, the addresses the answers to them admitted, and the flows opened to those addresses.
 
+use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
 
 use boxes::core::egress::{DropReason, FrameVerdict};
 use netcore::frame::{Facts, Reason, parse_frame};
 use netcore::judge::SentKind;
+use netcore::pins::{Admits, Asked, Egress, Limits, Pins, Transport};
 use netcore::plan::{Plan, PlanError};
 use netcore::policy::{self, Abilities, Declared, Enforced, Net, Rules, Section};
 use netcore::report::{self, Reported};
 use netcore::route::{Said, frame_of};
 use netcore::row::{Cidr, Dest, PROTO_TCP, PROTO_UDP, RowArm, RowRules, decide_row};
 use netcore::split::Arm;
+use netcore::time::Instant as KernelInstant;
 
 use super::SwitchSubnet;
 
@@ -355,6 +362,162 @@ fn unreadable(facts: &Facts, frame: &[u8]) -> DropReason {
         Facts::Other(Reason::ArpShape) => DropReason::UndeclaredFamily(ETHERTYPE_ARP),
         Facts::Other(Reason::OtherEtherType) => DropReason::UndeclaredFamily(ethertype),
         _ => DropReason::Truncated,
+    }
+}
+
+/// One box's DNS admission tables, kept in the kernel's proved [`Pins`]. An answer admits its
+/// addresses only when it carries the name, the transaction id and the port of a question the box
+/// sent that has had no answer, and matching it consumes the question.
+pub struct BoxPins {
+    pins: Pins,
+    /// Each declared name and its number in the tables.
+    names: HashMap<String, u32>,
+    /// The instant the tables count milliseconds from.
+    origin: Instant,
+    /// The most recent questions an answer consumed, which tell a repeated answer apart from one
+    /// no question asked for. Only the log reads them.
+    answered: VecDeque<(u32, u16, u16)>,
+}
+
+/// Why an answer admitted nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IgnoredAnswer {
+    /// The box has no unexpired, unanswered question with the answer's name, id and port.
+    NoQuestion,
+    /// An earlier answer already consumed the question.
+    AlreadyAnswered,
+}
+
+impl IgnoredAnswer {
+    /// The reason as the daemon log writes it.
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NoQuestion => "no matching question",
+            Self::AlreadyAnswered => "already answered",
+        }
+    }
+}
+
+/// How many questions one box holds outstanding, and how many consumed questions the log keeps.
+const OUTSTANDING_QUESTIONS: usize = boxes::core::egress::DNS_OUTSTANDING_QUERY_CAP;
+
+fn millis(span: Duration) -> u64 {
+    u64::try_from(span.as_millis()).unwrap_or(u64::MAX).max(1)
+}
+
+impl BoxPins {
+    /// Empty tables for the box at `owner` that declared `names`, with answers admitting their
+    /// addresses for `window` and an idle flow kept for `idle`. Each name holds at most
+    /// `per_name` addresses. A declaration too large for the kernel's tables gets the largest
+    /// table, and the names past its room are refused for room.
+    #[must_use]
+    pub fn new<'a>(
+        owner: Ipv4Addr,
+        names: impl IntoIterator<Item = &'a str>,
+        per_name: usize,
+        window: Duration,
+        idle: Duration,
+    ) -> Self {
+        let mut numbered = HashMap::new();
+        for name in names {
+            let next = u32::try_from(numbered.len()).unwrap_or(u32::MAX);
+            numbered.entry(name.to_string()).or_insert(next);
+        }
+        let per_name = per_name.clamp(1, netcore::slab::MAX_CAP);
+        let limits = Limits {
+            asked_cap: OUTSTANDING_QUESTIONS,
+            asked_per_name: OUTSTANDING_QUESTIONS,
+            admitted_cap: numbered
+                .len()
+                .max(1)
+                .saturating_mul(per_name)
+                .min(netcore::slab::MAX_CAP),
+            admitted_per_name: per_name,
+            flows_cap: boxes::core::egress::DNS_MAX_FLOWS_PER_BOX,
+            flows_per_destination: boxes::core::egress::DNS_MAX_FLOWS_PER_BOX,
+            query_ms: millis(boxes::core::egress::DNS_QUERY_EXPIRY),
+            window_ms: millis(window),
+            idle_ms: millis(idle),
+        };
+        let pins = Pins::new(u32::from(owner), limits)
+            .expect("every quota is at most its capacity, every capacity at most MAX_CAP, and every window at least 1 ms");
+        Self {
+            pins,
+            names: numbered,
+            origin: Instant::now(),
+            answered: VecDeque::with_capacity(OUTSTANDING_QUESTIONS),
+        }
+    }
+
+    /// `now` in the tables' milliseconds. An instant before the tables were made reads as their
+    /// first.
+    fn at(&self, now: Instant) -> KernelInstant {
+        KernelInstant {
+            ms: u64::try_from(now.saturating_duration_since(self.origin).as_millis())
+                .unwrap_or(u64::MAX),
+        }
+    }
+
+    /// Records a question the box sent for `name` with transaction id `txid` from source `port`.
+    /// `None` when the box did not declare the name, which records nothing.
+    pub fn ask(&mut self, name: &str, txid: u16, port: u16, now: Instant) -> Option<Asked> {
+        let number = *self.names.get(name)?;
+        let at = self.at(now);
+        Some(self.pins.ask(number, txid, port, at))
+    }
+
+    /// Admits `addrs` for the window when the box holds an unanswered question for `name`,
+    /// `txid` and `port`, and consumes that question.
+    ///
+    /// # Errors
+    ///
+    /// Returns why nothing was admitted when no such question is held. Nothing changes then.
+    pub fn resolve(
+        &mut self,
+        name: &str,
+        txid: u16,
+        port: u16,
+        addrs: &[[u8; 4]],
+        now: Instant,
+    ) -> Result<Admits, IgnoredAnswer> {
+        let Some(&number) = self.names.get(name) else {
+            return Err(IgnoredAnswer::NoQuestion);
+        };
+        let at = self.at(now);
+        let addrs: Vec<u32> = addrs
+            .iter()
+            .take(usize::from(u16::MAX))
+            .map(|addr| u32::from_be_bytes(*addr))
+            .collect();
+        let key = (number, txid, port);
+        match self.pins.resolve(number, txid, port, &addrs, at) {
+            Some(admits) => {
+                self.answered.retain(|held| *held != key);
+                if self.answered.len() == OUTSTANDING_QUESTIONS {
+                    self.answered.pop_front();
+                }
+                self.answered.push_back(key);
+                Ok(admits)
+            }
+            None if self.answered.contains(&key) => Err(IgnoredAnswer::AlreadyAnswered),
+            None => Err(IgnoredAnswer::NoQuestion),
+        }
+    }
+
+    /// Whether some answer admitted `dst` and its window holds at `now`.
+    #[must_use]
+    pub fn admits(&self, dst: [u8; 4], now: Instant) -> bool {
+        self.pins
+            .admitted_live(u32::from_be_bytes(dst), self.at(now))
+    }
+
+    /// Decides a frame to `dst` that the box's rules do not name: a live flow carries it, or the
+    /// destination's window admits it and opens its flow. `transport` is `None` for a frame with
+    /// no transport header, which only the window admits.
+    pub fn egress(&mut self, dst: [u8; 4], transport: Option<Transport>, now: Instant) -> Egress {
+        let at = self.at(now);
+        self.pins.egress(u32::from_be_bytes(dst), transport, at)
     }
 }
 
