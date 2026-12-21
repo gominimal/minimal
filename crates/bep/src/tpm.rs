@@ -13,7 +13,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -952,24 +952,8 @@ fn read_auth(role: Role, path: &Path) -> Result<Zeroizing<Vec<u8>>, KeyError> {
 /// Writes `bytes` to `path` through a file beside it that only the proxy's user can read, so a
 /// reader never sees half a file.
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".tmp-{}", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    let written = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written
+    paths::replace::replace_file(path, bytes, 0o600)
+        .map_err(paths::replace::ReplaceError::into_io_error)
 }
 
 /// A new `.work-<pid>-<n>` directory in `dir`, after the stale ones go.

@@ -1540,6 +1540,7 @@ pub(crate) fn plan_start_with(
             quic443: other.quic443,
             vpn_network_names: other.vpn_network_names.clone(),
             entry_args: Vec::new(),
+            host_task_attachments: Vec::new(),
         },
         written_name: start
             .name
@@ -2258,6 +2259,10 @@ pub struct ActivationOptions {
     /// The arguments typed after the entry's name, which the entry's run
     /// command takes.
     pub entry_args: Vec<String>,
+    /// The task's attachment entries outside `~/`, as the user's policy
+    /// decided each, for the box's record to hold. Empty for any create but
+    /// a task's run.
+    pub host_task_attachments: Vec<boxes::HostTaskAttachment>,
 }
 
 impl From<bool> for ActivationOptions {
@@ -8263,6 +8268,10 @@ pub(crate) async fn activate_box(
         minimald_rpc::CreateSessionRequest::new(String::new(), abs_path.clone(), network, policy);
     request.config.name = request_name(args.name.as_deref());
     request.config.hooks_enabled = !args.no_hooks;
+    // The run's attachment entries outside `~/`, as the user's policy
+    // decided them. The box's record holds them, and a launch mounts no
+    // other such entry.
+    request.config.host_task_attachments = options.host_task_attachments.clone();
     // The version gate: a daemon of another build refuses the create
     // outright, before it allocates anything to tear down. `None` under the
     // skew override, which is what lets an operator proceed.
@@ -10367,19 +10376,8 @@ mod tests {
         use minimal_client::box_registration::register_box_for_activation;
 
         let dir = tempfile::TempDir::new().unwrap();
-        let host_dir = dir.path().join("providers").join("local-minvmd0");
-        std::fs::create_dir_all(&host_dir).unwrap();
-        let sock_path = host_dir.join("control.sock");
-        let attachments = minvmd::bep_attach::Attachments::new();
-        let registry = minvmd::box_registry::BoxRegistry::new(switch::SwitchSubnet::default())
-            .feeding_proxy_attachments(attachments.clone());
-        let _server = minvmd::control::spawn(
-            sock_path.clone(),
-            registry.clone(),
-            minvmd::net::answerer::AnswererStatus::allocating_for_tests("unnamed-mint-node"),
-            minvmd::control::ProxyPublishStatus::default(),
-        )
-        .expect("the control server binds its socket");
+        let host = crate::test_vm_host::StandInVmHost::in_minimal_dir(dir.path());
+        let sock_path = host.sock().to_path_buf();
 
         let mut registered = register_box_for_activation(
             paths::HostKind::Minvmd,
@@ -10389,7 +10387,7 @@ mod tests {
             &boxes::BoxPolicy::default(),
         )
         .await
-        .expect("the control server answers the registration")
+        .expect("the stand-in VM host answers the registration")
         .expect("an own-address box on a VM-backed host registers");
         // Commit the lease, as an activation does, so only the withdrawal
         // under test can remove the row.
@@ -10397,9 +10395,9 @@ mod tests {
             lease.commit().await;
         }
         let id = registered.box_id.expect("the host minted an id");
-        let source = registered.addresses.switch_address.octets();
+        let source = registered.addresses.switch_address;
         assert!(
-            registry.table().by_source(source).is_some(),
+            host.row_by_source(source).is_some(),
             "the registration published the row"
         );
 
@@ -10426,11 +10424,11 @@ mod tests {
         .await;
         assert!(result.is_err(), "the grant mint fails");
         assert!(
-            registry.table().by_source(source).is_none(),
+            host.row_by_source(source).is_none(),
             "the failed mint withdrew the row registered under the entry's name"
         );
         assert!(
-            !attachments.holds_id(id.to_bytes()),
+            !host.holds_row_id(id),
             "the withdrawn box's id is held by no attachment"
         );
     }
@@ -10506,17 +10504,8 @@ mod tests {
         }
 
         let dir = tempfile::TempDir::new().unwrap();
-        let host_dir = dir.path().join("providers").join("local-minvmd0");
-        std::fs::create_dir_all(&host_dir).unwrap();
-        let sock_path = host_dir.join("control.sock");
-        let registry = minvmd::box_registry::BoxRegistry::new(switch::SwitchSubnet::default());
-        let _server = minvmd::control::spawn(
-            sock_path.clone(),
-            registry.clone(),
-            minvmd::net::answerer::AnswererStatus::allocating_for_tests("fresh-grant-node"),
-            minvmd::control::ProxyPublishStatus::default(),
-        )
-        .expect("the control server binds its socket");
+        let host = crate::test_vm_host::StandInVmHost::in_minimal_dir(dir.path());
+        let sock_path = host.sock().to_path_buf();
         let register = |name: String| {
             let dir = dir.path().to_path_buf();
             let policy = grant_policy.clone();
@@ -10539,14 +10528,8 @@ mod tests {
         assert!(first.host_ip && second.host_ip);
         let (first_id, second_id) = (first.box_id.unwrap(), second.box_id.unwrap());
         assert_ne!(first_id, second_id, "each fresh instance gets its own id");
-        assert_eq!(
-            registry.host_ip_id_for(&first_key),
-            Some(first_id.to_bytes())
-        );
-        assert_eq!(
-            registry.host_ip_id_for(&second_key),
-            Some(second_id.to_bytes())
-        );
+        assert_eq!(host.host_ip_id_for(&first_key), Some(first_id));
+        assert_eq!(host.host_ip_id_for(&second_key), Some(second_id));
 
         withdraw_box_row(
             Some(sock_path.clone()),
@@ -10555,11 +10538,8 @@ mod tests {
             Some(first_id),
         )
         .await;
-        assert_eq!(registry.host_ip_id_for(&first_key), None);
-        assert_eq!(
-            registry.host_ip_id_for(&second_key),
-            Some(second_id.to_bytes())
-        );
+        assert_eq!(host.host_ip_id_for(&first_key), None);
+        assert_eq!(host.host_ip_id_for(&second_key), Some(second_id));
 
         // The held registration's lease stays open while it is bound here.
         let _held = register("dev".to_string())
@@ -10694,17 +10674,7 @@ mod tests {
         use minimal_client::box_registration::register_box_for_activation;
 
         let dir = tempfile::TempDir::new().unwrap();
-        let host_dir = dir.path().join("providers").join("local-minvmd0");
-        std::fs::create_dir_all(&host_dir).unwrap();
-        let sock_path = host_dir.join("control.sock");
-        let registry = minvmd::box_registry::BoxRegistry::new(switch::SwitchSubnet::default());
-        let _server = minvmd::control::spawn(
-            sock_path.clone(),
-            registry.clone(),
-            minvmd::net::answerer::AnswererStatus::allocating_for_tests("host-ip-lease-node"),
-            minvmd::control::ProxyPublishStatus::default(),
-        )
-        .expect("the control server binds its socket");
+        let host = crate::test_vm_host::StandInVmHost::in_minimal_dir(dir.path());
         let grant_policy = boxes::BoxPolicy {
             credentialed_upstream: Some(boxes::CredentialedUpstream::default()),
             ..boxes::BoxPolicy::default()
@@ -10721,13 +10691,13 @@ mod tests {
 
         let killed = register()
             .await
-            .expect("the control server answers the registration")
+            .expect("the stand-in VM host answers the registration")
             .expect("a host_ip grant box on a VM host registers");
         let killed_id = killed.box_id.expect("the host minted an id");
         assert!(killed.lease.is_some(), "the registration holds a lease");
         drop(killed);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while registry.host_ip_id_for("agent").is_some() {
+        while host.host_ip_id_for("agent").is_some() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the lease's close withdraws the name"
@@ -10741,7 +10711,7 @@ mod tests {
             .expect("a host_ip grant box on a VM host registers");
         let again_id = again.box_id.expect("the host minted an id");
         assert_ne!(again_id, killed_id, "the new create gets a fresh id");
-        assert_eq!(registry.host_ip_id_for("agent"), Some(again_id.to_bytes()));
+        assert_eq!(host.host_ip_id_for("agent"), Some(again_id));
     }
 
     /// A `host_ip` grant box on a VM host registers for a box id with no address and no row. With
@@ -10751,17 +10721,7 @@ mod tests {
         use minimal_client::box_registration::register_box_for_activation;
 
         let dir = tempfile::TempDir::new().unwrap();
-        let host_dir = dir.path().join("providers").join("local-minvmd0");
-        std::fs::create_dir_all(&host_dir).unwrap();
-        let sock_path = host_dir.join("control.sock");
-        let registry = minvmd::box_registry::BoxRegistry::new(switch::SwitchSubnet::default());
-        let _server = minvmd::control::spawn(
-            sock_path.clone(),
-            registry.clone(),
-            minvmd::net::answerer::AnswererStatus::allocating_for_tests("host-ip-grant-node"),
-            minvmd::control::ProxyPublishStatus::default(),
-        )
-        .expect("the control server binds its socket");
+        let host = crate::test_vm_host::StandInVmHost::in_minimal_dir(dir.path());
 
         let grant_policy = boxes::BoxPolicy {
             credentialed_upstream: Some(boxes::CredentialedUpstream::default()),
@@ -10775,7 +10735,7 @@ mod tests {
             &grant_policy,
         )
         .await
-        .expect("the control server answers the registration")
+        .expect("the stand-in VM host answers the registration")
         .expect("a host_ip grant box on a VM host registers");
         assert!(registered.host_ip);
         assert_eq!(registered.row_addresses(), None, "the box has no row");
@@ -10784,9 +10744,9 @@ mod tests {
             "the registration's connection is the name's lease"
         );
         let id = registered.box_id.expect("the host minted an id");
-        assert!(registry.holds_host_ip_id(id.to_bytes()));
+        assert!(host.holds_host_ip_id(id));
         assert!(
-            registry.table().rows().is_empty(),
+            host.rows().is_empty(),
             "the registration put no row in the address table"
         );
 

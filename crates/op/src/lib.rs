@@ -53,7 +53,7 @@ pub use build_box::{
     NEEDS_NETWORK_RULES, ReachFuture,
 };
 mod specs;
-pub use specs::{SpecBuild, SpecBuildResult};
+pub use specs::{SpecBuild, SpecBuildResult, layer_name};
 
 mod oci_image;
 

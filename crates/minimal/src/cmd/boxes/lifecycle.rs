@@ -194,11 +194,11 @@ pub(crate) async fn stop_vm_from_host_at(
     host_dir: PathBuf,
     quiesce_guest: bool,
     retry: String,
-) -> Result<minvmd::cmd::stop::HostStop, anyhow::Error> {
+) -> Result<vmhost::stop::HostStop, anyhow::Error> {
     // The stop and the wait both sleep-poll, so they run on the blocking pool rather than on an
     // async worker.
     tokio::task::spawn_blocking(move || {
-        let state_dir = minvmd::state::StateDir::new(host_dir.clone())
+        let state_dir = vmhost::state::StateDir::new(host_dir.clone())
             .context("opening the VM's state dir for a host-side stop")?;
         let state = state_dir
             .effective_state()
@@ -207,12 +207,12 @@ pub(crate) async fn stop_vm_from_host_at(
         // dead supervisor's stale state the read above repaired, is the goal state, not a boot to
         // wait out.
         if !state.lifecycle.is_active() {
-            return Ok(minvmd::cmd::stop::HostStop::NothingSignalled);
+            return Ok(vmhost::stop::HostStop::NothingSignalled);
         }
-        if state.lifecycle == minvmd::lifecycle::Lifecycle::Starting || state.vmm_pid.is_none() {
+        if state.lifecycle == vmhost::lifecycle::Lifecycle::Starting || state.vmm_pid.is_none() {
             anyhow::bail!("the VM is still booting; retry `{retry}` once it is up");
         }
-        let outcome = minvmd::cmd::stop::stop_at(host_dir, quiesce_guest)
+        let outcome = vmhost::stop::stop_at(host_dir, quiesce_guest)
             .context("stopping the VM from the host")?;
         wait_for_alive_lock_released(&state_dir, HOST_STOP_RELEASE_WAIT)?;
         Ok(outcome)
@@ -232,7 +232,7 @@ const HOST_STOP_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_se
 /// Wait until no minvmd (supervisor or VMM child) holds `state_dir`'s alive
 /// lock, so the next `min start` can take it.
 pub(crate) fn wait_for_alive_lock_released(
-    state_dir: &minvmd::state::StateDir,
+    state_dir: &vmhost::state::StateDir,
     timeout: std::time::Duration,
 ) -> Result<(), anyhow::Error> {
     let deadline = std::time::Instant::now() + timeout;
@@ -276,7 +276,7 @@ pub(crate) async fn shut_down_host_daemon(
     use minimald_rpc::{Shutdown, ShutdownRequest, ShutdownResponse};
     let force_command = format!("min host stop {host} --force");
     let drain_budget = if vm_dir.is_some() && !force {
-        minvmd::cmd::stop::GUEST_SHUTDOWN_TIMEOUT.saturating_sub(client::RPC_TIMEOUT)
+        vmhost::stop::GUEST_SHUTDOWN_TIMEOUT.saturating_sub(client::RPC_TIMEOUT)
     } else {
         std::time::Duration::ZERO
     };
@@ -309,7 +309,7 @@ pub(crate) async fn shut_down_host_daemon(
             );
         }
         let outcome = stop_vm_from_host_at(vm_dir, false, force_command).await?;
-        if !acknowledged && outcome == minvmd::cmd::stop::HostStop::GuestUnacknowledged {
+        if !acknowledged && outcome == vmhost::stop::HostStop::GuestUnacknowledged {
             eprintln!("{HOST_UNACKNOWLEDGED_STOP_CAVEAT}");
         }
         return Ok(());
@@ -321,7 +321,7 @@ pub(crate) async fn shut_down_host_daemon(
         let dir = vm_dir.clone();
         tokio::task::spawn_blocking(move || {
             wait_for_vm_stopped_at(&dir, HOST_STOP_RELEASE_WAIT)
-                && minvmd::state::StateDir::new(dir).is_ok_and(|state_dir| {
+                && vmhost::state::StateDir::new(dir).is_ok_and(|state_dir| {
                     wait_for_alive_lock_released(&state_dir, HOST_STOP_RELEASE_WAIT).is_ok()
                 })
         })
@@ -362,7 +362,7 @@ pub(crate) async fn shut_down_host_daemon(
 /// Whether the VM whose state directory is `dir` is down within `timeout`.
 /// A state that cannot be read is no proof that it stopped.
 fn wait_for_vm_stopped_at(dir: &std::path::Path, timeout: std::time::Duration) -> bool {
-    let Ok(state_dir) = minvmd::state::StateDir::new(dir.to_path_buf()) else {
+    let Ok(state_dir) = vmhost::state::StateDir::new(dir.to_path_buf()) else {
         return false;
     };
     let deadline = std::time::Instant::now() + timeout;
@@ -2801,6 +2801,50 @@ mod tests {
         assert_eq!(
             plain.sentence(),
             "Checking /s/boxes/web/tree/my dir failed: permission denied."
+        );
+    }
+
+    #[tokio::test]
+    async fn command_line_stops_a_vm_host_through_the_crate() {
+        use vmhost::lifecycle::Lifecycle;
+        use vmhost::state::{State, StateDir};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::new(dir.path().to_path_buf()).unwrap();
+        state_dir
+            .write_state(&State {
+                lifecycle: Lifecycle::Running,
+                vmm_pid: Some(u32::MAX),
+                ..State::stopped()
+            })
+            .unwrap();
+        let outcome =
+            stop_vm_from_host_at(dir.path().to_path_buf(), true, "min host stop vm".into())
+                .await
+                .unwrap();
+        assert_eq!(outcome, vmhost::stop::HostStop::NothingSignalled);
+        assert_eq!(
+            state_dir.read_state().unwrap().lifecycle,
+            Lifecycle::Stopped
+        );
+
+        let _alive = state_dir
+            .try_acquire_alive_lock()
+            .unwrap()
+            .expect("no daemon holds the lock");
+        state_dir
+            .write_state(&State {
+                lifecycle: Lifecycle::Starting,
+                ..State::stopped()
+            })
+            .unwrap();
+        let booting =
+            stop_vm_from_host_at(dir.path().to_path_buf(), true, "min host stop vm".into())
+                .await
+                .unwrap_err();
+        assert_eq!(
+            booting.to_string(),
+            "the VM is still booting; retry `min host stop vm` once it is up"
         );
     }
 }

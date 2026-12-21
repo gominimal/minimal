@@ -394,13 +394,11 @@ fn id_has_prefix(id: &boxes::BoxId, name: &str) -> bool {
 }
 
 /// The boxes a stopped VM's persisted records hold, read from the state dir beside its socket.
-pub(crate) fn stopped_vm_boxes(
-    vm: &crate::client::VmSocket,
-) -> Vec<minvmd::box_registry::PersistedBox> {
+pub(crate) fn stopped_vm_boxes(vm: &crate::client::VmSocket) -> Vec<vmhost::names::PersistedBox> {
     let held = vm
         .sock
         .parent()
-        .map(minvmd::box_registry::persisted_box_names)
+        .map(vmhost::names::persisted_box_names)
         .unwrap_or_default();
     tracing::debug!(
         vm = %vm.vm,

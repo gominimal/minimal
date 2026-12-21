@@ -10,7 +10,7 @@
     "today": "admit",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-001",
-    "why": "The box's rules admit link-local and loopback addresses today. The shared decision refuses them for every box, whatever its rules allow."
+    "why": "The box's compiled rules admit link-local and loopback addresses. The daemon's relay and hostname proxy decide by the shared decision, which refuses them for every box, whatever its rules allow."
   },
   {
     "rules": [
@@ -39,7 +39,7 @@
     "today": "admit",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-001",
-    "why": "The box's rules admit link-local and loopback addresses today. The shared decision refuses them for every box, whatever its rules allow."
+    "why": "The box's compiled rules admit link-local and loopback addresses. The daemon's relay and hostname proxy decide by the shared decision, which refuses them for every box, whatever its rules allow."
   },
   {
     "rules": [
@@ -56,7 +56,7 @@
     "today": "drop egress-undeclared-protocol",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-001",
-    "why": "The box's rules refuse link-local and loopback addresses today under their own rule. The shared decision refuses them first, as infrastructure."
+    "why": "The box's compiled rules refuse link-local and loopback addresses under their own rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses them first, as infrastructure."
   },
   {
     "rules": [
@@ -79,7 +79,7 @@
     "today": "drop egress-undeclared-protocol",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-001",
-    "why": "The box's rules refuse link-local and loopback addresses today under their own rule. The shared decision refuses them first, as infrastructure."
+    "why": "The box's compiled rules refuse link-local and loopback addresses under their own rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses them first, as infrastructure."
   },
   {
     "rules": [
@@ -106,7 +106,7 @@
     "today": "drop egress-undeclared-subnet",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-001",
-    "why": "The box's rules refuse link-local and loopback addresses today under their own rule. The shared decision refuses them first, as infrastructure."
+    "why": "The box's compiled rules refuse link-local and loopback addresses under their own rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses them first, as infrastructure."
   },
   {
     "rules": [
@@ -125,7 +125,7 @@
     "today": "drop egress-undeclared-subnet",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-001",
-    "why": "The box's rules refuse link-local and loopback addresses today under their own rule. The shared decision refuses them first, as infrastructure."
+    "why": "The box's compiled rules refuse link-local and loopback addresses under their own rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses them first, as infrastructure."
   },
   {
     "rules": [
@@ -137,7 +137,7 @@
     "today": "admit",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-001",
-    "why": "Today an address in 100.64.0.0/10 outside the box network is decided by the box's rules. The shared decision refuses it for every box."
+    "why": "The box's compiled rules decide an address in 100.64.0.0/10 outside the box network. The daemon's relay and hostname proxy decide by the shared decision, which refuses it for every box."
   },
   {
     "rules": [
@@ -160,7 +160,7 @@
     "today": "admit",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-001",
-    "why": "Today an address in 100.64.0.0/10 outside the box network is decided by the box's rules. The shared decision refuses it for every box."
+    "why": "The box's compiled rules decide an address in 100.64.0.0/10 outside the box network. The daemon's relay and hostname proxy decide by the shared decision, which refuses it for every box."
   },
   {
     "rules": [
@@ -174,7 +174,7 @@
     "today": "drop egress-undeclared-protocol",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-001",
-    "why": "Today an address in 100.64.0.0/10 outside the box network is refused by the box's rules. The shared decision refuses it first, as infrastructure."
+    "why": "The box's compiled rules refuse an address in 100.64.0.0/10 outside the box network. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as infrastructure."
   },
   {
     "rules": [
@@ -191,7 +191,7 @@
     "today": "drop egress-undeclared-protocol",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-001",
-    "why": "Today an address in 100.64.0.0/10 outside the box network is refused by the box's rules. The shared decision refuses it first, as infrastructure."
+    "why": "The box's compiled rules refuse an address in 100.64.0.0/10 outside the box network. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as infrastructure."
   },
   {
     "rules": [
@@ -210,7 +210,7 @@
     "today": "drop egress-undeclared-subnet",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-001",
-    "why": "Today an address in 100.64.0.0/10 outside the box network is refused by the box's rules. The shared decision refuses it first, as infrastructure."
+    "why": "The box's compiled rules refuse an address in 100.64.0.0/10 outside the box network. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as infrastructure."
   },
   {
     "rules": [
@@ -225,7 +225,7 @@
     "today": "drop egress-undeclared-subnet",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-001",
-    "why": "Today an address in 100.64.0.0/10 outside the box network is refused by the box's rules. The shared decision refuses it first, as infrastructure."
+    "why": "The box's compiled rules refuse an address in 100.64.0.0/10 outside the box network. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as infrastructure."
   },
   {
     "rules": [
@@ -248,7 +248,7 @@
     "today": "drop egress-undeclared-protocol",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-005",
-    "why": "Today a private address the box's allowed subnets do not cover is refused by the protocol or subnet rule. The shared decision refuses it first, as a private address."
+    "why": "The box's compiled rules refuse a private address its allowed subnets do not cover by the protocol or subnet rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as a private address."
   },
   {
     "rules": [
@@ -288,7 +288,7 @@
     "today": "drop egress-undeclared-subnet",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-005",
-    "why": "Today a private address the box's allowed subnets do not cover is refused by the protocol or subnet rule. The shared decision refuses it first, as a private address."
+    "why": "The box's compiled rules refuse a private address its allowed subnets do not cover by the protocol or subnet rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as a private address."
   },
   {
     "rules": [
@@ -306,7 +306,7 @@
     "today": "drop egress-undeclared-subnet",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-005",
-    "why": "Today a private address the box's allowed subnets do not cover is refused by the protocol or subnet rule. The shared decision refuses it first, as a private address."
+    "why": "The box's compiled rules refuse a private address its allowed subnets do not cover by the protocol or subnet rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as a private address."
   },
   {
     "rules": [
@@ -333,6 +333,6 @@
     "today": "drop egress-undeclared-subnet",
     "shared": "drop egress-infrastructure-destination",
     "requirement": "ORP-005",
-    "why": "Today a private address the box's allowed subnets do not cover is refused by the protocol or subnet rule. The shared decision refuses it first, as a private address."
+    "why": "The box's compiled rules refuse a private address its allowed subnets do not cover by the protocol or subnet rule. The daemon's relay and hostname proxy decide by the shared decision, which refuses it first, as a private address."
   }
 ]

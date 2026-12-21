@@ -1233,7 +1233,7 @@ async fn host_unreachable(
         Some(dir) if force => {
             tracing::debug!(host = %host.name, "daemon unreachable, stopping the VM from this machine: {cause:#}");
             let outcome = super::stop_vm_from_host_at(dir, true, force_command).await?;
-            use minvmd::cmd::stop::HostStop;
+            use vmhost::stop::HostStop;
             match outcome {
                 HostStop::NothingSignalled => writeln!(out, "{} is not running.", host.name)?,
                 HostStop::GuestAcknowledged => {

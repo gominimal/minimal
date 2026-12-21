@@ -40,6 +40,9 @@ use minimald_rpc::{
 use crate::box_registry::{AllocationError, BoxRegistry, BuildRow, ClientBoxSpec};
 use zoneanswerer::answerer::AnswererStatus;
 
+pub use vmhost::mirror::{
+    HostReadRequest, MIRROR_COLLISIONS_TIMEOUT, MirrorCollisionsReply, read_mirror_collisions,
+};
 pub use vmhost::names::CONTROL_SOCK_FILE;
 
 /// The in-VM daemon's control channel's file name, beside the control socket in the host dir.
@@ -2302,27 +2305,6 @@ fn read_request_line(stream: &mut UnixStream) -> std::io::Result<Option<String>>
     }
 }
 
-/// The host control socket's reads that the shared verb set does not carry. Each request line is
-/// its verb alone.
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(tag = "verb", rename_all = "snake_case")]
-pub enum HostReadRequest {
-    /// The node's mirrored ports that collided with a holder on the host.
-    /// The reply is a [`MirrorCollisionsReply`].
-    MirrorCollisions,
-}
-
-/// The reply to [`HostReadRequest::MirrorCollisions`]: the node's mirrored
-/// ports that collided with a holder on the host, in ascending order. It
-/// carries ports only, and no address, path or box name.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct MirrorCollisionsReply {
-    pub mirror_collisions: Vec<u16>,
-}
-
-/// How long [`read_mirror_collisions`] waits for the whole exchange.
-pub const MIRROR_COLLISIONS_TIMEOUT: Duration = Duration::from_secs(2);
-
 /// The reply to a request line that asks for the mirror collisions, or
 /// `None` for any other line.
 fn mirror_collisions_reply(line: &str, boxes: &BoxRegistry) -> Option<MirrorCollisionsReply> {
@@ -2343,36 +2325,6 @@ fn mirror_collisions_reply(line: &str, boxes: &BoxRegistry) -> Option<MirrorColl
 
 fn write_json_line(stream: &mut UnixStream, reply: &impl serde::Serialize) -> std::io::Result<()> {
     minimald_rpc::lines::write_json_line(stream, reply)
-}
-
-/// Reads the node's collided mirror ports from the VM host daemon's control socket at
-/// `sock_path`.
-///
-/// `None` when the socket is not there, the exchange fails or passes [`MIRROR_COLLISIONS_TIMEOUT`],
-/// or the daemon answers with a refusal because it predates the verb.
-pub async fn read_mirror_collisions(sock_path: &Path) -> Option<Vec<u16>> {
-    use minimald_rpc::lines::{MAX_REPLY_LINE_BYTES, read_line, write_json_line};
-    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
-    let exchange = async {
-        let mut stream = tokio::net::UnixStream::connect(sock_path).await.ok()?;
-        let mut request = Vec::new();
-        write_json_line(&mut request, &HostReadRequest::MirrorCollisions).ok()?;
-        stream.write_all(&request).await.ok()?;
-        // One byte past the bound lets the shared reader tell a long line from a full one.
-        let mut reply = Vec::new();
-        tokio::io::BufReader::new((&mut stream).take(MAX_REPLY_LINE_BYTES as u64 + 1))
-            .read_until(b'\n', &mut reply)
-            .await
-            .ok()?;
-        let reply = read_line(&mut reply.as_slice(), MAX_REPLY_LINE_BYTES).ok()??;
-        serde_json_lenient::from_str::<MirrorCollisionsReply>(reply.trim())
-            .ok()
-            .map(|reply| reply.mirror_collisions)
-    };
-    tokio::time::timeout(MIRROR_COLLISIONS_TIMEOUT, exchange)
-        .await
-        .ok()
-        .flatten()
 }
 
 fn parse_request(line: &str) -> Result<BoxControlRequest, serde_json_lenient::Error> {
@@ -5145,11 +5097,10 @@ mod tests {
             [10, 0, 0, 1],
             80,
         );
-        let summary = boxes::core::egress::summarize(&frame);
-        let verdict = boxes::core::egress::verdict(&summary, row.egress());
+        let verdict = crate::net::egress_gate::test_support::gate_decides(&registry, &frame);
         assert!(
-            matches!(verdict, boxes::core::egress::FrameVerdict::Admit),
-            "the compiled policy admits what the declaration allows, got {verdict:?}"
+            verdict.is_ok(),
+            "the gate admits what the declaration allows, got {verdict:?}"
         );
         let outside = crate::net::egress_gate::test_support::ipv4_frame(
             record.switch_addr().octets(),
@@ -5157,13 +5108,9 @@ mod tests {
             [203, 0, 113, 7],
             443,
         );
-        let outside_summary = boxes::core::egress::summarize(&outside);
         assert!(
-            matches!(
-                boxes::core::egress::verdict(&outside_summary, row.egress()),
-                boxes::core::egress::FrameVerdict::Drop(_)
-            ),
-            "the compiled policy drops what the declaration does not allow"
+            crate::net::egress_gate::test_support::gate_decides(&registry, &outside).is_err(),
+            "the gate drops what the declaration does not allow"
         );
     }
 

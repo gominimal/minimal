@@ -44,13 +44,19 @@ After this ships, the command line, the dashboard, the daemon, the VM program, t
 
 ### The same network rules on every host
 
-- **ORP-001** WHILE a box runs with an address of its own, IF a connection that leaves the box goes to an IPv4 link-local address, to an IPv4 loopback address, or to an address in `100.64.0.0/10` outside its box network THEN THE SYSTEM SHALL refuse the connection, whatever the box's allow list says, except at the openings of ORP-003.
+- **ORP-001** WHILE a box runs with an address of its own, IF a connection that leaves the box goes to an IPv4 link-local address, to an IPv4 loopback address, to an address in `100.64.0.0/10` outside its box network, or to the node address of its box network THEN THE SYSTEM SHALL refuse the connection, whatever the box's allow list says, except at the openings of ORP-003.
   tier:     T3
   verify:   cargo nextest run -p minimald own_address_box_never_reaches_always_refused_ranges
   verify:   cargo nextest run -p minvmd own_address_box_never_reaches_always_refused_ranges_outside_vm
   property: for every box rule set and every IPv4 destination in the always-refused ranges that is not one of the openings of ORP-003, the decision is to refuse
   proof:    crates/netcore/src/row.rs#theorem_always_refused_is_never_admitted
-  <!-- S1/AC1; unwanted; the same ranges as NET-067, applied to a connection opened by address; link-local and loopback are proved today, and the theorem adds the shared range; a connection to the box's own localhost never leaves the box -->
+  <!-- S1/AC1; unwanted; the same ranges as NET-067, applied to a connection opened by address; link-local and loopback are proved today, and the theorem adds the shared range; the node address, a switch address of the box network, is refused today by a check of the shared decision's own (crates/minimald/src/net/shared_decision.rs) because the kernel's decide_row has no arm for it, and neither the cited theorem nor either verify test covers it: the theorem's shared-range arm requires a destination outside the plan's block, and the node address is inside it, and the tests send only to always_refused(SUBNET); the node address therefore has its own sub-requirement below, whose proof and test come with #4596; a connection to the box's own localhost never leaves the box -->
+  - WHILE a box runs with an address of its own, IF a connection that leaves the box goes to the node address of its box network THEN THE SYSTEM SHALL refuse the connection, whatever the box's allow list says, except at the openings of ORP-003.
+    tier:     T3
+    verify:   cargo nextest run -p netcore node_address_is_refused
+    property: for every box rule set and every plan, a connection to the node address of the plan's box network that is not one of the openings of ORP-003 is refused
+    proof:    crates/netcore/src/row.rs#theorem_node_is_never_admitted
+    <!-- the row_spec arm `dst == spec_node(plan) => RowArm::InfraPlane`, the theorem and the test are planned in #4596 and are not in the tree yet -->
   - WHILE a box runs with an address of its own, IF an IPv6 packet leaves the box THEN THE SYSTEM SHALL refuse it, whatever its destination.
     tier:   T0
     verify: cargo nextest run -p minimald own_address_box_sends_no_ipv6
@@ -135,7 +141,7 @@ After this ships, the command line, the dashboard, the daemon, the VM program, t
 - **ORP-013** IF a box sends a DNS question that uses name compression THEN THE SYSTEM SHALL refuse the question and log a reason name of its own.
   tier:     T0
   verify:   cargo nextest run -p minimald compressed_question_is_refused
-  <!-- S4/AC3; unwanted; waits on the open question on compression -->
+  <!-- S4/AC3; unwanted; a query of one question has no earlier name for a pointer to reach, so only a query of two or more questions can compress one, and the stub resolvers boxes run (glibc, musl, Go, hickory) send one question per query; such a query is refused as a whole, including one whose questions are in the local zone -->
 
 - **ORP-014** WHERE the host is VM-backed THE SYSTEM SHALL refuse outside the VM every connection the box's rules refuse, whether or not the check inside the VM ran.
   tier:     T0
@@ -329,4 +335,3 @@ ORP-001 and ORP-011 carry a full proof. A check up to a bound and named examples
 
 ## Open questions
 
-- [NEEDS CLARIFICATION (HIGH): Does any client that people run in a box send a DNS question that uses name compression? ORP-013 waits on the answer, and it is dropped if one does.]

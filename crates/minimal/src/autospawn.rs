@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use minvmd::lifecycle::Lifecycle;
+use vmhost::lifecycle::Lifecycle;
 
 /// Default timeout in seconds to wait for the UDS when spawning minvmd.
 ///
@@ -212,7 +212,7 @@ fn classify(lifecycle: Lifecycle) -> Decision {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn ensure_minvmd_running(minimal_dir: Option<&Path>) -> io::Result<()> {
     let host_dir = crate::client::resolve_host_dir(minimal_dir, true)?;
-    let state_dir = minvmd::state::StateDir::new(host_dir)?;
+    let state_dir = vmhost::state::StateDir::new(host_dir)?;
 
     match classify(state_dir.effective_state()?.lifecycle) {
         Decision::AlreadyRunning => {
@@ -316,7 +316,7 @@ pub fn ensure_minvmd_running(_minimal_dir: Option<&Path>) -> io::Result<()> {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn wait_for_minvmd_stopped(minimal_dir: Option<&Path>) -> io::Result<()> {
     let host_dir = crate::client::resolve_host_dir(minimal_dir, true)?;
-    let state_dir = minvmd::state::StateDir::new(host_dir)?;
+    let state_dir = vmhost::state::StateDir::new(host_dir)?;
 
     let deadline = Instant::now() + Duration::from_secs(STOPPED_WAIT_SECS);
     loop {
@@ -456,7 +456,7 @@ pub fn is_daemon_running(use_minvmd: bool, minimal_dir: Option<&Path>) -> io::Re
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn is_minvmd_running(minimal_dir: Option<&Path>) -> io::Result<bool> {
     let host_dir = crate::client::resolve_host_dir(minimal_dir, true)?;
-    let state_dir = minvmd::state::StateDir::new(host_dir)?;
+    let state_dir = vmhost::state::StateDir::new(host_dir)?;
     Ok(state_dir.effective_state()?.lifecycle.is_active())
 }
 
@@ -539,8 +539,8 @@ mod tests {
         Decision, VM_CHOSEN_BY_KVM_NOTE, boot_failure_error, classify, is_daemon_running,
         vm_chosen_by_kvm_error, wait_for_minvmd_stopped,
     };
-    use minvmd::lifecycle::Lifecycle;
-    use minvmd::state::{State, StateDir};
+    use vmhost::lifecycle::Lifecycle;
+    use vmhost::state::{State, StateDir};
 
     /// With no `sg`, `minvmd` starts directly. With one, it starts under
     /// the `kvm` group with an owner-only umask, through a fixed command

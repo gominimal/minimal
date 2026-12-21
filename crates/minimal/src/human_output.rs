@@ -613,20 +613,13 @@ pub fn today() -> NaiveDate {
     chrono::Local::now().date_naive()
 }
 
-/// Writes through a temp file and a rename, so a reader never sees a partial file. Each write has
-/// its own temp file, and one whose rename fails is removed.
+/// Replaces the file whole, so a reader never sees a partial file.
 fn write_atomically(path: &Path, notes: &NotesShown) -> std::io::Result<()> {
-    use std::io::Write as _;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
     let json = serde_json_lenient::to_vec_pretty(notes).map_err(std::io::Error::other)?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(&format!(".{DAILY_NOTES_FILE}."))
-        .tempfile_in(dir)?;
-    tmp.write_all(&json)?;
-    // On a failed rename, `persist` hands the temp file back, and dropping it
-    // removes it.
-    tmp.persist(path).map(drop).map_err(|e| e.error)
+    paths::replace::replace_file(path, &json, 0o600)
+        .map_err(paths::replace::ReplaceError::into_io_error)
 }
 
 #[cfg(test)]

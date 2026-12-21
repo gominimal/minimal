@@ -1556,16 +1556,17 @@ mod tests {
     use std::net::SocketAddrV4;
     use std::sync::{Mutex, RwLock};
 
-    use boxes::core::egress::{self, FrameVerdict};
+    use boxes::core::egress::FrameVerdict;
     use boxes::{BoxId, BoxPolicy, EgressPolicy, IngressPolicy, IpProto, PortMapping};
     use tokio::net::TcpSocket;
 
     use crate::net::SwitchSubnet;
     use crate::net::dns::DEFAULT_HOST_ID;
     use crate::net::policy::Direction;
+    use crate::net::shared_decision::shared_verdict;
     use crate::net::switch::{
         BoxGate, NO_INGRESS_MAPPING_RULE, ProxiedRequest, Refusal, declared_request_ports,
-        proxied_request_verdict,
+        host_address_rules, proxied_request_verdict,
     };
     use crate::test_harness::CaptureWriter;
 
@@ -1613,32 +1614,25 @@ mod tests {
     #[tokio::test]
     async fn proxy_keeps_serving_after_supersession() {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-        use std::time::Duration;
 
-        use tempfile::TempDir;
+        use crate::net::answerer::{AnswerScope, ZoneAnswerer, bind_answerer};
 
-        let dir = TempDir::new().unwrap();
-        let state =
-            crate::server::ServerStateHandle::new(crate::server::test_config(dir.path()), None)
-                .await
-                .unwrap();
-
-        let compressed =
-            crate::server::RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20));
-        crate::server::retry_zone_answerer_until_serving(
-            state.clone(),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            compressed,
-        )
-        .await;
-        let answerer_port = state
-            .zone_answerer_port()
+        let shared = Arc::new(RwLock::new(HostnameRegistry::new("dev", false)));
+        shared
+            .write()
+            .unwrap()
+            .register_host_net(BoxId::nil(), "web");
+        let answerer = bind_answerer(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .await
-            .expect("the answerer's driver records the port it bound");
-        assert_ne!(
-            answerer_port, 0,
-            "the recorded answerer port is the bind the replies report as bound"
-        );
+            .expect("the answerer binds a free port");
+        let answerer_port = answerer
+            .local_addr()
+            .expect("the answerer reads its own port")
+            .port();
+        crate::traced::spawn(crate::net::answerer::serve(
+            answerer,
+            ZoneAnswerer::new(Arc::clone(&shared), AnswerScope::Native),
+        ));
 
         let range_present = crate::net::loopback::probe().present();
         assert!(
@@ -1648,11 +1642,6 @@ mod tests {
         );
 
         let backend_port = spawn_backend().await;
-        let shared = Arc::new(RwLock::new(HostnameRegistry::new("dev", false)));
-        shared
-            .write()
-            .unwrap()
-            .register_host_net(BoxId::nil(), "web");
         let router = Router::new(Arc::clone(&shared), proxied_request_verdict);
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
@@ -1663,6 +1652,66 @@ mod tests {
             routed.contains("200 OK"),
             "the native condition holds — answerer bound on {answerer_port}, range present — \
              and the proxy still routes: {routed}"
+        );
+    }
+
+    /// The proxy routes a registered box name and the answerer answers it, both over a registry
+    /// value. After the box is withdrawn the proxy refuses the name and the answerer says
+    /// NXDOMAIN.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn network_rules_hold_without_a_server() {
+        use hickory_proto::op::ResponseCode;
+
+        use crate::net::answerer::{AnswerScope, ZoneAnswerer, bind_answerer};
+
+        let shared = Arc::new(RwLock::new(HostnameRegistry::new(DEFAULT_HOST_ID, false)));
+        shared
+            .write()
+            .unwrap()
+            .register_host_net(BoxId::nil(), "web");
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        crate::traced::spawn(serve(
+            proxy,
+            Router::new(Arc::clone(&shared), proxied_request_verdict),
+        ));
+        let answerer = bind_answerer(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("the answerer binds a free port");
+        let answerer_addr = answerer
+            .local_addr()
+            .expect("the answerer reads its own port");
+        crate::traced::spawn(crate::net::answerer::serve(
+            answerer,
+            ZoneAnswerer::new(Arc::clone(&shared), AnswerScope::Native),
+        ));
+
+        let backend_port = spawn_backend().await;
+        let authority = format!("web.min.internal:{backend_port}");
+        let routed = proxy_get(proxy_addr, &authority).await;
+        assert!(
+            routed.contains("200 OK"),
+            "the proxy routes the registered name: {routed}"
+        );
+        let answered = zone_lookup(answerer_addr, "web.min.internal").await;
+        assert_eq!(answered.metadata.response_code, ResponseCode::NoError);
+        assert!(
+            !answered.answers.is_empty(),
+            "the answerer answers the registered name"
+        );
+
+        shared.write().unwrap().deregister("web");
+        let refused = proxy_get(proxy_addr, &authority).await;
+        assert!(
+            refused.contains("502 Bad Gateway"),
+            "the proxy refuses a withdrawn name: {refused}"
+        );
+        let gone = zone_lookup(answerer_addr, "web.min.internal").await;
+        assert_eq!(
+            gone.metadata.response_code,
+            ResponseCode::NXDomain,
+            "the answerer has no record of a withdrawn name"
         );
     }
 
@@ -4416,17 +4465,22 @@ mod tests {
         }
     }
 
-    /// A minimal Ethernet II + IPv4 + TCP frame from `src` to `dst:port`, at the offsets `switch::tcp_frame_summary`
-    /// writes and `egress::summarize` reads.
+    /// A whole Ethernet II + IPv4 + TCP SYN from `src` to `dst:port`, as the shared decision reads a
+    /// frame.
     fn tcp_frame_to(src: Ipv4Addr, dst: Ipv4Addr, port: u16) -> Vec<u8> {
-        let mut frame = [0u8; 14 + 20 + 4];
+        let mut frame = [0u8; 14 + 20 + 20];
         frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
         let ip = &mut frame[14..];
         ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&40u16.to_be_bytes());
+        ip[8] = 64;
         ip[9] = 6;
         ip[12..16].copy_from_slice(&src.octets());
         ip[16..20].copy_from_slice(&dst.octets());
+        ip[20..22].copy_from_slice(&40000u16.to_be_bytes());
         ip[22..24].copy_from_slice(&port.to_be_bytes());
+        ip[32] = 0x50;
+        ip[33] = 0x02;
         frame.to_vec()
     }
 
@@ -4555,7 +4609,7 @@ mod tests {
             if let Some(caller) = &caller {
                 let frame = tcp_frame_to(caller.lease(), route.address(), request_port);
                 if let FrameVerdict::Drop(reason) =
-                    egress::verdict(&egress::summarize(&frame), caller.egress())
+                    shared_verdict(&host_address_rules(caller), &frame)
                 {
                     expected = Some(ProxiedRequest::Refused(Refusal {
                         rule: reason.rule(),
@@ -4717,87 +4771,22 @@ mod tests {
         }
     }
 
-    /// Two VMs on one host route their box names at the same time when no port is handed, so their publications contend
-    /// for the documented port. A host client dialing each VM's published port reaches only that VM's boxes.
+    /// Two VMs on one host each serve their own box names. A host client dialing one VM's proxy or
+    /// answerer reaches only that VM's boxes.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn two_vms_hostnames_route_concurrently() {
-        use std::collections::HashSet;
-        use std::sync::{Arc, Mutex};
-        use std::time::Duration;
-
+    async fn two_vms_route_only_their_own_boxes() {
         use hickory_proto::op::ResponseCode;
-        use tempfile::TempDir;
 
-        use crate::server::{
-            Config, HOST_PUBLISH_PORT_STRIDE, HostExpose, HostProxyStartup, ProxyPort,
-            RetryBackoff, ServerStateHandle,
+        use crate::net::answerer::{AnswerScope, ZoneAnswerer, bind_answerer};
+
+        let vm_registry = || {
+            Arc::new(RwLock::new(
+                HostnameRegistry::new(DEFAULT_HOST_ID, true).with_node_address(Ipv4Addr::LOCALHOST),
+            ))
         };
-
-        // Both host-side numbers stay bound until the forwards take them over, because a number probed free and bound
-        // later races with sibling tests' port picks.
-        let (guest_port, host_a_listener, host_b_listener) = loop {
-            let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let port = probe.local_addr().unwrap().port();
-            let Some(rung) = crate::server::next_host_publish_port(port) else {
-                continue;
-            };
-            match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, rung)) {
-                Ok(rung_probe) => break (port, probe, rung_probe),
-                Err(_) => continue,
-            }
-        };
-        let rung = guest_port + u16::try_from(HOST_PUBLISH_PORT_STRIDE).unwrap();
-
-        let vm_host = |dir: &TempDir| Config {
-            in_microvm: true,
-            ..crate::server::test_config(dir.path())
-        };
-        let dir_a = TempDir::new().unwrap();
-        let dir_b = TempDir::new().unwrap();
-        let a = ServerStateHandle::new(vm_host(&dir_a), None).await.unwrap();
-        let b = ServerStateHandle::new(vm_host(&dir_b), None).await.unwrap();
-
-        let held = Arc::new(Mutex::new(HashSet::new()));
-
-        let guest_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), guest_port);
-        let guest_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3)), guest_port);
-        crate::server::drive_proxy_until_serving(
-            a.clone(),
-            HostProxyStartup::Egress {
-                bind_base: guest_a.ip(),
-                port: ProxyPort::DefaultThenSelect {
-                    default: guest_port,
-                },
-            },
-            true,
-            HostExpose::HeldPorts(Arc::clone(&held)),
-            RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20)),
-        )
-        .await;
-        let port_a = wait_for_proxy_port(&a).await;
-        assert_eq!(
-            port_a, guest_port,
-            "the first VM's publication must hold the documented default"
-        );
-        crate::server::drive_proxy_until_serving(
-            b.clone(),
-            HostProxyStartup::Egress {
-                bind_base: guest_b.ip(),
-                port: ProxyPort::DefaultThenSelect {
-                    default: guest_port,
-                },
-            },
-            true,
-            HostExpose::HeldPorts(Arc::clone(&held)),
-            RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20)),
-        )
-        .await;
-        let port_b = wait_for_proxy_port(&b).await;
-        assert_eq!(
-            port_b, rung,
-            "the second VM's publication must take a host port of its own"
-        );
+        let registry_a = vm_registry();
+        let registry_b = vm_registry();
 
         // The backend binds its own port, because a number probed free on one address and bound later on another
         // races with other tests' port picks (`AddrInUse`).
@@ -4805,39 +4794,49 @@ mod tests {
         let lease_b = Ipv4Addr::new(127, 0, 0, 5);
         let box_port_a = spawn_backend_on(lease_a, "vm-a-web").await;
         let box_port_b = spawn_backend_on(lease_b, "vm-b-api").await;
-        a.box_manager()
-            .await
-            .hostnames()
-            .write()
-            .unwrap()
-            .report_own_address(
-                BoxId::nil(),
-                "web",
-                lease_a,
-                BTreeMap::from([(80, box_port_a)]),
-            );
-        b.box_manager()
-            .await
-            .hostnames()
-            .write()
-            .unwrap()
-            .report_own_address(
-                BoxId::nil(),
-                "api",
-                lease_b,
-                BTreeMap::from([(80, box_port_b)]),
-            );
+        registry_a.write().unwrap().report_own_address(
+            BoxId::nil(),
+            "web",
+            lease_a,
+            BTreeMap::from([(80, box_port_a)]),
+        );
+        registry_b.write().unwrap().report_own_address(
+            BoxId::nil(),
+            "api",
+            lease_b,
+            BTreeMap::from([(80, box_port_b)]),
+        );
 
-        let host_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_a);
-        let host_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_b);
-        spawn_forward(host_a_listener, guest_a);
-        spawn_forward(host_b_listener, guest_b);
+        let scope = AnswerScope::Microvm {
+            subnet: crate::net::DEFAULT_SUBNET,
+        };
+        let mut proxies = Vec::new();
+        let mut answerers = Vec::new();
+        for (guest, registry) in [
+            (Ipv4Addr::new(127, 0, 0, 2), &registry_a),
+            (Ipv4Addr::new(127, 0, 0, 3), &registry_b),
+        ] {
+            let proxy = TcpListener::bind((guest, 0)).await.unwrap();
+            proxies.push(proxy.local_addr().unwrap());
+            crate::traced::spawn(serve(
+                proxy,
+                Router::new(Arc::clone(registry), proxied_request_verdict),
+            ));
+            let answerer = bind_answerer(SocketAddr::from((guest, 0)))
+                .await
+                .expect("the VM's answerer binds a free port");
+            answerers.push(answerer.local_addr().unwrap());
+            crate::traced::spawn(crate::net::answerer::serve(
+                answerer,
+                ZoneAnswerer::new(Arc::clone(registry), scope.clone()),
+            ));
+        }
 
         let (a_web, a_api, b_api, b_web) = tokio::join!(
-            proxy_get(host_a, "web.min.internal"),
-            proxy_get(host_a, "api.min.internal"),
-            proxy_get(host_b, "api.min.internal"),
-            proxy_get(host_b, "web.min.internal"),
+            proxy_get(proxies[0], "web.min.internal"),
+            proxy_get(proxies[0], "api.min.internal"),
+            proxy_get(proxies[1], "api.min.internal"),
+            proxy_get(proxies[1], "web.min.internal"),
         );
         assert!(a_web.contains("vm-a-web"), "got: {a_web}");
         assert!(
@@ -4850,84 +4849,11 @@ mod tests {
             "VM B's proxy must refuse VM A's box, got: {b_web}"
         );
 
-        let (a_direct, b_direct) = tokio::join!(
-            proxy_get(guest_a, "web.min.internal"),
-            proxy_get(guest_b, "api.min.internal"),
-        );
-        assert!(
-            a_direct.contains("vm-a-web"),
-            "VM A's listener must keep the documented default, got: {a_direct}"
-        );
-        assert!(
-            b_direct.contains("vm-b-api"),
-            "VM B's listener must keep the documented default, got: {b_direct}"
-        );
-
-        let (zone_port, zone_a_socket, zone_b_socket) = loop {
-            let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let port = probe.local_addr().unwrap().port();
-            let Some(zone_rung) = crate::server::next_host_publish_port(port) else {
-                continue;
-            };
-            if [guest_port, rung].contains(&port) || [guest_port, rung].contains(&zone_rung) {
-                continue;
-            }
-            match std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, zone_rung)) {
-                Ok(rung_probe) => break (port, probe, rung_probe),
-                Err(_) => continue,
-            }
-        };
-        let zone_rung = zone_port + u16::try_from(HOST_PUBLISH_PORT_STRIDE).unwrap();
-
-        let zone_scope = crate::net::answerer::AnswerScope::Microvm {
-            subnet: crate::net::DEFAULT_SUBNET,
-        };
-        crate::server::drive_answerer_until_serving(
-            a.clone(),
-            crate::net::answerer::ZoneAnswerer::new(
-                a.box_manager().await.hostnames(),
-                zone_scope.clone(),
-            ),
-            guest_a.ip(),
-            ProxyPort::DefaultThenSelect { default: zone_port },
-            true,
-            HostExpose::HeldPorts(Arc::clone(&held)),
-            RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20)),
-        )
-        .await;
-        let zone_port_a = wait_for_zone_port(&a).await;
-        assert_eq!(
-            zone_port_a, zone_port,
-            "the first VM's answerer publication must hold its default's number"
-        );
-        crate::server::drive_answerer_until_serving(
-            b.clone(),
-            crate::net::answerer::ZoneAnswerer::new(b.box_manager().await.hostnames(), zone_scope),
-            guest_b.ip(),
-            ProxyPort::DefaultThenSelect { default: zone_port },
-            true,
-            HostExpose::HeldPorts(Arc::clone(&held)),
-            RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20)),
-        )
-        .await;
-        let zone_port_b = wait_for_zone_port(&b).await;
-        assert_eq!(
-            zone_port_b, zone_rung,
-            "the second VM's answerer publication must take a host port of its own"
-        );
-
-        let zone_host_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), zone_port_a);
-        let zone_host_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), zone_port_b);
-        let zone_guest_a = SocketAddr::new(guest_a.ip(), zone_port);
-        let zone_guest_b = SocketAddr::new(guest_b.ip(), zone_port);
-        spawn_udp_forward(zone_a_socket, zone_guest_a);
-        spawn_udp_forward(zone_b_socket, zone_guest_b);
-
         let (a_web, a_api, b_api, b_web) = tokio::join!(
-            zone_lookup(zone_host_a, "web.min.internal"),
-            zone_lookup(zone_host_a, "api.min.internal"),
-            zone_lookup(zone_host_b, "api.min.internal"),
-            zone_lookup(zone_host_b, "web.min.internal"),
+            zone_lookup(answerers[0], "web.min.internal"),
+            zone_lookup(answerers[0], "api.min.internal"),
+            zone_lookup(answerers[1], "api.min.internal"),
+            zone_lookup(answerers[1], "web.min.internal"),
         );
         assert_eq!(
             a_web.metadata.response_code,
@@ -4948,242 +4874,6 @@ mod tests {
             b_web.metadata.response_code,
             ResponseCode::NXDomain,
             "VM B's zone must not hold VM A's box"
-        );
-
-        let (a_zone_direct, b_zone_direct) = tokio::join!(
-            zone_lookup(zone_guest_a, "web.min.internal"),
-            zone_lookup(zone_guest_b, "api.min.internal"),
-        );
-        assert_eq!(
-            a_zone_direct.metadata.response_code,
-            ResponseCode::NoError,
-            "VM A's answerer must keep the documented default"
-        );
-        assert_eq!(
-            b_zone_direct.metadata.response_code,
-            ResponseCode::NoError,
-            "VM B's answerer must keep the documented default"
-        );
-    }
-
-    /// Two VMs on one host route their box names at the same time when each is handed its own pinned ports. The walk never runs.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn two_vms_pinned_ports_route_concurrently() {
-        use std::collections::HashSet;
-        use std::sync::{Arc, Mutex};
-        use std::time::Duration;
-
-        use hickory_proto::op::ResponseCode;
-        use tempfile::TempDir;
-
-        use crate::server::{
-            Config, HostExpose, HostProxyStartup, ProxyPort, RetryBackoff, ServerStateHandle,
-        };
-
-        // Each pick keeps its socket bound until the forward takes it over, because a number probed free and bound
-        // later races with sibling tests' port picks.
-        let free_tcp = |taken: &mut HashSet<u16>| -> (u16, std::net::TcpListener) {
-            loop {
-                let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-                let port = probe.local_addr().unwrap().port();
-                if taken.insert(port) {
-                    break (port, probe);
-                }
-            }
-        };
-        let free_udp = |taken: &mut HashSet<u16>| -> (u16, std::net::UdpSocket) {
-            loop {
-                let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-                let port = probe.local_addr().unwrap().port();
-                if taken.insert(port) {
-                    break (port, probe);
-                }
-            }
-        };
-        let mut handed = HashSet::new();
-        let (proxy_a_port, host_a_listener) = free_tcp(&mut handed);
-        let (answerer_a_port, zone_a_socket) = free_udp(&mut handed);
-        let (proxy_b_port, host_b_listener) = free_tcp(&mut handed);
-        let (answerer_b_port, zone_b_socket) = free_udp(&mut handed);
-
-        let vm_host = |dir: &TempDir| Config {
-            in_microvm: true,
-            ..crate::server::test_config(dir.path())
-        };
-        let dir_a = TempDir::new().unwrap();
-        let dir_b = TempDir::new().unwrap();
-        let a = ServerStateHandle::new(vm_host(&dir_a), None).await.unwrap();
-        let b = ServerStateHandle::new(vm_host(&dir_b), None).await.unwrap();
-
-        let held = Arc::new(Mutex::new(HashSet::new()));
-
-        let (buf, guard) = capture_logs();
-
-        let guest_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), proxy_a_port);
-        let guest_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3)), proxy_b_port);
-        crate::server::drive_proxy_until_serving(
-            a.clone(),
-            HostProxyStartup::Egress {
-                bind_base: guest_a.ip(),
-                port: ProxyPort::Pinned(proxy_a_port),
-            },
-            true,
-            HostExpose::HeldPorts(Arc::clone(&held)),
-            RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20)),
-        )
-        .await;
-        let port_a = wait_for_proxy_port(&a).await;
-        assert_eq!(
-            port_a, proxy_a_port,
-            "VM A's proxy must publish at exactly the number it was handed"
-        );
-        crate::server::drive_proxy_until_serving(
-            b.clone(),
-            HostProxyStartup::Egress {
-                bind_base: guest_b.ip(),
-                port: ProxyPort::Pinned(proxy_b_port),
-            },
-            true,
-            HostExpose::HeldPorts(Arc::clone(&held)),
-            RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20)),
-        )
-        .await;
-        let port_b = wait_for_proxy_port(&b).await;
-        assert_eq!(
-            port_b, proxy_b_port,
-            "VM B's proxy must publish at exactly the number it was handed"
-        );
-
-        // The backend binds its own port, because a number probed free on one address and bound later on another
-        // races with other tests' port picks (`AddrInUse`).
-        let lease_a = Ipv4Addr::new(127, 0, 0, 4);
-        let lease_b = Ipv4Addr::new(127, 0, 0, 5);
-        let box_port_a = spawn_backend_on(lease_a, "vm-a-web").await;
-        let box_port_b = spawn_backend_on(lease_b, "vm-b-api").await;
-        a.box_manager()
-            .await
-            .hostnames()
-            .write()
-            .unwrap()
-            .report_own_address(
-                BoxId::nil(),
-                "web",
-                lease_a,
-                BTreeMap::from([(80, box_port_a)]),
-            );
-        b.box_manager()
-            .await
-            .hostnames()
-            .write()
-            .unwrap()
-            .report_own_address(
-                BoxId::nil(),
-                "api",
-                lease_b,
-                BTreeMap::from([(80, box_port_b)]),
-            );
-
-        let host_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_a);
-        let host_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_b);
-        spawn_forward(host_a_listener, guest_a);
-        spawn_forward(host_b_listener, guest_b);
-
-        let (a_web, a_api, b_api, b_web) = tokio::join!(
-            proxy_get(host_a, "web.min.internal"),
-            proxy_get(host_a, "api.min.internal"),
-            proxy_get(host_b, "api.min.internal"),
-            proxy_get(host_b, "web.min.internal"),
-        );
-        assert!(a_web.contains("vm-a-web"), "got: {a_web}");
-        assert!(
-            a_api.contains("502"),
-            "VM A's proxy must refuse VM B's box, got: {a_api}"
-        );
-        assert!(b_api.contains("vm-b-api"), "got: {b_api}");
-        assert!(
-            b_web.contains("502"),
-            "VM B's proxy must refuse VM A's box, got: {b_web}"
-        );
-
-        let zone_scope = crate::net::answerer::AnswerScope::Microvm {
-            subnet: crate::net::DEFAULT_SUBNET,
-        };
-        crate::server::drive_answerer_until_serving(
-            a.clone(),
-            crate::net::answerer::ZoneAnswerer::new(
-                a.box_manager().await.hostnames(),
-                zone_scope.clone(),
-            ),
-            guest_a.ip(),
-            ProxyPort::Pinned(answerer_a_port),
-            true,
-            HostExpose::HeldPorts(Arc::clone(&held)),
-            RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20)),
-        )
-        .await;
-        let zone_port_a = wait_for_zone_port(&a).await;
-        assert_eq!(
-            zone_port_a, answerer_a_port,
-            "VM A's answerer must publish at exactly the number it was handed"
-        );
-        crate::server::drive_answerer_until_serving(
-            b.clone(),
-            crate::net::answerer::ZoneAnswerer::new(b.box_manager().await.hostnames(), zone_scope),
-            guest_b.ip(),
-            ProxyPort::Pinned(answerer_b_port),
-            true,
-            HostExpose::HeldPorts(Arc::clone(&held)),
-            RetryBackoff::new(Duration::from_millis(5), Duration::from_millis(20)),
-        )
-        .await;
-        let zone_port_b = wait_for_zone_port(&b).await;
-        assert_eq!(
-            zone_port_b, answerer_b_port,
-            "VM B's answerer must publish at exactly the number it was handed"
-        );
-
-        let zone_host_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), zone_port_a);
-        let zone_host_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), zone_port_b);
-        let zone_guest_a = SocketAddr::new(guest_a.ip(), answerer_a_port);
-        let zone_guest_b = SocketAddr::new(guest_b.ip(), answerer_b_port);
-        spawn_udp_forward(zone_a_socket, zone_guest_a);
-        spawn_udp_forward(zone_b_socket, zone_guest_b);
-
-        let (a_web, a_api, b_api, b_web) = tokio::join!(
-            zone_lookup(zone_host_a, "web.min.internal"),
-            zone_lookup(zone_host_a, "api.min.internal"),
-            zone_lookup(zone_host_b, "api.min.internal"),
-            zone_lookup(zone_host_b, "web.min.internal"),
-        );
-        assert_eq!(
-            a_web.metadata.response_code,
-            ResponseCode::NoError,
-            "VM A's zone must hold its own box"
-        );
-        assert_eq!(
-            a_api.metadata.response_code,
-            ResponseCode::NXDomain,
-            "VM A's zone must not hold VM B's box"
-        );
-        assert_eq!(
-            b_api.metadata.response_code,
-            ResponseCode::NoError,
-            "VM B's zone must hold its own box"
-        );
-        assert_eq!(
-            b_web.metadata.response_code,
-            ResponseCode::NXDomain,
-            "VM B's zone must not hold VM A's box"
-        );
-
-        // No `relocated` line may appear, because the walk never runs for handed ports.
-        drop(guard);
-        let logged = buf.contents();
-        assert!(
-            !logged.contains("relocated"),
-            "a handed, pinned publication never walks to a rung, so the \
-             walk's line must not appear in either VM's startup: {logged}"
         );
     }
 
@@ -5263,55 +4953,6 @@ mod tests {
         port
     }
 
-    /// Relays every connection on `held` to `remote`, standing in for the gvproxy forwarder.
-    #[cfg(target_os = "linux")]
-    fn spawn_forward(held: std::net::TcpListener, remote: SocketAddr) {
-        held.set_nonblocking(true).unwrap();
-        let listener = TcpListener::from_std(held).unwrap();
-        crate::traced::spawn(async move {
-            while let Ok((mut inbound, _)) = listener.accept().await {
-                crate::traced::spawn(async move {
-                    let Ok(mut upstream) = TcpStream::connect(remote).await else {
-                        return;
-                    };
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "a closed relay is its outcome, not its failure"
-                    )]
-                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
-                });
-            }
-        });
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn wait_for_proxy_port(state: &crate::server::ServerStateHandle) -> u16 {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(port) = state.hostname_proxy_port().await {
-                    return port;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the hostname proxy must publish and report its port")
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn wait_for_zone_port(state: &crate::server::ServerStateHandle) -> u16 {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(port) = state.zone_answerer_port().await {
-                    return port;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the zone answerer must publish and report its port")
-    }
-
     #[cfg(target_os = "linux")]
     async fn zone_lookup(addr: SocketAddr, name: &str) -> hickory_proto::op::Message {
         use hickory_proto::op::Message;
@@ -5331,44 +4972,6 @@ mod tests {
                 .expect("the answerer must answer its published host port")
                 .expect("a datagram, not a timeout");
         Message::from_vec(&scratch[..len]).expect("the answerer's reply decodes")
-    }
-
-    /// Relays each datagram on `held` to `remote`, standing in for the gvproxy forwarder.
-    #[cfg(target_os = "linux")]
-    fn spawn_udp_forward(held: std::net::UdpSocket, remote: SocketAddr) {
-        held.set_nonblocking(true).unwrap();
-        let listener = tokio::net::UdpSocket::from_std(held).unwrap();
-        crate::traced::spawn(async move {
-            let mut buf = [0u8; 512];
-            loop {
-                let Ok((len, reply_to)) = listener.recv_from(&mut buf).await else {
-                    return;
-                };
-                let Ok(upstream) = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await
-                else {
-                    return;
-                };
-                let Ok(()) = upstream.connect(remote).await else {
-                    return;
-                };
-                if upstream.send(&buf[..len]).await.is_err() {
-                    return;
-                }
-                let mut scratch = [0u8; 512];
-                if let Ok(Ok((n, _))) = tokio::time::timeout(
-                    Duration::from_millis(500),
-                    upstream.recv_from(&mut scratch),
-                )
-                .await
-                {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "the reply's fate is the test's to read from what came back"
-                    )]
-                    let _ = listener.send_to(&scratch[..n], reply_to).await;
-                }
-            }
-        });
     }
 
     fn egress_denying_the_target() -> BoxPolicy {

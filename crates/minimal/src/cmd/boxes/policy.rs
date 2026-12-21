@@ -80,8 +80,8 @@ pub fn egress_posture_cell(
 /// `(default)`, so it never reads like a declared deny-all.
 ///
 /// `host_ip_enforcement` adds the `per-box enforcement` row and is `None` when the daemon
-/// reported none. `fabric` is the switch plan the baseline set is built from, and `None` where no
-/// host-side helper gates the switch (the native daemon). A none box prints one line in place of
+/// reported none. `fabric` is the switch plan of the VM host whose gate applies the baseline set,
+/// and `None` where no host-side helper gates the switch (the native daemon). A none box prints one line in place of
 /// both blocks. A host-address box omits ingress and the baseline set, because it shares its
 /// host's namespace.
 pub fn format_policy(
@@ -186,23 +186,20 @@ pub fn format_policy_on_host(
         )?;
     }
     // The node-plane baseline set: the categories Minimal's own in-VM downloads may reach, one row
-    // each. Own-address modes only, and only with a named fabric, because the set is built from
-    // the fabric's address plan. The phase says whether the set already bounds those downloads.
-    if network == boxes::NetworkMode::OwnIp
-        && let Some(fabric) = fabric
-    {
-        let baseline = minvmd::net::NodePlaneBaseline::built_in(fabric);
+    // each. Own-address modes only, and only with a named fabric, because only a VM host's gate
+    // applies the set. The phase says whether the set already bounds those downloads.
+    if network == boxes::NetworkMode::OwnIp && fabric.is_some() {
         writeln!(
             out,
             "destinations for Minimal's own downloads in this VM (not this box's rules): {}",
-            baseline.phase().as_str()
+            boxes::core::baseline::NODE_BASELINE_PHASE.as_str()
         )?;
-        for entry in baseline.entries() {
+        for entry in boxes::core::baseline::BaselineEntries::built_in().entries() {
             writeln!(
                 out,
                 "  {}  {}",
                 entry.category().as_str(),
-                baseline.display_endpoints(entry).join(", ")
+                entry.endpoints().join(", ")
             )?;
         }
     }
@@ -645,18 +642,15 @@ pub fn write_policy_json_noting(
         }
     } else {
         // The baseline set has the text rendering's gate: own-address modes with a named fabric.
-        let node_plane_baseline = if network == boxes::NetworkMode::OwnIp
-            && let Some(fabric) = fabric
-        {
-            let baseline = minvmd::net::NodePlaneBaseline::built_in(fabric);
+        let node_plane_baseline = if network == boxes::NetworkMode::OwnIp && fabric.is_some() {
             Some(PolicyBaselineJson {
-                phase: baseline.phase().as_str(),
-                entries: baseline
+                phase: boxes::core::baseline::NODE_BASELINE_PHASE.as_str(),
+                entries: boxes::core::baseline::BaselineEntries::built_in()
                     .entries()
                     .iter()
                     .map(|entry| PolicyBaselineEntryJson {
                         category: entry.category().as_str(),
-                        endpoints: baseline.display_endpoints(entry),
+                        endpoints: entry.endpoints().to_vec(),
                     })
                     .collect(),
             })
@@ -1214,6 +1208,65 @@ mod tests {
         assert!(
             !rendered.contains("per-box enforcement"),
             "no state reported means no row, got: {rendered}"
+        );
+    }
+
+    #[test]
+    fn policy_listing_names_the_built_in_entries() {
+        for var in [
+            boxes::core::baseline::BASELINE_REGISTRY_ENV,
+            boxes::core::baseline::BASELINE_CACHE_ENV,
+        ] {
+            assert!(
+                std::env::var_os(var).is_none(),
+                "{var} is set, and it replaces the built-in entries this test checks; unset it"
+            );
+        }
+        let policy = EffectiveBoxPolicy {
+            egress: EffectiveEgress::AllowAll,
+            ingress: None,
+            credentialed_upstream: None,
+        };
+        let fabric = Some(switch::SwitchSubnet::default());
+        let mut out = Vec::new();
+        format_policy(&mut out, &policy, NetworkMode::OwnIp, None, &[], fabric).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        for row in [
+            "destinations for Minimal's own downloads in this VM (not this box's rules): in force\n",
+            "  registry  github.com\n",
+            "  cache  cache.minimal.dev\n",
+        ] {
+            assert!(rendered.contains(row), "missing {row:?}, got: {rendered}");
+        }
+
+        let mut unnamed = Vec::new();
+        format_policy(&mut unnamed, &policy, NetworkMode::OwnIp, None, &[], None).unwrap();
+        let unnamed = String::from_utf8(unnamed).unwrap();
+        assert!(
+            !unnamed.contains("registry"),
+            "no fabric means no baseline rows, got: {unnamed}"
+        );
+
+        let mut json = Vec::new();
+        write_policy_json(
+            &mut json,
+            &policy,
+            NetworkMode::OwnIp,
+            fabric,
+            Ok(Vec::new()),
+            &[],
+        )
+        .unwrap();
+        let json: serde_json_lenient::Value = serde_json_lenient::from_slice(&json).unwrap();
+        let baseline = &json["node_plane_baseline"];
+        assert_eq!(baseline["phase"], "in force", "got: {json}");
+        assert_eq!(
+            baseline["entries"],
+            serde_json_lenient::json!([
+                {"category": "registry", "endpoints": ["github.com"]},
+                {"category": "cache", "endpoints": ["cache.minimal.dev"]},
+            ]),
+            "got: {json}"
         );
     }
 

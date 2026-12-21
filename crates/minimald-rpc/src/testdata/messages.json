@@ -405,16 +405,6 @@
       "encoding": "null"
     },
     {
-      "subsystem": "minimald-v1-GetMeshStatus",
-      "message": "request",
-      "encoding": "null"
-    },
-    {
-      "subsystem": "minimald-v1-GetMeshStatus",
-      "message": "response",
-      "encoding": "{\"configured\":true,\"own_public_key\":\"pk\",\"advertised_subnets\":[\"10.1.0.0/16\"],\"peers\":[{\"name\":\"peer1\",\"public_key\":\"pk2\",\"endpoint\":\"1.2.3.4:51820\",\"last_handshake_secs\":5}]}"
-    },
-    {
       "subsystem": "minimald-v1-DiagBundleTarZst",
       "message": "request",
       "encoding": "{\"log_tail_bytes\":65536,\"include_state_listing\":false}"

@@ -40,6 +40,7 @@ decode.workspace = true
 graph.workspace = true
 mfile.workspace = true
 ot.workspace = true
+paths.workspace = true
 rcache.workspace = true
 sandbox.workspace = true
 

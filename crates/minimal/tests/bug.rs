@@ -761,7 +761,7 @@ async fn logs_collects_newest_five_per_prefix_and_host_logs() {
     std::fs::create_dir_all(&host_dir).unwrap();
     std::fs::write(host_dir.join("run.log"), "supervisor stderr\n").unwrap();
     let zone_table = "[\n  {\n    \"name\": \"web.min.internal\",\n    \"address\": \"127.0.64.9\",\n    \"live\": true\n  }\n]";
-    std::fs::write(host_dir.join(minvmd::diag::ZONE_TABLE_FILE), zone_table).unwrap();
+    std::fs::write(host_dir.join(vmhost::names::ZONE_TABLE_FILE), zone_table).unwrap();
     // boot.log is absent, and a native host has no zone dump either.
     let native = state.path().join("providers/local-minimald0");
     std::fs::create_dir_all(&native).unwrap();
@@ -796,7 +796,7 @@ async fn logs_collects_newest_five_per_prefix_and_host_logs() {
     assert!(find(&files, "providers/remote-x/run.log").is_none());
     let zone = find(
         &files,
-        &format!("providers/local-minvmd0/{}", minvmd::diag::ZONE_TABLE_FILE),
+        &format!("providers/local-minvmd0/{}", vmhost::names::ZONE_TABLE_FILE),
     )
     .expect("the zone-table dump is bundled");
     assert_eq!(
@@ -818,7 +818,7 @@ async fn logs_collects_newest_five_per_prefix_and_host_logs() {
             s["what"]
                 == format!(
                     "providers/local-minimald0/{}",
-                    minvmd::diag::ZONE_TABLE_FILE
+                    vmhost::names::ZONE_TABLE_FILE
                 )
                 && s["reason"] == "absent"
         }),

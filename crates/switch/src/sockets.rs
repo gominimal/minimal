@@ -277,7 +277,9 @@ mod tests {
         assert_eq!(socket_inode(Path::new("/dev/null")), None);
     }
 
+    // Miri's isolation refuses socket calls and has no `/proc`.
     #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore)]
     #[test]
     fn socket_table_rows_parse_this_process_udp_socket() {
         let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -314,7 +316,9 @@ mod tests {
         }
     }
 
+    // Miri's isolation refuses socket calls and has no `/proc`.
     #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore)]
     #[test]
     fn sockets_tcp_listener_holder_is_this_process() {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

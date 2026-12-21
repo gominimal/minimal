@@ -371,7 +371,7 @@ async fn list_other_host(
 pub(crate) fn stopped_host_boxes(sock: &std::path::Path) -> Vec<minimald_rpc::BoxListingEntry> {
     let held = sock
         .parent()
-        .map(minvmd::box_registry::persisted_box_names)
+        .map(vmhost::names::persisted_box_names)
         .unwrap_or_default();
     tracing::debug!(
         sock = %sock.display(),
@@ -2514,6 +2514,41 @@ webapp  session · running
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains(SPEC_NOT_STORED), "{text}");
         assert!(!text.contains("Spec:"), "{text}");
+    }
+
+    #[test]
+    fn command_line_lists_saved_names_through_the_crate() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = boxes::BoxId::from(uuid::Uuid::from_u128(1));
+        let unnamed = boxes::BoxId::from(uuid::Uuid::from_u128(2));
+        let kept = vmhost::names::KeptBoxesFile {
+            version: vmhost::names::KEPT_BOXES_FILE_VERSION,
+            boxes: vec![
+                vmhost::names::KeptBoxEntry {
+                    box_id: named,
+                    name: Some("web".to_owned()),
+                },
+                vmhost::names::KeptBoxEntry {
+                    box_id: unnamed,
+                    name: None,
+                },
+            ],
+        };
+        std::fs::write(
+            dir.path().join(vmhost::names::KEPT_BOXES_FILE),
+            serde_json_lenient::to_vec(&kept).unwrap(),
+        )
+        .unwrap();
+
+        let listed = stopped_host_boxes(&dir.path().join("ssh.sock"));
+        let rows: Vec<_> = listed
+            .iter()
+            .map(|entry| (entry.box_id, entry.name.as_deref(), entry.state.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [(named, Some("web"), "stopped"), (unnamed, None, "stopped")]
+        );
     }
 }
 

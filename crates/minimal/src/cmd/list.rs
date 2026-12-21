@@ -721,7 +721,7 @@ async fn wide_host_facts(
         let span = tracing::info_span!("ListSessions", mirror_collisions = tracing::field::Empty);
         let read = futures::future::join_all(listings.iter().map(|listing| async move {
             match listing.control_sock.as_deref() {
-                Some(sock) => minvmd::control::read_mirror_collisions(sock).await,
+                Some(sock) => vmhost::mirror::read_mirror_collisions(sock).await,
                 None => None,
             }
         }))
@@ -1323,7 +1323,7 @@ mod host_warning_tests {
         }
     }
 
-    const PORT: u16 = minvmd::net::answerer::DEFAULT_ANSWERER_PORT;
+    const PORT: u16 = zoneanswerer::answerer::DEFAULT_ANSWERER_PORT;
 
     #[test]
     fn healthy_host_warns_of_nothing() {
