@@ -508,10 +508,14 @@ async fn ended_before_cancel(
     launching: &boxlaunch::Launching,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> bool {
-    let watched = launching
-        .pidfd()
-        .try_clone_to_owned()
-        .and_then(tokio::io::unix::AsyncFd::new);
+    let watched = launching.pidfd().try_clone_to_owned().and_then(|pidfd| {
+        // SAFETY: the `OwnedFd` is moved into the `AsyncFd`, so the
+        // descriptor stays open and names the same pidfd until it drops.
+        unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(pidfd, tokio::io::Interest::READABLE)
+        }
+        .map_err(io::Error::from)
+    });
     let watched = match watched {
         Ok(watched) => watched,
         Err(error) => {
