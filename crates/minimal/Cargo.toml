@@ -108,10 +108,13 @@ zeroize.workspace = true
 # The host name service's port, channel socket and protocol version.
 zoneanswerer.workspace = true
 
-# default-features = false drops minvmd's `libkrun` feature: the CLI only uses
-# the client helpers (sock/lifecycle) and calls no krun code, so it must not
-# inherit libkrun's `#[link]` load command (would make it unloadable without
-# libkrun).
+# A VM's saved state, lifecycle states, saved box names, file names and stop,
+# without the VM program.
+vmhost.workspace = true
+# default-features = false drops minvmd's `libkrun` feature: the CLI calls no
+# krun code, so it must not inherit libkrun's `#[link]` load command (would
+# make it unloadable without libkrun). The CLI still reads the box-name
+# service's constants and the name-collision mirror from it.
 minvmd = { path = "../minvmd", default-features = false }
 ot.workspace = true
 inquire.workspace = true
