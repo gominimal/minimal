@@ -14404,13 +14404,16 @@ async fn a_stopping_box_records_no_new_task_container() {
 }
 
 /// A box of the box launcher that runs `script` in a shell, held at its gate,
-/// with the read end of its output: the box a task run makes under the box
+/// with the daemon's ends of its streams: the box a task run makes under the box
 /// launcher switch, before the run records it. `None`, with the reason
 /// printed, on a host that cannot make one (root, which may not map a box
 /// onto itself, or no user namespaces for this user). Any other failure to
 /// make one fails the test, and so does a skip with `BOXLAUNCH_NO_SKIP` set.
 #[cfg(target_os = "linux")]
-fn held_launcher_box(test: &str, script: &str) -> Option<(boxlaunch::Launching, std::fs::File)> {
+fn held_launcher_box(
+    test: &str,
+    script: &str,
+) -> Option<(boxlaunch::Launching, boxlaunch::PipeEnds)> {
     held_launcher_box_under(test, script, None)
 }
 
@@ -14422,7 +14425,7 @@ fn held_launcher_box_under(
     test: &str,
     script: &str,
     init_end: Option<&std::path::Path>,
-) -> Option<(boxlaunch::Launching, std::fs::File)> {
+) -> Option<(boxlaunch::Launching, boxlaunch::PipeEnds)> {
     use std::ffi::OsStr;
     let skip = |why: &dyn std::fmt::Display| {
         let may_skip = std::env::var_os("BOXLAUNCH_NO_SKIP").is_none_or(|value| value.is_empty());
@@ -14480,7 +14483,7 @@ fn held_launcher_box_under(
         Ok(reading) => panic!("{test}: the launch read {reading:?}: {events:?}"),
         Err(e) => panic!("{test}: driving the launch: {e}: {events:?}"),
     }
-    Some((launching, std::fs::File::from(ends.output)))
+    Some((launching, ends))
 }
 
 /// The kernel setting that refuses this user the namespaces of a box, if
@@ -14513,16 +14516,18 @@ fn user_namespaces_refused() -> Option<&'static str> {
 /// Opens the gate of a recorded launcher box, waits for its script's
 /// `ready` line, and returns the host loop that reaps it and reports its end
 /// as the daemon does ([`crate::box_runtime::boxlaunch_exit`]), with a guard
-/// that ends the box however the test ends.
+/// that ends the box however the test ends. The daemon's ends of the box's
+/// streams stay open until the box ends: a shell may say that a signal ended
+/// its command, and a closed pipe would end the shell there.
 #[cfg(target_os = "linux")]
 fn run_launcher_box(
     launching: boxlaunch::Launching,
-    output: std::fs::File,
+    ends: boxlaunch::PipeEnds,
 ) -> (
     tokio::task::JoinHandle<Result<crate::box_runtime::HostExit, std::io::Error>>,
     KillOnDrop,
 ) {
-    run_launcher_box_recording(launching, output, None)
+    run_launcher_box_recording(launching, ends, None)
 }
 
 /// [`run_launcher_box`] for a box whose first process is a program its spec
@@ -14531,7 +14536,7 @@ fn run_launcher_box(
 #[cfg(target_os = "linux")]
 fn run_launcher_box_recording(
     mut launching: boxlaunch::Launching,
-    output: std::fs::File,
+    ends: boxlaunch::PipeEnds,
     init_end: Option<std::path::PathBuf>,
 ) -> (
     tokio::task::JoinHandle<Result<crate::box_runtime::HostExit, std::io::Error>>,
@@ -14549,12 +14554,15 @@ fn run_launcher_box_recording(
     // The supervisor: ending it ends the box.
     let cleanup = KillOnDrop(launching.pidfd().try_clone_to_owned().unwrap());
     let mut line = String::new();
-    std::io::BufReader::new(output)
+    let mut output = std::io::BufReader::new(std::fs::File::from(ends.output));
+    output
         .read_line(&mut line)
         .expect("read the box's ready line");
+    let streams = (ends.input, output, ends.error);
     assert_eq!(line.trim(), "ready", "the box's program set its trap");
     let entrypoint = crate::traced::spawn_blocking(move || {
         let status = launching.wait()?;
+        drop(streams);
         let first = crate::box_runtime::as_recorded(launching.first_exit(), init_end.as_deref());
         let reason = crate::box_runtime::boxlaunch_exit(status, reading, first, "sh");
         Ok(crate::box_runtime::HostExit {
@@ -14589,14 +14597,11 @@ async fn stop_a_named_launcher_program_under(
     grace: Duration,
     init_end: Option<&std::path::Path>,
 ) -> Option<(super::StopOutcome, crate::box_runtime::HostExit, Duration)> {
-    let (launching, output) = held_launcher_box_under(test, script, init_end)?;
+    let (launching, ends) = held_launcher_box_under(test, script, init_end)?;
     let first = launching.first_pid().unwrap().cast_unsigned();
     let supervisor = launching.pid().cast_unsigned();
-    let (reaping, _cleanup) = run_launcher_box_recording(
-        launching,
-        output,
-        init_end.map(std::path::Path::to_path_buf),
-    );
+    let (reaping, _cleanup) =
+        run_launcher_box_recording(launching, ends, init_end.map(std::path::Path::to_path_buf));
     let processes = crate::box_runtime::BoxProcesses::of_box(first, supervisor);
     assert!(!processes.pids().is_empty(), "the box's program runs");
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
@@ -14766,7 +14771,7 @@ async fn a_stop_leaves_a_named_first_process_that_ignores_sigterm_to_its_grace()
 async fn an_ended_boxs_processes_are_not_a_later_boxs() {
     const TEST: &str = "an_ended_boxs_processes_are_not_a_later_boxs";
     const SCRIPT: &str = "echo ready; sleep 600";
-    let Some((launching, _output)) = held_launcher_box(TEST, SCRIPT) else {
+    let Some((launching, _ends)) = held_launcher_box(TEST, SCRIPT) else {
         return;
     };
     let processes = crate::box_runtime::BoxProcesses::of_box(
@@ -14806,12 +14811,12 @@ async fn an_ended_boxs_processes_are_not_a_later_boxs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_system_call_a_named_first_process_waits_in_can_be_read() {
     const TEST: &str = "the_system_call_a_named_first_process_waits_in_can_be_read";
-    let Some((launching, output)) = held_launcher_box(TEST, "echo ready; exec sleep 600") else {
+    let Some((launching, ends)) = held_launcher_box(TEST, "echo ready; exec sleep 600") else {
         return;
     };
     let first = launching.first_pid().unwrap();
     let supervisor = launching.pid().cast_unsigned();
-    let (entrypoint, _cleanup) = run_launcher_box(launching, output);
+    let (entrypoint, _cleanup) = run_launcher_box(launching, ends);
     let path = format!("/proc/{first}/task/{first}/syscall");
     let waits_in = |text: &str| {
         text.split_ascii_whitespace()
@@ -14843,11 +14848,11 @@ async fn the_system_call_a_named_first_process_waits_in_can_be_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_named_first_process_is_not_ended_by_its_own_sigterm() {
     const TEST: &str = "a_named_first_process_is_not_ended_by_its_own_sigterm";
-    let Some((launching, output)) = held_launcher_box(TEST, "echo ready; kill -TERM $$; exit 5")
+    let Some((launching, ends)) = held_launcher_box(TEST, "echo ready; kill -TERM $$; exit 5")
     else {
         return;
     };
-    let (entrypoint, _cleanup) = run_launcher_box(launching, output);
+    let (entrypoint, _cleanup) = run_launcher_box(launching, ends);
     let exit = entrypoint.await.unwrap().unwrap();
     assert_eq!(
         exit.code, 5,
@@ -14858,12 +14863,12 @@ async fn a_named_first_process_is_not_ended_by_its_own_sigterm() {
 
     let reports = tempfile::tempdir().unwrap();
     let report = reports.path().join("init-end");
-    let Some((launching, output)) =
+    let Some((launching, ends)) =
         held_launcher_box_under(TEST, "echo ready; kill -TERM $$; exit 5", Some(&report))
     else {
         return;
     };
-    let (entrypoint, _cleanup) = run_launcher_box_recording(launching, output, Some(report));
+    let (entrypoint, _cleanup) = run_launcher_box_recording(launching, ends, Some(report));
     let exit = entrypoint.await.unwrap().unwrap();
     let reason = exit.reason.expect("the exit has its reason");
     assert_eq!((exit.code, reason.exit_code), (128 + libc::SIGTERM, None));
