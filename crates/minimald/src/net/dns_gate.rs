@@ -231,8 +231,6 @@ pub(crate) fn answered_on_the_switch(name: &Name) -> bool {
         .is_ok_and(|zone| zone.zone_of_case(name) && name.num_labels() > zone.num_labels())
 }
 
-/// Whether `question` names the box zone in any case, the apex included. The match is on parsed labels, as
-/// [`answered_on_the_switch`]'s is.
 /// Empty admission tables for a box at `lease` that declared `names`. Zone names are never pinned,
 /// so they get no row.
 fn pins_for(
@@ -254,6 +252,8 @@ fn pins_for(
     )
 }
 
+/// Whether `question` names the box zone in any case, the apex included. The match is on parsed labels, as
+/// [`answered_on_the_switch`]'s is.
 fn in_zone(question: &Query) -> bool {
     Name::from_ascii(super::dns::HOSTNAME_SUFFIX).is_ok_and(|zone| zone.zone_of(question.name()))
 }
@@ -806,15 +806,16 @@ impl DnsGate {
                 "refused a resolved name's answers past the per-name cap"
             );
         }
-        let addresses: Vec<Ipv4Addr> = addresses.iter().copied().map(Ipv4Addr::from).collect();
+        let answer: Vec<Ipv4Addr> = addresses.iter().copied().map(Ipv4Addr::from).collect();
         tracing::debug!(
             component = COMPONENT,
             switch_addr = %self.label,
             name,
-            ?addresses,
+            ?answer,
             admitted = admits.admitted,
+            refused = admits.refused,
             window_secs = self.window.as_secs(),
-            "admitted a resolved name's addresses for the window"
+            "admitted addresses from a resolved name's answer for the window"
         );
         true
     }
