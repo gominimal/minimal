@@ -1437,6 +1437,57 @@ EOF
         && ok "an unknown part in kept_from is named with its file" || bad "unknown kept_from exit $status: $out"
 }
 
+# Prints the networking findings of a parts.py JSON report as the text report shows them: the
+# two parts, then the file and line of each import between them.
+networking_findings() {
+    python3 - "$1" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+for f in s["forbidden"]:
+    if f["from_name"] != "networking":
+        continue
+    print(f"parts: `{f['from']}` (networking) imports `{f['to']}`, a part that creates, runs or ends boxes")
+    for site in f["sites"]:
+        print(f"  {site}: `{f['from']}` imports `{f['to']}`")
+for f in s["named_in_cycle"]:
+    if f["name"] == "networking":
+        print(f"parts: `{f['part']}` (networking) is in the daemon's largest import cycle: "
+              + ", ".join(f"`{p}`" for p in f["cycle"]))
+PY
+}
+
+this_tree_keeps_networking_alone() {   # parts.py over the daemon in this checkout
+    local status=0 out found
+    out="$(cd "$root" && python3 "$parts" --json 2>&1 > "$tmp/tree-parts.json")" || status=$?
+    if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
+        bad "the parts check could not read this tree (exit $status): $out"
+        return
+    fi
+    found="$(cd "$root" && networking_findings "$tmp/tree-parts.json")"
+    [ -z "$found" ] && ok "the daemon's networking imports no box part and is in no import cycle" \
+        || bad "the daemon's networking reaches into box code:"$'\n'"$found"
+
+    # The same check over a copy of the daemon whose networking imports a box part.
+    local copy="$tmp/tree-copy"
+    mkdir -p "$copy/crates/minimald" "$copy/metrics"
+    cp -R "$root/crates/minimald/src" "$copy/crates/minimald/src"
+    cp "$root/metrics/parts.toml" "$copy/metrics/parts.toml"
+    local entry=crates/minimald/src/net/mod.rs
+    [ -f "$copy/$entry" ] || entry=crates/minimald/src/net.rs
+    printf '\npub fn reaches_back() {\n    let _ = crate::box_runtime::Unused;\n}\n' >> "$copy/$entry"
+    local line
+    line="$(grep -n 'crate::box_runtime::Unused' "$copy/$entry" | cut -d: -f1)"
+    status=0
+    out="$(cd "$copy" && python3 "$parts" --json 2>&1 > "$tmp/copy-parts.json")" || status=$?
+    [ "$status" -eq 2 ] && ok "a networking import of a box part fails the check on this tree" \
+        || bad "copy exit $status: $out"
+    found="$(networking_findings "$tmp/copy-parts.json")"
+    grep -qxF 'parts: `net` (networking) imports `box_runtime`, a part that creates, runs or ends boxes' <<<"$found" \
+        && ok "the report names the networking part and the box part" || bad "parts not named: $found"
+    grep -qxF "  $entry:$line: \`net\` imports \`box_runtime\`" <<<"$found" \
+        && ok "the report shows the added import with its file and line" || bad "no site for $entry:$line: $found"
+}
+
 nested_inline_modules_are_not_parts() {   # an inline module inside another inline module
     local status=0 out
     out="$(cd "$root" && python3 "$parts" --json --root scripts/metrics/testdata/parts/nested.rs)" || status=$?
@@ -2027,6 +2078,7 @@ all_cases=(
     clippy_strict_unchanged
     named_parts_stay_outside_the_largest_cycle
     networking_imports_no_box_running_part
+    this_tree_keeps_networking_alone
     nested_inline_modules_are_not_parts
     box_name_messages_have_one_definition
     allowed_name_rule_has_one_definition
