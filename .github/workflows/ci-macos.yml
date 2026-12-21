@@ -339,9 +339,9 @@ jobs:
                   } >> "$GITHUB_ENV"
             - name: Codesign minvmd (hypervisor entitlement)
               run: codesign --entitlements crates/minvmd/minvmd.entitlements --force -s - "$TESTBED/bin/minvmd"
-            - name: FFI smoke against real libkrun (no VM boot)
-              # Exercises create_ctx -> set_vm_config -> set_exec through the
-              # safe wrappers via the krun_smoke_child helper. No kernel/rootfs
+            - name: Bring-up smoke against real libkrun (no VM boot)
+              # Exercises create_ctx -> set_vm_config through the
+              # wrapper via the krun_smoke_child helper. No kernel/rootfs
               # env is set, so it takes the bring-up-only path: no
               # krun_start_enter, so the unentitled archive binary suffices —
               # unlike the full-boot harnesses below (which boot via the
@@ -524,8 +524,6 @@ jobs:
                   # LRU-evict the main-branch caches (same policy as the
                   # setup-rust composite).
                   save-if: ${{ github.ref == 'refs/heads/main' }}
-            - name: Provision libkrun (pinned own build)
-              uses: ./.github/actions/setup-libkrun-macos
             - name: Install nextest
               # just too: the test steps below call justfile recipes, so the
               # crate list lives only in the justfile's `scope` variable.
@@ -578,27 +576,30 @@ jobs:
                     printf '%s\n' "$bad" >&2
                     exit 1
                   fi
-            - name: Stage the darwin testbed (shipped bin/../lib layout)
-              # Everything the mini runs, in the layout the installer drops:
-              # bin/minvmd beside lib/libkrun.1.dylib, with the release
-              # pipeline's @rpath rewrite applied so minvmd resolves
-              # @rpath/libkrun.1.dylib via @loader_path/../lib. The rewrite
-              # script also VERIFIES the result (rpath retargeted, only system
-              # libs otherwise), so a broken ship layout reds the PR here — and
-              # the e2e then BOOTS that exact layout, replacing the old static
-              # check on a throwaway copy. The archive carries every minvmd
+            - name: Stage the darwin testbed
+              # Everything the mini runs. libkrun is compiled into minvmd, so
+              # the testbed carries no dylib: minvmd must link only system
+              # libraries (the Hypervisor framework among them), which is
+              # checked here so a stray non-system dependency reds the PR and
+              # not the boot on the mini. The archive carries every minvmd
               # test binary, so the mini's harnesses are selected by the
               # `_integration` convention with no per-test list — a new
               # crates/minvmd/tests/*_integration.rs is picked up with no yaml.
               # The archived crates are the justfile's darwin `scope`.
               run: |
                   set -euo pipefail
-                  mkdir -p testbed/bin testbed/lib
+                  mkdir -p testbed/bin
                   just test-archive testbed/nextest-archive.tar.zst
                   cp target/debug/minvmd testbed/bin/minvmd
                   cp target/debug/min testbed/bin/min
-                  cp "$LIBKRUN_PREFIX/libkrun.1.dylib" testbed/lib/libkrun.1.dylib
-                  scripts/rewrite-macos-linkage.sh testbed/bin/minvmd
+                  otool -L testbed/bin/minvmd
+                  bad="$(otool -L testbed/bin/minvmd | tail -n +2 | awk '{print $1}' \
+                    | grep -vE '^(/usr/lib/|/System/)' || true)"
+                  if [ -n "$bad" ]; then
+                    echo "::error::minvmd links non-system libraries:" >&2
+                    printf '%s\n' "$bad" >&2
+                    exit 1
+                  fi
             - name: Upload darwin testbed
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
               with:
