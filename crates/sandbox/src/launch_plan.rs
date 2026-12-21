@@ -6119,6 +6119,71 @@ int main(int argc, char **argv) {
         .await;
     }
 
+    /// A run whose caller's stdout fails ends with that error at once: it
+    /// does not wait for the program to close its stderr too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_output_write_ends_the_run() {
+        failed_output_write("a_failed_output_write_ends_the_run", Through::Launcher).await;
+    }
+
+    /// The same of hakoniwa's run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_output_write_ends_a_hakoniwa_run() {
+        failed_output_write(
+            "a_failed_output_write_ends_a_hakoniwa_run",
+            Through::Hakoniwa,
+        )
+        .await;
+    }
+
+    /// Runs a program that writes without end to a stdout nobody can read,
+    /// and expects the write's error.
+    async fn failed_output_write(name: &str, through: Through) {
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("run-output-failed")
+            .with_launcher(crate::config::BoxLauncherChoice::Hakoniwa)
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false)
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let invocations = vec![crate::config::Invocation {
+            executable: "probe".to_owned(),
+            args: vec!["flood".to_owned()],
+            envs: std::collections::HashMap::default(),
+        }];
+        let (mut closed, reader) = tokio::io::duplex(1);
+        drop(reader);
+        // Cancelled when the run is late, so that a failure leaves no program behind.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let late = cancel.clone();
+        let watchdog = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            late.cancel();
+        });
+        let (out, err) = (Some(&mut closed), None::<&mut Vec<u8>>);
+        let result = match through {
+            Through::Hakoniwa => sandbox.run_with_cancel(invocations, out, err, cancel).await,
+            Through::Launcher | Through::Chosen => {
+                sandbox.run_launched(invocations, out, err, cancel).await
+            }
+        };
+        watchdog.abort();
+        assert!(
+            matches!(&result, Err(Error::IO("writing to stdout writer", _, _))),
+            "{result:?}"
+        );
+    }
+
     /// Cancels a run whose box floods a writer that takes one byte, and
     /// expects the run to end as cancelled.
     async fn cancelled_with_its_output_unread(name: &str, through: Through) {

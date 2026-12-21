@@ -1088,12 +1088,21 @@ impl<C: Channel> Sandbox<C> {
                     }
                     return Err(Error::Execution(ExecutionError::Cancelled));
                 }
-                (stdout_fwd_res, stderr_fwd_res) = async { tokio::join!(stdout_fwd, stderr_fwd) } => {
+                forwarded = async { tokio::try_join!(stdout_fwd, stderr_fwd) } => {
+                    // The other stream may stay open for as long as the
+                    // program runs, so the box is ended here and the readers
+                    // below see the end of its pipes.
+                    if forwarded.is_err() {
+                        if let Err(error) = launching.end(&mut telemetry) {
+                            tracing::debug!(%error, "ending a box after an output error");
+                        }
+                        stdout_rx.close();
+                        stderr_rx.close();
+                    }
                     // Drained pipes need not mean an ended box: a program can
                     // close its output and run on. Its end is awaited where a
                     // cancel is still heard, so the reap below does not block.
-                    if stdout_fwd_res.is_ok()
-                        && stderr_fwd_res.is_ok()
+                    if forwarded.is_ok()
                         && !ended_before_cancel(&launching, &cancel).await
                     {
                         let ended = launching.end(&mut telemetry);
@@ -1129,8 +1138,7 @@ impl<C: Channel> Sandbox<C> {
                         })??;
                         self.stdout = stdout_file;
                         self.stderr = stderr_file;
-                        stdout_fwd_res?;
-                        stderr_fwd_res?;
+                        forwarded?;
 
                         // The pipes are drained, so the box should have ended.
                         let status = launching

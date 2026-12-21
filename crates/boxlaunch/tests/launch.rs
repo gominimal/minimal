@@ -2788,6 +2788,47 @@ fn stopping_a_command_on_a_given_terminal_ends_the_jobs_of_its_session() {
     a_stop_ends_the_jobs_of_the_session(&the_box, command, master);
 }
 
+/// A stop with `SIGKILL` ends the jobs of the session as well, though the
+/// supervisor reaps the shell as soon as it has ended it.
+#[test]
+fn a_kill_of_a_command_on_a_terminal_ends_the_jobs_of_its_session() {
+    let name = "a_kill_of_a_command_on_a_terminal_ends_the_jobs_of_its_session";
+    if !a_command_may_join(name) {
+        return;
+    }
+    let Some(the_box) = a_running_box(name) else {
+        return;
+    };
+    // Whether the shell was reaped before its session was looked up differs
+    // from run to run.
+    for round in 0..10 {
+        let (master, slave) = a_terminal_of_the_daemons();
+        let mut command = the_box
+            .join(
+                &shell_spec(TWO_JOBS),
+                Streams::given_terminal(slave).unwrap(),
+            )
+            .unwrap();
+        let mut events: Vec<String> = Vec::new();
+        assert_eq!(
+            command.drive(&mut events).unwrap(),
+            Launch::Started,
+            "{events:?}"
+        );
+        read_terminal_until(&master, "ignoring");
+        let jobs = children_once(command.first_pid().unwrap(), 2);
+        assert_eq!(jobs.len(), 2, "{jobs:?}");
+        command.stop(libc::SIGKILL).unwrap();
+        for job in jobs {
+            assert!(ends_soon(job), "round {round}: a job still runs");
+        }
+        let exit = command.wait().unwrap();
+        assert_eq!(exit.code(), Some(128 + libc::SIGKILL), "{exit:?}");
+        // Open until here, so that no hangup ended the jobs.
+        drop(master);
+    }
+}
+
 /// A shell with job control and two jobs. The second job says so once it
 /// ignores the signal: before that it would end at it like the first.
 const TWO_JOBS: &str =
@@ -6770,6 +6811,40 @@ fn the_gate_waits_until_the_daemon_is_attached() {
         Launch::Started,
         "{events:?}"
     );
+}
+
+/// A tap taken over after the launch has reported every stage before its
+/// gate: `drive_with` attaches it and stops at the gate the daemon holds,
+/// where the launch reports nothing more.
+#[test]
+fn a_late_attach_stops_at_a_held_gate() {
+    let name = "a_late_attach_stops_at_a_held_gate";
+    let spec = sleep_spec("30")
+        .with_network(own_ip(BOX_GATEWAY, Ipv6::Off))
+        .with_held_gate();
+    let Some(mut launching) = start(name, &spec) else {
+        return;
+    };
+    let mut events: Vec<String> = Vec::new();
+    while launching.reading() != Launch::Expecting(Stage::GateOpen) {
+        assert!(launching.step(&mut events).unwrap(), "{events:?}");
+    }
+    assert!(launching.tap_ready(), "{events:?}");
+    let (done, returned) = mpsc::channel();
+    let driving = std::thread::spawn(move || {
+        let mut events: Vec<String> = Vec::new();
+        let reading = launching.drive_with(&mut events, |_tap| Ok(()));
+        let held = launching.held_at_its_gate();
+        // The test may have given up on this.
+        let _late = done.send(());
+        (launching, reading, held)
+    });
+    returned
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the drive returns with the launch at its gate");
+    let (_launching, reading, held) = driving.join().unwrap();
+    assert_eq!(reading.unwrap(), Launch::Expecting(Stage::GateOpen));
+    assert!(held);
 }
 
 /// A launch that hands over a tap is not driven blind: `drive` stops with

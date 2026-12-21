@@ -34,11 +34,6 @@ use std::time::Duration;
 
 use boxplan::status::Launch;
 
-/// How long the host reads on for a released program's exec before it goes
-/// back to its loop: the drop and the exec take a few system calls. What is
-/// not read by then is read at the box's end.
-const PROGRAM_START_GRACE: Duration = Duration::from_millis(250);
-
 use sandbox::config::BOX_LAUNCHER_ENV;
 
 /// A refusal of the sandbox's plan, which names its feature itself, with
@@ -143,18 +138,21 @@ impl Drop for BoxlaunchBackend {
 }
 
 impl BoxlaunchBackend {
-    /// Reads what the launch has reported since it was last read, waiting
-    /// no longer than `within` for more. A launch released from a held gate
-    /// reports its drop and its exec after the launch returned; nothing it
-    /// reports there asks anything of the daemon, so the host never waits
-    /// on it for long. The first time the launch reads as started, what
-    /// took effect for its first process is said, as at a launch that ran
-    /// straight through.
-    fn read_on(&mut self, within: Duration) {
+    /// Reads what the launch has reported since it was last read, without
+    /// waiting for more, and returns whether it may report more. A launch
+    /// released from a held gate reports its drop and its exec after the
+    /// launch returned; nothing it reports there asks anything of the
+    /// daemon. The first time the launch reads as started, what took effect
+    /// for its first process is said, as at a launch that ran straight
+    /// through.
+    fn read_on(&mut self) -> bool {
         if self.reading == Launch::Started {
-            return;
+            return false;
         }
-        match self.launching.drive_within(&mut self.telemetry, within) {
+        match self
+            .launching
+            .drive_within(&mut self.telemetry, Duration::ZERO)
+        {
             Ok(reading) => {
                 self.reading = reading;
                 if reading == Launch::Started
@@ -162,8 +160,12 @@ impl BoxlaunchBackend {
                 {
                     self.telemetry.confirm(pid);
                 }
+                matches!(reading, Launch::Ready | Launch::Expecting(_))
             }
-            Err(e) => tracing::warn!(error = %e, "reading the box launcher's launch"),
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the box launcher's launch");
+                false
+            }
         }
     }
 
@@ -171,7 +173,7 @@ impl BoxlaunchBackend {
         if self.exit.is_none() {
             let status = self.launching.wait()?;
             // The box is gone, and the pipe holds all it will ever say.
-            self.read_on(Duration::ZERO);
+            self.read_on();
             self.telemetry
                 .supervisor_exit(status, self.reading == Launch::Started);
             self.exit = Some(boxlaunch_exit(
@@ -220,12 +222,14 @@ impl ProcessBackend for BoxlaunchBackend {
 
     /// The daemon's word on a gate the launch holds for a program the spec
     /// names: the gate opens, when the kernel's bookkeeping says it
-    /// is owed (`boxplan::duty`, theorem G4), and the launch is read on to
-    /// its program for a moment. Nothing for a box that was not held, and
-    /// nothing the second time.
+    /// is owed (`boxplan::duty`, theorem G4). Nothing for a box that was not
+    /// held, and nothing the second time.
     fn release_program(&mut self) {
         self.launching.release(&mut self.telemetry);
-        self.read_on(PROGRAM_START_GRACE);
+    }
+
+    fn program_start_read(&mut self) -> bool {
+        !self.read_on()
     }
 
     /// At the level the hakoniwa backend logs the same end

@@ -508,8 +508,8 @@ enum First {
     Known { pid: libc::pid_t, pidfd: OwnedFd },
     /// The process had ended, and been reaped, before the daemon looked.
     Ended { pid: libc::pid_t },
-    /// The supervisor named a pid that does not name the first process of a
-    /// pid namespace: the daemon cannot say what it names.
+    /// The supervisor named a pid that does not name a process it is the
+    /// parent of: the daemon cannot say what it names.
     Lost { pid: libc::pid_t },
 }
 
@@ -1160,18 +1160,21 @@ fn pidfd_open(pid: libc::pid_t) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Whether `pid` names a process of a pid namespace below this one, its
-/// `NSpid` line having more than one entry, that is the namespace's first
-/// (`first`: the line ends in 1) or is not, as a command that joined a box
-/// is not.
-fn is_in_a_namespace_below(pid: libc::pid_t, first: bool) -> bool {
-    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
-        return false;
-    };
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("NSpid:"))
-        .is_some_and(|ids| {
+/// Whether `pid` names the process `supervisor` made for a box
+/// ([`says_the_supervisors`]).
+fn is_the_supervisors(pid: libc::pid_t, supervisor: libc::pid_t, first: bool) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .is_ok_and(|status| says_the_supervisors(&status, supervisor, first))
+}
+
+/// Whether `status`, the text of a `/proc/<pid>/status`, is of a child of
+/// `supervisor` in a pid namespace below this one, its `NSpid` line having
+/// more than one entry, that is the namespace's first (`first`: the line
+/// ends in 1) or is not, as a command that joined a box is not.
+fn says_the_supervisors(status: &str, supervisor: libc::pid_t, first: bool) -> bool {
+    let line = |name: &str| status.lines().find_map(|line| line.strip_prefix(name));
+    line("PPid:").and_then(|parent| parent.trim().parse().ok()) == Some(supervisor)
+        && line("NSpid:").is_some_and(|ids| {
             let ids: Vec<&str> = ids.split_whitespace().collect();
             ids.len() > 1 && (ids.last() == Some(&"1")) == first
         })
@@ -1547,6 +1550,9 @@ impl Launching {
             if let Some(tap) = self.take_tap() {
                 attach(tap)?;
                 self.attached(sink);
+                // A launch whose caller had read on past its network may now
+                // stand at a held gate, where it reports nothing more.
+                continue;
             }
             if !self.step(sink)? {
                 break;
@@ -1782,6 +1788,17 @@ impl Launching {
     /// with the group already signalled.
     pub fn stop(&mut self, signal: libc::c_int) -> io::Result<()> {
         let byte = self.signal_byte(signal)?;
+        if signal == libc::SIGKILL {
+            // This signal also ends the stop: the supervisor reaps the
+            // command, whose number then names the session no more.
+            let session = if self.on_a_terminal {
+                self.signal_the_session(signal)
+            } else {
+                Ok(())
+            };
+            self.tell_the_supervisor(byte | STOP)?;
+            return session;
+        }
         self.tell_the_supervisor(byte | STOP)?;
         if self.on_a_terminal {
             self.signal_the_session(signal)?;
@@ -2051,11 +2068,11 @@ impl Launching {
     ///
     /// The supervisor is the process's parent and reaps it only as its own
     /// last act, so the pid it names is that process until then. Where the
-    /// supervisor is already gone and the pid was given to something else,
-    /// the check that the pid names the first process of a pid namespace
-    /// refuses every process but another namespace's first.
-    /// (Handing over the supervisor's own pidfd needs a socket, which the
-    /// control channel becomes with the network stage.)
+    /// supervisor is already gone the pid may have been given to something
+    /// else. The process is therefore taken only while its parent is the
+    /// supervisor, whose own pid is given to nothing else until this handle
+    /// reaps it. The parent is read after the descriptor is opened, so a pid
+    /// given away between the two is refused as well.
     fn learn_first(&mut self) {
         let Some(mut info) = self.info.take() else {
             return;
@@ -2066,7 +2083,9 @@ impl Launching {
         }
         let pid = libc::pid_t::from_ne_bytes(bytes);
         self.first = match pidfd_open(pid) {
-            Ok(pidfd) if is_in_a_namespace_below(pid, !self.joined) => First::Known { pid, pidfd },
+            Ok(pidfd) if is_the_supervisors(pid, self.pid, !self.joined) => {
+                First::Known { pid, pidfd }
+            }
             Ok(_) => First::Lost { pid },
             Err(_) => First::Ended { pid },
         };
@@ -2165,10 +2184,29 @@ mod tests {
     #[test]
     fn a_process_of_this_namespace_is_in_none_below_it() {
         let ours = libc::pid_t::try_from(std::process::id()).unwrap();
-        assert!(!is_in_a_namespace_below(ours, true));
-        assert!(!is_in_a_namespace_below(ours, false));
-        assert!(!is_in_a_namespace_below(libc::pid_t::MAX, true));
-        assert!(!is_in_a_namespace_below(libc::pid_t::MAX, false));
+        // SAFETY: getppid has no preconditions and cannot fail.
+        let parent = unsafe { libc::getppid() };
+        for first in [true, false] {
+            assert!(!is_the_supervisors(ours, parent, first));
+            assert!(!is_the_supervisors(libc::pid_t::MAX, parent, first));
+        }
+    }
+
+    /// The first process of another box, which a pid given away may name,
+    /// has another parent.
+    #[test]
+    fn only_a_child_of_the_supervisor_is_its_boxs_process() {
+        let status = |parent: &str, ids: &str| {
+            format!("Name:\tsh\nPid:\t41\nPPid:\t{parent}\nNSpid:\t{ids}\n")
+        };
+        assert!(says_the_supervisors(&status("40", "41\t1"), 40, true));
+        assert!(!says_the_supervisors(&status("39", "41\t1"), 40, true));
+        assert!(!says_the_supervisors(&status("1", "41\t1"), 40, true));
+        assert!(!says_the_supervisors(&status("40", "41\t1"), 40, false));
+        assert!(says_the_supervisors(&status("40", "41\t7"), 40, false));
+        assert!(!says_the_supervisors(&status("39", "41\t7"), 40, false));
+        assert!(!says_the_supervisors(&status("40", "41"), 40, true));
+        assert!(!says_the_supervisors("NSpid:\t41\t1\n", 40, true));
     }
 
     /// A `stat` line gives the group and the session whatever the program

@@ -3162,7 +3162,16 @@ impl<C: Channel> Sandbox<C> {
                     }
                     return Err(Error::Execution(ExecutionError::Cancelled));
                 }
-                (stdout_fwd_res, stderr_fwd_res) = async { tokio::join!(stdout_fwd, stderr_fwd) } => {
+                forwarded = async { tokio::try_join!(stdout_fwd, stderr_fwd) } => {
+                    // The other stream may stay open for as long as the program runs, so the
+                    // program is ended here and the readers below see the end of its pipes.
+                    if forwarded.is_err() {
+                        if let Err(error) = child.kill() {
+                            tracing::debug!(%error, "killing an invocation after an output error");
+                        }
+                        stdout_rx.close();
+                        stderr_rx.close();
+                    }
                     // An early error return from the closure leaves the child unreaped, and it may
                     // still run.
                     let mut reaped = false;
@@ -3177,8 +3186,7 @@ impl<C: Channel> Sandbox<C> {
                         self.stdout = stdout_file;
                         self.stderr = stderr_file;
 
-                        stdout_fwd_res?;
-                        stderr_fwd_res?;
+                        forwarded?;
 
                         let status = child
                             .wait()

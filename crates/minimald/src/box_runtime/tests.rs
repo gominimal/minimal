@@ -2442,6 +2442,9 @@ async fn a_released_terminal_program_s_output_reaches_the_client_before_its_end(
 struct HeldProgramBackend {
     child: MockBackend,
     released: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// What the backend answers when the host reads whether the program
+    /// started.
+    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ProcessBackend for HeldProgramBackend {
@@ -2465,12 +2468,17 @@ impl ProcessBackend for HeldProgramBackend {
         self.released
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
+
+    fn program_start_read(&mut self) -> bool {
+        self.started.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// A launcher whose box's program is held by its process and by no gate of
 /// the launch's.
 struct HeldProgramLauncher {
     released: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The program is a shell held for its first attach
     /// ([`Launched::shell_held`]).
     shell_held: bool,
@@ -2507,6 +2515,7 @@ impl BoxLauncher for HeldProgramLauncher {
             process: HostProcess::new(HeldProgramBackend {
                 child: MockBackend { child },
                 released: self.released,
+                started: self.started,
             }),
             guard: (),
             net_guard: None,
@@ -2532,6 +2541,7 @@ async fn the_host_tells_a_process_that_holds_its_program_when_to_start_it() {
     let (handle, task, _) = Host::spawn(
         HeldProgramLauncher {
             released: released.clone(),
+            started: std::sync::Arc::new(true.into()),
             shell_held: false,
         },
         HostParams {
@@ -2564,6 +2574,59 @@ async fn the_host_tells_a_process_that_holds_its_program_when_to_start_it() {
     assert_eq!(told(), 1, "a host that ends tells nothing more");
 }
 
+/// The host answers a release once the program's start is read, and leaves
+/// the thread to other tasks until then. The runtime has one worker, so the
+/// task that marks the start runs only if the host lets go of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn the_wait_for_a_released_programs_start_holds_no_worker() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (handle, task, _) = Host::spawn(
+        HeldProgramLauncher {
+            released: released.clone(),
+            started: started.clone(),
+            shell_held: false,
+        },
+        HostParams {
+            name: "test-session".to_string(),
+            username: "user".to_string(),
+            paths: test_paths(),
+            sz: DEFAULT_SIZE,
+            channel: None,
+            control: None,
+            delta: None,
+            archives_dir: std::env::temp_dir(),
+            holds_host_row: false,
+            ends_with_entrypoint: false,
+            box_id: boxes::BoxId::nil(),
+            composition: Some(bare_composition()),
+            connection_env: ConnectionEnv::new(),
+            #[cfg(target_os = "linux")]
+            name_marker: None,
+        },
+    )
+    .await
+    .expect("host");
+    let starter = crate::traced::spawn({
+        let (released, started) = (released.clone(), started.clone());
+        async move {
+            while released.load(SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            started.store(true, SeqCst);
+        }
+    });
+    handle.release_program().await.expect("the host answers");
+    assert!(
+        started.load(SeqCst),
+        "the host answered before it read the program's start"
+    );
+    starter.await.expect("the task that marks the start");
+    handle.kill(false).await.expect("the host takes the kill");
+    let _ = task.await;
+}
+
 /// A launch minted only for hooks under the box launcher holds its shell at
 /// the launch's own gate ([`Launched::shell_held`]). The box actor's release
 /// after the launch leaves it there, and the first attach opens it, once.
@@ -2573,6 +2636,7 @@ async fn the_host_holds_a_hook_launchs_shell_for_its_first_attach() {
     let (handle, task, _) = Host::spawn(
         HeldProgramLauncher {
             released: released.clone(),
+            started: std::sync::Arc::new(true.into()),
             shell_held: true,
         },
         HostParams {

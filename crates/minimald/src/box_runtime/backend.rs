@@ -60,6 +60,12 @@ pub(crate) trait BoxProcess: Send + 'static {
     /// [`Launched::program_gate`](super::Launched), on the box actor's word.
     /// Nothing to do for a box held by that gate alone.
     fn release_program(&mut self) {}
+    /// Reads, without waiting, what the launch has said since
+    /// [`Self::release_program`]: true once it has said whether the program
+    /// started, or has nothing more to say.
+    fn program_start_read(&mut self) -> bool {
+        true
+    }
 }
 
 /// A backend's answer to a reap.
@@ -88,6 +94,10 @@ pub(crate) trait ProcessBackend: Send + 'static {
     /// See [`BoxProcess::release_program`]; nothing unless the backend holds
     /// the program itself.
     fn release_program(&mut self) {}
+    /// See [`BoxProcess::program_start_read`].
+    fn program_start_read(&mut self) -> bool {
+        true
+    }
 }
 
 /// The level a box's exit is logged at.
@@ -181,6 +191,10 @@ impl<B: ProcessBackend> BoxProcess for HostProcess<B> {
 
     fn release_program(&mut self) {
         self.backend.release_program();
+    }
+
+    fn program_start_read(&mut self) -> bool {
+        self.backend.program_start_read()
     }
 }
 
@@ -427,6 +441,13 @@ impl ProcessBackend for LaunchBackend {
         match self {
             Self::Hakoniwa(b) => b.release_program(),
             Self::Boxlaunch(b) => b.release_program(),
+        }
+    }
+
+    fn program_start_read(&mut self) -> bool {
+        match self {
+            Self::Hakoniwa(b) => b.program_start_read(),
+            Self::Boxlaunch(b) => b.program_start_read(),
         }
     }
 }

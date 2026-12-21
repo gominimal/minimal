@@ -361,6 +361,12 @@ pub(crate) fn placed_injection_command(
 /// reap does not return, so this line is then the stuck host's only record above debug.
 const REAP_AFTER_EIO_NOTICE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long the host reads on for a released program's exec before it goes
+/// back to its loop.
+const PROGRAM_START_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+/// How often it reads meanwhile.
+const PROGRAM_START_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+
 /// The most the host reads from a terminal's master once its process is reaped
 /// ([`Host::read_terminal_rest`]). This bounds only a writer that outlived the process in the box,
 /// which must not hold the loop's exit.
@@ -1696,6 +1702,18 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         killed
     }
 
+    /// Lets a program held by the launch's own gate start, and waits, without
+    /// holding the thread, until the launch has said whether it did: the
+    /// drop and the exec take a few system calls. What is not read within
+    /// [`PROGRAM_START_GRACE`] is read at the box's end.
+    async fn release_held_program(&mut self) {
+        self.process.release_program();
+        let given_up = tokio::time::Instant::now() + PROGRAM_START_GRACE;
+        while !self.process.program_start_read() && tokio::time::Instant::now() < given_up {
+            tokio::time::sleep(PROGRAM_START_POLL).await;
+        }
+    }
+
     /// Answers the launch's release of the program, and starts the hold of
     /// an entrypoint's output on pipes over from now
     /// ([`pipes::FIRST_RELAY_WAIT`]), unless the launch said a run takes
@@ -2085,7 +2103,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         // own gate, which its process holds. A shell held
                         // there for its first attach stays.
                         if !self.shell_held {
-                            self.process.release_program();
+                            self.release_held_program().await;
                         }
                         // A task run takes the entrypoint's streams after
                         // the launch returns. Its launch said so before this
@@ -2612,7 +2630,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                 session = %self.box_name,
                 "released the hook-launched session shell to start for the attaching client"
             );
-            self.process.release_program();
+            self.release_held_program().await;
         }
 
         // After the binding is installed and sized, so a hook writing to
