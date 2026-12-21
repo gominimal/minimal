@@ -12477,6 +12477,37 @@ mod tests {
     }
 
     #[test]
+    fn hand_out_draws_never_drawn_before_returned() {
+        let registry = BoxRegistry::new(carved());
+        let drawn: Vec<_> = (0..2)
+            .map(|index| {
+                let row = register_carved(&registry, &format!("box{index}"))
+                    .expect("the carved run has free addresses");
+                registry.table().mark_attributed(row.switch_addr().octets());
+                row
+            })
+            .collect();
+        let returned = &drawn[0];
+        destroy(&registry, returned);
+        registry.advance_clock(SWITCH_REUSE_QUARANTINE);
+
+        let next = register_carved(&registry, "next").expect("the carved run has free addresses");
+        assert_ne!(
+            next.switch_addr(),
+            returned.switch_addr(),
+            "a returned address waits while never-drawn addresses remain"
+        );
+        assert!(
+            drawn
+                .iter()
+                .all(|row| row.switch_addr() != next.switch_addr()),
+            "the next address is one never drawn"
+        );
+        let (first, last) = hand_out_run(carved());
+        assert!((first..=last).contains(&u32::from(next.switch_addr())));
+    }
+
+    #[test]
     fn refused_registration_returns_its_switch_address() {
         let registry = BoxRegistry::new(SUBNET);
         let mut withdrawn = registry.table().subscribe_row_withdrawals();
