@@ -140,6 +140,10 @@
 #                                    its xn-- form looks it up and connects
 #                                    to it; example.com in the same list
 #                                    tells weather from a refusal
+#   common_clients_resolve_an_allowed_name
+#                                    curl, git, npm and pip in a box each
+#                                    look up a name on the box's allow
+#                                    list and get an answer
 #   same_connection_same_answer      a box opens the same three connections
 #                                    on native Linux and in a VM, and each
 #                                    is refused with the reason name the
@@ -9455,6 +9459,150 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     echo "allowed xn-- name proof OK (a box whose allow list holds $XN_NAME looks it up and connects to it)"
   else
     not_run allowed_xn_name_connects "example.com, the control in the allow list, did not answer, so the $XN_NAME lookup did not run"
+  fi
+  echo "::endgroup::"
+  fi
+fi
+}
+
+# ---------------------------------------------------------------------------
+# curl, git, npm and pip in a box each look up a name on the box's allow list
+# and get an answer, on native Linux and in a VM. Each client reaches DNS
+# through its own resolver library, so each sends its own questions. A
+# client's lookup failed when its error names a resolve failure: curl exit 6,
+# git "Could not resolve host", npm ENOTFOUND or EAI_AGAIN, pip a name
+# resolution error. Any other result means the name was answered, and the
+# case prints the exit code beside it. example.com is the control: when it
+# does not answer, the network is down and the case does not run.
+CC_CLIENTS="curl git npm pip"
+CC_HOSTS="raw.githubusercontent.com github.com registry.npmjs.org pypi.org files.pythonhosted.org"
+cc_cleanup() {
+  [ -n "$CC_SID" ] && { mnl box rm --force "$CC_SID" >/dev/null 2>&1 || true; }
+  CC_SID=""
+  rm -rf "$CC_SEED_DIR"; CC_SEED_DIR=""
+}
+cc_lane() { if [ -n "$E2E_VM" ]; then echo "in a VM"; else echo "on native Linux"; fi; }
+# The host a client looks up, and the command that makes it look it up.
+cc_host() {
+  case "$1" in
+    curl) echo raw.githubusercontent.com ;;
+    git) echo github.com ;;
+    npm) echo registry.npmjs.org ;;
+    pip) echo pypi.org ;;
+  esac
+}
+cc_command() {
+  case "$1" in
+    curl) echo "curl -sS --max-time 30 -o /dev/null https://raw.githubusercontent.com/" ;;
+    git) echo "timeout 60 git ls-remote https://github.com/git/git HEAD" ;;
+    npm) echo "timeout 60 npm view --registry=https://registry.npmjs.org/ --fetch-retries=0 npm version" ;;
+    pip) echo "timeout 60 python3 -m pip download --no-deps --no-cache-dir --retries 0 --timeout 30 -d /tmp/cc-pip pip" ;;
+  esac
+}
+# Whether a client's exit code ($2) and stderr file ($3) name a resolve failure.
+cc_lookup_failed() {
+  case "$1" in
+    curl) [ "$2" -eq 6 ] ;;
+    git) grep -qi "could not resolve host" "$3" ;;
+    npm) grep -qE "ENOTFOUND|EAI_AGAIN" "$3" ;;
+    pip) grep -qiE "NameResolutionError|Name or service not known|Temporary failure in name resolution|Failed to resolve" "$3" ;;
+  esac
+}
+# The daemon log lines that name $1: minvmd's log on a VM lane, minimald's file
+# log on a native one.
+cc_log_lines() {
+  if [ -n "$E2E_VM" ]; then
+    minvmd_log_lines "$1" | tail -n 5
+  else
+    find "$XDG_STATE_HOME/minimal/logs" -name 'minimald.log.*' -type f \
+      -exec grep -h -- "$1" {} + 2>/dev/null | tail -n 5
+  fi
+}
+# Runs client $1 in the box up to three times while its lookup fails. Leaves
+# the last exit code in cc_rc and returns 1 when every lookup failed.
+cc_lookup() {
+  local try cmd
+  cmd="$(cc_command "$1")"
+  for try in 1 2 3; do
+    mnl box exec "$CC_SID" -- sh -c "$cmd" >/dev/null 2>"$WORK/cc-$1.err"
+    cc_rc=$?
+    echo "exec: min box exec $CC_SID -- $cmd (attempt $try) -> exit $cc_rc"
+    cc_lookup_failed "$1" "$cc_rc" "$WORK/cc-$1.err" || return 0
+    [ "$try" -lt 3 ] && sleep "$((try * 3))"
+  done
+  return 1
+}
+proof_common_clients_resolve_an_allowed_name() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  if [ -z "${MINVMD_GVPROXY_BIN:-}" ] && [ -z "$E2E_NATIVE_SWITCH" ]; then
+    not_run common_clients_resolve_an_allowed_name "no switch staged: neither MINVMD_GVPROXY_BIN (VM) nor E2E_NATIVE_SWITCH (native) is set"
+  else
+  echo "::group::common clients resolve an allowed name proof"
+  native_switch_daemon
+  CC_SEED_DIR="$(hook_mktemp /tmp/mnlcc.XXXXXX)"
+  cc_allow="\"example.com\""
+  for cc_h in $CC_HOSTS; do cc_allow="$cc_allow, \"$cc_h\""; done
+  {
+    hook_seed_preamble
+    printf '\n[defaults.session]\npackages = ["base", "coreutils", "ca-certificates", "curl", "git", "nodejs", "python"]\n'
+    printf '\n[box_types.ccsess]\nextends = "session"\n'
+    printf '\n[box_types.ccsess.defaults.network]\nmode = "own_ip"\negress = { allow_dns_hosts = [%s] }\n' "$cc_allow"
+    printf '\n[boxes.e2e-cc]\ntype = "ccsess"\n'
+  } > "$CC_SEED_DIR/minimal.toml"
+  mkdir "$CC_SEED_DIR/.git"
+
+  CC_SID="$(cd "$CC_SEED_DIR" && mnl box start e2e-cc --detach --no-input --name e2e-cc \
+    2>"$WORK/cc-start.err")" || {
+    echo "::error::'min box start e2e-cc' did not start a box with curl, git, npm and pip $(cc_lane)"
+    echo "--- stderr ---"; cat "$WORK/cc-start.err" 2>/dev/null || true
+    CC_SID=""
+    cc_cleanup
+    fail
+  }
+  CC_SID="$(printf '%s\n' "$CC_SID" | tail -n1 | tr -d '\r')"
+  echo "min box start e2e-cc: box $CC_SID"
+
+  for cc_c in $CC_CLIENTS; do
+    cc_bin="$cc_c"
+    [ "$cc_c" = pip ] && cc_bin="python3"
+    if ! mnl box exec "$CC_SID" -- sh -c "command -v $cc_bin" >/dev/null 2>"$WORK/cc-which.err"; then
+      echo "::error::the box has no $cc_bin, so $cc_c cannot look up $(cc_host "$cc_c") $(cc_lane)"
+      cat "$WORK/cc-which.err" 2>/dev/null || true
+      cc_cleanup
+      fail
+    fi
+  done
+
+  cc_proven=""
+  if ! mnl box exec "$CC_SID" -- curl -sS --max-time 30 -o /dev/null https://example.com \
+      >/dev/null 2>"$WORK/cc-control.err" \
+    && ! mnl box exec "$CC_SID" -- curl -sS --max-time 30 -o /dev/null https://example.com \
+      >/dev/null 2>>"$WORK/cc-control.err"; then
+    echo "::warning::the box could not reach https://example.com, the control in its allow list, in 2 attempts $(cc_lane); the client lookups are skipped as weather"
+    cat "$WORK/cc-control.err" 2>/dev/null || true
+  else
+    for cc_c in $CC_CLIENTS; do
+      cc_h="$(cc_host "$cc_c")"
+      if cc_lookup "$cc_c"; then
+        echo "$cc_c looked up $cc_h $(cc_lane) and got an answer (exit $cc_rc)"
+      else
+        echo "::error::$cc_c could not look up $cc_h $(cc_lane), and the box's allow list holds it: '$(cc_command "$cc_c")' failed its lookup 3 times (last exit $cc_rc)"
+        echo "--- $cc_c stderr ---"; cat "$WORK/cc-$cc_c.err" 2>/dev/null || true
+        echo "--- daemon log lines that name $cc_h ---"
+        cc_log_lines "$cc_h" || true
+        cc_cleanup
+        fail
+      fi
+      echo "--- daemon log lines that name $cc_h ---"
+      cc_log_lines "$cc_h" || true
+    done
+    cc_proven=1
+  fi
+  cc_cleanup
+  if [ -n "$cc_proven" ]; then
+    echo "common clients proof OK (curl, git, npm and pip each looked up an allowed name $(cc_lane))"
+  else
+    not_run common_clients_resolve_an_allowed_name "example.com, the control in the allow list, did not answer, so the client lookups did not run"
   fi
   echo "::endgroup::"
   fi
@@ -36144,6 +36292,7 @@ case "${1:-}" in
     proof_task_network_inherits_session
     proof_project_box_type_network
     proof_allowed_xn_name_connects
+    proof_common_clients_resolve_an_allowed_name
     proof_same_connection_same_answer
     proof_box_start_attaches_a_box_entry
     proof_box_exit_names_the_exit
@@ -36274,7 +36423,7 @@ case "${1:-}" in
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
   lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | attached_box_runs_past_its_timeout | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | in_box_task_run_interrupt | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
-    | project_box_type_network | allowed_xn_name_connects | same_connection_same_answer | box_start_attaches_a_box_entry | box_exit_names_the_exit | project_task_box_type \
+    | project_box_type_network | allowed_xn_name_connects | common_clients_resolve_an_allowed_name | same_connection_same_answer | box_start_attaches_a_box_entry | box_exit_names_the_exit | project_task_box_type \
     | started_box_matches_its_preview \
     | shell_exit_keeps_unpushed_commits \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
@@ -36360,7 +36509,7 @@ case "${1:-}" in
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
     echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop attached_box_runs_past_its_timeout session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity in_box_task_run_interrupt box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
-    echo "         project_box_type_network allowed_xn_name_connects same_connection_same_answer box_start_attaches_a_box_entry box_exit_names_the_exit project_task_box_type"
+    echo "         project_box_type_network allowed_xn_name_connects common_clients_resolve_an_allowed_name same_connection_same_answer box_start_attaches_a_box_entry box_exit_names_the_exit project_task_box_type"
     echo "         started_box_matches_its_preview"
     echo "         shell_exit_keeps_unpushed_commits"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
