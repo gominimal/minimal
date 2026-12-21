@@ -7521,7 +7521,7 @@ mod mint_tests {
             let _server = minvmd::control::spawn(
                 sock_path.clone(),
                 registry.clone(),
-                minvmd::net::answerer::AnswererStatus::allocating_for_tests("run-mint-node"),
+                zoneanswerer::answerer::AnswererStatus::allocating_for_tests("run-mint-node"),
                 minvmd::control::ProxyPublishStatus::default(),
             )
             .expect("the control server binds its socket");
@@ -7632,7 +7632,7 @@ mod mint_tests {
             let _server = minvmd::control::spawn(
                 sock_path.clone(),
                 registry.clone(),
-                minvmd::net::answerer::AnswererStatus::allocating_for_tests("run-mint-fails"),
+                zoneanswerer::answerer::AnswererStatus::allocating_for_tests("run-mint-fails"),
                 minvmd::control::ProxyPublishStatus::default(),
             )
             .expect("the control server binds its socket");
@@ -8714,7 +8714,7 @@ async fn box_id_is_a_csprng_uuidv7_per_creation() {
     let _server = minvmd::control::spawn(
         sock_path.clone(),
         registry.clone(),
-        minvmd::net::answerer::AnswererStatus::allocating_for_tests("box-id-test-node"),
+        zoneanswerer::answerer::AnswererStatus::allocating_for_tests("box-id-test-node"),
         minvmd::control::ProxyPublishStatus::default(),
     )
     .expect("the control server binds its socket");
@@ -36206,4 +36206,30 @@ fn upgrade_guide_lists_refused_connections() {
             "{page} must say to run min finalize-install {when}"
         );
     }
+}
+
+/// The command line reaches the box-name service through `zoneanswerer`, and no file of this crate
+/// names it through the VM program.
+#[test]
+fn command_line_names_the_name_service_through_its_crate() {
+    let needle = concat!("minvmd", "::net::answerer");
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut naming = Vec::new();
+    let mut stack = vec![manifest.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("crate dir must be readable") {
+            let path = entry.expect("readable dir entry").path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n != "target") {
+                    stack.push(path);
+                }
+            } else if std::fs::read_to_string(&path).is_ok_and(|text| text.contains(needle)) {
+                naming.push(path);
+            }
+        }
+    }
+    assert!(
+        naming.is_empty(),
+        "these files name {needle} instead of zoneanswerer::answerer: {naming:?}"
+    );
 }

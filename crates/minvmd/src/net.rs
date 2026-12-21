@@ -26,7 +26,6 @@ pub(crate) mod dns_pins;
 pub(crate) mod drop_limiter;
 pub(crate) mod egress_gate;
 pub use egress_gate::EgressGate;
-pub use zoneanswerer::answerer;
 mod forward_revoke;
 pub(crate) mod kernel_config;
 mod kernel_facts;
