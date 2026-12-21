@@ -763,7 +763,7 @@ async fn reinstall_or_waiting(
 ) -> Item {
     let (detection, answerer_step) = crate::cmd::session::advisory_host_reads(global).await;
     if answerer_step.reinstall_offered() {
-        let service_port = held_no_channel.unwrap_or(minvmd::net::answerer::DEFAULT_ANSWERER_PORT);
+        let service_port = held_no_channel.unwrap_or(zoneanswerer::answerer::DEFAULT_ANSWERER_PORT);
         let range_present =
             crate::resolver::live_name_surface_with_range_at(&detection, Some(service_port), false)
                 .await
@@ -3123,7 +3123,7 @@ mod tests {
     #[test]
     fn finalize_install_show_offers_reinstall_for_a_failing_answerer() {
         use crate::resolver::{AnswererStep, BootUnit, Hook, RangeStep, VerifiedSource};
-        let port = minvmd::net::answerer::DEFAULT_ANSWERER_PORT;
+        let port = zoneanswerer::answerer::DEFAULT_ANSWERER_PORT;
         let detection = (
             Hook {
                 source: "test".to_string(),
@@ -3143,7 +3143,7 @@ mod tests {
                 requirement: None,
             },
         };
-        let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
+        let daemon = zoneanswerer::answerer::CHANNEL_PROTOCOL_VERSION;
         let previous = daemon - 1;
         let behind = format!(
             "the installed DNS service speaks protocol {previous}, not this daemon's {daemon}"

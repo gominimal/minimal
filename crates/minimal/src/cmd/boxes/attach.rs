@@ -2914,7 +2914,7 @@ mod tests {
             let control = host_dir.join("control.sock");
             let registry = minvmd::box_registry::BoxRegistry::new(switch::SwitchSubnet::default());
             let answerer =
-                minvmd::net::answerer::AnswererStatus::allocating_for_tests("ask-test-node");
+                zoneanswerer::answerer::AnswererStatus::allocating_for_tests("ask-test-node");
             let _server = minvmd::control::spawn(
                 control.clone(),
                 registry.clone(),
