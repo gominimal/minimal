@@ -9570,10 +9570,9 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   {
     hook_seed_preamble
     printf '\n[box_types.ccsess]\nextends = "session"\n'
+    printf '\n[box_types.ccsess.defaults]\npackages = ["base", "coreutils", "ca-certificates", "curl", "git", "nodejs", "python"]\n'
     printf '\n[box_types.ccsess.defaults.network]\nmode = "own_ip"\negress = { allow_dns_hosts = [%s] }\n' "$cc_allow"
-    # [defaults.session] reaches only a box of type session, so the packages
-    # sit on the box itself.
-    printf '\n[boxes.e2e-cc]\ntype = "ccsess"\npackages = ["base", "coreutils", "ca-certificates", "curl", "git", "nodejs", "python"]\n'
+    printf '\n[boxes.e2e-cc]\ntype = "ccsess"\n'
   } > "$CC_SEED_DIR/minimal.toml"
   mkdir "$CC_SEED_DIR/.git"
 
