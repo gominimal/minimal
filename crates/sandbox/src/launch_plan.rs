@@ -3765,6 +3765,7 @@ static void reopen(int fd, int how) {
 int main(int argc, char **argv) {
   char b[4096];
   if (argc > 1 && !strcmp(argv[1], "flood")) { static char z[65536]; for (;;) if (write(1, z, sizeof z) < 0) return 0; }
+  if (argc > 1 && !strcmp(argv[1], "quiet")) { close(1); close(2); for (;;) pause(); }
   printf("argv0 %s\n", argv[0]);
   for (int i = 1; i < argc; i++) printf("arg %s\n", argv[i]);
   printf("ids %d %d %d %d\n", (int)getuid(), (int)geteuid(), (int)getgid(), (int)getegid());
@@ -6173,6 +6174,57 @@ int main(int argc, char **argv) {
                     .await
             }
         };
+        firing.await.unwrap();
+        assert!(
+            matches!(
+                &result,
+                Err(Error::Execution(crate::error::ExecutionError::Cancelled))
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// A run cancelled after its program closed its output, while that
+    /// program runs on, ends as cancelled: the wait for the box's end still
+    /// hears the cancel.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_run_ends_though_its_program_closed_its_output() {
+        let name = "a_cancelled_run_ends_though_its_program_closed_its_output";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("run-quiet-cancelled")
+            .with_launcher(crate::config::BoxLauncherChoice::Hakoniwa)
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false)
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let invocation = crate::config::Invocation {
+            executable: "probe".to_owned(),
+            args: vec!["quiet".to_owned()],
+            envs: std::collections::HashMap::default(),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let fire = cancel.clone();
+        let firing = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            fire.cancel();
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            sandbox.run_launched(vec![invocation], Some(&mut out), Some(&mut err), cancel),
+        )
+        .await
+        .expect("the cancel ends the run");
         firing.await.unwrap();
         assert!(
             matches!(

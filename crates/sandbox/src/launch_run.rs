@@ -196,6 +196,35 @@ struct Live<K> {
     kept: K,
 }
 
+/// A caller's presence, for a worker that opens a box's gate. Dropped with
+/// the caller's future, it marks the caller gone under the lock a worker
+/// holds from its reading to the gate's opening.
+struct Caller(std::sync::Arc<std::sync::Mutex<bool>>);
+
+impl Caller {
+    fn present() -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(true)))
+    }
+
+    /// What a worker holds of the caller.
+    fn watch(&self) -> std::sync::Arc<std::sync::Mutex<bool>> {
+        std::sync::Arc::clone(&self.0)
+    }
+
+    /// Whether the caller is still there, held until the guard drops.
+    fn read(watched: &std::sync::Mutex<bool>) -> std::sync::MutexGuard<'_, bool> {
+        watched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Drop for Caller {
+    fn drop(&mut self) {
+        *Self::read(&self.0) = false;
+    }
+}
+
 fn given_up() -> io::Error {
     io::Error::other("box launcher: the launch was given up before its program started")
 }
@@ -277,8 +306,9 @@ where
         None => planned_box,
     };
     let exec_failed = |e: io::Error| io::Error::other(format!("exec failed: box launcher: {e}"));
-    // Gone once this future is: a worker reads it before it opens the gate.
-    let caller = std::sync::Arc::new(());
+    // Gone once this future is: a worker reads it before it opens the gate,
+    // and opens it under the same lock, so the caller cannot go between.
+    let caller = Caller::present();
     let (mut live, tap) = spawn_blocking(move || -> io::Result<_> {
         let span = tracing::info_span!(
             "box.launch",
@@ -329,7 +359,7 @@ where
         net_guard = Some(plan_owner.attach(spawned).await.map_err(io::Error::other)?);
     }
 
-    let waited_for = std::sync::Arc::downgrade(&caller);
+    let waited_for = caller.watch();
     let driven = spawn_blocking(move || -> io::Result<_> {
         let mut live = live;
         if handed_a_tap {
@@ -349,10 +379,12 @@ where
             held = Some(at_gate(&live.launching)?);
             // A box whose tap is moved in waits for it below.
             if program == Program::Started && !moved_in {
-                if waited_for.strong_count() == 0 {
+                let present = Caller::read(&waited_for);
+                if !*present {
                     return Err(given_up());
                 }
                 live.launching.release(&mut live.telemetry);
+                drop(present);
                 reading = live
                     .launching
                     .drive(&mut live.telemetry)
@@ -413,13 +445,15 @@ where
 
     // A box whose tap was moved in has it now, and its program starts.
     if moved_in && program == Program::Started && live.launching.held_at_its_gate() {
-        let waited_for = std::sync::Arc::downgrade(&caller);
+        let waited_for = caller.watch();
         let released = spawn_blocking(move || -> io::Result<_> {
             let mut live = live;
-            if waited_for.strong_count() == 0 {
+            let present = Caller::read(&waited_for);
+            if !*present {
                 return Err(given_up());
             }
             live.launching.release(&mut live.telemetry);
+            drop(present);
             let reading = live
                 .launching
                 .drive(&mut live.telemetry)
@@ -466,6 +500,36 @@ where
 /// which is stopped once the box is ended and gone. A scope that cannot be
 /// had is passed over, as the hakoniwa path passes over it
 /// (`Runctl::IgnoreCgroupSetupFailed`): the box runs without a weight.
+/// Waits for the box's supervisor to exit, or for `cancel`: true when the
+/// box ended first. Its end shows as its pidfd turning readable. A pidfd that
+/// cannot be watched answers true at once, and the caller's reap blocks as it
+/// did before.
+async fn ended_before_cancel(
+    launching: &boxlaunch::Launching,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> bool {
+    let watched = launching
+        .pidfd()
+        .try_clone_to_owned()
+        .and_then(tokio::io::unix::AsyncFd::new);
+    let watched = match watched {
+        Ok(watched) => watched,
+        Err(error) => {
+            tracing::debug!(%error, "watching for the box's end");
+            return true;
+        }
+    };
+    // An end and a cancel at once: the end is the result.
+    tokio::select! {
+        biased;
+        ready = watched.readable() => {
+            drop(ready);
+            true
+        }
+        () = cancel.cancelled() => false,
+    }
+}
+
 fn weigh(launching: &mut boxlaunch::Launching, shares: u64) {
     // The supervisor and the process held at the gate are the box so far.
     let Some(first) = launching.first_pid() else {
@@ -1021,6 +1085,34 @@ impl<C: Channel> Sandbox<C> {
                     return Err(Error::Execution(ExecutionError::Cancelled));
                 }
                 (stdout_fwd_res, stderr_fwd_res) = async { tokio::join!(stdout_fwd, stderr_fwd) } => {
+                    // Drained pipes need not mean an ended box: a program can
+                    // close its output and run on. Its end is awaited where a
+                    // cancel is still heard, so the reap below does not block.
+                    if stdout_fwd_res.is_ok()
+                        && stderr_fwd_res.is_ok()
+                        && !ended_before_cancel(&launching, &cancel).await
+                    {
+                        let ended = launching.end(&mut telemetry);
+                        if let Err(error) = &ended {
+                            tracing::debug!(%error, "ending a cancelled box");
+                        }
+                        if let Ok(Ok((f, _tail))) = stdout_thread.join() {
+                            self.stdout = f;
+                        }
+                        if let Ok(Ok((f, _tail))) = stderr_thread.join() {
+                            self.stderr = f;
+                        }
+                        if ended.is_ok()
+                            && let Err(error) = launching.wait()
+                        {
+                            tracing::debug!(%error, "reaping a cancelled box");
+                        }
+                        drop(spawned.take());
+                        if let Some(guard) = net_guard {
+                            guard.teardown().await;
+                        }
+                        return Err(Error::Execution(ExecutionError::Cancelled));
+                    }
                     // Whether the closure reaped the box. An early error
                     // return leaves it unreaped, and it may still run.
                     let mut reaped = false;
