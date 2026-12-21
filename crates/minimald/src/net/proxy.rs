@@ -1556,16 +1556,17 @@ mod tests {
     use std::net::SocketAddrV4;
     use std::sync::{Mutex, RwLock};
 
-    use boxes::core::egress::{self, FrameVerdict};
+    use boxes::core::egress::FrameVerdict;
     use boxes::{BoxId, BoxPolicy, EgressPolicy, IngressPolicy, IpProto, PortMapping};
     use tokio::net::TcpSocket;
 
     use crate::net::SwitchSubnet;
     use crate::net::dns::DEFAULT_HOST_ID;
     use crate::net::policy::Direction;
+    use crate::net::shared_decision::shared_verdict;
     use crate::net::switch::{
         BoxGate, NO_INGRESS_MAPPING_RULE, ProxiedRequest, Refusal, declared_request_ports,
-        proxied_request_verdict,
+        host_address_rules, proxied_request_verdict,
     };
     use crate::test_harness::CaptureWriter;
 
@@ -4416,17 +4417,22 @@ mod tests {
         }
     }
 
-    /// A minimal Ethernet II + IPv4 + TCP frame from `src` to `dst:port`, at the offsets `switch::tcp_frame_summary`
-    /// writes and `egress::summarize` reads.
+    /// A whole Ethernet II + IPv4 + TCP SYN from `src` to `dst:port`, as the shared decision reads a
+    /// frame.
     fn tcp_frame_to(src: Ipv4Addr, dst: Ipv4Addr, port: u16) -> Vec<u8> {
-        let mut frame = [0u8; 14 + 20 + 4];
+        let mut frame = [0u8; 14 + 20 + 20];
         frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
         let ip = &mut frame[14..];
         ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&40u16.to_be_bytes());
+        ip[8] = 64;
         ip[9] = 6;
         ip[12..16].copy_from_slice(&src.octets());
         ip[16..20].copy_from_slice(&dst.octets());
+        ip[20..22].copy_from_slice(&40000u16.to_be_bytes());
         ip[22..24].copy_from_slice(&port.to_be_bytes());
+        ip[32] = 0x50;
+        ip[33] = 0x02;
         frame.to_vec()
     }
 
@@ -4555,7 +4561,7 @@ mod tests {
             if let Some(caller) = &caller {
                 let frame = tcp_frame_to(caller.lease(), route.address(), request_port);
                 if let FrameVerdict::Drop(reason) =
-                    egress::verdict(&egress::summarize(&frame), caller.egress())
+                    shared_verdict(&host_address_rules(caller), &frame)
                 {
                     expected = Some(ProxiedRequest::Refused(Refusal {
                         rule: reason.rule(),

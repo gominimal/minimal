@@ -36135,3 +36135,75 @@ async fn one_project_starts_the_same_from_everywhere() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn upgrade_guide_lists_refused_connections() {
+    let page = "docs/guide/upgrade-from-0-8.md";
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(page),
+    )
+    .unwrap_or_else(|e| panic!("{page} must be readable: {e}"));
+    let section = text
+        .split_once("\n## Connections that 0.9 refuses\n")
+        .map(|(_, rest)| rest.split("\n## ").next().unwrap_or(rest))
+        .unwrap_or_else(|| panic!("{page} must have a `Connections that 0.9 refuses` section"));
+    let rows: Vec<Vec<&str>> = section
+        .lines()
+        .filter(|line| line.starts_with('|') && !line.starts_with("|---"))
+        .map(|line| line.trim_matches('|').split('|').map(str::trim).collect())
+        .collect();
+    // Each kind of refused connection, by the address text its row names, and the start of the
+    // allow list entry that row must give.
+    const KINDS: &[(&str, &str)] = &[
+        ("`169.254.0.0/16`", "none"),
+        ("`127.0.0.0/8`", "none"),
+        ("`100.64.0.0/10`", "none"),
+        ("Any IPv6 connection", "none"),
+        ("`fe80::/10`", "none"),
+        ("`fd00:ec2::254`", "none"),
+        ("`fd20:ce::254`", "none"),
+        ("`fd00:c1::a9fe:a9fe`", "none"),
+        ("node address of the box network", "none"),
+        ("`allow_dns_hosts`", "none"),
+        ("`10.0.0.0/8`", "`allow_subnets`"),
+        ("`172.16.0.0/12`", "`allow_subnets`"),
+        ("`192.168.0.0/16`", "`allow_subnets`"),
+    ];
+    for (kind, entry) in KINDS {
+        let row = rows
+            .iter()
+            .find(|cells| cells.len() == 3 && cells[0].contains(kind))
+            .unwrap_or_else(|| panic!("{page} must have a row for {kind}, rows: {rows:?}"));
+        assert!(
+            row[2].starts_with(entry),
+            "the row for {kind} in {page} must give the entry {entry}, got {:?}",
+            row[2]
+        );
+    }
+    let private = rows
+        .iter()
+        .find(|cells| cells.len() == 3 && cells[0].contains("`10.0.0.0/8`"))
+        .unwrap_or_else(|| panic!("{page} must have a row for private addresses"));
+    assert!(
+        private[1].contains("`allow_subnets` is set") && private[1].contains("`allow_dns_hosts`"),
+        "the private address row in {page} must apply to every box that sets allow_subnets, \
+         names included, got {:?}",
+        private[1]
+    );
+    assert!(
+        section.contains("`--allow-subnets 10.20.0.0/16`"),
+        "{page} must give the flag form of the subnet entry"
+    );
+    let rerun = text
+        .split_once("\n## When to run min finalize-install again\n")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| panic!("{page} must say when to run min finalize-install again"));
+    for when in ["after you upgrade to 0.9", "`/etc/resolv.conf`"] {
+        assert!(
+            rerun.contains(when),
+            "{page} must say to run min finalize-install {when}"
+        );
+    }
+}
