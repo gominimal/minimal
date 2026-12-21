@@ -617,6 +617,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "boxinit"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
+name = "boxlaunch"
+version = "0.0.1"
+dependencies = [
+ "boxinit",
+ "boxlaunch",
+ "boxplan",
+ "libc",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "boxplan"
 version = "0.0.1"
 dependencies = [
@@ -4175,6 +4195,8 @@ dependencies = [
  "bep",
  "blake3",
  "boxes",
+ "boxlaunch",
+ "boxplan",
  "bytes",
  "camino",
  "check",
@@ -6585,6 +6607,9 @@ dependencies = [
 name = "sandbox"
 version = "0.0.1"
 dependencies = [
+ "boxinit",
+ "boxlaunch",
+ "boxplan",
  "common",
  "globset",
  "hakoniwa",

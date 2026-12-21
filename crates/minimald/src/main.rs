@@ -398,6 +398,15 @@ fn main() -> Result<(), MainError> {
         minimald::reaper::split_init();
     }
 
+    // What the kernel lets this daemon write into a box's id maps
+    // (`boxlaunch::authority`), read while this process has one thread and
+    // kept for its life. The microVM's daemon has no `/proc` yet, and reads
+    // it once it is in its rootfs.
+    #[cfg(target_os = "linux")]
+    if !is_minimal_microvm() {
+        let _ = boxlaunch::daemon_ids();
+    }
+
     let runtime = Builder::new_multi_thread()
         .thread_name("minimald-worker")
         .thread_stack_size(8 * 1024 * 1024)
@@ -828,6 +837,10 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     // starts. Never on a native daemon: those are the host's to set.
     if is_minimal_microvm() {
         guest::apply_microvm_sysctls();
+        // The first reading of what this daemon may write into a box's id
+        // maps, now that the rootfs's `/proc` is mounted; a reading that
+        // fails is kept for the daemon's life.
+        let _ = boxlaunch::daemon_ids();
     }
 
     // Enter the daemon's own classifier leaf, so its traffic is decided as the daemon's and never
@@ -1132,6 +1145,21 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         )));
     }
 
+    // Which launcher runs a box's first process: hakoniwa unless
+    // `MINIMALD_BOX_LAUNCHER=boxlaunch`, read once, here, for the daemon's
+    // life. A value that names no launcher stops the start.
+    let box_launcher =
+        minimald::box_runtime::init_box_launcher_from_env().map_err(MainError::Other)?;
+    tracing::info!(
+        box_launcher = box_launcher.word(),
+        "the launcher this daemon runs boxes' first processes with"
+    );
+    #[cfg(target_os = "linux")]
+    if box_launcher == minimald::box_runtime::BoxLauncherChoice::Boxlaunch
+        && let Err(unread) = boxlaunch::daemon_ids()
+    {
+        tracing::warn!(%unread, "the box launcher launches no box");
+    }
     // Setup the server config (shared by the UDS and vsock transports).
     let mut config = Config {
         host_key: HostKey::OnDisk {

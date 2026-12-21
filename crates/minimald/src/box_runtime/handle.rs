@@ -553,4 +553,11 @@ pub struct HostAttrs {
     /// box's processes from. `None` only for attrs no host
     /// reported.
     pub(crate) container_pid: Option<u32>,
+
+    /// The box's first process and the supervisor that must still be its
+    /// parent, for a box launched by the box launcher, whose supervisor
+    /// stays outside the box's PID namespace: a stop reads the namespace from
+    /// the first process ([`BoxProcesses::of_box`]). `None` for a hakoniwa
+    /// box, whose stop reads it from [`Self::container_pid`].
+    pub(crate) box_init: Option<(u32, u32)>,
 }
