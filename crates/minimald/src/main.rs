@@ -840,6 +840,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         // The first reading of what this daemon may write into a box's id
         // maps, now that the rootfs's `/proc` is mounted; a reading that
         // fails is kept for the daemon's life.
+        #[cfg(target_os = "linux")]
         let _ = boxlaunch::daemon_ids();
     }
 

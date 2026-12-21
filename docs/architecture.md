@@ -30,6 +30,7 @@ The domain model lives in [gominimal/arch](https://github.com/gominimal/arch).
 
 ## Build
 
+- `boxlaunch`: launches a box on Linux by `boxplan`'s plans, behind `MINIMALD_BOX_LAUNCHER=boxlaunch`.
 - `check`: the `mip check` lints.
 - `checkouts`: git checkouts of upstream layers at pinned commits.
 - `decode`: evaluates a Nickel layer into packages, profiles and stacks.

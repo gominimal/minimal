@@ -14407,7 +14407,8 @@ async fn a_stopping_box_records_no_new_task_container() {
 /// with the read end of its output: the box a task run makes under the box
 /// launcher switch, before the run records it. `None`, with the reason
 /// printed, on a host that cannot make one (root, which may not map a box
-/// onto itself, or no user namespaces for this user).
+/// onto itself, or no user namespaces for this user). Any other failure to
+/// make one fails the test, and so does a skip with `BOXLAUNCH_NO_SKIP` set.
 #[cfg(target_os = "linux")]
 fn held_launcher_box(test: &str, script: &str) -> Option<(boxlaunch::Launching, std::fs::File)> {
     held_launcher_box_under(test, script, None)
@@ -14424,12 +14425,20 @@ fn held_launcher_box_under(
 ) -> Option<(boxlaunch::Launching, std::fs::File)> {
     use std::ffi::OsStr;
     let skip = |why: &dyn std::fmt::Display| {
+        let may_skip = std::env::var_os("BOXLAUNCH_NO_SKIP").is_none_or(|value| value.is_empty());
+        assert!(
+            may_skip,
+            "{test} would skip where no test may (BOXLAUNCH_NO_SKIP): {why}"
+        );
         println!("SKIP: {test}: this host starts no box launcher box: {why}");
         None
     };
     // SAFETY: geteuid has no preconditions and cannot fail.
     if unsafe { libc::geteuid() } == 0 {
         return skip(&"root may not map a box onto its own ids");
+    }
+    if let Some(why) = user_namespaces_refused() {
+        return skip(&why);
     }
     // One instruction: allow every system call.
     let allow = boxlaunch::Instruction {
@@ -14455,15 +14464,50 @@ fn held_launcher_box_under(
     let (streams, ends) = boxlaunch::Streams::pipes().unwrap();
     let mut launching = match boxlaunch::spawn(&spec, streams) {
         Ok(launching) => launching,
-        Err(e) => return skip(&e),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EPERM | libc::ENOSPC | libc::ENOSYS)
+            ) =>
+        {
+            return skip(&e);
+        }
+        Err(e) => panic!("{test}: the box could not be created: {e}"),
     };
     let mut events: Vec<String> = Vec::new();
     match launching.drive(&mut events) {
         Ok(_) if launching.held_at_its_gate() => {}
-        Ok(reading) => return skip(&format!("the launch read {reading:?}: {events:?}")),
-        Err(e) => return skip(&e),
+        Ok(reading) => panic!("{test}: the launch read {reading:?}: {events:?}"),
+        Err(e) => panic!("{test}: driving the launch: {e}: {events:?}"),
     }
     Some((launching, std::fs::File::from(ends.output)))
+}
+
+/// The kernel setting that refuses this user the namespaces of a box, if
+/// one does: the ones the box launcher's own tests read.
+#[cfg(target_os = "linux")]
+fn user_namespaces_refused() -> Option<&'static str> {
+    let reads = |path: &str, value: &str| {
+        std::fs::read_to_string(path).is_ok_and(|text| text.trim() == value)
+    };
+    if reads("/proc/sys/user/max_user_namespaces", "0") {
+        return Some("user.max_user_namespaces is 0");
+    }
+    if reads("/proc/sys/kernel/unprivileged_userns_clone", "0") {
+        return Some("kernel.unprivileged_userns_clone is 0");
+    }
+    let unconfined = std::fs::read_to_string("/proc/self/attr/current").map_or(true, |label| {
+        label.trim().trim_end_matches('\0') == "unconfined"
+    });
+    if unconfined
+        && reads(
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+            "1",
+        )
+    {
+        return Some("AppArmor restricts user namespaces for unconfined processes");
+    }
+    None
 }
 
 /// Opens the gate of a recorded launcher box, waits for its script's
