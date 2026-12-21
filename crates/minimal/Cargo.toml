@@ -101,8 +101,12 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 version.workspace = true
+# The VM's saved state, its control socket names and the mirror collisions read.
+vmhost.workspace = true
 # Wipes the raw token reply `min auth login` reads from GitHub.
 zeroize.workspace = true
+# The host name service's port, channel socket and protocol version.
+zoneanswerer.workspace = true
 
 # default-features = false drops minvmd's `libkrun` feature: the CLI only uses
 # the client helpers (sock/lifecycle) and calls no krun code, so it must not
