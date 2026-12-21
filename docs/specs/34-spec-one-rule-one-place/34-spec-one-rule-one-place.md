@@ -141,7 +141,7 @@ After this ships, the command line, the dashboard, the daemon, the VM program, t
 - **ORP-013** IF a box sends a DNS question that uses name compression THEN THE SYSTEM SHALL refuse the question and log a reason name of its own.
   tier:     T0
   verify:   cargo nextest run -p minimald compressed_question_is_refused
-  <!-- S4/AC3; unwanted; waits on the open question on compression -->
+  <!-- S4/AC3; unwanted; a query of one question has no earlier name for a pointer to reach, so only a query of two or more questions can compress one, and the stub resolvers boxes run (glibc, musl, Go, hickory) send one question per query; such a query is refused as a whole, including one whose questions are in the local zone -->
 
 - **ORP-014** WHERE the host is VM-backed THE SYSTEM SHALL refuse outside the VM every connection the box's rules refuse, whether or not the check inside the VM ran.
   tier:     T0
@@ -335,4 +335,3 @@ ORP-001 and ORP-011 carry a full proof. A check up to a bound and named examples
 
 ## Open questions
 
-- [NEEDS CLARIFICATION (HIGH): Does any client that people run in a box send a DNS question that uses name compression? ORP-013 waits on the answer, and it is dropped if one does.]
