@@ -446,6 +446,20 @@ jobs:
                   export MINVMD_BOOT_LOG="$RUNNER_TEMP/cli-e2e-boot.log"
                   export MINVMD_GVPROXY_BIN="$RUNNER_TEMP/gvproxy"
                   E2E_VM=1 E2E_PROJECT_DIR=/tmp ./scripts/session-e2e.sh
+            - name: Bulk host-to-guest upload (#869)
+              # libkrun 2.0 carries no bound on outstanding vsock packets (the
+              # 1.x builds patched one in), so the upload that reset the
+              # guest's vsock connection is proven here, under HVF, on every
+              # run: five session starts of a 49 MiB compressible project
+              # (~13 MB on the wire). The nightly Linux soak runs the same
+              # proof under KVM.
+              run: |
+                  export MINVMD_KERNEL_PATH="$RUNNER_TEMP/kernel/vmlinuz"
+                  export MINVMD_ROOTFS_PATH="$RUNNER_TEMP/rootfs/rootfs.img"
+                  export MINVMD_INITRAMFS="$RUNNER_TEMP/initramfs/initramfs.cpio"
+                  export MINVMD_BOOT_LOG="$RUNNER_TEMP/bulk-boot.log"
+                  export MINVMD_GVPROXY_BIN="$RUNNER_TEMP/gvproxy"
+                  E2E_VM=1 ./scripts/bulk-upload-e2e.sh 5
             - name: Upload guest boot console logs
               # Capture hvc0 output for diagnosing a stuck/failed boot (e.g. a missing
               # virtio driver in the kernel). Always runs so a red boot is debuggable.
@@ -457,6 +471,7 @@ jobs:
                       ${{ runner.temp }}/boot.log
                       ${{ runner.temp }}/boot-daemon.log
                       ${{ runner.temp }}/cli-e2e-boot.log
+                      ${{ runner.temp }}/bulk-boot.log
                   if-no-files-found: ignore
             - name: Reap this run's VM processes
               # Always, so a failed or cancelled run does not leave the next
