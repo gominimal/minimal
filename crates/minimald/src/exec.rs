@@ -498,8 +498,20 @@ pub(crate) async fn actor_ended_refusal(
     let record = mngr.get_record(BoxKeyPredicate::Id(box_id)).await?;
     Ok(record.map(|record| {
         let label = record.name.clone().unwrap_or_else(|| box_id.to_string());
-        not_running_message(&label, record.status)
+        actor_ended_message(&label, record.status)
     }))
+}
+
+/// The refusal text for a box whose actor ended while its record says
+/// `status`. A record that still says running belongs to a box that stopped
+/// answering before its record recorded the end.
+pub(crate) fn actor_ended_message(box_label: &str, status: boxes::BoxState) -> String {
+    match status {
+        boxes::BoxState::Active => {
+            format!("box {box_label} stopped responding, so the command did not run.\n")
+        }
+        _ => not_running_message(box_label, status),
+    }
 }
 
 /// Answers a command on channel `id` whose box actor ended: as not running

@@ -16853,6 +16853,12 @@ async fn a_run_in_a_box_whose_actor_ended_reads_exited() {
         .await
         .expect("the lookup answers");
     assert!(unknown.is_none(), "a box with no record reads as removed");
+
+    let stale = crate::exec::actor_ended_message("b", boxes::BoxState::Active);
+    assert!(
+        !stale.contains("is running") && !stale.contains("removed"),
+        "a record that still says running does not read as running: {stale:?}"
+    );
 }
 
 #[cfg(target_os = "linux")]
