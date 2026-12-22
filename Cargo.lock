@@ -6122,9 +6122,11 @@ dependencies = [
 name = "rcache"
 version = "0.0.1"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "common",
  "crc32c",
+ "google-cloud-auth",
  "google-cloud-storage",
  "graph",
  "hex",
