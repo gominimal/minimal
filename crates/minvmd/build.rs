@@ -34,8 +34,7 @@ fn libkrun_runs_on(target_os: &str, target_arch: &str) -> bool {
 }
 
 /// With `MINVMD_REQUIRE_LIBKRUN` set to anything but empty or `0`, a build that would produce the
-/// stub fails here and does not ship a minvmd that bails at VM boot. `static` is accepted for the
-/// build scripts that ask for it: libkrun is always compiled in, so the link is always static.
+/// stub fails here and does not ship a minvmd that bails at VM boot.
 fn enforce_requirement(has_libkrun: bool, want_libkrun: bool, target_os: &str, target_arch: &str) {
     let requirement = std::env::var("MINVMD_REQUIRE_LIBKRUN").unwrap_or_default();
     if requirement.is_empty() || requirement == "0" || has_libkrun {

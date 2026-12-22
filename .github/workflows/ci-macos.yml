@@ -338,12 +338,10 @@ jobs:
               run: codesign --entitlements crates/minvmd/minvmd.entitlements --force -s - "$TESTBED/bin/minvmd"
             - name: Bring-up smoke against real libkrun (no VM boot)
               # Exercises create_ctx -> set_vm_config through the
-              # wrapper via the krun_smoke_child helper. No kernel/rootfs
-              # env is set, so it takes the bring-up-only path: no VM
-              # start, so the unentitled archive binary suffices —
-              # unlike the full-boot harnesses below (which boot via the
-              # codesigned minvmd subprocess), it boots in-process, which is
-              # why it is excluded from the kernel-env harness step.
+              # wrapper via the krun_smoke_child helper. It starts no VM, so
+              # the unentitled archive binary suffices — unlike the full-boot
+              # harnesses below, which boot via the codesigned minvmd
+              # subprocess.
               env:
                   MINVMD_E2E: "1"
               run: |
@@ -355,8 +353,8 @@ jobs:
             - name: VM integration harnesses (auto-discovered from the archive)
               # Run every full-boot harness the archive carries by the `_integration`
               # convention — `binary(/_integration$/)` minus the `_root_integration` harnesses
-              # (Linux-only; empty here) and minus krun_smoke_integration (the kernel-less
-              # FFI smoke run above; the other unit binaries the archive also
+              # (Linux-only; empty here) and minus krun_smoke_integration (the
+              # bring-up smoke run above; the other unit binaries the archive also
               # carries (the justfile's darwin `scope`) don't match the
               # filterset — their tier ran on the hosted `unit` job). Currently boot_integration, minimald_session_integration,
               # and volume_quiesce_integration; a new *_integration.rs joins with no yaml. Each
@@ -482,12 +480,11 @@ jobs:
               run: scripts/reap-vms.sh --root "$RUNNER_TEMP"
 
     unit:
-        # GitHub-hosted Apple Silicon (macos-latest is arm64). minvmd links
-        # libkrun (`#[link(name = "krun")]`) and only compiles the real impl on
-        # macOS — the Linux CI builds it as a stub — so its clippy/unit tier
-        # needs a mac, but NOT the hypervisor: everything hypervisor-backed
-        # (the krun_smoke FFI smoke, VM boots) lives in the `e2e` job on the
-        # self-hosted runner.
+        # GitHub-hosted Apple Silicon (macos-latest is arm64). minvmd's macOS
+        # code, and libkrun's Hypervisor.framework backend with it, compiles
+        # only for macOS, so its clippy/unit tier needs a mac, but NOT the
+        # hypervisor: the VM boots live in the `e2e` job on the self-hosted
+        # runner.
         #
         # This job is ALSO the mac lane's BUILD phase (the KVM lane's
         # build-linux → test-kvm split, podman pattern): the one compile of

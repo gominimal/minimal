@@ -134,9 +134,9 @@ Log in as the runner's user for every step from here on.
    The CI `e2e` job does not.
 
 The job installs `cargo-nextest` itself (into `~/.install-action`) and
-downloads the pinned `gvproxy` on every run. Do not install Rust or libkrun on
-a CI-only Mac: the e2e uses the libkrun library in the testbed. Only the
-signing Mac builds from source, and it needs `rustup`.
+downloads the pinned `gvproxy` on every run. Do not install Rust on a CI-only
+Mac: the e2e runs the binaries in the testbed, and `minvmd` carries libkrun. Only
+the signing Mac builds from source, and it needs `rustup`.
 
 ## 5. Register the runner
 
