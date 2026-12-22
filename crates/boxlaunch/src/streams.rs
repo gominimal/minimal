@@ -360,7 +360,12 @@ mod tests {
         given.give_to(nobody_here.0, nobody_here.1).unwrap();
         if !crate::authority::daemon_ids().unwrap().holds(0) {
             let refused = streams.give_to(nobody_here.0, nobody_here.1).unwrap_err();
-            assert_eq!(refused.raw_os_error(), Some(libc::EPERM));
+            // EINVAL where the user namespace does not map those ids, as in a
+            // sandbox that maps one user; EPERM where it does.
+            assert!(
+                matches!(refused.raw_os_error(), Some(libc::EPERM | libc::EINVAL)),
+                "{refused}"
+            );
         }
     }
 
