@@ -258,7 +258,7 @@ box that holds it returns to `running`. These terms follow the decision in
     tier:   T2
     verify: cargo nextest run -p minimald listen_on_undeclared_port_not_published
     property: for every box and every port its ingress rules do not permit, a listener on that port is never published
-    harness:  kani_frame_verdict_admits_nothing_undeclared; bound and purity constraint under Tiers in Design reasoning
+    harness:  kani_listen_verdict_publishes_only_permitted_ports, exhaustive to an unwind bound of 6 over at most two declared ports; purity constraint under Tiers in Design reasoning
     <!-- S1b-2c/AC2; prose 11; unwanted -->
 
 - **NET-017** WHEN a published listener closes THE SYSTEM SHALL withdraw its publication.
@@ -523,11 +523,10 @@ box that holds it returns to `running`. These terms follow the decision in
   <!-- S8a/AC1, S9a; ubiquitous; moved from `min ls` to `min box list`, which `min ls` delegates to (gominimal/minimal#3937, Karl's ruling 2026-12-02); the daemon fills each `ListBoxes` entry from the same facts `ListSessions` reports, and the test checks that they agree with the effective policy; the posture is the named default, deny-all, or declared rules, in the words `min box show <box> --network` uses; the listing never shows an internal enforcement value in their place, and never a blank for a box whose egress the daemon decided; where a host-address box runs with its rules unenforced (NET-079), the listing says so in the same words as `min box show <box> --network`; gominimal/minimal#4006 (RC3 output pass, Karl's layout 2026-12-10): the NETWORK column is in `-o wide` only, which shows every box's posture, and the default table has no network column, so a listing fits 80 columns -->
 
 - **NET-062** WHILE a box runs with an own address, IF it opens a connection to a destination its egress rules do not allow THEN THE SYSTEM SHALL drop the connection without resetting it.
-  tier:     T2
+  tier:     T0
   verify:   cargo nextest run -p minimald disallowed_egress_dropped_not_reset
   property: for every own-address box and every destination its rules do not allow, the connection is dropped and never reset
-  harness:  kani_frame_verdict_admits_nothing_undeclared; bound and purity constraint under Tiers in Design reasoning
-  <!-- S8a/AC2; prose 40; state+unwanted -->
+  <!-- the Kani harness this cited was retired with `boxes::core::egress::verdict` (#4532); no netcore theorem states this property yet (#4691); S8a/AC2; prose 40; state+unwanted -->
   - IF a box's connection is dropped by its egress rules THEN THE SYSTEM SHALL log a rate-limited structured warning.
     tier:   T0
     verify: cargo nextest run -p minimald egress_drop_logged_rate_limited
@@ -543,11 +542,10 @@ box that holds it returns to `running`. These terms follow the decision in
   <!-- S8a/AC2; prose 40; state+event -->
 
 - **NET-064** WHILE a box's egress allows only TCP, IF the box sends UDP THEN THE SYSTEM SHALL drop it.
-  tier:     T2
+  tier:     T0
   verify:   cargo nextest run -p minimald udp_dropped_when_only_tcp_allowed
   property: for every rule set allowing only TCP and every UDP datagram, the datagram is dropped
-  harness:  kani_frame_verdict_admits_nothing_undeclared; bound and purity constraint under Tiers in Design reasoning
-  <!-- S8a/AC2; prose 40; state+unwanted -->
+  <!-- the Kani harness this cited was retired with `boxes::core::egress::verdict` (#4532); no netcore theorem states this property yet (#4691); S8a/AC2; prose 40; state+unwanted -->
 
 - **NET-065** IF a box spec declares `egress` on a `none` box THEN THE SYSTEM SHALL reject it as a validation error.
   tier:     T0
@@ -620,19 +618,17 @@ box that holds it returns to `running`. These terms follow the decision in
        step; then it is verified in CI. -->
 
 - **NET-069** IF a request through the hostname proxy targets a port the target box has not published THEN THE SYSTEM SHALL refuse it with the same refusal as a direct connection.
-  tier:     T2
+  tier:     T0
   verify:   cargo nextest run -p minimald proxy_undeclared_port_refused_like_direct
   verify:   cargo nextest run -p minimald proxy_forwards_runtime_published_port
   property: for every target box, every port it has not published, and every proxied request to it, the refusal equals the direct-connection refusal
-  harness:  kani_frame_verdict_admits_nothing_undeclared; bound and purity constraint under Tiers in Design reasoning
-  <!-- S8c/AC1; prose 45; unwanted; "published" covers a declared port and a port published while the box runs (NET-016, NET-044), so a port a direct connection reaches is never refused through the proxy (NET-071); for a host-address box, published means bound: the host-address lane does not filter (design §7.1 parity bullet), so its verdict admits every port and a port nothing listens on is unreachable, not refused -->
+  <!-- the Kani harness this cited was retired with `boxes::core::egress::verdict` (#4532); no netcore theorem states this property yet (#4691); S8c/AC1; prose 45; unwanted; "published" covers a declared port and a port published while the box runs (NET-016, NET-044), so a port a direct connection reaches is never refused through the proxy (NET-071); for a host-address box, published means bound: the host-address lane does not filter (design §7.1 parity bullet), so its verdict admits every port and a port nothing listens on is unreachable, not refused -->
 
 - **NET-070** IF a request through the hostname proxy comes from a caller whose egress rules deny the target THEN THE SYSTEM SHALL refuse it.
-  tier:     T2
+  tier:     T0
   verify:   cargo nextest run -p minimald proxy_caller_egress_denied
   property: for every caller whose egress rules deny the target, every proxied request is refused
-  harness:  kani_frame_verdict_admits_nothing_undeclared; bound and purity constraint under Tiers in Design reasoning
-  <!-- S8c/AC1; prose 45; unwanted -->
+  <!-- the Kani harness this cited was retired with `boxes::core::egress::verdict` (#4532); no netcore theorem states this property yet (#4691); S8c/AC1; prose 45; unwanted -->
 
 - **NET-071** THE SYSTEM SHALL apply the hostname proxy's ingress and egress refusals to host-address and own-address targets alike.
   tier:     T1
@@ -899,10 +895,10 @@ box that holds it returns to `running`. These terms follow the decision in
        box's own queries received; the other drop classes are host-side for
        every row. -->
   - IF a frame leaves the VM from a source address that belongs to no box THEN THE SYSTEM SHALL drop it.
-    tier:   T2
+    tier:   T3
     verify: cargo nextest run -p minvmd unknown_source_default_deny
     property: for every frame leaving the VM whose source belongs to no box, the frame is dropped
-    harness:  kani_frame_verdict_admits_nothing_undeclared; bound and purity constraint under Tiers in Design reasoning
+    proof:  crates/netcore/src/route.rs#route
     <!-- S10a/AC1; prose 51; unwanted -->
   - WHERE the host is VM-backed, WHEN the in-VM daemon asks the switch to publish a port or a name THE SYSTEM SHALL apply the request only when the table NET-138 holds the request's switch address for a live box or the node and admits that port or that name for it.
     tier:     T2
@@ -1053,11 +1049,10 @@ box that holds it returns to `running`. These terms follow the decision in
   <!-- S10a/AC3; prose 53; state-driven; the vsock channel into a VM is host→guest only (architecture.md, Deployment Styles, BareMetalVM; the boot READY marker already works this way: the guest connects to CID 2 port 7350 and writes `READY`); local trust rides the host-side helper's UDS authentication, never the transport (lines 1187 and 757); a guest-local peer — loopback CID 1, the VM's own CID, or any sibling — is not the host and is refused whatever the seal's state (NET-137); `Auth::Local` over vsock therefore means "the host-side helper authenticated this peer", nothing more -->
 
 - **NET-084** IF a frame on the egress relay carries a source address other than the box's lease THEN THE SYSTEM SHALL reject it.
-  tier:     T2
+  tier:     T0
   verify:   cargo nextest run -p minimald relay_rejects_non_lease_source
   property: for every frame and every lease, a frame whose source is not the lease is rejected
-  harness:  kani_frame_verdict_admits_nothing_undeclared; bound and purity constraint under Tiers in Design reasoning
-  <!-- S10a/AC3; prose 53; unwanted -->
+  <!-- the Kani harness this cited was retired with `boxes::core::egress::verdict` (#4532); no netcore theorem states this property yet (#4691); S10a/AC3; prose 53; unwanted -->
 
 - **NET-085** WHERE the host is VM-backed, IF a process with root inside the VM spoofs another box's address THEN THE SYSTEM SHALL confine its reach to the union of resident boxes' declared egress plus the node-plane baseline set the architecture enumerates in design §5.1.
   tier:     T0
@@ -1597,27 +1592,31 @@ story as a test-suite obligation outside the requirements was considered and
 rejected because nothing in the document would then bind that the lanes assert
 it.
 
-**Tiers.** Every frame-level admit-or-drop decision (NET-016's failure case,
-NET-062, NET-064, NET-069, NET-070, NET-081's failure case, NET-084), the
-rebinding intersection (NET-067), and loopback allocation (NET-010) are T2:
-each is a decision separable from its I/O, and the tier constrains the daemon
-to keep it a pure function so a Kani harness can exhaust it on the lane that
-runs today. The seven frame-level requirements share one harness,
-`kani_frame_verdict_admits_nothing_undeclared`, exhaustive to an unwind bound
-of 4 over a 40-byte IPv4+L4 header and at most 4 rules; it requires the
-admit-or-drop decision to be a pure function over an owned frame summary and
-owned rules, separate from the relay loop. The switch-request decision
+**Tiers.** The rebinding intersection (NET-067), loopback allocation (NET-010)
+and the listener decision (NET-016's failure case) are T2: each is a decision
+separable from its I/O, and the tier constrains the daemon to keep it a pure
+function so a Kani harness can exhaust it on the lane that runs today. The
+listener decision's harness is `kani_listen_verdict_publishes_only_permitted_ports`,
+exhaustive to an unwind bound of 6 over at most two declared ports. The other
+frame-level admit-or-drop decisions cited one harness,
+`kani_frame_verdict_admits_nothing_undeclared`, which was retired with
+`boxes::core::egress::verdict` when the frame decision moved to netcore (#4532).
+NET-081's failure case is T3: netcore's `route::route` carries the Verus
+contract RT1, under which a frame from a source that belongs to no box reaches
+no decision that can admit it. NET-062, NET-064, NET-069, NET-070 and NET-084
+are T0 until a netcore theorem states each property (#4691). The switch-request decision
 (NET-081's publish rule) is T2 on the same reasoning and has its own harness,
 `kani_switch_request_applied_iff_table_admits`, in the `boxes` lane beside
-the frame harness: exhaustive over a request summary of one verb, one switch
+the listener harness: exhaustive over a request summary of one verb, one switch
 address and at most 4 records, each a port or an index into the table's name
 set, against a table of at most 4 rows with at most 4 admitted ports and 4
 names each; it requires the decision to be a pure function over an owned
 request summary and an owned table, separate from the request relay. Proxy parity (NET-071) is T1 and adds a property-test dependency
 the workspace does not have; that cost was accepted. T3 was refused for every
-candidate: the effect shells are async relay tasks, sockets, and a VM boundary,
-which fail the no-concurrency constraint, and the repository has no Lean
-project. The escape bound (NET-085) stays a T0 system test with a root-in-VM
+candidate when this section was written: the effect shells are async relay tasks, sockets, and a VM boundary,
+which fail the no-concurrency constraint, and the repository had no Lean
+project. netcore's Verus contracts came later and decide a frame as a pure
+function outside those shells, which is what lets NET-081's failure case be T3. The escape bound (NET-085) stays a T0 system test with a root-in-VM
 spoofer; its universal is the invariant below, covered by the frame core. The
 feed-regression harness moved to EHE with the requirement that owns it.
 
