@@ -3349,45 +3349,31 @@ fn layer_label(layer: &Path) -> String {
     )
 }
 
-/// Logs the paths that more than one rootfs layer shipped: a WARN per differing path, then a
-/// summary that is INFO when some paths differ and DEBUG when all match. `labels` name
-/// `layers`, index for index: a package layer by its package and outputs.
+/// Logs the paths that more than one rootfs layer shipped. When some differ, one WARN per box
+/// sums them up by (winner, loser) layer pair, with a few example paths each
+/// ([`differing_by_pair`]); each differing path gets its own line at debug. When all match, the
+/// usual case, the summary is at debug. `labels` name `layers`, index for index: a package
+/// layer by its package and outputs.
 fn log_rootfs_collisions(
     c: &common::LinkCollisions,
     layers: &[PathBuf],
     labels: &[String],
     rootfs: &Path,
 ) {
-    let label = |p: &Path| {
-        layers
-            .iter()
-            .position(|l| l == p)
-            .and_then(|i| labels.get(i))
-            .cloned()
-            .unwrap_or_else(|| p.display().to_string())
-    };
-    for d in &c.differing {
-        let winner = collision_winner(rootfs, layers, &d.rel);
-        tracing::warn!(
-            path = %d.rel.display(),
-            winner = winner.map(label).as_deref().unwrap_or("unknown"),
-            loser = %label(d.loser.as_path()),
-            why = d.why,
-            "rootfs: two layers ship this path with different contents; the \
-             first-linked file, the winner's, stays"
-        );
-    }
     if c.differ > 0 {
-        // Differing paths past the first `DIFFERING_KEPT` are only counted, so they get no line.
+        let pairs = differing_by_pair(c, layers, labels, rootfs);
+        // Differing paths past the first `DIFFERING_KEPT` are only counted, so no pair has them.
         let kept = c.differing.len();
-        tracing::info!(
+        tracing::warn!(
             same = c.same,
             unchecked = c.unchecked,
             differ = c.differ,
             named = kept,
             unnamed = c.differ.saturating_sub(kept as u64),
+            pairs = %format_collision_pairs(&pairs),
             layers = %labels.join(","),
-            "rootfs: paths shipped by more than one layer; the first-linked file stays"
+            "rootfs: layers ship paths with different contents; the first-linked file, the \
+             winner's, stays"
         );
     } else if c.total() > 0 {
         tracing::debug!(
@@ -3397,6 +3383,105 @@ fn log_rootfs_collisions(
             "rootfs: paths shipped by more than one layer; the first-linked file stays"
         );
     }
+}
+
+/// Example paths a [`CollisionPair`] keeps.
+const PAIR_EXAMPLES: usize = 3;
+/// Pairs the rootfs WARN names; the rest are counted.
+const PAIRS_SHOWN: usize = 8;
+
+/// The named differing paths one layer won over another.
+#[derive(Debug, PartialEq, Eq)]
+struct CollisionPair {
+    winner: String,
+    loser: String,
+    count: u64,
+    /// The first [`PAIR_EXAMPLES`] paths, in the order found.
+    examples: Vec<PathBuf>,
+}
+
+/// Groups the named differing paths of `c` by the layer whose file stays and the layer whose
+/// copy was refused, most paths first (ties in the order first found), and logs each path at
+/// debug. A winner [`collision_winner`] cannot name is `unknown`.
+fn differing_by_pair(
+    c: &common::LinkCollisions,
+    layers: &[PathBuf],
+    labels: &[String],
+    rootfs: &Path,
+) -> Vec<CollisionPair> {
+    let label = |p: &Path| {
+        layers
+            .iter()
+            .position(|l| l == p)
+            .and_then(|i| labels.get(i))
+            .cloned()
+            .unwrap_or_else(|| p.display().to_string())
+    };
+    let mut pairs: Vec<CollisionPair> = Vec::new();
+    for d in &c.differing {
+        let winner =
+            collision_winner(rootfs, layers, &d.rel).map_or_else(|| "unknown".to_string(), label);
+        let loser = label(d.loser.as_path());
+        tracing::debug!(
+            path = %d.rel.display(),
+            winner = %winner,
+            loser = %loser,
+            why = d.why,
+            "rootfs: two layers ship this path with different contents; the \
+             first-linked file, the winner's, stays"
+        );
+        match pairs
+            .iter_mut()
+            .find(|p| p.winner == winner && p.loser == loser)
+        {
+            Some(p) => {
+                p.count += 1;
+                if p.examples.len() < PAIR_EXAMPLES {
+                    p.examples.push(d.rel.clone());
+                }
+            }
+            None => pairs.push(CollisionPair {
+                winner,
+                loser,
+                count: 1,
+                examples: vec![d.rel.clone()],
+            }),
+        }
+    }
+    // A stable sort keeps the first-found order among equal counts.
+    pairs.sort_by_key(|p| std::cmp::Reverse(p.count));
+    pairs
+}
+
+/// The rootfs WARN's `pairs` field: the first [`PAIRS_SHOWN`] pairs as
+/// `winner over loser: count (path, ...)`, then how many more pairs there are. Labels carry
+/// brackets of their own (`gcc-runtime[libgcc,libstdcpp]`), so the examples go in parentheses.
+fn format_collision_pairs(pairs: &[CollisionPair]) -> String {
+    let mut out = pairs
+        .iter()
+        .take(PAIRS_SHOWN)
+        .map(|p| {
+            let examples: Vec<String> =
+                p.examples.iter().map(|e| e.display().to_string()).collect();
+            let more = if p.count > p.examples.len() as u64 {
+                ", ..."
+            } else {
+                ""
+            };
+            format!(
+                "{} over {}: {} ({}{more})",
+                p.winner,
+                p.loser,
+                p.count,
+                examples.join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    if pairs.len() > PAIRS_SHOWN {
+        out.push_str(&format!("; and {} more pairs", pairs.len() - PAIRS_SHOWN));
+    }
+    out
 }
 
 /// The layer whose file stands at `rel` in the assembled `rootfs`.
@@ -4526,6 +4611,100 @@ mod tests {
             Some(a.as_path()),
             "the first-linked layer's target is the one the rootfs link carries"
         );
+    }
+
+    #[test]
+    fn differing_paths_sum_up_by_layer_pair_with_bounded_examples() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [gcc, runtime, bash, boot] =
+            ["gcc", "gcc-runtime", "bash", "bash-bootstrap"].map(|n| tmp.path().join(n));
+        let rootfs = tmp.path().join("rootfs");
+        let libs = [
+            "libgcc_s.so.1",
+            "libstdc++.so",
+            "libstdc++.so.6",
+            "libgomp.so",
+            "libgomp.so.1",
+        ];
+        for lib in libs {
+            for (layer, body) in [(&gcc, "gcc's"), (&runtime, "the runtime's copy")] {
+                let p = layer.join("usr/lib").join(lib);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, body).unwrap();
+            }
+        }
+        for (layer, body) in [(&bash, "bash 5.3"), (&boot, "bootstrap bash")] {
+            std::fs::create_dir_all(layer.join("usr/bin")).unwrap();
+            std::fs::write(layer.join("usr/bin/bash"), body).unwrap();
+            // Identical in both: counted as same, in no pair.
+            std::fs::write(layer.join("usr/bin/bashbug"), "same").unwrap();
+        }
+        let layers = [gcc, runtime, bash, boot];
+        let labels = [
+            "gcc",
+            "gcc-runtime[libgcc,libstdcpp]",
+            "bash",
+            "bash-bootstrap",
+        ]
+        .map(String::from);
+        let mut c = common::LinkCollisions::recording();
+        for layer in &layers {
+            super::hardlink_dir_contents_counted(layer, &rootfs, &mut c).unwrap();
+        }
+        assert_eq!((c.differ, c.same), (6, 1));
+
+        let pairs = super::differing_by_pair(&c, &layers, &labels, &rootfs);
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(
+            (
+                pairs[0].winner.as_str(),
+                pairs[0].loser.as_str(),
+                pairs[0].count
+            ),
+            ("gcc", "gcc-runtime[libgcc,libstdcpp]", 5)
+        );
+        assert_eq!(pairs[0].examples.len(), super::PAIR_EXAMPLES);
+        for e in &pairs[0].examples {
+            assert!(
+                e.starts_with("usr/lib"),
+                "{e:?} is one of the pair's own paths"
+            );
+        }
+        assert_eq!(
+            (
+                pairs[1].winner.as_str(),
+                pairs[1].loser.as_str(),
+                pairs[1].count
+            ),
+            ("bash", "bash-bootstrap", 1)
+        );
+        assert_eq!(pairs[1].examples, [std::path::Path::new("usr/bin/bash")]);
+
+        let line = super::format_collision_pairs(&pairs);
+        assert!(
+            line.starts_with("gcc over gcc-runtime[libgcc,libstdcpp]: 5 (usr/lib/"),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(", ...); bash over bash-bootstrap: 1 (usr/bin/bash)"),
+            "{line}"
+        );
+        assert!(!line.contains("more pairs"), "{line}");
+    }
+
+    #[test]
+    fn the_pair_summary_names_a_bounded_number_of_pairs() {
+        let pairs: Vec<super::CollisionPair> = (0..super::PAIRS_SHOWN + 3)
+            .map(|i| super::CollisionPair {
+                winner: format!("w{i}"),
+                loser: format!("l{i}"),
+                count: 1,
+                examples: vec![std::path::PathBuf::from(format!("p{i}"))],
+            })
+            .collect();
+        let line = super::format_collision_pairs(&pairs);
+        assert_eq!(line.matches(" over ").count(), super::PAIRS_SHOWN, "{line}");
+        assert!(line.ends_with("; and 3 more pairs"), "{line}");
     }
 
     use super::*;
