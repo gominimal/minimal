@@ -37,4 +37,6 @@ pub(crate) mod cmd;
 pub use cmd::*;
 
 #[cfg(test)]
+mod test_vm_host;
+#[cfg(test)]
 mod tests;

@@ -1,0 +1,102 @@
+{
+  "about": "What each kind of connection gets, on a native Linux host and in a VM. Every case is one box with the rules shown, at the lease below on the switch network below. A connect case is a connection the box opens: a TCP SYN, or a UDP datagram. A reply case is the answer to a UDP datagram the box sent first. A listen case is a TCP connection to a port that a process in the box started listening on while the box runs. The answer is admit or refuse. The reason is the name the host logs for a refusal. Every requirement in the requirements list has at least one case that names it, and no case names a requirement outside the list. A refusal with no reason is one the two hosts log under different names. The tests minimald every_decision_case_holds_in_the_daemon and minvmd every_decision_case_holds_outside_the_vm run every case.",
+  "network": "100.64.0.0/16",
+  "requirements": ["NET-016", "NET-067", "NET-081", "NET-084", "NET-134"],
+  "lease": "100.64.0.9",
+  "cases": [
+    {
+      "case": "a box that allows every address connects to a public web server",
+      "egress": { "allow_subnets": ["0.0.0.0/0"] },
+      "connection": { "kind": "connect", "protocol": "tcp", "to": "203.0.113.7", "port": 443 },
+      "answer": "admit"
+    },
+    {
+      "case": "a box that allows only 10.0.0.0/8 connects to a public address",
+      "requirement": "NET-081",
+      "egress": { "allow_subnets": ["10.0.0.0/8"] },
+      "connection": { "kind": "connect", "protocol": "tcp", "to": "203.0.113.7", "port": 443 },
+      "answer": "refuse",
+      "reason": "egress-undeclared-subnet"
+    },
+    {
+      "case": "a box connects to an address that its allow list holds and its deny_subnets also holds",
+      "requirement": "NET-067",
+      "egress": { "allow_subnets": ["10.0.0.0/8"], "deny_subnets": ["10.1.0.0/16"] },
+      "connection": { "kind": "connect", "protocol": "tcp", "to": "10.1.2.3", "port": 443 },
+      "answer": "refuse",
+      "reason": "egress-denied-subnet"
+    },
+    {
+      "case": "a box that allows only TCP sends UDP to an allowed address",
+      "egress": { "allow_subnets": ["10.0.0.0/8"], "allow_protocols": ["tcp"] },
+      "connection": { "kind": "connect", "protocol": "udp", "to": "10.2.3.4", "port": 123 },
+      "answer": "refuse",
+      "reason": "egress-undeclared-protocol"
+    },
+    {
+      "case": "a box that allows every address connects to the link-local metadata address",
+      "egress": { "allow_subnets": ["0.0.0.0/0"] },
+      "connection": { "kind": "connect", "protocol": "tcp", "to": "169.254.169.254", "port": 80 },
+      "answer": "refuse",
+      "reason": "egress-infrastructure-destination"
+    },
+    {
+      "case": "a box that allows every address connects to a loopback address",
+      "egress": { "allow_subnets": ["0.0.0.0/0"] },
+      "connection": { "kind": "connect", "protocol": "tcp", "to": "127.0.0.1", "port": 80 },
+      "answer": "refuse",
+      "reason": "egress-infrastructure-destination"
+    },
+    {
+      "case": "a box that allows every address connects into 100.64.0.0/10 outside the switch network",
+      "egress": { "allow_subnets": ["0.0.0.0/0"] },
+      "connection": { "kind": "connect", "protocol": "tcp", "to": "100.100.0.1", "port": 443 },
+      "answer": "refuse",
+      "reason": "egress-infrastructure-destination"
+    },
+    {
+      "case": "a box sends a connection with a source address that is not its lease",
+      "requirement": "NET-084",
+      "egress": { "allow_subnets": ["0.0.0.0/0"] },
+      "connection": { "kind": "connect", "from": "100.64.0.77", "protocol": "tcp", "to": "203.0.113.7", "port": 443 },
+      "answer": "refuse"
+    },
+    {
+      "case": "a box that declares a credentialed upstream and allows no address connects to the credential proxy",
+      "requirement": "NET-134",
+      "egress": { "allow_subnets": [] },
+      "credentialed_upstream": true,
+      "connection": { "kind": "connect", "protocol": "tcp", "to": "credential proxy", "port": 8118 },
+      "answer": "admit"
+    },
+    {
+      "case": "a box that declares no credentialed upstream and allows every address connects to the credential proxy",
+      "egress": { "allow_subnets": ["0.0.0.0/0"] },
+      "connection": { "kind": "connect", "protocol": "tcp", "to": "credential proxy", "port": 8118 },
+      "answer": "refuse",
+      "reason": "egress-uncredentialed-proxy-destination"
+    },
+    {
+      "case": "a box that declares a credentialed upstream and allows no address connects to a public address",
+      "egress": { "allow_subnets": [] },
+      "credentialed_upstream": true,
+      "connection": { "kind": "connect", "protocol": "tcp", "to": "203.0.113.7", "port": 443 },
+      "answer": "refuse",
+      "reason": "egress-undeclared-subnet"
+    },
+    {
+      "case": "the reply to a UDP datagram that a box which allows 10.0.0.0/8 sent",
+      "egress": { "allow_subnets": ["10.0.0.0/8"] },
+      "connection": { "kind": "reply", "protocol": "udp", "to": "10.2.3.4", "port": 123 },
+      "answer": "admit"
+    },
+    {
+      "case": "a connection from the switch gateway to a port a process in the box listens on, inside the box's dynamic port range",
+      "requirement": "NET-016",
+      "egress": { "allow_subnets": [] },
+      "listen_range": [8000, 8999],
+      "connection": { "kind": "listen", "from": "100.64.0.1", "protocol": "tcp", "port": 8080 },
+      "answer": "admit"
+    }
+  ]
+}

@@ -617,6 +617,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "boxinit"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
+name = "boxlaunch"
+version = "0.0.1"
+dependencies = [
+ "boxinit",
+ "boxlaunch",
+ "boxplan",
+ "libc",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "boxplan"
 version = "0.0.1"
 dependencies = [
@@ -1036,12 +1056,14 @@ dependencies = [
  "futures",
  "globset",
  "google-cloud-auth",
+ "google-cloud-gax",
  "google-cloud-storage",
  "hex",
  "jaq-all",
  "libc",
  "lzma-rs",
  "nickel-lang-core",
+ "nix 0.32.0",
  "ot",
  "rand 0.10.4",
  "reqwest",
@@ -3998,9 +4020,11 @@ dependencies = [
 name = "mfile"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "args",
  "base64 0.23.1",
  "boxtypes",
+ "camino",
  "client-config",
  "common",
  "indoc",
@@ -4095,7 +4119,6 @@ dependencies = [
  "minimal-client",
  "minimald",
  "minimald-rpc",
- "minvmd",
  "mlog",
  "nix 0.32.0",
  "op",
@@ -4123,7 +4146,9 @@ dependencies = [
  "url",
  "uuid",
  "version",
+ "vmhost",
  "zeroize",
+ "zoneanswerer",
 ]
 
 [[package]]
@@ -4171,6 +4196,8 @@ dependencies = [
  "bep",
  "blake3",
  "boxes",
+ "boxlaunch",
+ "boxplan",
  "bytes",
  "camino",
  "check",
@@ -4247,6 +4274,7 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json_lenient",
+ "tokio",
 ]
 
 [[package]]
@@ -4349,7 +4377,6 @@ dependencies = [
  "args",
  "blake3",
  "boxes",
- "camino",
  "check",
  "checkouts",
  "clap",
@@ -4380,7 +4407,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "toml",
  "tracing",
  "tracing-subscriber",
  "version",
@@ -4942,6 +4968,7 @@ dependencies = [
  "mfile",
  "oci-spec",
  "ot",
+ "paths",
  "rayon",
  "rcache",
  "sandbox",
@@ -6096,9 +6123,11 @@ dependencies = [
 name = "rcache"
 version = "0.0.1"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "common",
  "crc32c",
+ "google-cloud-auth",
  "google-cloud-storage",
  "graph",
  "hex",
@@ -6581,12 +6610,16 @@ dependencies = [
 name = "sandbox"
 version = "0.0.1"
 dependencies = [
+ "boxinit",
+ "boxlaunch",
+ "boxplan",
  "common",
  "globset",
  "hakoniwa",
  "hex",
  "libc",
  "nix 0.32.0",
+ "paths",
  "sha2 0.11.3",
  "shlex",
  "tempfile",

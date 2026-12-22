@@ -8,7 +8,6 @@ use common::SpecHash;
 use common::fetchers::{FetchUrl, GcsUrl};
 use google_cloud_storage::Error as GcsError;
 use google_cloud_storage::client::Storage;
-use google_cloud_storage::model_ext::ReadRange;
 use google_cloud_storage::stub::{DefaultStorage, Storage as StubStorage};
 use ot::OpTracker;
 use std::time::Duration;
@@ -34,9 +33,6 @@ const MAX_OBJECT_WRITE_RETRIES: u32 = 5;
 const OBJECT_WRITE_BACKOFF_MS: u64 = 600;
 
 const NOT_FOUND: u16 = 404;
-/// HTTP status for a range no byte of the object falls in: for the one-byte
-/// read of [RemoteCacheWriter::object_present], an object with no bytes.
-const RANGE_NOT_SATISFIABLE: u16 = 416;
 
 /// A writer for the shared cache that commits the index with compare-and-swap on its GCS
 /// generation.
@@ -222,26 +218,25 @@ impl<S: StubStorage + 'static> RemoteCacheWriter<S> {
     /// about the bytes, because anyone who can write the bucket can put other bytes under it. A
     /// failed read, or an object with no checksum, reads as absent, so the caller writes.
     ///
-    /// The look is a one-byte ranged read over the JSON API: GCS answers it with the whole
-    /// object's stored length and CRC32C in the headers, and the byte is dropped unread. It is not
+    /// The look is a read of the whole object over the JSON API, dropped once its headers are in:
+    /// only a full (200) response carries the stored CRC32C in `x-goog-hash`. A ranged read is
+    /// answered 206 without that header, so it never matches and every upload would write again.
+    /// Dropping the response stops the body after what is already in flight. It is not
     /// `open_object`, because the bidi read API under it is enabled only for some projects and
     /// buckets.
     async fn object_present(&self, object: &str, len: u64, crc32c: u32) -> bool {
         match self
             .backend
             .read_object(self.base.bucket.clone(), object.to_string())
-            .set_read_range(ReadRange::head(1))
             .send()
             .await
         {
             Ok(response) => {
                 let found = response.object();
+                drop(response);
                 found.size as u64 == len
                     && found.checksums.as_ref().and_then(|c| c.crc32c) == Some(crc32c)
             }
-            // No byte to read: the object is there with no bytes, and no bytes
-            // have one CRC32C, so it is the artifact exactly when that is empty.
-            Err(e) if e.http_status_code() == Some(RANGE_NOT_SATISFIABLE) => len == 0,
             Err(e) if e.http_status_code() == Some(NOT_FOUND) => false,
             Err(e) => {
                 tracing::warn!(
@@ -518,19 +513,17 @@ mod tests {
         gcs::Error::http(404, HeaderMap::new(), bytes::Bytes::new())
     }
 
-    /// An object holding exactly `bytes`, as GCS answers a one-byte read of
-    /// it: the whole object's stored length and CRC32C, and the first byte.
+    /// An object holding exactly `bytes`, as GCS answers a full read of it: its stored length and
+    /// CRC32C, and its bytes.
     fn existing(bytes: &[u8]) -> GcsResult<ReadObjectResponse> {
         let mut highlights = ObjectHighlights::default();
         highlights.size = bytes.len() as i64;
         highlights.checksums =
             Some(gcs::model::ObjectChecksums::new().set_crc32c(crc32c::crc32c(bytes)));
-        let first = bytes::Bytes::copy_from_slice(&bytes[..bytes.len().min(1)]);
-        Ok(ReadObjectResponse::from_source(highlights, first))
-    }
-
-    fn http_416_error() -> gcs::Error {
-        gcs::Error::http(416, HeaderMap::new(), bytes::Bytes::new())
+        Ok(ReadObjectResponse::from_source(
+            highlights,
+            bytes::Bytes::copy_from_slice(bytes),
+        ))
     }
 
     /// An artifact file with these bytes, and a second handle on it that
@@ -555,13 +548,103 @@ mod tests {
         let mut mock = MockStorage::new();
         mock.expect_read_object()
             .times(1)
-            .withf(|req, _| req.read_offset == 0 && req.read_limit == 1)
+            .withf(|req, _| req.read_offset == 0 && req.read_limit == 0)
             .returning(|_, _| existing(&[7u8; 18]));
         let writer = writer_from_mock(mock, IndexFile::default(), 1);
         let (file, _shared) = artifact(&[7u8; 18]);
         let wrote = writer.upload(&spec(), (file, [1u8; 32])).await.unwrap();
         assert!(!wrote, "a present object is not written again");
         assert_eq!(writer.pending.lock().unwrap().len(), 1);
+    }
+
+    /// A stand-in for the GCS JSON API that answers object reads as GCS does: a ranged read gets
+    /// a 206 with the stored length but no `x-goog-hash`, a full read a 200 with both. Anything
+    /// else, a write included, gets a 400. Returns its address and the request lines it saw.
+    async fn gcs_like_server(
+        body: &'static [u8],
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use base64::Engine as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        let crc = base64::prelude::BASE64_STANDARD.encode(crc32c::crc32c(body).to_be_bytes());
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let request_line = head.lines().next().unwrap_or_default().to_string();
+                log.lock().unwrap().push(request_line.clone());
+                let len = body.len();
+                let (head_out, body_out): (String, &[u8]) = if !request_line.starts_with("get ") {
+                    (
+                        "HTTP/1.1 400 Bad Request\r\ncontent-length: 0".to_string(),
+                        &[],
+                    )
+                } else if head.contains("\r\nrange:") {
+                    let head_out = format!(
+                        "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-0/{len}\r\n\
+                         content-length: 1\r\nx-goog-stored-content-length: {len}\r\n\
+                         x-goog-generation: 1"
+                    );
+                    (head_out, &body[..1])
+                } else {
+                    let head_out = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {len}\r\n\
+                         x-goog-stored-content-length: {len}\r\nx-goog-hash: crc32c={crc}\r\n\
+                         x-goog-generation: 1"
+                    );
+                    (head_out, body)
+                };
+                let mut response = format!("{head_out}\r\nconnection: close\r\n\r\n").into_bytes();
+                response.extend_from_slice(body_out);
+                let _ = conn.write_all(&response).await;
+                let _ = conn.shutdown().await;
+            }
+        });
+        (addr, seen)
+    }
+
+    /// Through the real client against GCS's header behaviour, an object already holding the
+    /// artifact's bytes is found and not written again. A presence check that reads a range gets
+    /// no checksum back, finds nothing, and writes, which the stand-in refuses.
+    #[tokio::test]
+    async fn upload_skips_a_present_object_as_gcs_answers_the_read() {
+        static BYTES: [u8; 18] = [7u8; 18];
+        let (addr, seen) = gcs_like_server(&BYTES).await;
+        let storage = Storage::builder()
+            .with_endpoint(format!("http://{addr}"))
+            .with_credentials(google_cloud_auth::credentials::anonymous::Builder::new().build())
+            .build()
+            .await
+            .unwrap();
+        let writer =
+            RemoteCacheWriter::from_parts(storage, test_base(), IndexFile::default(), 1, None);
+        let (file, _shared) = artifact(&BYTES);
+        let wrote = writer
+            .upload(&spec(), (file, [1u8; 32]))
+            .await
+            .expect("the present object is found, so nothing is written");
+        assert!(!wrote, "a present object is not written again");
+        assert_eq!(writer.pending.lock().unwrap().len(), 1);
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().all(|line| line.starts_with("get ")),
+            "only reads reach GCS: {seen:?}"
+        );
     }
 
     /// A read that fails for any reason but the object's absence (a denied
@@ -588,14 +671,13 @@ mod tests {
         assert_eq!(writer.pending.lock().unwrap().len(), 1);
     }
 
-    /// GCS cannot serve the first byte of an object with none, and answers
-    /// 416: the object is there and empty, which an empty artifact is.
+    /// An empty object is the empty artifact: same length, and no bytes have one CRC32C.
     #[tokio::test(start_paused = true)]
     async fn upload_skips_an_empty_object_for_an_empty_artifact() {
         let mut mock = MockStorage::new();
         mock.expect_read_object()
             .times(1)
-            .returning(|_, _| Err(http_416_error()));
+            .returning(|_, _| existing(&[]));
         let writer = writer_from_mock(mock, IndexFile::default(), 1);
         let (file, _shared) = artifact(&[]);
         let wrote = writer.upload(&spec(), (file, [1u8; 32])).await.unwrap();
@@ -604,7 +686,7 @@ mod tests {
     }
 
     /// An empty object under the name of an artifact with bytes is a partial
-    /// earlier upload: the 416 that marks it empty means write.
+    /// earlier upload, and is written over.
     #[tokio::test(start_paused = true)]
     async fn upload_writes_over_an_empty_object() {
         let mut mock = MockStorage::new();
@@ -612,7 +694,7 @@ mod tests {
         mock.expect_read_object()
             .times(1)
             .in_sequence(&mut seq)
-            .returning(|_, _| Err(http_416_error()));
+            .returning(|_, _| existing(&[]));
         mock.expect_write_object_buffered()
             .times(1)
             .in_sequence(&mut seq)

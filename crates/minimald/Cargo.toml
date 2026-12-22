@@ -77,7 +77,7 @@ diagnostics.workspace = true
 graph.workspace = true
 mctx.workspace = true
 mfile.workspace = true
-minimald-rpc.workspace = true
+minimald-rpc = { workspace = true, features = ["tokio"] }
 orchestrator.workspace = true
 op.workspace = true
 ot.workspace = true
@@ -119,6 +119,10 @@ tracing-opentelemetry.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio-vsock.workspace = true
 vsock.workspace = true
+# Our own box launcher, behind MINIMALD_BOX_LAUNCHER=boxlaunch, with its
+# telemetry sink; boxplan for the launch's reading.
+boxlaunch = { workspace = true, features = ["telemetry"] }
+boxplan.workspace = true
 
 [lints]
 workspace = true

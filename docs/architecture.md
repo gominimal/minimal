@@ -8,6 +8,7 @@ The domain model lives in [gominimal/arch](https://github.com/gominimal/arch).
 
 - `args`: types for the argument schema of tasks and sideload parameters.
 - `async-dialog`: terminal prompts over any async reader and writer.
+- `boxinit`: the first process of a box that runs its program under an init.
 - `boxplan`: the planning kernel of a box launch, with its proofs.
 - `client-config`: the client's `config.toml` and its secret-store rules.
 - `diagnostics`: the machinery for diagnostic support bundles.

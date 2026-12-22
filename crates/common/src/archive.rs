@@ -230,6 +230,13 @@ impl Compression {
 
 /// Extracts the given compressed tarball to the given destination directory, stripping
 /// `strip_prefix` from entry paths.
+///
+/// On Linux, when this returns `Ok`, the extracted entries are on stable storage, so a caller may
+/// publish `dest_dir` with a rename and a crash can at worst leave it unpublished. The archive is
+/// synced with one flush rather than one per file, because the cost of a per-file `fsync` grows
+/// with the number of files and with other I/O on the filesystem. On other platforms only regular
+/// files are synced: directory entries are not, so after a crash a published `dest_dir` can be
+/// missing names.
 pub fn extract_compressed_tar<R: Read>(
     reader: R,
     compression: Compression,
@@ -314,6 +321,7 @@ fn extract_tar_impl<R: Read>(
     strip_prefix: Option<&String>,
 ) -> Result<(), ArchiveError> {
     let mut archive = tar::Archive::new(reader);
+    let mut sync = ExtractSync::new(dest_dir)?;
 
     // Every archive goes through this loop, with or without a prefix to strip, because
     // `Archive::unpack` writes link targets verbatim and the input is untrusted either way.
@@ -399,12 +407,198 @@ fn extract_tar_impl<R: Read>(
         // symlinks reach it.
         #[expect(clippy::disallowed_methods)]
         if let tar::Unpacked::File(f) = entry.unpack(dest_dir.join(&safe_path))? {
-            f.sync_all()?;
-            drop(f);
-        };
+            sync.file_written(f)?;
+        }
     }
 
+    sync.finish(dest_dir)?;
     Ok(())
+}
+
+/// Makes an extraction durable with one flush for the whole archive instead of one per file.
+///
+/// - Linux: nothing per file, then one `syncfs(2)` of the filesystem holding the destination,
+///   which writes back the file data and the new directory entries. `syncfs` flushes the whole
+///   filesystem, so an extraction may also wait on other processes' writeback. On a filesystem
+///   that does not implement `syncfs` (some FUSE and network mounts), every file and directory
+///   under the destination is synced one by one instead (see [`sync_tree`]).
+/// - macOS: `File::sync_all` is `F_FULLFSYNC`, which also flushes the drive's write cache. Each
+///   file gets a plain `fsync(2)` (data handed to the drive) and the last one gets `F_FULLFSYNC`,
+///   whose cache flush covers the writes before it.
+/// - Elsewhere: `sync_all` per file.
+struct ExtractSync {
+    /// `dest_dir`, opened before the first entry is written. Linux tracks write-back errors per
+    /// filesystem and samples that state when a descriptor is opened; `syncfs` on this descriptor
+    /// reports an error recorded since then even if another process's `syncfs` has already
+    /// reported it. A descriptor opened after the writes could miss it.
+    #[cfg(target_os = "linux")]
+    dest: std::fs::File,
+    /// The last file written, kept open for the final cache flush.
+    #[cfg(target_os = "macos")]
+    last: Option<std::fs::File>,
+}
+
+impl ExtractSync {
+    #[cfg(target_os = "linux")]
+    fn new(dest_dir: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dest_dir)?;
+        Ok(Self {
+            dest: std::fs::File::open(dest_dir)?,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn new(_dest_dir: &Path) -> std::io::Result<Self> {
+        Ok(Self { last: None })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn new(_dest_dir: &Path) -> std::io::Result<Self> {
+        Ok(Self {})
+    }
+
+    #[cfg(target_os = "linux")]
+    fn file_written(&mut self, _f: std::fs::File) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn file_written(&mut self, f: std::fs::File) -> std::io::Result<()> {
+        nix::unistd::fsync(&f)?;
+        self.last = Some(f);
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn file_written(&mut self, f: std::fs::File) -> std::io::Result<()> {
+        f.sync_all()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn finish(self, dest_dir: &Path) -> std::io::Result<()> {
+        use nix::errno::Errno;
+        // On Linux 5.8 and later, `syncfs` blocks until the filesystem's dirty data and metadata
+        // are written back and reports any write-back error recorded since `self.dest` was opened.
+        // Older kernels write back but report no write-back error.
+        let err = match nix::unistd::syncfs(&self.dest) {
+            Ok(()) => return Ok(()),
+            // An unsupported operation is the filesystem's answer, not a failed write-back.
+            Err(e @ (Errno::ENOSYS | Errno::EINVAL | Errno::EOPNOTSUPP)) => e,
+            Err(e) => return Err(e.into()),
+        };
+        tracing::debug!(
+            dest = %dest_dir.display(),
+            error = %err,
+            "syncfs unsupported here; syncing each file and directory instead"
+        );
+        let meta = self.dest.metadata()?;
+        sync_tree(dest_dir, &meta)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn finish(self, _dest_dir: &Path) -> std::io::Result<()> {
+        match self.last {
+            Some(f) => f.sync_all(),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn finish(self, _dest_dir: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The Linux fallback when `syncfs` is unsupported: syncs every regular file and directory under
+/// `dir`, children before the directory holding them, so the directory entries are durable too.
+/// Every caller extracts into a directory of its own, so the walk covers this extraction's names
+/// and nothing else.
+///
+/// The walk descends only into real directories as `read_dir` reports them and never follows a
+/// symlink, so no path it opens resolves through a link to a directory it has not reached yet.
+/// Extraction has already applied each directory's archive mode, which may deny the owner read or
+/// search (`0o000`, `0o600`), so a directory is lent owner read and search as the walk enters it.
+/// Its mode is restored on its open descriptor just before its own sync, after everything beneath
+/// it is synced, so the sync also makes the restored mode durable. On an error the lent mode is
+/// restored by path.
+///
+/// `meta` is `dir`'s metadata, taken without following a symlink except for the destination
+/// itself, which a caller may name through one.
+#[cfg(target_os = "linux")]
+fn sync_tree(dir: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = meta.permissions().mode() & 0o7777;
+    let lend = mode & 0o500 != 0o500;
+    if lend {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o500))?;
+    }
+    let result = sync_dir(dir, lend.then_some(mode));
+    if result.is_err()
+        && lend
+        && let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
+    {
+        tracing::warn!(path = %dir.display(), error = %e, "could not restore directory mode");
+    }
+    result
+}
+
+/// Syncs everything beneath `dir`, then `dir` itself, first setting `dir` back to `restore` on its
+/// open descriptor when [`sync_tree`] lent it a mode.
+#[cfg(target_os = "linux")]
+fn sync_dir(dir: &Path, restore: Option<u32>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // The listing is collected and its directory stream closed before descending, so the walk
+    // holds no descriptor per level and a deep tree cannot run out of them.
+    let children = std::fs::read_dir(dir)?
+        // `DirEntry::metadata` does not follow a symlink.
+        .map(|entry| entry.and_then(|e| Ok((e.path(), e.metadata()?))))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for (path, child) in children {
+        if child.is_dir() {
+            sync_tree(&path, &child)?;
+        } else if child.is_file() {
+            sync_by_path(&path)?;
+        }
+    }
+    let f = std::fs::File::open(dir)?;
+    if let Some(mode) = restore {
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    f.sync_all()
+}
+
+/// Syncs the regular file or directory at `path` for the Linux per-file fallback; any other kind
+/// of name (a symlink, say) is skipped. Every component of `path` is a real directory the walk in
+/// [`sync_tree`] has entered. Extraction has already applied the archive's mode, which may deny
+/// the owner read (`0o000`, write-only, `0o300`). The entry was created by this extraction, so
+/// the owner may lend itself read to open it. The mode is restored on the open
+/// descriptor before the sync, so the sync also makes the restored mode durable.
+#[cfg(target_os = "linux")]
+fn sync_by_path(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() && !meta.is_dir() {
+        return Ok(());
+    }
+    match std::fs::File::open(path) {
+        Ok(f) => f.sync_all(),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let mode = std::fs::Permissions::from_mode(meta.permissions().mode() & 0o7777);
+            let mut lent = mode.clone();
+            lent.set_mode(mode.mode() | 0o400);
+            std::fs::set_permissions(path, lent)?;
+            let f = match std::fs::File::open(path) {
+                Ok(f) => f,
+                Err(e) => {
+                    std::fs::set_permissions(path, mode)?;
+                    return Err(e);
+                }
+            };
+            f.set_permissions(mode)?;
+            f.sync_all()
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -837,6 +1031,168 @@ mod tests {
         )?;
 
         assert!(extract_dir.path().join("sub/link").is_symlink());
+        Ok(())
+    }
+
+    /// An archive with many files across nested directories, a read-only file and a link comes
+    /// out whole through the end-of-archive sync.
+    #[test]
+    fn extract_many_files_keeps_contents() -> Result<(), ArchiveError> {
+        let extract_dir = tempfile::tempdir().unwrap();
+
+        let mut compressed = Vec::new();
+        {
+            let encoder = zstd::Encoder::new(&mut compressed, 1).unwrap();
+            let mut builder = tar::Builder::new(encoder);
+            for i in 0..300 {
+                let content = format!("file {i}");
+                let mut header = tar::Header::new_gnu();
+                header
+                    .set_path(format!("pkg/d{}/e{}/f{i}.txt", i % 7, i % 3))
+                    .unwrap();
+                header.set_size(content.len() as u64);
+                header.set_mode(if i == 42 { 0o444 } else { 0o644 });
+                header.set_cksum();
+                builder.append(&header, content.as_bytes()).unwrap();
+            }
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_path("pkg/link").unwrap();
+            header.set_link_name("d0/e0/f0.txt").unwrap();
+            header.set_size(0);
+            header.set_cksum();
+            builder.append(&header, &[][..]).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        extract_compressed_tar(
+            &compressed[..],
+            Compression::Zstd,
+            extract_dir.path(),
+            Some(&"pkg".to_string()),
+        )?;
+
+        for i in 0..300 {
+            let p = extract_dir
+                .path()
+                .join(format!("d{}/e{}/f{i}.txt", i % 7, i % 3));
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), format!("file {i}"));
+        }
+        let ro = extract_dir.path().join("d0/e0/f42.txt");
+        assert!(std::fs::metadata(&ro).unwrap().permissions().readonly());
+        assert_eq!(
+            std::fs::read_to_string(extract_dir.path().join("link")).unwrap(),
+            "file 0"
+        );
+        Ok(())
+    }
+
+    /// The per-file fallback reaches a file inside a directory whose mode, applied after the file
+    /// was written, denies the owner search, and leaves both modes as extraction set them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sync_tree_reaches_files_under_unsearchable_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dest = tempfile::tempdir().unwrap();
+        let dir = dest.path().join("a");
+        let file = dir.join("f");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = sync_tree(dest.path(), &std::fs::metadata(dest.path()).unwrap());
+
+        let dir_mode = std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file_mode = std::fs::symlink_metadata(&file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        result.unwrap();
+        assert_eq!(dir_mode, 0o000);
+        assert_eq!(file_mode, 0o000);
+    }
+
+    /// The per-file fallback syncs a tree where a symlink leads to a directory that denies the owner
+    /// search: symlink `c -> d`, file `c/f`, then directory entry `d` with mode `0o000`. A
+    /// file named through `c` resolves through `d`, so the walk must reach it through `d` alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sync_tree_does_not_resolve_through_a_symlink_to_an_unsearchable_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dest = tempfile::tempdir().unwrap();
+
+        let mut tar_data = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_data);
+            let dir = |mode| {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_path("d/").unwrap();
+                header.set_size(0);
+                header.set_mode(mode);
+                header.set_cksum();
+                header
+            };
+            let open_dir = dir(0o755);
+            let closed_dir = dir(0o000);
+            builder.append(&open_dir, &[][..]).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_path("c").unwrap();
+            header.set_link_name("d").unwrap();
+            header.set_size(0);
+            header.set_cksum();
+            builder.append(&header, &[][..]).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_path("c/f").unwrap();
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, &b"x"[..]).unwrap();
+            builder.append(&closed_dir, &[][..]).unwrap();
+            builder.finish().unwrap();
+        }
+        extract_compressed_tar(&tar_data[..], Compression::None, dest.path(), None).unwrap();
+
+        let result = sync_tree(dest.path(), &std::fs::metadata(dest.path()).unwrap());
+
+        let d = dest.path().join("d");
+        let d_mode = std::fs::symlink_metadata(&d).unwrap().permissions().mode() & 0o7777;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+        assert_eq!(d_mode, 0o000);
+        assert_eq!(std::fs::read(dest.path().join("c/f")).unwrap(), b"x");
+    }
+
+    /// An archive with no regular files (only directories) has nothing to flush per file and
+    /// must still extract cleanly.
+    #[test]
+    fn extract_directories_only() -> Result<(), ArchiveError> {
+        let extract_dir = tempfile::tempdir().unwrap();
+
+        let mut tar_data = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_data);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_path("a/b/").unwrap();
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append(&header, &[][..]).unwrap();
+            builder.finish().unwrap();
+        }
+
+        extract_compressed_tar(&tar_data[..], Compression::None, extract_dir.path(), None)?;
+
+        assert!(extract_dir.path().join("a/b").is_dir());
         Ok(())
     }
 

@@ -1,9 +1,9 @@
-//! A stand-in acceptor for the Box Egress Proxy's socket, for tests and e2e only.
+//! A stand-in acceptor for the Box Egress Proxy's socket. It is built only for tests, so no
+//! released program carries it.
 //!
-//! It binds the proxy socket path the supervisor names, answers one `source=... destination=...`
-//! line for each delivered connection, and refuses and audits any connection that fails the
-//! credential, token, header version or attachment checks. The supervisor starts it only when
-//! `MINVMD_BEP_STUB` is set.
+//! It binds the proxy socket path a test names, answers one `source=... destination=...` line for
+//! each delivered connection, and refuses and audits any connection that fails the credential,
+//! token, header version or attachment checks.
 
 use std::io::{Read, Write};
 // Both `peer_credentials` variants read the stream's own fd, so the import is ungated.

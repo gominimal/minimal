@@ -2056,6 +2056,7 @@ impl BoxLauncher for SealingMockLauncher {
             host_ip_enforcement: None,
             listen_plan: None,
             start_gate: None,
+            shell_held: false,
             program_gate: None,
             pipes: None,
         })
@@ -2105,6 +2106,7 @@ impl BoxLauncher for GatedMockLauncher {
             host_ip_enforcement: None,
             listen_plan: None,
             start_gate: None,
+            shell_held: false,
             program_gate: Some(sandbox::StartGate::create(self.gate).map_err(io::Error::other)?),
             pipes: None,
         })
@@ -2212,6 +2214,7 @@ impl BoxLauncher for GatedTerminalLauncher {
             host_ip_enforcement: None,
             listen_plan: None,
             start_gate: None,
+            shell_held: false,
             program_gate,
             pipes: None,
         })
@@ -2432,6 +2435,179 @@ async fn a_released_terminal_program_s_output_reaches_the_client_before_its_end(
         "the client reads all 40 KiB, then the end; it read {xs} bytes in all"
     );
     let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+}
+
+/// A backend that holds its program itself, as the box launcher's does at
+/// the launch's held gate, and notes when it is told to let it start.
+struct HeldProgramBackend {
+    child: MockBackend,
+    released: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ProcessBackend for HeldProgramBackend {
+    fn container_pid(&self) -> u32 {
+        self.child.container_pid()
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitReport>> {
+        self.child.try_wait()
+    }
+
+    fn wait(&mut self) -> io::Result<ExitReport> {
+        self.child.wait()
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+
+    fn release_program(&mut self) {
+        self.released
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A launcher whose box's program is held by its process and by no gate of
+/// the launch's.
+struct HeldProgramLauncher {
+    released: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The program is a shell held for its first attach
+    /// ([`Launched::shell_held`]).
+    shell_held: bool,
+}
+
+impl BoxLauncher for HeldProgramLauncher {
+    type Process = HostProcess<HeldProgramBackend>;
+    type Guard = ();
+
+    fn entrypoint(&self) -> io::Result<LaunchEntrypoint> {
+        Ok(LaunchEntrypoint::Shell)
+    }
+
+    async fn launch(
+        self,
+        _guest: bool,
+        _session_id: boxes::BoxId,
+        _name: String,
+        _username: String,
+        _paths: BoxPaths,
+        sz: WinSize,
+    ) -> io::Result<Launched<Self::Process, ()>> {
+        let pty = Pty::open(sz)?;
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg("sleep 30");
+        command.stdin(std::process::Stdio::from(pty.dup_slave_fd()?));
+        command.stdout(std::process::Stdio::from(pty.dup_slave_fd()?));
+        let tty_path = pty.slave_path().to_path_buf();
+        let (master, slave) = pty.into_fds();
+        command.stderr(std::process::Stdio::from(slave));
+        let child = command.spawn()?;
+        Ok(Launched {
+            master,
+            process: HostProcess::new(HeldProgramBackend {
+                child: MockBackend { child },
+                released: self.released,
+            }),
+            guard: (),
+            net_guard: None,
+            tty_path,
+            seal_injection: false,
+            leaf: None,
+            host_ip_enforcement: None,
+            listen_plan: None,
+            start_gate: None,
+            shell_held: self.shell_held,
+            program_gate: None,
+            pipes: None,
+        })
+    }
+}
+
+/// A box whose launcher holds the program at a gate of the launch's own
+/// hands back no [`Launched::program_gate`]: the host tells the process to
+/// let the program start when the box actor asks, and not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_tells_a_process_that_holds_its_program_when_to_start_it() {
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (handle, task, _) = Host::spawn(
+        HeldProgramLauncher {
+            released: released.clone(),
+            shell_held: false,
+        },
+        HostParams {
+            name: "test-session".to_string(),
+            username: "user".to_string(),
+            paths: test_paths(),
+            sz: DEFAULT_SIZE,
+            channel: None,
+            control: None,
+            delta: None,
+            archives_dir: std::env::temp_dir(),
+            holds_host_row: false,
+            ends_with_entrypoint: false,
+            box_id: boxes::BoxId::nil(),
+            composition: Some(bare_composition()),
+            connection_env: ConnectionEnv::new(),
+            #[cfg(target_os = "linux")]
+            name_marker: None,
+        },
+    )
+    .await
+    .expect("host");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let told = || released.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(told(), 0, "the host held the program after the spawn");
+    handle.release_program().await.expect("the host answers");
+    assert_eq!(told(), 1, "the release reached the process");
+    handle.kill(false).await.expect("the host takes the kill");
+    let _ = task.await;
+    assert_eq!(told(), 1, "a host that ends tells nothing more");
+}
+
+/// A launch minted only for hooks under the box launcher holds its shell at
+/// the launch's own gate ([`Launched::shell_held`]). The box actor's release
+/// after the launch leaves it there, and the first attach opens it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_holds_a_hook_launchs_shell_for_its_first_attach() {
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (handle, task, _) = Host::spawn(
+        HeldProgramLauncher {
+            released: released.clone(),
+            shell_held: true,
+        },
+        HostParams {
+            name: "test-session".to_string(),
+            username: "user".to_string(),
+            paths: test_paths(),
+            sz: DEFAULT_SIZE,
+            channel: None,
+            control: None,
+            delta: None,
+            archives_dir: std::env::temp_dir(),
+            holds_host_row: false,
+            ends_with_entrypoint: false,
+            box_id: boxes::BoxId::nil(),
+            composition: Some(bare_composition()),
+            connection_env: ConnectionEnv::new(),
+            #[cfg(target_os = "linux")]
+            name_marker: None,
+        },
+    )
+    .await
+    .expect("host");
+    let told = || released.load(std::sync::atomic::Ordering::SeqCst);
+    handle.release_program().await.expect("the host answers");
+    assert_eq!(told(), 0, "the shell waits for an attach, not the launch");
+    // Each release after an attach is answered after that attach is done,
+    // and reaches the process itself once the shell is no longer held.
+    let (_channel, _client) = ssh_attach(&handle).await;
+    handle.release_program().await.expect("the host answers");
+    assert_eq!(told(), 2, "the first attach started the shell");
+    let (_second, _second_client) = ssh_attach(&handle).await;
+    handle.release_program().await.expect("the host answers");
+    assert_eq!(told(), 3, "a later attach starts nothing");
+    handle.kill(false).await.expect("the host takes the kill");
+    let _ = task.await;
 }
 
 /// A hook joins the box's namespaces rather than being forked from the filtered shell, so
@@ -3305,7 +3481,9 @@ fn launcher_with(
         state_dir: state_path.to_path_buf(),
         trust_cas: Vec::new(),
         system_cas: Vec::new(),
+        host_task_attachments: Vec::new(),
         spec: LaunchSpec::default(),
+        box_launcher: BoxLauncherChoice::Hakoniwa,
     }
 }
 
@@ -8532,6 +8710,7 @@ fn stored_record(parent: boxes::BoxId) -> boxes::Record {
         host_row_bound: false,
         bound_ports: std::collections::BTreeSet::new(),
         sealed_deliveries: Vec::new(),
+        host_task_attachments: Vec::new(),
         infrastructure_cas: Vec::new(),
         host_trusted_cas: Vec::new(),
         ends_with_run: false,
@@ -10133,7 +10312,7 @@ fn a_task_launch_mounts_its_tasks_own_attachment_table() {
              bash = \"cat ~/.e2e-p-attachment\"\n\n[tasks.plain]\nbash = \"true\"\n"
         ));
         let (task, attachment) = launch("p", boxes::TASK_BOX_TYPE)
-            .task_attachment(&ctx, &argv)
+            .task_attachment(&ctx, &argv, &[])
             .expect("a `~/` entry is not refused")
             .unwrap_or_else(|| panic!("{key}: the task's attachment is mounted"));
         assert_eq!(task, "p");
@@ -10144,14 +10323,14 @@ fn a_task_launch_mounts_its_tasks_own_attachment_table() {
         );
         assert!(
             launch("p", boxes::TASK_BOX_TYPE)
-                .task_attachment(&ctx, &LaunchEntrypoint::Shell)
+                .task_attachment(&ctx, &LaunchEntrypoint::Shell, &[])
                 .unwrap()
                 .is_none(),
             "{key}: a shell launch mounts no task attachment"
         );
         assert!(
             launch_as("p", boxes::TASK_BOX_TYPE, false)
-                .task_attachment(&ctx, &argv)
+                .task_attachment(&ctx, &argv, &[])
                 .unwrap()
                 .is_none(),
             "{key}: a box whose entrypoint is not a run mounts no task attachment"
@@ -10161,12 +10340,15 @@ fn a_task_launch_mounts_its_tasks_own_attachment_table() {
             Arc::make_mut(spec).pty_enabled = true;
         }
         assert!(
-            on_terminal.task_attachment(&ctx, &argv).unwrap().is_none(),
+            on_terminal
+                .task_attachment(&ctx, &argv, &[])
+                .unwrap()
+                .is_none(),
             "{key}: a box whose argv runs on its terminal is no run and mounts no task attachment"
         );
         assert!(
             launch("plain", boxes::TASK_BOX_TYPE)
-                .task_attachment(&ctx, &argv)
+                .task_attachment(&ctx, &argv, &[])
                 .unwrap()
                 .is_none(),
             "{key}: a task with no attachment mounts none"
@@ -10177,16 +10359,115 @@ fn a_task_launch_mounts_its_tasks_own_attachment_table() {
         "[tasks.peek]\nattachment.file.\"/etc/hosts\" = \"read-only\"\nbash = \"true\"\n",
     );
     let refused = launch("peek", boxes::TASK_BOX_TYPE)
-        .task_attachment(&ctx, &argv)
+        .task_attachment(&ctx, &argv, &[])
         .unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
     assert!(TaskAttachmentRefused::of(&refused).is_some());
     assert_eq!(
         refused.to_string(),
-        "refused task 'peek': its `attachments.file` entry `/etc/hosts` is not under `~/`, the \
-         session's home, and a task may attach in only paths there; a loadout copies host files \
-         in at activation, not as a live mount"
+        "refused task 'peek': its `attachments.file` entry `/etc/hosts` is not under `~/`, and \
+         the entry in the box's minimal.toml does not match what was approved when the box was \
+         created; start a new run of the task from the host"
     );
+}
+
+/// An entry outside `~/` is mounted only as the box's record holds it: the
+/// same kind and the setting the task declares. A record that holds the
+/// entry as ignored leaves it out, and a task left with no entry mounts
+/// none. Any other entry refuses the launch.
+#[test]
+fn a_task_launch_mounts_an_entry_outside_home_only_as_its_record_holds_it() {
+    use boxes::{HostTaskAttachment, HostTaskAttachmentDecision as Decision};
+    use mfile::spec::{BoxSpec, SpecFlags};
+    use std::sync::Arc;
+
+    let launch = |entry: &str| {
+        let mut spec =
+            BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
+        spec.entry = entry.to_string();
+        spec.box_type = boxes::TASK_BOX_TYPE.to_string();
+        spec.type_root = None;
+        spec.lifetime = mfile::spec::Lifetime::UntilComplete;
+        spec.entrypoint = mfile::spec::Entrypoint::Exec(vec!["/usr/bin/bash".to_string()]);
+        spec.pty_enabled = false;
+        LaunchSpec {
+            spec: Some(Arc::new(spec)),
+            for_hooks: false,
+        }
+    };
+    let argv = LaunchEntrypoint::Argv {
+        program: "/usr/bin/bash".to_string(),
+        args: Vec::new(),
+    };
+    let held = |path: &str, file: bool, decision: Decision| HostTaskAttachment {
+        path: path.to_string(),
+        file,
+        decision,
+    };
+    let (_repo, _state, ctx) = crate::task_attachments::fixture_ctx(
+        "[tasks.cache]
+attachment.dir.\"/work/build-cache\" = \"read-write\"
+\
+         attachment.dir.\"~/out\" = \"read-write\"
+bash = \"true\"
+
+\
+         [tasks.only]
+attachment.dir.\"/work/build-cache\" = \"read-write\"
+bash = \"true\"
+",
+    );
+    let mounted = |approved: &[HostTaskAttachment]| {
+        launch("cache")
+            .task_attachment(&ctx, &argv, approved)
+            .map(|found| found.map(|(_, attachment)| attachment))
+    };
+
+    let attachment = mounted(&[held("/work/build-cache", false, Decision::ReadWrite)])
+        .expect("an approved entry is not refused")
+        .expect("the task's attachment is mounted");
+    assert_eq!(
+        attachment.dir.get("/work/build-cache"),
+        Some(&mfile::AttachmentSetting::ReadWrite)
+    );
+    assert!(attachment.dir.contains_key("~/out"));
+
+    let attachment = mounted(&[held("/work/build-cache", false, Decision::Ignored)])
+        .expect("an ignored entry is not refused")
+        .expect("the entry under `~/` is still mounted");
+    assert!(!attachment.dir.contains_key("/work/build-cache"));
+    assert!(attachment.dir.contains_key("~/out"));
+    assert!(
+        launch("only")
+            .task_attachment(
+                &ctx,
+                &argv,
+                &[held("/work/build-cache", false, Decision::Ignored)]
+            )
+            .unwrap()
+            .is_none(),
+        "a task whose every entry is ignored mounts none"
+    );
+
+    for (why, approved) in [
+        ("no entry", Vec::new()),
+        (
+            "a read-only approval of a read-write entry",
+            vec![held("/work/build-cache", false, Decision::ReadOnly)],
+        ),
+        (
+            "a file approval of a directory entry",
+            vec![held("/work/build-cache", true, Decision::ReadWrite)],
+        ),
+        (
+            "another path",
+            vec![held("/work/build-cache2", false, Decision::ReadWrite)],
+        ),
+    ] {
+        let refused = mounted(&approved).expect_err(why);
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{why}");
+        assert!(TaskAttachmentRefused::of(&refused).is_some(), "{why}");
+    }
 }
 
 #[test]
@@ -10218,7 +10499,7 @@ fn a_run_entry_of_another_type_mounts_its_attachment_table_as_a_task_does() {
     );
     for box_type in [boxes::TASK_BOX_TYPE, boxes::SESSION_BOX_TYPE, "ci"] {
         let (task, attachment) = launch("p", box_type)
-            .task_attachment(&ctx, &argv)
+            .task_attachment(&ctx, &argv, &[])
             .expect("a `~/` entry is not refused")
             .unwrap_or_else(|| panic!("{box_type}: the run's attachment is mounted"));
         assert_eq!(task, "p");
@@ -10228,7 +10509,7 @@ fn a_run_entry_of_another_type_mounts_its_attachment_table_as_a_task_does() {
             "{box_type}"
         );
         let refused = launch("peek", box_type)
-            .task_attachment(&ctx, &argv)
+            .task_attachment(&ctx, &argv, &[])
             .unwrap_err();
         assert!(TaskAttachmentRefused::of(&refused).is_some(), "{box_type}");
     }

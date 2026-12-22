@@ -20,6 +20,7 @@ schema = 1
 leaf = [
     "args",
     "async-dialog",
+    "boxinit",
     "boxplan",
     "client-config",
     "diagnostics",
@@ -35,6 +36,7 @@ leaf = [
 shared = ["boxtypes", "common", "mlog"]
 # The build plane: config evaluation, the graph, caches, build execution.
 build = [
+    "boxlaunch",
     "check",
     "checkouts",
     "decode",
@@ -86,11 +88,3 @@ facade = ["leaf", "shared", "build"]
 product = ["leaf", "shared", "build", "session", "facade"]
 verify = ["leaf", "verify"]
 
-# Edges the tree carries today. Remove the entry when the edge goes.
-
-[[exception]]
-from = "minimal"
-to = "minvmd"
-reason = "autospawn embeds the VM host daemon; the libkrun feature is the opt-out"
-since = "2026-10-14"
-issue = "unassigned"
