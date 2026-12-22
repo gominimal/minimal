@@ -2656,6 +2656,8 @@ dependencies = [
  "indoc",
  "mfile",
  "nickel-lang-core",
+ "petgraph",
+ "proptest",
  "serde",
  "serde_json_lenient",
  "smallvec",
