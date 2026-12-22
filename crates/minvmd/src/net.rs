@@ -26,7 +26,6 @@ pub(crate) mod dns_pins;
 pub(crate) mod drop_limiter;
 pub(crate) mod egress_gate;
 pub use egress_gate::EgressGate;
-pub use zoneanswerer::answerer;
 mod forward_revoke;
 pub(crate) mod kernel_config;
 mod kernel_facts;
@@ -39,7 +38,8 @@ pub use shuttle::{VSOCK_GVPROXY_SHUTTLE_PORT, resolve_gate_sock, resolve_switch_
 pub(crate) use stale_gvproxy::reap_stale_gvproxy;
 mod baseline;
 pub(crate) mod host_exposures;
-pub use baseline::{NodeBaselinePhase, NodePlaneBaseline};
+pub use baseline::NodePlaneBaseline;
+pub use boxes::core::baseline::NodeBaselinePhase;
 pub use switch::bep_host::{BepBoxSource, BepWire};
 pub use switch::{BepDevice, BepDeviceEnds, BepHost, BepPeer};
 #[cfg(test)]

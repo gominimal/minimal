@@ -2271,7 +2271,7 @@ fn start_bep_proxy(
 /// none was.
 ///
 /// A socket in the pool is a lane onto the host for the box whose share holds it.
-/// `egress::proxy_lane_admits` refuses a frame to the proxy's address from a row that declared no
+/// `netcore::row::decide_row` refuses a frame to the proxy's address from a row that declared no
 /// credentialed upstream, and the shares follow the same declaration. With no proxy the pool binds
 /// nothing, so a box's connection to the proxy's address meets the stack's own reset. The caller
 /// passes the acceptor's own `listening` flag, not whether a flag asked for one, so the pool is

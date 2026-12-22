@@ -2896,39 +2896,19 @@ mod tests {
         );
     }
 
-    /// The real VM host daemon's control server and guest door over a real registry, in a host dir
-    /// where the CLI resolves the control socket.
+    /// The stand-in VM host in a host dir where the CLI resolves the control socket. The guest's
+    /// asks reach it on the same socket.
     struct AskStand {
         _dir: tempfile::TempDir,
         global: GlobalArgs,
         control: std::path::PathBuf,
-        guest: std::path::PathBuf,
-        registry: minvmd::box_registry::BoxRegistry,
+        host: crate::test_vm_host::StandInVmHost,
     }
 
     impl AskStand {
         fn start() -> Self {
             let dir = tempfile::TempDir::new().unwrap();
-            let host_dir = dir.path().join("providers").join("local-minvmd0");
-            std::fs::create_dir_all(&host_dir).unwrap();
-            let control = host_dir.join("control.sock");
-            let registry = minvmd::box_registry::BoxRegistry::new(switch::SwitchSubnet::default());
-            let answerer =
-                minvmd::net::answerer::AnswererStatus::allocating_for_tests("ask-test-node");
-            let _server = minvmd::control::spawn(
-                control.clone(),
-                registry.clone(),
-                answerer.clone(),
-                minvmd::control::ProxyPublishStatus::default(),
-            )
-            .expect("the control server binds its socket");
-            let guest = minvmd::control::spawn_guest_reports_door(
-                &control,
-                registry.clone(),
-                answerer,
-                minvmd::control::ProxyPublishStatus::default(),
-            )
-            .expect("the guest door binds its socket");
+            let host = crate::test_vm_host::StandInVmHost::in_minimal_dir(dir.path());
             let global = GlobalArgs {
                 provider: Some(Provider::LocalMinvmd),
                 minimal_dir: Some(dir.path().to_path_buf()),
@@ -2937,9 +2917,8 @@ mod tests {
             Self {
                 _dir: dir,
                 global,
-                control,
-                guest,
-                registry,
+                control: host.sock().to_path_buf(),
+                host,
             }
         }
 
@@ -2964,7 +2943,7 @@ mod tests {
                 &policy,
             )
             .await
-            .expect("the real control server answers the registration")
+            .expect("the stand-in VM host answers the registration")
             .expect("an own-address box on a VM-backed host registers")
         }
 
@@ -2975,7 +2954,7 @@ mod tests {
             port: u16,
         ) -> std::sync::mpsc::Receiver<minimald_rpc::BoxControlReply> {
             use std::io::{BufRead as _, Write as _};
-            let mut stream = std::os::unix::net::UnixStream::connect(&self.guest).unwrap();
+            let mut stream = std::os::unix::net::UnixStream::connect(&self.control).unwrap();
             let mut line = serde_json_lenient::to_string(
                 &minimald_rpc::BoxControlRequest::AdmitAsk(minimald_rpc::AdmitAskRequest {
                     switch_address: web.addresses.switch_address,
@@ -3049,15 +3028,15 @@ mod tests {
         ] {
             let _held = stand.register(name, stance).await;
             let row = stand
-                .registry
+                .host
                 .row_by_name(name)
                 .expect("the registration published the row");
             assert_eq!(
-                row.dynamic_ingress(),
-                stance,
+                row.dynamic_ingress,
+                Some(stance),
                 "{name}'s row holds its stance"
             );
-            assert_eq!(row.dynamic_range(), Some((3000, 3999)));
+            assert_eq!(row.dynamic_allowed_range, Some((3000, 3999)));
         }
         refuse_dynamic_ingress_off_own_ip(
             crate::cli::CliNetworkMode::OwnIp,
@@ -3067,7 +3046,7 @@ mod tests {
         .expect("an own-IP ask create is not refused");
         assert_eq!(
             minimal_client::attach::VM_HOST_CONTROL_SOCK_FILE,
-            minvmd::control::CONTROL_SOCK_FILE,
+            vmhost::names::CONTROL_SOCK_FILE,
             "the dash finds the control socket the VM host daemon binds"
         );
     }
@@ -3107,8 +3086,8 @@ mod tests {
         );
         assert_eq!(events.recv_timeout(ASK_WAIT).unwrap(), "suspend");
         assert_eq!(events.recv_timeout(ASK_WAIT).unwrap(), "resume");
-        let row = stand.registry.row_by_name("web").unwrap();
-        assert_eq!(row.runtime_port_numbers(), vec![3000]);
+        let row = stand.host.row_by_name("web").unwrap();
+        assert_eq!(row.runtime_ports, vec![3000]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3173,10 +3152,10 @@ mod tests {
         );
         assert!(
             stand
-                .registry
+                .host
                 .row_by_name("web")
                 .unwrap()
-                .runtime_port_numbers()
+                .runtime_ports
                 .is_empty(),
             "the late yes admitted nothing"
         );
@@ -3241,11 +3220,7 @@ mod tests {
             "the dismissed dialog resumes the relay"
         );
         assert_eq!(
-            stand
-                .registry
-                .row_by_name("web")
-                .unwrap()
-                .runtime_port_numbers(),
+            stand.host.row_by_name("web").unwrap().runtime_ports,
             vec![3000],
             "the one yes admitted the port once"
         );
@@ -3300,10 +3275,10 @@ mod tests {
         );
         assert!(
             stand
-                .registry
+                .host
                 .row_by_name("web")
                 .unwrap()
-                .runtime_port_numbers()
+                .runtime_ports
                 .is_empty()
         );
     }

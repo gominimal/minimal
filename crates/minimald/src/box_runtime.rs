@@ -34,6 +34,7 @@ pub use pty::*;
 
 mod backend;
 mod binding;
+mod box_launcher;
 mod enforcement;
 mod handle;
 mod hooks;
@@ -41,9 +42,15 @@ mod launcher;
 #[cfg(test)]
 mod mock;
 mod pipes;
+mod slots;
 
 pub(crate) use backend::*;
 pub(crate) use binding::*;
+#[cfg(not(test))]
+pub(crate) use box_launcher::chosen_box_launcher;
+pub use box_launcher::{BOX_LAUNCHER_ENV, BoxLauncherChoice, init_box_launcher_from_env};
+#[cfg(test)]
+pub(crate) use box_launcher::{as_recorded, boxlaunch_exit};
 pub use enforcement::*;
 pub use handle::*;
 use hooks::*;
@@ -54,6 +61,7 @@ pub(crate) use pipes::EntrypointIoTake;
 #[cfg(test)]
 pub(crate) use pipes::FIRST_RELAY_WAIT;
 use pipes::{HostPipes, PIPE_EXIT_POLL, PipeStream, read_ready};
+pub(crate) use slots::take_id_slot;
 
 #[derive(Debug, Clone)]
 pub(crate) struct HostExit {
@@ -163,6 +171,10 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     /// The launch's start gate, held until the first attach; see
     /// [`Launched::start_gate`] and [`Self::attach`].
     start_gate: Option<sandbox::StartGate>,
+
+    /// Whether the launch's own gate holds the shell until the first attach
+    /// ([`Launched::shell_held`]); see [`Self::attach`].
+    shell_held: bool,
 
     /// A program's gate, still shut ([`Launched::program_gate`]) until the box actor asks for it to
     /// open ([`HostHandle::release_program`]). Declared after `process`, so a host that ends first
@@ -1289,6 +1301,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             host_ip_enforcement,
             listen_plan,
             start_gate,
+            shell_held,
             program_gate,
             pipes,
         } = launched?;
@@ -1312,6 +1325,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // Read before the process moves into the host: a stop signals the
         // box's processes from it.
         let container_pid = process.container_pid();
+        let box_init = process.box_init();
 
         let (sender, receiver) = mpsc::channel(HOST_MAILBOX_CAPACITY);
         let handle = HostHandle { sender };
@@ -1368,6 +1382,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             attrs: HostAttrs {
                 host_ip_enforcement,
                 container_pid: Some(container_pid),
+                box_init,
                 ..HostAttrs::default()
             },
 
@@ -1397,6 +1412,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             seal_injection,
             leaf,
             start_gate,
+            shell_held,
             program_gate,
             chord_matcher: ChordMatcher::new(SessionKeys::default()),
             chord_flush_deadline: None,
@@ -2070,6 +2086,12 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         if let Some(gate) = self.program_gate.take() {
                             gate.release();
                         }
+                        // A box launcher box's program waits at the launch's
+                        // own gate, which its process holds. A shell held
+                        // there for its first attach stays.
+                        if !self.shell_held {
+                            self.process.release_program();
+                        }
                         // A task run takes the entrypoint's streams after
                         // the launch returns. Its launch said so before this
                         // release, so its hold counts from that word, and the
@@ -2590,6 +2612,12 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                 "released the hook-launched session shell to start for the attaching client"
             );
             gate.release();
+        } else if std::mem::take(&mut self.shell_held) {
+            tracing::info!(
+                session = %self.box_name,
+                "released the hook-launched session shell to start for the attaching client"
+            );
+            self.process.release_program();
         }
 
         // After the binding is installed and sized, so a hook writing to

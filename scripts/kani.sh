@@ -381,7 +381,7 @@ check_list() { # crate, label, want-file, list file, [cargo kani arguments]
         exit 1
     fi
 }
-# The default lane's crates (boxtypes, boxes, rcache, mlog, minvmd, bep, boxplan, boxplan-model) are named the
+# The default lane's crates (boxtypes, boxes, boxinit, rcache, mlog, minvmd, bep, boxplan, boxplan-model) are named the
 # same way in scripts/kani-harnesses.txt, one to a line: the crate, what the
 # harness's report must show (cover, fails, panics or -), and the harness's
 # name. Each crate's list is checked against Kani's, and its counts are read
@@ -463,7 +463,7 @@ controls() { # log, crate, name...: every harness under these names fails as the
 }
 case "$lane" in
     "")
-        for crate in boxtypes boxes rcache mlog minvmd bep boxplan boxplan-model; do
+        for crate in boxtypes boxes boxinit rcache mlog minvmd bep boxplan boxplan-model; do
             # boxplan-model's recorded invariants are behind a feature and
             # listed under a name of their own; they run with its proofs.
             # The positional parameters carry the feature to `cargo kani`:

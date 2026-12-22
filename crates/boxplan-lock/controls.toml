@@ -1,5 +1,5 @@
 # The negative controls of boxplan, one [[control]] table each.
-runs = ["run-24"]
+runs = ["run-32"]
 [[control]]
 id = "ids:1"
 module = "ids"
@@ -63,7 +63,7 @@ clause = "C5"
 what = "C5: a step is accepted after the filter"
 fail_in = ["creds::refused"]
 state = "live"
-edit = [{file = "creds.rs", text = "    } else if state.seccomp && !matches!(step, DropStep::Exec) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "refused"}]
+edit = [{file = "creds.rs", text = "    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "refused"}]
 [[control]]
 id = "creds:6"
 module = "creds"
@@ -71,7 +71,7 @@ clause = "C2"
 what = "C2: a step is accepted after the exec"
 fail_in = ["creds::refused"]
 state = "live"
-edit = [{file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec) {", within = "refused"}]
+edit = [{file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {", within = "refused"}]
 [[control]]
 id = "path:1"
 module = "path"
@@ -1532,7 +1532,7 @@ what = "C2: the rules and the function alike accept the exec before the drop is 
 fail_in = ["creds::lemma_an_exec_is_fully_dropped"]
 state = "live"
 edit = [
-  {file = "creds.rs", text = "            DropStep::Exec => if !state_fully_dropped(state) {", replacement = "            DropStep::Exec => if false {", within = "step_refused"},
+  {file = "creds.rs", text = "            DropStep::Exec | DropStep::ExecUnderInit => if !state_fully_dropped(state) {", replacement = "            DropStep::Exec | DropStep::ExecUnderInit => if false {", within = "step_refused"},
   {file = "creds.rs", text = "                if !state.fully_dropped() {\n                    Some(Violation::ExecBeforeFullyDropped)", replacement = "                if false {\n                    Some(Violation::ExecBeforeFullyDropped)", within = "refused"},
 ]
 [[control]]
@@ -1554,8 +1554,8 @@ what = "C2: the rules and the function alike accept a step after the exec"
 fail_in = ["creds::lemma_only_the_exec_execs", "creds::lemma_an_exec_is_fully_dropped"]
 state = "live"
 edit = [
-  {file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !(step is Exec) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !(step is Exec) {", within = "step_refused"},
-  {file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec) {", within = "refused"},
+  {file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !(step is Exec || step is ExecUnderInit) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !(step is Exec || step is ExecUnderInit) {", within = "step_refused"},
+  {file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {", within = "refused"},
 ]
 [[control]]
 id = "creds:20"
@@ -2087,8 +2087,8 @@ fail_in = ["creds::lemma_one_step"]
 also_in = []
 state = "live"
 edit = [
-  {file = "creds.rs", text = "    } else if state.seccomp && !(step is Exec) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "step_refused"},
-  {file = "creds.rs", text = "    } else if state.seccomp && !matches!(step, DropStep::Exec) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "refused"},
+  {file = "creds.rs", text = "    } else if state.seccomp && !(step is Exec || step is ExecUnderInit) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "step_refused"},
+  {file = "creds.rs", text = "    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "refused"},
 ]
 [[control]]
 id = "creds:29"
@@ -2406,6 +2406,45 @@ also_in = []
 state = "live"
 edit = [{file = "creds.rs", text = "        None => Ok(after(state, step)),", replacement = "        None => Ok(state),", within = "apply"}]
 [[control]]
+id = "creds:33"
+module = "creds"
+clause = "C8"
+what = "C8: the exec under an init is taken without the program's exec"
+fail_in = ["creds::after"]
+state = "live"
+edit = [{file = "creds.rs", text = "        DropStep::ExecUnderInit => CredState {\n            execed: true,\n            under_init: true,\n            ..state\n        },", replacement = "        DropStep::ExecUnderInit => CredState {\n            under_init: true,\n            ..state\n        },", within = "after"}]
+[[control]]
+id = "creds:34"
+module = "creds"
+clause = "C8"
+what = "C8: the rules and the function alike leave an init standing after the exec with none"
+fail_in = ["creds::lemma_an_init_stands_only_by_the_exec_under_one"]
+also_in = ["creds::lemma_one_step"]
+state = "live"
+edit = [
+  {file = "creds.rs", text = "        DropStep::Exec => CredState { execed: true, ..state },", replacement = "        DropStep::Exec => CredState { execed: true, under_init: true, ..state },", within = "state_after"},
+  {file = "creds.rs", text = "        DropStep::Exec => CredState {\n            execed: true,\n            ..state\n        },", replacement = "        DropStep::Exec => CredState {\n            execed: true,\n            under_init: true,\n            ..state\n        },", within = "after"},
+]
+[[control]]
+id = "creds:35"
+module = "creds"
+clause = "C1"
+what = "C1: the rules and the function alike leave no init standing after the exec under one"
+fail_in = ["creds::lemma_the_planned_drop_under_init_reaches_the_exec"]
+state = "live"
+edit = [
+  {file = "creds.rs", text = "        DropStep::ExecUnderInit => CredState { execed: true, under_init: true, ..state },", replacement = "        DropStep::ExecUnderInit => CredState { execed: true, ..state },", within = "state_after"},
+  {file = "creds.rs", text = "        DropStep::ExecUnderInit => CredState {\n            execed: true,\n            under_init: true,\n            ..state\n        },", replacement = "        DropStep::ExecUnderInit => CredState {\n            execed: true,\n            ..state\n        },", within = "after"},
+]
+[[control]]
+id = "creds:36"
+module = "creds"
+clause = "C1"
+what = "C1: a launch that stays as an init is given the exec as its last step"
+fail_in = ["creds::under_init"]
+state = "live"
+edit = [{file = "creds.rs", text = "    if matches!(step, DropStep::Exec) {\n        DropStep::ExecUnderInit", replacement = "    if matches!(step, DropStep::Exec) {\n        step", within = "under_init"}]
+[[control]]
 id = "duty:37"
 module = "duty"
 clause = "G1"
@@ -2622,6 +2661,70 @@ fail_in = ["ids::plan_ids"]
 also_in = []
 state = "live"
 edit = [{file = "ids.rs", text = "            if daemon_uid == 0 && !authority.may_set_file_capabilities {", replacement = "            if (daemon_uid == 0 || daemon_gid == 0) && !authority.may_set_file_capabilities {", within = "plan_ids"}]
+[[control]]
+id = "ids:32"
+module = "ids"
+clause = "I7"
+what = "I7: the slot past the last has a range"
+fail_in = ["ids::range_of_slot"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "    if slot >= RANGE_SLOTS {", replacement = "    if slot > RANGE_SLOTS {", within = "range_of_slot"}]
+[[control]]
+id = "ids:33"
+module = "ids"
+clause = "I7"
+what = "I7: the first slot's range starts at id 0"
+fail_in = ["ids::range_of_slot"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "    Some(((slot + 1) * RANGE_LEN, RANGE_LEN))", replacement = "    Some((slot * RANGE_LEN, RANGE_LEN))", within = "range_of_slot"}]
+[[control]]
+id = "ids:34"
+module = "ids"
+clause = "I7"
+what = "I7: a slot's range shares no id with itself"
+fail_in = ["ids::lemma_the_ranges_of_two_slots_share_no_id"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "        a != b,\n    ensures\n        slot_range_base(a) + 65536", replacement = "        true,\n    ensures\n        slot_range_base(a) + 65536", within = "lemma_the_ranges_of_two_slots_share_no_id"}]
+[[control]]
+id = "ids:35"
+module = "ids"
+clause = "I8"
+what = "I8: a slot a live box holds is given"
+fail_in = ["ids::free_slot"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "        if !is_taken(taken, slot) {", replacement = "        if is_taken(taken, slot) {", within = "free_slot"}]
+[[control]]
+id = "ids:36"
+module = "ids"
+clause = "I8"
+what = "I8: a slot past the last is given"
+fail_in = ["ids::free_slot"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "    while slot < RANGE_SLOTS {", replacement = "    while slot <= RANGE_SLOTS {", within = "free_slot"}]
+[[control]]
+id = "ids:37"
+module = "ids"
+clause = "I8"
+what = "I8: the last of the held slots is not looked at"
+fail_in = ["ids::is_taken"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "    while at < taken.len() {", replacement = "    while at + 1 < taken.len() {", within = "is_taken"}]
+[[control]]
+id = "ids:38"
+module = "ids"
+clause = "I8"
+what = "I8: the first slot is passed over while it is free"
+fail_in = ["ids::free_slot"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "    let mut slot = 0;", replacement = "    let mut slot = 1;", within = "free_slot"}]
+
 
 [[control]]
 id = "ids:40"

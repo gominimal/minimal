@@ -1,10 +1,10 @@
 ==== the plan the crate is read by
-plan aee37ba756f506eda549bcf24bfc6ac36c2b275d73cf692bed73a5c019c2cbf2
+plan e847b5db108686995190e33e0611e61fb2bf05befbd356b97e870ab88ea05355
 
 ==== the crate's files
 whole a9673accec2019d87f3e10e3212b909dea7921d53cca3c1d34766ff4494252f4 Cargo.toml
-whole 5c47634aea89d43540188f85dca2b9d040ba405f132bdbb2491796a12c963312 README.md
-whole 136d3c7913b5dd838b3c7782949c26efea4a64526fc59ae0f613d59acb366544 axioms/AXIOMS.md
+whole f4772633706f0cd155d8ad0b9bf92419f6f2be4941412b8aceb02d711281d83b README.md
+whole 8660e36e2ccf0b4fc5a05d9dd43a06577d77dc44f51487fa6c8a18dee1fe80c3 axioms/AXIOMS.md
 whole 61fd0f3cb8352025e518561b089458a644e127eaed8342af5e64b4bb700bddfc axioms/proto/launch_proto.c
 whole 208c808edf05356ae611cce5f5205f2f12fcdab46bdfecb5beb66e27ba45bd90 axioms/proto/traces/lifeline-daemon-ends.log
 whole b8f73e0e0734ceb806c7500eab97b4b67f4f3453c4522c311bcc3839f653bce6 axioms/proto/traces/lifeline-exec-fails.log
@@ -76,12 +76,13 @@ source src/status.rs
 =   pub open spec fn exec_only_when_dropped(state:CredState)->bool{
       | &&&(state.execed==>state_fully_dropped(state)&&state_inherits_nothing(state))
       | &&&(state.own_keyring==>state.uid_is_box)
+      | &&&(state.under_init==>state.execed)
       | &&&(state.sets_cleared==>state.undumpable&&!state.capabilities)
       | }
 =   pub open spec fn step_refused(state:CredState,step:DropStep)->Option<Violation>{
       | if state.execed{
       | Some(Violation::AfterExec(step))
-      | }else if state.seccomp&&!(step is Exec){
+      | }else if state.seccomp&&!(step is Exec||step is ExecUnderInit){
       | Some(Violation::AfterTheFilter(step))
       | }else{
       | match step{
@@ -121,7 +122,7 @@ source src/status.rs
       | }else{
       | None
       | },
-      | DropStep::Exec=>if!state_fully_dropped(state){
+      | DropStep::Exec|DropStep::ExecUnderInit=>if!state_fully_dropped(state){
       | Some(Violation::ExecBeforeFullyDropped)
       | }else if!state_inherits_nothing(state){
       | Some(Violation::ExecWithInheritedState)
@@ -172,6 +173,7 @@ source src/status.rs
       | DropStep::MarkDescriptors=>CredState{descriptors_marked:true,..state},
       | DropStep::InstallSeccomp=>CredState{seccomp:true,..state},
       | DropStep::Exec=>CredState{execed:true,..state},
+      | DropStep::ExecUnderInit=>CredState{execed:true,under_init:true,..state},
       | }
       | }
 =   pub open spec fn step_result(state:CredState,step:DropStep)->Result<CredState,Violation>{
@@ -183,8 +185,13 @@ source src/status.rs
 =   proof fn lemma_only_the_exec_execs(state:CredState,step:DropStep)
       | ensures
       | step_refused(state,step)is None==>!state.execed,
-      | step_refused(state,step)is None&&!(step is Exec)==>state_after(state,step).execed
-      | ==state.execed,
+      | step_refused(state,step)is None&&!(step is Exec||step is ExecUnderInit)
+      | ==>state_after(state,step).execed==state.execed,
+      | { proof }
+=   proof fn lemma_an_init_stands_only_by_the_exec_under_one(state:CredState,step:DropStep)
+      | ensures
+      | step_refused(state,step)is None==>(state_after(state,step).under_init
+      | ==>state.under_init||(step is ExecUnderInit&&state_after(state,step).execed)),
       | { proof }
 =   proof fn lemma_an_exec_is_fully_dropped(state:CredState,step:DropStep)
       | ensures
@@ -228,6 +235,8 @@ source src/status.rs
       | match step_result(state,step){
       | Ok(next)=>{
       | &&&(next.execed==>state_fully_dropped(next)&&state_inherits_nothing(next))
+      | &&&(next.under_init&&!state.under_init==>step is ExecUnderInit
+      | &&state_fully_dropped(state)&&state_inherits_nothing(state))
       | &&&(exec_only_when_dropped(state)==>exec_only_when_dropped(next))
       | &&&((next.groups is DaemonsHeld)<==>(state.groups is DaemonsHeld))
       | },
@@ -235,7 +244,7 @@ source src/status.rs
       | },
       | step is ClearGroups&&state.groups is DaemonsHeld==>step_result(state,step)is Err,
       | state.execed==>step_result(state,step)is Err,
-      | state.seccomp&&!(step is Exec)==>step_result(state,step)is Err,
+      | state.seccomp&&!(step is Exec||step is ExecUnderInit)==>step_result(state,step)is Err,
       | step is InstallSeccomp&&step_result(state,step)is Ok==>state.no_new_privs
       | ||state.capabilities,
       | step is ClearCapabilitySets&&step_result(state,step)is Ok==>state.undumpable,
@@ -273,6 +282,7 @@ source src/status.rs
       | in_working_directory:false,
       | descriptors_marked:false,
       | execed:false,
+      | under_init:false,
       | },
       | StartsAs::BoxUser=>CredState{
       | uid_is_box:true,
@@ -293,6 +303,7 @@ source src/status.rs
       | in_working_directory:false,
       | descriptors_marked:false,
       | execed:false,
+      | under_init:false,
       | },
       | }
       | }
@@ -340,6 +351,31 @@ source src/status.rs
       | run_result(initial_state(starts_as),planned_drop(starts_as))is Ok,
       | run_result(initial_state(starts_as),planned_drop(starts_as))->Ok_0.execed,
       | { proof }
+=   pub open spec fn step_as_under_init(step:DropStep)->DropStep{
+      | if step is Exec{
+      | DropStep::ExecUnderInit
+      | }else{
+      | step
+      | }
+      | }
+=   pub open spec fn steps_under_init(steps:Seq<DropStep>)->Seq<DropStep>
+      | decreases steps.len(),
+      | {
+      | if steps.len()==0{
+      | steps
+      | }else{
+      | steps_under_init(steps.drop_last()).push(step_as_under_init(steps.last()))
+      | }
+      | }
+=   pub open spec fn planned_drop_under_init(starts_as:StartsAs)->Seq<DropStep>{
+      | steps_under_init(planned_drop(starts_as))
+      | }
+=   pub proof fn lemma_the_planned_drop_under_init_reaches_the_exec(starts_as:StartsAs)
+      | ensures
+      | run_result(initial_state(starts_as),planned_drop_under_init(starts_as))is Ok,
+      | run_result(initial_state(starts_as),planned_drop_under_init(starts_as))->Ok_0.execed,
+      | run_result(initial_state(starts_as),planned_drop_under_init(starts_as))->Ok_0.under_init,
+      | { proof }
 = pub enum DropStep{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
     | NoNewPrivs,
     | DropBoundingSet,
@@ -358,9 +394,10 @@ source src/status.rs
     | MarkDescriptors,
     | InstallSeccomp,
     | Exec,
+    | ExecUnderInit,
     | }
   impl DropStep
-    pub const ALL:[DropStep;17]=[
+    pub const ALL:[DropStep;18]=[
       | DropStep::NoNewPrivs,
       | DropStep::DropBoundingSet,
       | DropStep::ClearGroups,
@@ -378,6 +415,7 @@ source src/status.rs
       | DropStep::MarkDescriptors,
       | DropStep::InstallSeccomp,
       | DropStep::Exec,
+      | DropStep::ExecUnderInit,
       | ];
 = pub enum StartsAs{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
     | NamespaceRoot,
@@ -437,6 +475,17 @@ source src/status.rs
     | ensures
     | result@==planned_drop(starts_as),
     | ))]
+= pub fn under_init(step:DropStep)->DropStep{  @ #[must_use]
+    | if matches!(step,DropStep::Exec){
+    | DropStep::ExecUnderInit
+    | }else{
+    | step
+    | }
+    | }
+    | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
+    | ensures
+    | result==step_as_under_init(step),
+    | ))]
 = pub struct CredState{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
     | pub uid_is_box:bool,
     | pub gid_is_box:bool,
@@ -456,6 +505,7 @@ source src/status.rs
     | pub in_working_directory:bool,
     | pub descriptors_marked:bool,
     | pub execed:bool,
+    | pub under_init:bool,
     | }
 = impl CredState  @ #[cfg_attr(verus_keep_ghost,verus_verify)]
 =   pub fn initial(starts_as:StartsAs)->Self{  @ #[must_use]
@@ -479,6 +529,7 @@ source src/status.rs
       | in_working_directory:false,
       | descriptors_marked:false,
       | execed:false,
+      | under_init:false,
       | },
       | StartsAs::BoxUser=>Self{
       | uid_is_box:true,
@@ -499,6 +550,7 @@ source src/status.rs
       | in_working_directory:false,
       | descriptors_marked:false,
       | execed:false,
+      | under_init:false,
       | },
       | }
       | }
@@ -567,7 +619,7 @@ source src/status.rs
 = fn refused(state:CredState,step:DropStep)->Option<Violation>{
     | if state.execed{
     | Some(Violation::AfterExec(step))
-    | }else if state.seccomp&&!matches!(step,DropStep::Exec){
+    | }else if state.seccomp&&!matches!(step,DropStep::Exec|DropStep::ExecUnderInit){
     | Some(Violation::AfterTheFilter(step))
     | }else{
     | match step{
@@ -619,7 +671,7 @@ source src/status.rs
     | None
     | }
     | }
-    | DropStep::Exec=>{
+    | DropStep::Exec|DropStep::ExecUnderInit=>{
     | if!state.fully_dropped(){
     | Some(Violation::ExecBeforeFullyDropped)
     | }else if!state.inherits_nothing(){
@@ -733,6 +785,11 @@ source src/status.rs
     | execed:true,
     | ..state
     | },
+    | DropStep::ExecUnderInit=>CredState{
+    | execed:true,
+    | under_init:true,
+    | ..state
+    | },
     | }
     | }
     | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
@@ -763,7 +820,37 @@ source src/status.rs
     | },
     | ))]
   mod tests{  @ #[cfg(test)]
-    | use super::{CredState,DropStep,Groups,StartsAs,Violation,apply,drop_plan,run};
+    | use super::{
+    | CredState,DropStep,Groups,StartsAs,Violation,apply,drop_plan,run,under_init,
+    | };
+    | #[test]
+    | fn the_plan_under_an_init_is_the_plan_with_its_exec_under_one(){
+    | for starts_as in[StartsAs::NamespaceRoot,StartsAs::BoxUser]{
+    | let first=drop_plan(starts_as);
+    | let under:Vec<DropStep>=first.iter().copied().map(under_init).collect();
+    | let under=under.as_slice();
+    | assert_eq!(first[..first.len()-1],under[..under.len()-1]);
+    | assert_eq!(under.last(),Some(&DropStep::ExecUnderInit));
+    | let end=run(CredState::initial(starts_as),under).unwrap();
+    | assert!(end.execed&&end.under_init,"{starts_as:?}");
+    | assert!(end.fully_dropped()&&end.inherits_nothing());
+    | assert!(
+    | !run(CredState::initial(starts_as),first)
+    | .unwrap()
+    | .under_init
+    | );
+    | for done in 0..under.len()-1{
+    | let state=run(CredState::initial(starts_as),&under[..done]).unwrap();
+    | assert_eq!(
+    | apply(state,DropStep::ExecUnderInit).map(|_|()),
+    | apply(state,DropStep::Exec).map(|_|()),
+    | "after {:?}",
+    | &under[..done]
+    | );
+    | assert!(apply(state,DropStep::ExecUnderInit).is_err());
+    | }
+    | }
+    | }
     | #[test]
     | fn the_groups_a_launch_execs_with_are_fixed_by_how_it_starts(){
     | let range=run(
@@ -901,10 +988,12 @@ source src/status.rs
     | )
     | .unwrap();
     | for step in DropStep::ALL{
-    | if step!=DropStep::Exec{
+    | if!matches!(step,DropStep::Exec|DropStep::ExecUnderInit){
     | assert_eq!(apply(filtered,step),Err(Violation::AfterTheFilter(step)));
     | }
     | }
+    | let under=apply(filtered,DropStep::ExecUnderInit).unwrap();
+    | assert!(under.execed&&under.under_init);
     | assert!(apply(filtered,DropStep::Exec).unwrap().execed);
     | let unmarked:Vec<DropStep>=plan[..plan.len()-1]
     | .iter()
@@ -1015,7 +1104,7 @@ source src/status.rs
     | }
     | }
   mod kani_proofs{  @ #[cfg(kani)]
-    | use super::{CredState,DropStep,Groups,StartsAs,apply,drop_plan,run};
+    | use super::{CredState,DropStep,Groups,StartsAs,apply,drop_plan,run,under_init};
     | fn groups_at_exec(starts_as:StartsAs)->Groups{
     | match starts_as{
     | StartsAs::NamespaceRoot=>Groups::Cleared,
@@ -1036,12 +1125,34 @@ source src/status.rs
     | }
     | #[kani::proof]
     | #[kani::unwind(19)]
+    | fn the_planned_drop_under_an_init_reaches_the_exec(){
+    | let starts_as=any_starts_as();
+    | let mut state=CredState::initial(starts_as);
+    | for&step in drop_plan(starts_as){
+    | let next=apply(state,under_init(step));
+    | assert!(next.is_ok());
+    | if let Ok(next)=next{
+    | state=next;
+    | }
+    | }
+    | assert!(state.execed&&state.under_init);
+    | kani::cover!(
+    | state.under_init,
+    | "the plan that stays as an init ends accepted"
+    | );
+    | assert!(state.fully_dropped());
+    | assert!(state.inherits_nothing());
+    | assert_eq!(state.groups,groups_at_exec(starts_as));
+    | }
+    | #[kani::proof]
+    | #[kani::unwind(19)]
     | fn the_planned_drop_reaches_the_exec(){
     | let starts_as=any_starts_as();
     | let end=run(CredState::initial(starts_as),drop_plan(starts_as));
     | assert!(end.is_ok());
     | if let Ok(state)=end{
     | assert!(state.execed);
+    | assert!(!state.under_init);
     | assert!(state.fully_dropped());
     | assert!(state.inherits_nothing());
     | assert_eq!(state.groups,groups_at_exec(starts_as));
@@ -1056,17 +1167,18 @@ source src/status.rs
     | }
     | }
     | #[kani::proof]
-    | #[kani::unwind(19)]
+    | #[kani::unwind(20)]
     | fn no_order_of_steps_execs_before_the_full_drop(){
     | let starts_as=any_starts_as();
     | let mut state=CredState::initial(starts_as);
     | let mut taken=0;
-    | while taken<18{
+    | while taken<19{
     | let step=any_step();
     | let before=state;
     | match apply(state,step){
     | Ok(next)=>{
     | assert!(!before.seccomp||next.execed);
+    | assert!(!next.under_init||next.execed);
     | assert!(!next.own_keyring||next.uid_is_box);
     | assert!(!next.sets_cleared||(next.undumpable&&!next.capabilities));
     | if next.execed{
@@ -3544,6 +3656,16 @@ source src/status.rs
       | }
       | &&&(line_maps_onto(plan.uid_map,0)==>authority.may_set_file_capabilities)
       | }
+=   pub open spec fn slot_range_base(slot:int)->int{
+      | (slot+1)*65536
+      | }
+=   pub proof fn lemma_the_ranges_of_two_slots_share_no_id(a:int,b:int)
+      | requires
+      | a!=b,
+      | ensures
+      | slot_range_base(a)+65536<=slot_range_base(b)||slot_range_base(b)+65536
+      | <=slot_range_base(a),
+      | { proof }
 = pub struct MapLine{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
     | pub inside:u32,
     | pub outside:u32,
@@ -3827,8 +3949,67 @@ source src/status.rs
     | },
     | },
     | ))]
+= pub const RANGE_LEN:u32=65_536;  @ #[cfg_attr(verus_keep_ghost,verus_verify)]
+= pub const RANGE_SLOTS:u32=65_534;  @ #[cfg_attr(verus_keep_ghost,verus_verify)]
+= pub fn range_of_slot(slot:u32)->Option<(u32,u32)>{  @ #[must_use]
+    | if slot>=RANGE_SLOTS{
+    | return None;
+    | }
+    | Some(((slot+1)*RANGE_LEN,RANGE_LEN))
+    | }
+    | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
+    | ensures
+    | result is Some<==>slot<RANGE_SLOTS,
+    | match result{
+    | Some((base,len))=>{
+    | &&&base==slot_range_base(slot as int)
+    | &&&len==RANGE_LEN
+    | &&&base!=0
+    | &&&base+len<=u32::MAX
+    | },
+    | None=>true,
+    | },
+    | ))]
+= fn is_taken(taken:&[u32],slot:u32)->bool{
+    | let mut at=0;
+    | while at<taken.len(){
+    | if taken[at]==slot{
+    | return true;
+    | }
+    | at+=1;
+    | }
+    | false
+    | }
+    | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
+    | ensures
+    | result==taken@.contains(slot),
+    | ))]
+= pub fn free_slot(taken:&[u32])->Option<u32>{  @ #[must_use]
+    | let mut slot=0;
+    | while slot<RANGE_SLOTS{
+    | if!is_taken(taken,slot){
+    | return Some(slot);
+    | }
+    | slot+=1;
+    | }
+    | None
+    | }
+    | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
+    | ensures
+    | match result{
+    | Some(slot)=>{
+    | &&&slot<RANGE_SLOTS
+    | &&&!taken@.contains(slot)
+    | &&&forall|lower:u32|lower<slot==>#[trigger]taken@.contains(lower)
+    | },
+    | None=>forall|slot:u32|slot<RANGE_SLOTS==>#[trigger]taken@.contains(slot),
+    | },
+    | ))]
   mod tests{  @ #[cfg(test)]
-    | use super::{Authority,Extent,IdError,Identity,MapLine,plan_ids};
+    | use super::{
+    | Authority,Extent,IdError,Identity,MapLine,RANGE_LEN,RANGE_SLOTS,free_slot,plan_ids,
+    | range_of_slot,
+    | };
     | const EVERY_ID:[Extent;1]=[Extent{
     | first:0,
     | count:u32::MAX,
@@ -4226,9 +4407,44 @@ source src/status.rs
     | }
     | );
     | }
+    | #[test]
+    | fn each_slot_has_a_range_of_its_own(){
+    | assert_eq!(range_of_slot(0),Some((65_536,RANGE_LEN)));
+    | assert_eq!(range_of_slot(1),Some((131_072,RANGE_LEN)));
+    | let(last,len)=range_of_slot(RANGE_SLOTS-1).unwrap();
+    | assert_eq!(
+    | u64::from(last)+u64::from(len),
+    | u64::from(u32::MAX)-65_535
+    | );
+    | assert_eq!(range_of_slot(RANGE_SLOTS),None);
+    | assert_eq!(range_of_slot(u32::MAX),None);
+    | for slot in[0,1,1000,RANGE_SLOTS-1]{
+    | let(base,len)=range_of_slot(slot).unwrap();
+    | let range=Identity::Range{
+    | box_uid:1000,
+    | box_gid:1000,
+    | base,
+    | len,
+    | daemon_uid:0,
+    | daemon_gid:0,
+    | };
+    | assert_eq!(plan_ids(range,ROOT).unwrap().box_kernel_uid,base+1000);
+    | }
+    | }
+    | #[test]
+    | fn the_lowest_free_slot_is_given(){
+    | assert_eq!(free_slot(&[]),Some(0));
+    | assert_eq!(free_slot(&[0,1,3]),Some(2));
+    | assert_eq!(free_slot(&[3,1,0,2]),Some(4));
+    | assert_eq!(free_slot(&[1,2]),Some(0));
+    | assert_eq!(free_slot(&[0,0,RANGE_SLOTS,u32::MAX]),Some(1));
+    | }
     | }
   mod kani_proofs{  @ #[cfg(kani)]
-    | use super::{Authority,Extent,Identity,MapLine,plan_ids};
+    | use super::{
+    | Authority,Extent,Identity,MapLine,RANGE_LEN,RANGE_SLOTS,free_slot,plan_ids,
+    | range_of_slot,
+    | };
     | fn assert_well_formed(line:MapLine){
     | assert!(line.count>0);
     | assert!(line.outside.checked_add(line.count).is_some());
@@ -4403,6 +4619,39 @@ source src/status.rs
     | "a range in the second extent of a namespace's root is planned"
     | );
     | }
+    | }
+    | #[kani::proof]
+    | fn the_ranges_of_two_slots_share_no_id(){
+    | let(a,b):(u32,u32)=(kani::any(),kani::any());
+    | kani::assume(a!=b);
+    | assert!(range_of_slot(a).is_some()==(a<RANGE_SLOTS));
+    | if let(Some((first,len)),Some((second,other)))=(range_of_slot(a),range_of_slot(b)){
+    | let(first,second)=(u64::from(first),u64::from(second));
+    | assert!(len==RANGE_LEN&&other==RANGE_LEN);
+    | assert!(first!=0&&second!=0);
+    | assert!(first+u64::from(len)<=u64::from(u32::MAX));
+    | assert!(first+u64::from(len)<=second||second+u64::from(other)<=first);
+    | }
+    | kani::cover!(
+    | a==RANGE_SLOTS-1&&range_of_slot(a).is_some(),
+    | "the last slot has a range"
+    | );
+    | }
+    | #[kani::proof]
+    | #[kani::unwind(5)]
+    | fn the_slot_given_is_no_live_boxs(){
+    | let taken:[u32;3]=kani::any();
+    | let Some(slot)=free_slot(&taken)else{
+    | panic!("three boxes hold every slot");
+    | };
+    | assert!(range_of_slot(slot).is_some());
+    | assert!(taken[0]!=slot&&taken[1]!=slot&&taken[2]!=slot);
+    | let mut lower=0;
+    | while lower<slot{
+    | assert!(taken[0]==lower||taken[1]==lower||taken[2]==lower);
+    | lower+=1;
+    | }
+    | kani::cover!(slot==3,"the slot past three live boxes is given");
     | }
     | }
 
@@ -7473,7 +7722,7 @@ source src/status.rs
 
 ==== beside the crate
 tables ../boxplan-lock/controls.toml
-  runs = ["run-24"]
+  runs = ["run-32"]
   [[control]]
     id = "creds:1"
     module = "creds"
@@ -7553,7 +7802,7 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["creds::lemma_an_exec_is_fully_dropped"]
     state = "live"
     edit = [
-      {file = "creds.rs", text = "            DropStep::Exec => if !state_fully_dropped(state) {", replacement = "            DropStep::Exec => if false {", within = "step_refused"},
+      {file = "creds.rs", text = "            DropStep::Exec | DropStep::ExecUnderInit => if !state_fully_dropped(state) {", replacement = "            DropStep::Exec | DropStep::ExecUnderInit => if false {", within = "step_refused"},
       {file = "creds.rs", text = "                if !state.fully_dropped() {\n                    Some(Violation::ExecBeforeFullyDropped)", replacement = "                if false {\n                    Some(Violation::ExecBeforeFullyDropped)", within = "refused"},
     ]
   [[control]]
@@ -7575,8 +7824,8 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["creds::lemma_only_the_exec_execs", "creds::lemma_an_exec_is_fully_dropped"]
     state = "live"
     edit = [
-      {file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !(step is Exec) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !(step is Exec) {", within = "step_refused"},
-      {file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec) {", within = "refused"},
+      {file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !(step is Exec || step is ExecUnderInit) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !(step is Exec || step is ExecUnderInit) {", within = "step_refused"},
+      {file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {", within = "refused"},
     ]
   [[control]]
     id = "creds:2"
@@ -7679,8 +7928,8 @@ tables ../boxplan-lock/controls.toml
     also_in = []
     state = "live"
     edit = [
-      {file = "creds.rs", text = "    } else if state.seccomp && !(step is Exec) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "step_refused"},
-      {file = "creds.rs", text = "    } else if state.seccomp && !matches!(step, DropStep::Exec) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "refused"},
+      {file = "creds.rs", text = "    } else if state.seccomp && !(step is Exec || step is ExecUnderInit) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "step_refused"},
+      {file = "creds.rs", text = "    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "refused"},
     ]
   [[control]]
     id = "creds:29"
@@ -7735,6 +7984,45 @@ tables ../boxplan-lock/controls.toml
     also_in = []
     state = "live"
     edit = [{file = "creds.rs", text = "        None => Ok(after(state, step)),", replacement = "        None => Ok(state),", within = "apply"}]
+  [[control]]
+    id = "creds:33"
+    module = "creds"
+    clause = "C8"
+    what = "C8: the exec under an init is taken without the program's exec"
+    fail_in = ["creds::after"]
+    state = "live"
+    edit = [{file = "creds.rs", text = "        DropStep::ExecUnderInit => CredState {\n            execed: true,\n            under_init: true,\n            ..state\n        },", replacement = "        DropStep::ExecUnderInit => CredState {\n            under_init: true,\n            ..state\n        },", within = "after"}]
+  [[control]]
+    id = "creds:34"
+    module = "creds"
+    clause = "C8"
+    what = "C8: the rules and the function alike leave an init standing after the exec with none"
+    fail_in = ["creds::lemma_an_init_stands_only_by_the_exec_under_one"]
+    also_in = ["creds::lemma_one_step"]
+    state = "live"
+    edit = [
+      {file = "creds.rs", text = "        DropStep::Exec => CredState { execed: true, ..state },", replacement = "        DropStep::Exec => CredState { execed: true, under_init: true, ..state },", within = "state_after"},
+      {file = "creds.rs", text = "        DropStep::Exec => CredState {\n            execed: true,\n            ..state\n        },", replacement = "        DropStep::Exec => CredState {\n            execed: true,\n            under_init: true,\n            ..state\n        },", within = "after"},
+    ]
+  [[control]]
+    id = "creds:35"
+    module = "creds"
+    clause = "C1"
+    what = "C1: the rules and the function alike leave no init standing after the exec under one"
+    fail_in = ["creds::lemma_the_planned_drop_under_init_reaches_the_exec"]
+    state = "live"
+    edit = [
+      {file = "creds.rs", text = "        DropStep::ExecUnderInit => CredState { execed: true, under_init: true, ..state },", replacement = "        DropStep::ExecUnderInit => CredState { execed: true, ..state },", within = "state_after"},
+      {file = "creds.rs", text = "        DropStep::ExecUnderInit => CredState {\n            execed: true,\n            under_init: true,\n            ..state\n        },", replacement = "        DropStep::ExecUnderInit => CredState {\n            execed: true,\n            ..state\n        },", within = "after"},
+    ]
+  [[control]]
+    id = "creds:36"
+    module = "creds"
+    clause = "C1"
+    what = "C1: a launch that stays as an init is given the exec as its last step"
+    fail_in = ["creds::under_init"]
+    state = "live"
+    edit = [{file = "creds.rs", text = "    if matches!(step, DropStep::Exec) {\n        DropStep::ExecUnderInit", replacement = "    if matches!(step, DropStep::Exec) {\n        step", within = "under_init"}]
   [[control]]
     id = "creds:4"
     module = "creds"
@@ -7852,7 +8140,7 @@ tables ../boxplan-lock/controls.toml
     what = "C5: a step is accepted after the filter"
     fail_in = ["creds::refused"]
     state = "live"
-    edit = [{file = "creds.rs", text = "    } else if state.seccomp && !matches!(step, DropStep::Exec) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "refused"}]
+    edit = [{file = "creds.rs", text = "    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {\n        Some(Violation::AfterTheFilter(step))", replacement = "    } else if false {\n        Some(Violation::AfterTheFilter(step))", within = "refused"}]
   [[control]]
     id = "creds:6"
     module = "creds"
@@ -7860,7 +8148,7 @@ tables ../boxplan-lock/controls.toml
     what = "C2: a step is accepted after the exec"
     fail_in = ["creds::refused"]
     state = "live"
-    edit = [{file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec) {", within = "refused"}]
+    edit = [{file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {", within = "refused"}]
   [[control]]
     id = "creds:7"
     module = "creds"
@@ -9095,6 +9383,69 @@ tables ../boxplan-lock/controls.toml
     state = "live"
     edit = [{file = "ids.rs", text = "            if daemon_uid == 0 && !authority.may_set_file_capabilities {", replacement = "            if (daemon_uid == 0 || daemon_gid == 0) && !authority.may_set_file_capabilities {", within = "plan_ids"}]
   [[control]]
+    id = "ids:32"
+    module = "ids"
+    clause = "I7"
+    what = "I7: the slot past the last has a range"
+    fail_in = ["ids::range_of_slot"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "    if slot >= RANGE_SLOTS {", replacement = "    if slot > RANGE_SLOTS {", within = "range_of_slot"}]
+  [[control]]
+    id = "ids:33"
+    module = "ids"
+    clause = "I7"
+    what = "I7: the first slot's range starts at id 0"
+    fail_in = ["ids::range_of_slot"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "    Some(((slot + 1) * RANGE_LEN, RANGE_LEN))", replacement = "    Some((slot * RANGE_LEN, RANGE_LEN))", within = "range_of_slot"}]
+  [[control]]
+    id = "ids:34"
+    module = "ids"
+    clause = "I7"
+    what = "I7: a slot's range shares no id with itself"
+    fail_in = ["ids::lemma_the_ranges_of_two_slots_share_no_id"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "        a != b,\n    ensures\n        slot_range_base(a) + 65536", replacement = "        true,\n    ensures\n        slot_range_base(a) + 65536", within = "lemma_the_ranges_of_two_slots_share_no_id"}]
+  [[control]]
+    id = "ids:35"
+    module = "ids"
+    clause = "I8"
+    what = "I8: a slot a live box holds is given"
+    fail_in = ["ids::free_slot"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "        if !is_taken(taken, slot) {", replacement = "        if is_taken(taken, slot) {", within = "free_slot"}]
+  [[control]]
+    id = "ids:36"
+    module = "ids"
+    clause = "I8"
+    what = "I8: a slot past the last is given"
+    fail_in = ["ids::free_slot"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "    while slot < RANGE_SLOTS {", replacement = "    while slot <= RANGE_SLOTS {", within = "free_slot"}]
+  [[control]]
+    id = "ids:37"
+    module = "ids"
+    clause = "I8"
+    what = "I8: the last of the held slots is not looked at"
+    fail_in = ["ids::is_taken"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "    while at < taken.len() {", replacement = "    while at + 1 < taken.len() {", within = "is_taken"}]
+  [[control]]
+    id = "ids:38"
+    module = "ids"
+    clause = "I8"
+    what = "I8: the first slot is passed over while it is free"
+    fail_in = ["ids::free_slot"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "    let mut slot = 0;", replacement = "    let mut slot = 1;", within = "free_slot"}]
+  [[control]]
     id = "ids:4"
     module = "ids"
     clause = "I1"
@@ -10271,14 +10622,15 @@ tables ../boxplan-lock/controls.toml
     state = "live"
     edit = [{file = "status.rs", text = "            1 => Some(Stage::Cloned),", replacement = "            1 => Some(Stage::Mapped),", within = "Stage::from_tag"}]
 whole ef9c9c5212ee786b0d7f63557a2de07027502c4189aa0ae1706b0a661b7ff90c ../boxplan-lock/results/run-24.tsv
-whole fd06d16a32cc1b4e2d1a25e08897a906cd17ddb61e9084315ddb67eebb6ad2a7 ../boxplan-lock/refusals.toml
+whole 85d948097f5a945042e18d35523ff8d2a8ab86acb7c643456a5b7ce4d89056ba ../boxplan-lock/results/run-32.tsv
+whole 229c8784c0308371a7ae36cbc0bdbd8a966509341a35bc81d97cfeb1e2ab0dfc ../boxplan-lock/refusals.toml
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
 whole 12a10b924453b1a7495d46599370b23c7e9cf50d84f2e804b24e1a5ea8322a2a ../boxplan-model/src/design.rs
 whole 7a94ce5d40ab9b4ee687b78f398a9821f23783042ef091b5e01cf4ce7c694f72 ../boxplan-model/src/explore.rs
 whole 409b3280f1db8b3b22bef589f01de73bf5febfdc7912e0c20740a372f2fd6da5 ../boxplan-model/src/found.rs
-whole 225bb22ed58546c23b0e3e485a93eed60afe659da309f089e88920f6aba4ba6a ../boxplan-model/src/launch.rs
+whole e536f261e1091931b4e152abe9830947b222c0e5c105b0480d5204eb249c4ff3 ../boxplan-model/src/launch.rs
 whole 979716fa5830ec7735d6256bcbccb5ed48cb5042c5fd54b3f0c64bf01b53699a ../boxplan-model/src/lib.rs
-whole 8a08c7ac5c374e35251940dc98d58210050b96f55e8d8fb54345d342e741930f ../boxplan-model/src/proofs.rs
+whole 93fb45ecbd68a4f8f8153c42fde01c8584bc2a432bfce1339625ed491669bf9c ../boxplan-model/src/proofs.rs
 whole 69ff41dff30d3bd92351e92b41c9da7340c2420952712e31285562f082094e10 ../boxplan-model/src/props.rs
 whole 9663942fa35320bc0376e6b4aebf4d37baa9568ccdad717e9012b03632103a84 ../boxplan-model/Cargo.toml
 whole 018d66617df6361ebd4667e40e5a4868144048e97bda0219df416539bc221400 ../boxplan-probe/src/authority.rs
@@ -10292,14 +10644,14 @@ whole aa20eeae96f499b2f3194fad34f6736d8d3fc310f40f710e86e1fbe8873c4f37 ../boxpla
 whole 7cba7ff664e5df05430da7fc86bd334201a1b7285896f70f888bae163a00d4e1 ../boxplan-probe/src/groups_sys.rs
 whole e259a9c1637b1bb5c6e72ce42e5d3ca6541ded50b8b891264c3b96b5ffb13808 ../boxplan-probe/src/handover.rs
 whole ec555a86b674fd6d89ea60e8cd36ad9066424a6343cd2f8ee3ea8cb849e8fbe5 ../boxplan-probe/src/lifetime.rs
-whole 07c33ac72391d83f1fde8c7b4b6044c10c5ed88ab0eb79ef36e522ae7530eb3e ../boxplan-probe/src/main.rs
+whole 88319b826e0dafb2ad128cad98e864e913ac3d4766988f62486a38c1d5b71e07 ../boxplan-probe/src/main.rs
 whole ef53bac2331d1ae843df921a4e9fe9a325feed1bbed3b351bd00753f88a4fdc4 ../boxplan-probe/src/mounts.rs
 whole 8801e2e6149d3fcebe2ba8350aa26fbf62a48595997ddc712207f953af203fa9 ../boxplan-probe/src/mounts_sys.rs
 whole aed47e596cf287a3f0b3cd61eebf6539dec5ebefe644c61eaad18d65c0b22a4d ../boxplan-probe/src/network.rs
 whole 3e54ef5321ddcdb4b2c01eaf5a594340f95dc709c27a7397662d8089d290ad32 ../boxplan-probe/src/network_sys.rs
 whole f930c7d07fee91621d037c99a837957de8ce6e2aa94f99b381b0387a8883925b ../boxplan-probe/src/orphan.rs
 whole bbd56ef1b295b5d73fef974ae852927bbea8e615b4e35a11bceea14a7bd82f97 ../boxplan-probe/src/shared.rs
-whole 4fdd8c64318108d6b5919c98bb1ef4f6523f3db8b1796114429135ef9a8e5ef8 ../boxplan-probe/src/sys.rs
+whole 7d315a89fd2b279cbc5e628ce3f1d1103e9c3abd149dc8f038224e35dff4bf8b ../boxplan-probe/src/sys.rs
 whole ebbd7f00c174c25e4ffdada3cbaf695e71a73d698b61f28ef5520d895838a131 ../boxplan-probe/Cargo.toml
 whole b782388a8aaa351cfd4848142d07691dc6cf7ba0ff7e6ec5052440ce8bce5667 ../fv-boxplan/Cargo.toml
 whole a1f6b32bc62151ce1975cef2e68b5cbb4fe188af1d078bf118ba5f792040b55e ../fv-model/Cargo.toml
@@ -10393,15 +10745,18 @@ absent ../fv-explore/build.rs
 absent ../fv-cert/build.rs
 absent ../fv-certfile/build.rs
 absent ../fv-recheck/build.rs
-whole 1c0cb3fde483d76b6b820d80a02d5e310d5abb57478400287c33c047361851bf ../../.github/workflows/ci-kani.yml
-whole 3c1712e95da33177ad8f2fc984e8a3138f1aa05649f0e385ddb02431e8eb36c9 ../../scripts/kani.sh
+whole acbf974e01dece2a88d664844c8f537f7e05a983e00dc1c0666ce14f4bf79f65 ../../.github/workflows/ci-kani.yml
+whole e17fee16bbb87f47345a1da07748304791be26c9a636447f01fca7f1f3ba4783 ../../scripts/kani.sh
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::no_order_of_steps_execs_before_the_full_drop
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::the_planned_drop_reaches_the_exec
+row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::the_planned_drop_under_an_init_reaches_the_exec
 row ../../scripts/kani-harnesses.txt: boxplan cover duty::kani_proofs::a_good_launch_is_owed_each_thing_once
 row ../../scripts/kani-harnesses.txt: boxplan cover fds::kani_proofs::no_order_of_steps_leaks_a_descriptor_into_the_box
 row ../../scripts/kani-harnesses.txt: boxplan cover fds::kani_proofs::the_planned_order_leaves_the_planned_table
 row ../../scripts/kani-harnesses.txt: boxplan cover ids::kani_proofs::a_range_plan_never_reaches_kernel_root
 row ../../scripts/kani-harnesses.txt: boxplan cover ids::kani_proofs::a_self_mapped_plan_never_reaches_kernel_root
+row ../../scripts/kani-harnesses.txt: boxplan cover ids::kani_proofs::the_ranges_of_two_slots_share_no_id
+row ../../scripts/kani-harnesses.txt: boxplan cover ids::kani_proofs::the_slot_given_is_no_live_boxs
 row ../../scripts/kani-harnesses.txt: boxplan cover net::kani_proofs::every_planned_order_reaches_the_report
 row ../../scripts/kani-harnesses.txt: boxplan cover net::kani_proofs::no_order_of_steps_reports_a_network_that_is_not_as_planned
 row ../../scripts/kani-harnesses.txt: boxplan cover status::kani_proofs::a_record_decodes_from_its_bytes
@@ -10433,4 +10788,4 @@ row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_go
 row ../../scripts/kani-harnesses.txt: boxplan-model-found - found::safety_start
 row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_step
 whole 58fb44f079ce5ae06d0a1d5845960b1bc4133b654b3576c9150e281a7fb7053a ../../.github/workflows/ci-verus.yml
-whole ba9e574f82054a8cafce5b2f7e3dce0c16c1282554fdbf6fb2dea6be2ebbeaca ../../scripts/verus.sh
+whole 26f9aba006cc464dc95d558827f624305d640f60822c6f91bb5fab91c241ee8e ../../scripts/verus.sh

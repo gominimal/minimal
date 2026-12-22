@@ -27,7 +27,7 @@ pub use config::{
 mod attachment_hook;
 pub mod commands;
 mod env;
-pub use attachment_hook::{GatedTask, TaskAttachmentGate, gate_task_attachments};
+pub use attachment_hook::{GatedTask, PackageMapping, TaskAttachmentGate, gate_task_attachments};
 use graph::Error as GraphError;
 use graph::{BinProvider, BuildSpecRef, Graph, MaskingBinProvider, Transitives};
 use mfile::{EnvAttachments, EnvVarValue, LinkConfig, Task};
@@ -254,6 +254,9 @@ pub struct Context {
     /// The classifier leaf a task env runs in on a VM-backed host_ip box. `None` for a context
     /// made for no such box. Package builds take their box from `build_boxes`, never from this leaf.
     pub(crate) classifier_leaf: Option<sandbox::config::ClassifierLeaf>,
+    /// The id slot of the boxes this context's task envs make, one after
+    /// another, under the box launcher. `None` leaves them without one.
+    pub(crate) id_slot: Option<sandbox::config::IdSlot>,
     /// The workspace that edits and re-reads of `minimal.toml` must stay inside. `None` when the
     /// caller chose the project itself.
     pub(crate) mfile_edit_root: Option<PathBuf>,
@@ -405,6 +408,7 @@ impl Context {
             mfile,
             build_boxes: None,
             classifier_leaf: None,
+            id_slot: None,
             mfile_edit_root: None,
             state_root: None,
         })
@@ -429,6 +433,7 @@ impl Context {
             mfile,
             build_boxes: None,
             classifier_leaf: None,
+            id_slot: None,
             mfile_edit_root: None,
             state_root: None,
         }
@@ -441,6 +446,7 @@ impl Context {
             mfile,
             build_boxes: None,
             classifier_leaf: None,
+            id_slot: None,
             mfile_edit_root: None,
             state_root: None,
         }
@@ -459,6 +465,14 @@ impl Context {
     #[must_use]
     pub fn with_classifier_leaf(mut self, leaf: sandbox::config::ClassifierLeaf) -> Self {
         self.classifier_leaf = Some(leaf);
+        self
+    }
+
+    /// Gives every task env this context makes the id slot `slot`: its
+    /// boxes run one after another, each in that slot.
+    #[must_use]
+    pub fn with_id_slot(mut self, slot: sandbox::config::IdSlot) -> Self {
+        self.id_slot = Some(slot);
         self
     }
 
@@ -531,6 +545,7 @@ impl Context {
         Ok(Self {
             build_boxes: self.build_boxes.clone(),
             classifier_leaf: self.classifier_leaf.clone(),
+            id_slot: self.id_slot.clone(),
             mfile_edit_root: self.mfile_edit_root.clone(),
             state_root: self.state_root.clone(),
             ..Self::from_daemon(Arc::clone(&self.daemon), mfile)
@@ -921,9 +936,7 @@ impl Context {
             let (built, result) = LocalBackend::run_local_build(orchestrator, bin_provider).await;
 
             for (pending_dir, meta) in built {
-                pending_dir
-                    .finalize(meta)
-                    .map_err(|e| Error::Other(e.into()))?;
+                finalize_off_runtime(pending_dir, meta).await?;
             }
             match result {
                 Ok(()) => return Ok(()),
@@ -1172,6 +1185,7 @@ impl Context {
             hostname: Some(name.to_string()),
             network,
             classifier_leaf: None,
+            id_slot: None,
             ot: self.daemon.config.ot.clone(),
         });
         let mut env = Env::build(self, graph, args).await?;
@@ -1186,6 +1200,7 @@ impl Context {
     pub(crate) fn task_env_args<'a>(&self, args: EnvArgs<'a>) -> EnvArgs<'a> {
         EnvArgs {
             classifier_leaf: self.classifier_leaf.clone(),
+            id_slot: self.id_slot.clone(),
             ..args
         }
     }
@@ -1296,9 +1311,7 @@ impl Context {
                 // uncached, which rcache's `dangling_hit` warning has recorded.
                 continue;
             };
-            pending_dir
-                .finalize(meta)
-                .map_err(|e| Error::Other(e.into()))?;
+            finalize_off_runtime(pending_dir, meta).await?;
         }
         tracing::trace!("package fetch took {:?}", fetch_start.elapsed());
 
@@ -1475,6 +1488,18 @@ pub enum AddDepMode {
     /// Add the specified packages to defaults.session.packages. A legacy
     /// top-level [session] table moves to [defaults.session] first.
     SessionPackages,
+}
+
+/// Moves `pending_dir` into the cache on a blocking thread. With tree digests turned on,
+/// finalizing reads every byte of the entry, which must not hold an async worker.
+async fn finalize_off_runtime(
+    pending_dir: lcache::PendingDir,
+    meta: lcache::EntryMeta,
+) -> Result<(), Error> {
+    tokio::task::spawn_blocking(move || pending_dir.finalize(meta))
+        .await
+        .map_err(|e| Error::Other(anyhow::anyhow!("cache finalize task failed: {e}")))?
+        .map_err(|e| Error::Other(e.into()))
 }
 
 fn not_a_table() -> Error {
@@ -1964,6 +1989,7 @@ mod tests {
             hostname: None,
             network: Arc::new(sandbox::HostNet),
             classifier_leaf: None,
+            id_slot: None,
             ot: None,
         };
 
