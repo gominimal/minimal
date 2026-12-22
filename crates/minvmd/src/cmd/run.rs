@@ -1283,6 +1283,13 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
             publish_generation,
             &volume_path,
             volume_preexisted,
+            // A stop signal during boot also ends the child. The signal watcher owns that exit, so
+            // it reads as a live child here and the wait goes on until the watcher ends the
+            // process. A failed poll reads as a live child too.
+            || {
+                let status = child.try_wait().ok().flatten()?;
+                (!supervisor_stop_seen(status)).then_some(status)
+            },
         ) {
             Ok(early_report) => early_report,
             Err(e) => {
@@ -3348,6 +3355,7 @@ fn classify_marker_connection(
 
 /// Waits up to `ready_timeout` for this boot's READY beacon and returns this boot's own publish
 /// report when it arrived first ([`report_fate`]). Any other boot's report is skipped with a line.
+/// The wait ends early when `vmm_exit` reports that the VMM child has ended.
 #[cfg(minvmd_libkrun)]
 fn wait_boot_beacon(
     events: &std::sync::mpsc::Receiver<MarkerEvent>,
@@ -3355,18 +3363,14 @@ fn wait_boot_beacon(
     boot_generation: u64,
     volume_path: &std::path::Path,
     volume_preexisted: bool,
+    vmm_exit: impl FnMut() -> Option<std::process::ExitStatus>,
 ) -> Result<Option<crate::control::GuestPublish>> {
-    let Ok(BootBeaconWait {
+    let BootBeaconWait {
         beacon,
         early_report,
-    }) = await_boot_beacon(events, ready_timeout, boot_generation)
-    else {
-        return Err(anyhow::anyhow!(
-            "boot timed out waiting for READY marker after {} s (raise {} to wait longer)",
-            ready_timeout.as_secs(),
-            crate::cmd::READY_TIMEOUT_ENV,
-        ));
-    };
+    } = await_boot_beacon(events, ready_timeout, boot_generation, vmm_exit).map_err(|ended| {
+        crate::cmd::no_beacon_error(&ended, ready_timeout, &crate::cmd::boot_log_path())
+    })?;
     match beacon {
         Ok(crate::cmd::BootBeacon::Ready) => Ok(early_report),
         Ok(crate::cmd::BootBeacon::MountFailed { reason }) => Err(crate::cmd::mount_failed_error(
@@ -3391,18 +3395,18 @@ struct BootBeaconWait {
 }
 
 /// Reads events until the beacon, keeping the first report this boot sent ([`report_fate`]) and
-/// skipping every straggler. `Err` when the bound expires first.
+/// skipping every straggler. `Err` when the bound expires or the VMM child ends first.
 #[cfg(any(minvmd_libkrun, test))]
 fn await_boot_beacon(
     events: &std::sync::mpsc::Receiver<MarkerEvent>,
     ready_timeout: std::time::Duration,
     boot_generation: u64,
-) -> Result<BootBeaconWait, std::sync::mpsc::RecvTimeoutError> {
+    mut vmm_exit: impl FnMut() -> Option<std::process::ExitStatus>,
+) -> Result<BootBeaconWait, crate::cmd::NoBeacon> {
     let deadline = std::time::Instant::now() + ready_timeout;
     let mut early_report = None;
     loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        match events.recv_timeout(remaining)? {
+        match crate::cmd::recv_until_vmm_exit(events, deadline, &mut vmm_exit)? {
             MarkerEvent::Beacon(beacon) => {
                 return Ok(BootBeaconWait {
                     beacon,
@@ -3720,7 +3724,7 @@ mod tests {
             super::MarkerEvent::ProxyPortHeld(port, Some(generation)),
             ready(),
         ]);
-        let wait = super::await_boot_beacon(&events, WAIT, generation).unwrap();
+        let wait = super::await_boot_beacon(&events, WAIT, generation, || None).unwrap();
         assert_eq!(wait.beacon, Ok(crate::cmd::BootBeacon::Ready));
         let outcome = wait.early_report;
         assert_eq!(
@@ -3745,7 +3749,7 @@ mod tests {
             super::MarkerEvent::ProxyPortHeld(port, Some(killed)),
             super::MarkerEvent::ProxyServing(port, Some(current)),
         ]);
-        let wait = super::await_boot_beacon(&events, WAIT, current).unwrap();
+        let wait = super::await_boot_beacon(&events, WAIT, current, || None).unwrap();
         assert_eq!(wait.beacon, Ok(crate::cmd::BootBeacon::Ready));
         assert_eq!(
             wait.early_report, None,
@@ -3768,12 +3772,66 @@ mod tests {
             ready(),
             super::MarkerEvent::ProxyPortHeld(port, None),
         ]);
-        let wait = super::await_boot_beacon(&events, WAIT, 3).unwrap();
+        let wait = super::await_boot_beacon(&events, WAIT, 3, || None).unwrap();
         assert_eq!(wait.early_report, None);
         assert_eq!(
             super::await_publish_report(&events, WAIT, 3),
             Some(crate::control::GuestPublish::PortHeld { port })
         );
+    }
+
+    /// Far past what any of these waits may take, so a wait that ignores the exit fails the test.
+    const LONG_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    #[test]
+    fn a_dead_vmm_ends_the_ready_wait() {
+        // The sender stays alive, as the marker gate's does, so only the exit can end the wait.
+        let (_gate, events) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        let ended = super::await_boot_beacon(&events, LONG_WAIT, 1, || Some(exited(1)));
+        assert_eq!(
+            ended.unwrap_err(),
+            crate::cmd::NoBeacon::VmmExited(exited(1))
+        );
+        assert!(started.elapsed() < LONG_WAIT / 2);
+    }
+
+    #[test]
+    fn a_beacon_behind_the_vmms_exit_is_still_read() {
+        // The guest says why it cannot boot and powers off: the exit is seen first.
+        let (gate, events) = std::sync::mpsc::channel();
+        let refused = || {
+            Ok(crate::cmd::BootBeacon::MountFailed {
+                reason: "bad superblock".to_owned(),
+            })
+        };
+        let wait = super::await_boot_beacon(&events, LONG_WAIT, 1, || {
+            gate.send(super::MarkerEvent::Beacon(refused())).unwrap();
+            Some(exited(0))
+        });
+        assert_eq!(wait.unwrap().beacon, refused());
+    }
+
+    #[test]
+    fn a_live_vmm_that_never_reports_times_out() {
+        let (_gate, events) = std::sync::mpsc::channel();
+        let ended = super::await_boot_beacon(&events, WAIT, 1, || None);
+        assert_eq!(ended.unwrap_err(), crate::cmd::NoBeacon::TimedOut);
+    }
+
+    #[test]
+    fn a_boot_without_a_beacon_says_how_it_ended_and_where_the_console_is() {
+        let log = std::path::Path::new("/state/boot.log");
+        let died = crate::cmd::NoBeacon::VmmExited(exited(1));
+        let died = crate::cmd::no_beacon_error(&died, LONG_WAIT, log).to_string();
+        assert!(died.contains("exit status: 1"), "{died}");
+        assert!(died.contains("/state/boot.log"), "{died}");
+        assert!(!died.contains("timed out"), "{died}");
+        let late = crate::cmd::NoBeacon::TimedOut;
+        let late = crate::cmd::no_beacon_error(&late, LONG_WAIT, log).to_string();
+        assert!(late.contains("timed out"), "{late}");
+        assert!(late.contains("after 60 s"), "{late}");
+        assert!(late.contains("/state/boot.log"), "{late}");
     }
 
     #[test]

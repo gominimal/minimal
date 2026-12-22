@@ -58,11 +58,7 @@ fn run_vmm() -> Result<()> {
     cfg.apply(&mut ctx)
         .context("applying VmConfig to krun context")?;
 
-    // The console (hvc0) goes to `MINVMD_BOOT_LOG`, default `<host dir>/boot.log`.
-    let boot_log = std::env::var_os("MINVMD_BOOT_LOG")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| crate::state::host_dir().join("boot.log"));
+    let boot_log = crate::cmd::boot_log_path();
     // A capture failure warns and boots on. The log is 0640 so the login can read it through the
     // `minimal-vmm` group for `min diag`.
     if let Err(e) = create_boot_log(&boot_log) {
