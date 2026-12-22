@@ -215,10 +215,12 @@ Macs keep taking jobs.
 
 ## Troubleshooting
 
-- **Every VM fails to start right after the codesign step:** `minvmd` lost its
-  hypervisor entitlement. The job signs it in the step **Codesign minvmd
-  (hypervisor entitlement)**. Check that the step ran and that nothing rebuilt
-  the binary after it.
+- **Every VM fails to start right after the codesign step:** read the startup
+  error in the job log first, because a missing kernel or rootfs also stops
+  every VM. If both files are in place, `minvmd` may have lost its hypervisor
+  entitlement. The job signs it in the step **Codesign minvmd (hypervisor
+  entitlement)**. Check that the step ran and that nothing rebuilt the binary
+  after it.
 - **Every boot after a cancelled run fails:** a leftover `__krun-vmm` or
   `gvproxy` holds the bridge socket. The next run's cleanup step stops them.
   To clear it by hand, run `pkill -f __krun-vmm; pkill -f gvproxy` as the

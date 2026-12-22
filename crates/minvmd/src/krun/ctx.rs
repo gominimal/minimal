@@ -340,8 +340,9 @@ fn configure_logging() -> Result<(), VmError> {
 /// `RUST_LOG` of its own: the filter's default (`info`) would drop them. libkrun's crates are
 /// `krun` and `krun_*`, and a directive's target matches as a prefix, so `krun` covers them all.
 ///
-/// `None` when the variable is unset, empty or not a level: then `RUST_LOG` alone decides, and
-/// a bad value is reported when the VM is configured.
+/// `None` when the variable is unset, empty or not a level. Unset or empty, libkrun logs its
+/// errors only, and `RUST_LOG` can filter those out but not ask for more. A bad value is reported
+/// when the VM is configured.
 pub fn log_directive() -> Option<String> {
     directive_for(std::env::var_os(KRUN_LOG_ENV).as_deref())
 }

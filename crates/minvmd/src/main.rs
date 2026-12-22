@@ -189,7 +189,8 @@ fn dispatch(command: Command, root: tracing::Span) -> Result<i32> {
 }
 
 /// Let libkrun's records through at the level `MINVMD_KRUN_LOG` names (see
-/// [`minvmd::krun::log_directive`]); with it unset, `RUST_LOG` alone decides.
+/// [`minvmd::krun::log_directive`]). With it unset, libkrun logs its errors only, and `RUST_LOG`
+/// can filter those out but not ask for more.
 #[cfg(minvmd_libkrun)]
 fn krun_log_filter(filter: EnvFilter) -> EnvFilter {
     match minvmd::krun::log_directive().and_then(|d| d.parse().ok()) {
