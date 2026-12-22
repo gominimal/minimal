@@ -4548,6 +4548,79 @@ case_gvproxy_rename_migration() {
     want_ok "keeping it is announced" grep -q "modified since install" "$OUT"
 }
 
+# --- libkrun moved into minvmd: the old library goes on upgrade --------------
+case_dropped_libkrun_removed() {
+    # A macOS release used to ship lib/libkrun.1.dylib beside minvmd. The row is
+    # gone from the manifest, so the install that drops it is the last run that
+    # still has the file's recorded hash.
+    PLAT_S=Darwin; PLAT_M=arm64
+    printf 'mock-minvmd-darwin-body\n' >"$mock/versions/v1/minvmd-darwin-arm64"
+    printf 'mock-libkrun-dylib-body\n' >"$mock/versions/v1/libkrun-macos-arm64.dylib"
+    dk_row() { # dk_row <component> <dest> <src>
+        printf '%-12s %-7s %-7s %-9s %-64s %-6s %-20s %s\n' "$1" darwin arm64 v1 \
+            "$(hash_file "$mock/versions/v1/$3")" file "$2" "versions/v1/$3"
+    }
+    { cat "$root/good-components"; dk_row minvmd bin/minvmd minvmd-darwin-arm64; } >"$root/dk-new"
+    { cat "$root/dk-new"; dk_row libkrun lib/libkrun.1.dylib libkrun-macos-arm64.dylib; } >"$root/dk-old"
+
+    H_DK="$root/h_dk"; mkdir -p "$H_DK"
+    cp "$root/dk-old" "$mock/versions/v1/components"
+    run dk_old "$H_DK"
+    check 0 "$rc" "libkrun: install of a release that ships the library exits 0"
+    dk_lib="$(cut -f1,2 "$H_DK/xdg-state/minimal/installed" | sed -n 's/^libkrun	//p')"
+    want_ok "libkrun: that release installs the library" test -f "$dk_lib"
+    run dk_again "$H_DK"
+    check 0 "$rc" "libkrun: a second install of that release exits 0"
+    want_ok "libkrun: a release that still ships the library keeps it" test -f "$dk_lib"
+
+    # A manifest with neither row leaves the installed minvmd, so its library too.
+    cp "$root/good-components" "$mock/versions/v1/components"
+    cp "$H_DK/xdg-state/minimal/installed" "$root/dk-record"
+    run dk_no_minvmd "$H_DK"
+    check 0 "$rc" "libkrun: install of a release with no minvmd exits 0"
+    want_ok "libkrun: with no new minvmd the library stays" test -f "$dk_lib"
+    cp "$root/dk-record" "$H_DK/xdg-state/minimal/installed"
+
+    cp "$root/dk-new" "$mock/versions/v1/components"
+    run dk_new "$H_DK"
+    check 0 "$rc" "libkrun: upgrade to a release without the library exits 0"
+    want_err "libkrun: the upgrade removes the library" test -e "$dk_lib"
+    want_err "libkrun: the upgrade removes the emptied lib directory" test -e "${dk_lib%/*}"
+    want_ok "libkrun: the installer says what it removed" \
+        grep -q "libkrun: removed .*/libkrun.1.dylib (minvmd now carries it)" "$OUT"
+    want_err "libkrun: the removed file is no longer recorded" \
+        record_has libkrun "$dk_lib" "$H_DK/xdg-state/minimal/installed"
+
+    # Another file in lib/ keeps the directory, and a library the user replaced
+    # is not ours to delete.
+    H_DU="$root/h_du"; mkdir -p "$H_DU"
+    cp "$root/dk-old" "$mock/versions/v1/components"
+    run dk_user_old "$H_DU"
+    check 0 "$rc" "libkrun: install for the replaced-library case exits 0"
+    du_lib="$(cut -f1,2 "$H_DU/xdg-state/minimal/installed" | sed -n 's/^libkrun	//p')"
+    printf 'the-users-own-library\n' >"$du_lib"
+    cp "$root/dk-new" "$mock/versions/v1/components"
+    run dk_user_new "$H_DU"
+    check 0 "$rc" "libkrun: upgrade over a replaced library exits 0"
+    want_ok "libkrun: a library the user replaced is kept" grep -q 'the-users-own-library' "$du_lib"
+    want_ok "libkrun: keeping it is announced" grep -q "libkrun: kept .*modified since install" "$OUT"
+
+    H_DS="$root/h_ds"; mkdir -p "$H_DS"
+    cp "$root/dk-old" "$mock/versions/v1/components"
+    run dk_shared_old "$H_DS"
+    check 0 "$rc" "libkrun: install for the shared-directory case exits 0"
+    ds_lib="$(cut -f1,2 "$H_DS/xdg-state/minimal/installed" | sed -n 's/^libkrun	//p')"
+    printf 'other\n' >"${ds_lib%/*}/other"
+    cp "$root/dk-new" "$mock/versions/v1/components"
+    run dk_shared_new "$H_DS"
+    check 0 "$rc" "libkrun: upgrade with another file in lib exits 0"
+    want_err "libkrun: the library goes" test -e "$ds_lib"
+    want_ok "libkrun: another program's file in lib stays" test -f "${ds_lib%/*}/other"
+
+    cp "$root/good-components" "$mock/versions/v1/components"   # restore
+    PLAT_S=Linux; PLAT_M=x86_64
+}
+
 # --- NET-041: the installer verifies the switch binary -----------------------
 # An own-IP session is served by a switch binary (gvproxy-min) the daemon
 # spawns from exactly the paths this installer writes to, so the install
@@ -6781,6 +6854,7 @@ case_for() {
         darwin_dequarantine)                case_darwin_dequarantine ;;
         uninstall)                          case_uninstall ;;
         gvproxy_rename_migration)           case_gvproxy_rename_migration ;;
+        dropped_libkrun_removed)            case_dropped_libkrun_removed ;;
         installer_switch_binary_executable) case_installer_switch_binary_executable ;;
         host_classifier_tree_installed)  case_host_classifier_tree_installed ;;
         answerer_source_installed)      case_answerer_source_installed ;;
@@ -6817,7 +6891,7 @@ case "${1:-}" in
             preview_install \
             daemon_stop \
             shell_integration darwin_dequarantine uninstall \
-            gvproxy_rename_migration installer_switch_binary_executable \
+            gvproxy_rename_migration dropped_libkrun_removed installer_switch_binary_executable \
             host_classifier_tree_installed answerer_source_installed \
             linux_amd64_manifest_ships_vm_stack linux_arm64_manifest_ships_vm_stack \
             bep_installs_beside_minvmd state_archive_on_upgrade_from_0_7 \
