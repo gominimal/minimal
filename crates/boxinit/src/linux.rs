@@ -297,12 +297,6 @@ impl Image {
             if let Some(report) = report {
                 libc::fcntl(report, libc::F_SETFD, 0);
             }
-            // An ignored SIGCHLD stays ignored across the exec, and the
-            // kernel keeps no status of a child that ends while it is. The
-            // program runs as soon as the exec is done, so it may end before
-            // the image has set its own actions. It was made above and keeps
-            // the action the caller had.
-            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
         }
         // The kernel's mask is the first word of the C library's.
         // SAFETY: a `sigset_t` is at least that long.

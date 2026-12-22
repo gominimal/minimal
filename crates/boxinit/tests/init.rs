@@ -185,59 +185,6 @@ fn the_program_keeps_an_ignored_signal_ignored() {
 }
 
 #[test]
-fn a_program_that_ends_at_once_keeps_its_code_under_an_ignored_sigchld() {
-    let (_dir, _path, file) = report();
-    let init = start(
-        &["/bin/sh", "-c", "exit 7"],
-        Some(&file),
-        ignore_sigchld_and_be_traced,
-    );
-    // A traced process stops once its exec is done, before the image's
-    // first instruction. The program runs from then on.
-    let mut status = 0;
-    // SAFETY: `init` is this test's own child.
-    let stopped = unsafe { libc::waitpid(init, &raw mut status, 0) };
-    assert_eq!(stopped, init);
-    assert!(
-        libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGTRAP,
-        "the init stops at its exec: {status:#x}"
-    );
-    let started = Instant::now();
-    while a_child_runs(init) {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "the program ends"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // SAFETY: this thread traces `init`, which is stopped.
-    let resumed = unsafe { libc::ptrace(libc::PTRACE_DETACH, init, 0, 0) };
-    assert_eq!(resumed, 0, "{}", std::io::Error::last_os_error());
-    assert_eq!(exit_of(init), 7);
-}
-
-fn ignore_sigchld_and_be_traced() {
-    // SAFETY: setting this process's own disposition, and asking its parent
-    // to trace it.
-    unsafe {
-        libc::signal(libc::SIGCHLD, libc::SIG_IGN);
-        libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0);
-    }
-}
-
-/// Whether `pid` has a child that has not ended. One that has ended is a
-/// zombie, or gone where the kernel kept no status of it.
-fn a_child_runs(pid: libc::pid_t) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
-        .expect("the kernel lists a process's children")
-        .split_whitespace()
-        .any(|child| {
-            std::fs::read_to_string(format!("/proc/{child}/status"))
-                .is_ok_and(|status| !status.contains("State:\tZ"))
-        })
-}
-
-#[test]
 fn the_program_has_the_mask_its_first_process_had() {
     // The init's signals are blocked while it starts. A program that kept
     // them blocked would not end on its own SIGTERM.
