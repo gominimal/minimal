@@ -7693,7 +7693,7 @@ pub(crate) mod tests {
     }
 
     /// A TCP conversation a live box is in with the address holds it past any tail's TTL, until a
-    /// FIN or RST ends the reply-flow record or the idle cap expires it.
+    /// RST ends the reply-flow record or its window expires it.
     #[test]
     fn address_referenced_follows_live_tcp_conversations() {
         // Addresses no other test publishes in the process-wide table.
@@ -7733,8 +7733,12 @@ pub(crate) mod tests {
                 .reply_admits(reply_tuple(&answer), FIN | ACK, now)
         );
         assert!(
-            !address_referenced(holder),
-            "the record the box's FIN ended holds nothing"
+            peer_gate.references_peer(holder, now),
+            "a closing conversation still admits the box's segments toward the address"
+        );
+        assert!(
+            !peer_gate.references_peer(holder, now + egress::REPLY_TCP_CLOSING_WINDOW),
+            "the record the box closed holds nothing past its window"
         );
 
         assert_eq!(
@@ -8024,10 +8028,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// A reply-flow record ends at the box's FIN, at an RST from either end, at its window's edge,
-    /// and at revocation or box stop. The client's FIN is a half-close and ends nothing.
+    /// A reply-flow record ends at an RST from either end, at its window's edge, and at revocation
+    /// or box stop. A FIN from either end ends nothing at once.
     #[tokio::test]
-    async fn reply_records_end_on_fin_rst_timeout_and_revocation() {
+    async fn reply_records_end_on_rst_timeout_and_revocation() {
         let mut harness = spawn_test_relay_with(&deny_all_with_published_ports(), |gate| {
             gate.shrink_reply_windows(
                 Duration::from_millis(150),
@@ -8048,18 +8052,7 @@ pub(crate) mod tests {
             .expect("the close passed")
             .expect("the switch side stays open");
         assert_eq!(sent, close, "the box's close is part of the conversation");
-        let trailing = egress_tcp_segment(LEASE, 8080, client, 51000, ACK);
         let sentinel = arp_frame(LEASE);
-        harness.box_end.write_all(&trailing).unwrap();
-        harness.box_end.write_all(&sentinel).unwrap();
-        let next = tokio::time::timeout(Duration::from_secs(5), read_framed(&mut harness.switch))
-            .await
-            .expect("the relay forwards the sentinel")
-            .expect("the switch side stays open");
-        assert_eq!(
-            next, sentinel,
-            "a record the box's FIN ended admits nothing"
-        );
 
         deliver_inbound(&mut harness, &syn).await;
         assert_delivered(&mut harness, &syn).await;
@@ -8114,7 +8107,7 @@ pub(crate) mod tests {
 
     /// A client's FIN is a half-close: a client that shuts down its sending side after its request
     /// (as `printf req | socat - TCP:box:port` does) is still reading, so the box's answer behind
-    /// the FIN is admitted by the record. The box's own FIN still ends it.
+    /// the FIN is admitted by the record, and so is what the box sends behind its own FIN.
     #[tokio::test]
     async fn reply_record_survives_the_client_half_close() {
         let mut harness = spawn_test_relay(&deny_all_with_published_ports());
@@ -8128,7 +8121,7 @@ pub(crate) mod tests {
 
         let answer = egress_tcp_segment(LEASE, 8080, client, 51000, ACK);
         let close = egress_tcp_segment(LEASE, 8080, client, 51000, FIN | ACK);
-        for frame in [&answer, &close] {
+        for frame in [&answer, &close, &answer] {
             harness.box_end.write_all(frame).unwrap();
             let read = read_framed(&mut harness.switch);
             let sent = tokio::time::timeout(Duration::from_secs(5), read)
@@ -8140,18 +8133,6 @@ pub(crate) mod tests {
                 "the box answers a client that half-closed after its request"
             );
         }
-
-        let sentinel = arp_frame(LEASE);
-        harness.box_end.write_all(&answer).unwrap();
-        harness.box_end.write_all(&sentinel).unwrap();
-        let next = tokio::time::timeout(Duration::from_secs(5), read_framed(&mut harness.switch))
-            .await
-            .expect("the relay forwards the sentinel")
-            .expect("the switch side stays open");
-        assert_eq!(
-            next, sentinel,
-            "a record the box's FIN ended admits nothing"
-        );
     }
 
     /// A flood of inbound flows stops at the per-box cap: the opening packet is refused at ingress,
