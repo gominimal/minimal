@@ -270,8 +270,8 @@ pub const REPLY_TCP_CLOSED_WINDOW: Duration = Duration::from_secs(10);
 /// How many inbound flows one box holds records for, failing closed. A new inbound flow that finds
 /// the table full is refused at ingress: the opening frame is not delivered, so the client's
 /// connect fails. Recorded flows keep refreshing. Expired records are swept before the cap is
-/// spent, at most once per [`REPLY_FLOW_SWEEP_INTERVAL`], and a record the box has closed gives its
-/// place to a new flow. Both gates read this cap.
+/// spent, at most once per [`REPLY_FLOW_SWEEP_INTERVAL`]. Both gates read this cap. In this table
+/// a record the box has closed then gives its place to a new flow; the host's gate refuses instead.
 pub const REPLY_MAX_FLOWS_PER_BOX: usize = 1024;
 
 /// How often a box's reply-flow table is swept when it is at its cap, so a flood of inbound flows
@@ -1445,6 +1445,14 @@ impl ReplyFlows {
         true
     }
 
+    /// Whether a record the box has closed is in the table.
+    fn holds_box_closed(&mut self) -> bool {
+        if self.may_hold_box_closed {
+            self.may_hold_box_closed = self.flows.values().any(|record| record.box_closed);
+        }
+        self.may_hold_box_closed
+    }
+
     /// Gives up one record the box has closed, so a flow that is over does not hold the place of a
     /// new one. A record both sides closed goes first, then the one nearest its end. Returns
     /// whether one went.
@@ -1523,7 +1531,7 @@ impl ReplyFlows {
             ),
         );
         InboundFlow::Recorded {
-            filled: self.flows.len() >= self.cap && !self.may_hold_box_closed,
+            filled: self.flows.len() >= self.cap && !self.holds_box_closed(),
         }
     }
 
@@ -2484,10 +2492,11 @@ mod tests {
         );
         assert_eq!(flows.record_of(closed), None, "closed by both goes first");
         assert!(flows.record_of(closing).is_some());
-        assert!(matches!(
+        assert_eq!(
             flows.observe_inbound(flow(6), TCP_SYN, t0),
-            InboundFlow::Recorded { .. }
-        ));
+            InboundFlow::Recorded { filled: true },
+            "full, with nothing left to give up"
+        );
         assert_eq!(flows.record_of(closing), None, "then one the box closed");
         for late in [flow(7), flow(8)] {
             assert_eq!(
