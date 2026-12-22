@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::{Error, Options, Runnable};
+use common::{GlobError, SubsetEntry};
 use graph::SubsetInput;
 use lcache::PendingDir;
 
@@ -28,121 +29,44 @@ impl<'a> Runnable for SubsetBuild<'a> {
             .subset
             .outputs
             .iter()
-            .map(|output_name| build.outputs.get(output_name).unwrap().glob().as_str())
+            .map(|output_name| build.outputs.get(output_name).unwrap().glob().to_string())
             .collect::<Vec<_>>();
-        let mut files = subset_entries(&build_dir, &globs)?;
-        files.sort();
-        files.dedup();
 
-        let out_base = out.path();
-        for file in files.into_iter() {
-            let trimmed = file.strip_prefix(&build_dir).unwrap();
-            if let Some(parent) = trimmed.parent() {
-                std::fs::create_dir_all(out_base.join(parent))?;
-            }
-            // A symlink is made anew with the target it has in the package, as box assembly
-            // (`common::hardlink_dir_contents`) places it from the package's own layer. A copy
-            // through it would turn `libfoo.so -> libfoo.so.1` into a second copy of the library,
-            // which then collides with the package's link when a box holds both.
-            if std::fs::symlink_metadata(&file)?.file_type().is_symlink() {
-                std::os::unix::fs::symlink(std::fs::read_link(&file)?, out_base.join(trimmed))?;
-            } else {
-                std::fs::copy(&file, out_base.join(trimmed))?;
-            }
+        // The walk and the copies block, so they leave the async worker.
+        let written = tokio::task::spawn_blocking(move || {
+            write_subset(&build_dir, &globs, out.path()).map(|()| out)
+        })
+        .await
+        .map_err(anyhow::Error::from)?;
+        match written {
+            Ok(out) => Ok(out),
+            Err(GlobError::IO(e)) => Err(e.into()),
+            Err(e) => Err(anyhow::Error::from(e).into()),
         }
-
-        Ok(out)
     }
 }
 
-/// The paths under `build_dir` a subset with these output `globs` takes: each regular file and
-/// each symlink whose path (relative to `build_dir`) a glob matches.
-///
-/// A symlink is taken as a link, whatever it points at: a file, a directory, a path outside the
-/// package (absolute or `../`), or nothing. Its target is kept verbatim, so a link to a file the
-/// subset leaves out, or to one outside the package, resolves in a box only if another layer
-/// ships the target, as the same link in the package's full layer does. Nothing is read through a
-/// link, so a link to the host's `/usr/lib` cannot pull host files into the subset.
-///
-/// A real directory is walked. A link to a directory whose own path no glob matches is walked
-/// through as well, so a glob naming files beneath `lib64 -> lib` still takes them (as copies
-/// under `lib64/`, with any links among them kept as links), but only when the link resolves to a
-/// directory inside `build_dir`; one pointing outside the package is skipped. A directory link
-/// back to a directory the walk is already inside is not entered again.
-fn subset_entries(build_dir: &Path, globs: &[&str]) -> Result<Vec<PathBuf>, Error> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    let matchers = globs
-        .iter()
-        .map(|glob| {
-            globset::GlobBuilder::new(glob)
-                .literal_separator(true)
-                .empty_alternates(true)
-                .build()
-                .map(|g| g.compile_matcher())
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(anyhow::Error::from)?;
-
-    struct Walk<'a> {
-        root: &'a Path,
-        root_canonical: PathBuf,
-        matchers: Vec<globset::GlobMatcher>,
-        /// The directories from the root down to the one being walked, by device and inode.
-        inside: Vec<(u64, u64)>,
-        found: Vec<PathBuf>,
-    }
-
-    impl Walk<'_> {
-        fn matches(&self, path: &Path) -> bool {
-            let rel = path.strip_prefix(self.root).unwrap();
-            self.matchers.iter().any(|m| m.is_match(rel))
+/// Fills `out` with what `globs` select from the package tree at `build_dir`.
+fn write_subset(build_dir: &Path, globs: &[String], out: &Path) -> Result<(), GlobError> {
+    let globs = globs.iter().map(String::as_str).collect::<Vec<_>>();
+    for entry in common::subset_entries(build_dir, &globs)? {
+        let (SubsetEntry::File(path) | SubsetEntry::Link(path)) = &entry;
+        let to = out.join(path.strip_prefix(build_dir).unwrap());
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-
-        fn enter(&mut self, dir: &Path) -> std::io::Result<()> {
-            let meta = std::fs::metadata(dir)?;
-            let id = (meta.dev(), meta.ino());
-            if self.inside.contains(&id) {
-                return Ok(());
+        match &entry {
+            SubsetEntry::File(path) => {
+                std::fs::copy(path, to)?;
             }
-            self.inside.push(id);
-            let walked = self.walk(dir);
-            self.inside.pop();
-            walked
-        }
-
-        fn walk(&mut self, dir: &Path) -> std::io::Result<()> {
-            for entry in std::fs::read_dir(dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                let kind = entry.file_type()?;
-                if kind.is_dir() {
-                    self.enter(&path)?;
-                } else if kind.is_symlink() {
-                    if self.matches(&path) {
-                        self.found.push(path);
-                    } else if std::fs::canonicalize(&path).is_ok_and(|target| {
-                        target.starts_with(&self.root_canonical) && target.is_dir()
-                    }) {
-                        self.enter(&path)?;
-                    }
-                } else if kind.is_file() && self.matches(&path) {
-                    self.found.push(path);
-                }
-            }
-            Ok(())
+            // Made anew with the target it has in the package, as box assembly
+            // (`common::hardlink_dir_contents`) places it from the package's own layer. A copy
+            // through it would turn `libfoo.so -> libfoo.so.1` into a second copy of the library,
+            // which then collides with the package's link when a box holds both.
+            SubsetEntry::Link(path) => std::os::unix::fs::symlink(std::fs::read_link(path)?, to)?,
         }
     }
-
-    let mut walk = Walk {
-        root: build_dir,
-        root_canonical: std::fs::canonicalize(build_dir)?,
-        matchers,
-        inside: Vec::new(),
-        found: Vec::new(),
-    };
-    walk.enter(build_dir)?;
-    Ok(walk.found)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -212,7 +136,7 @@ mod tests {
             ot: None,
             daemon_id: None,
         };
-        let pending_dir = futures::executor::block_on(sb.run(run_opts)).unwrap();
+        let pending_dir = block_on(sb.run(run_opts)).unwrap();
         pending_dir
             .finalize(lcache::EntryMeta {
                 inner: MetaInner::Subset(sb.subset.as_spec(&dg)),
@@ -232,6 +156,11 @@ mod tests {
         assert!(out_dir.path().join("a").exists());
         assert!(!out_dir.path().join("b").exists());
         assert!(out_dir.path().join("c").exists());
+    }
+
+    /// Runs `f` on a tokio runtime, which `SubsetBuild` needs for its blocking work.
+    fn block_on<F: Future>(f: F) -> F::Output {
+        tokio::runtime::Runtime::new().unwrap().block_on(f)
     }
 
     /// A graph holding one package, "pkg", whose outputs are the given `(name, glob)` pairs.
@@ -271,7 +200,7 @@ mod tests {
             ot: None,
             daemon_id: None,
         };
-        let out = futures::executor::block_on(sb.run(&opts)).unwrap();
+        let out = block_on(sb.run(&opts)).unwrap();
         (cache_dir, out)
     }
 
@@ -338,5 +267,46 @@ mod tests {
         assert_eq!(link_to("lib64/libfoo.so"), Path::new("libfoo.so.1"));
         // a directory link out of the package is never walked
         assert!(std::fs::symlink_metadata(o.join("escape")).is_err());
+    }
+
+    /// `lib64` is a link in the package and a directory in the subset, so a `../` link beneath it
+    /// would lead elsewhere.
+    #[test]
+    fn a_link_beneath_a_walked_through_link_still_means_the_same_file() {
+        let pkg = TempDir::new().unwrap();
+        let p = pkg.path();
+        for dir in ["usr/lib/plugins", "usr/bin", "usr/share/data"] {
+            std::fs::create_dir_all(p.join(dir)).unwrap();
+        }
+        std::fs::write(p.join("usr/bin/cpp"), b"cpp").unwrap();
+        std::fs::write(p.join("usr/lib/libfoo.so.1"), b"ELF").unwrap();
+        std::fs::write(p.join("usr/share/data/d"), b"data").unwrap();
+        let link = |target: &str, at: &str| std::os::unix::fs::symlink(target, p.join(at)).unwrap();
+        link("usr/lib", "lib64");
+        link("../bin/cpp", "usr/lib/cpp");
+        link("libfoo.so.1", "usr/lib/libfoo.so");
+        link("../libfoo.so.1", "usr/lib/plugins/libfoo.so");
+        link("../share/data", "usr/lib/data");
+        link("../../gone", "usr/lib/dangling");
+
+        let dg = one_package(&[("lib64", "lib64/**"), ("lib", "usr/lib/*")]);
+        let (_cache, out) = build_subset(&dg, p, &["lib64", "lib"]);
+        let o = out.path();
+        let target = |rel: &str| std::fs::read_link(o.join(rel)).ok();
+
+        // the link means `usr/bin/cpp`, which it would not from `lib64/`: the file is copied
+        assert_eq!(target("lib64/cpp"), None);
+        assert_eq!(std::fs::read(o.join("lib64/cpp")).unwrap(), b"cpp");
+        assert_eq!(target("lib64/data"), None);
+        assert_eq!(std::fs::read(o.join("lib64/data/d")).unwrap(), b"data");
+        // these mean the same file from `lib64/`, and one that means nothing has no file to copy
+        assert_eq!(target("lib64/libfoo.so").unwrap(), Path::new("libfoo.so.1"));
+        assert_eq!(
+            target("lib64/plugins/libfoo.so").unwrap(),
+            Path::new("../libfoo.so.1")
+        );
+        assert_eq!(target("lib64/dangling").unwrap(), Path::new("../../gone"));
+        // at its own path the link is kept, though the subset leaves its target out
+        assert_eq!(target("usr/lib/cpp").unwrap(), Path::new("../bin/cpp"));
     }
 }
