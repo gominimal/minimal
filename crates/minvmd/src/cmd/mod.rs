@@ -124,7 +124,10 @@ pub(crate) fn no_beacon_error(
     ready_timeout: std::time::Duration,
     boot_log: &std::path::Path,
 ) -> anyhow::Error {
-    let console = format!("The guest's console output is in {}.", boot_log.display());
+    let console = format!(
+        "If the guest started, its console output is in {}.",
+        boot_log.display()
+    );
     match ended {
         NoBeacon::TimedOut => anyhow::anyhow!(
             "boot timed out waiting for READY marker after {} s (raise {READY_TIMEOUT_ENV} to \
