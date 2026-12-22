@@ -513,12 +513,12 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
 /// `packed-refs`, and a bound on a file the box made endless.
 const REF_FILE_MAX: u64 = 256 * 1024 * 1024;
 
-/// The bytes of the ref file at `path`, read as untrusted input: the box
-/// wrote it. `Ok(None)` when nothing is there. `Err` when it is not a
+/// The bytes of the file at `path` in a box's `.git`, read as untrusted
+/// input: the box wrote it. `Ok(None)` when nothing is there. `Err` when it is not a
 /// regular file (a link, a FIFO, a device), is larger than
 /// [`REF_FILE_MAX`], or cannot be read: such a file cannot be compared.
 /// The open does not follow a link and does not wait on a FIFO.
-fn read_ref_file(path: &Path) -> Result<Option<Vec<u8>>, ()> {
+pub(crate) fn read_untrusted_file(path: &Path) -> Result<Option<Vec<u8>>, ()> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     match std::fs::symlink_metadata(path) {
@@ -580,7 +580,7 @@ fn ref_digest(root: &Path) -> Option<blake3::Hash> {
         // `packed-refs` is often absent, and that is no failure. A ref that
         // cannot be read safely cannot be compared: the refs count as moved
         // (`refs_moved`).
-        let Some(contents) = read_ref_file(&file).ok()? else {
+        let Some(contents) = read_untrusted_file(&file).ok()? else {
             continue;
         };
         let rel = file.strip_prefix(&git_dir).unwrap_or(&file);
@@ -629,7 +629,7 @@ fn modules_digest(root: &Path) -> Option<blake3::Hash> {
     files.sort();
     let mut hasher = blake3::Hasher::new();
     for rel in files {
-        let contents = read_ref_file(&modules.join(&rel)).ok()??;
+        let contents = read_untrusted_file(&modules.join(&rel)).ok()??;
         hasher.update(rel.as_os_str().as_encoded_bytes());
         hasher.update(&[0]);
         hasher.update(&(contents.len() as u64).to_le_bytes());
@@ -745,7 +745,7 @@ async fn submodule_gitdirs_covered(root: &Path) -> bool {
                 // An embedded repository: the file walk reads it.
                 Ok(meta) if meta.file_type().is_dir() => true,
                 Ok(meta) if meta.file_type().is_file() => {
-                    let Ok(Some(bytes)) = read_ref_file(&dotgit) else {
+                    let Ok(Some(bytes)) = read_untrusted_file(&dotgit) else {
                         return false;
                     };
                     let Some(gitdir) = git_pointer(&bytes, b"gitdir: ") else {
