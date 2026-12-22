@@ -971,16 +971,15 @@ test-vm: _nextest artifacts initramfs gvproxy
     cargo nextest archive -p minvmd --locked --archive-file "{{scratch}}/nextest-archive.tar.zst"
     cargo build -p minvmd --bin minvmd --locked
     cargo build -p minimal --bin min --locked
-    # Resolve the FFI-smoke binary from cargo itself (an mtime-sorted ls can
+    # Resolve the bring-up smoke binary from cargo itself (an mtime-sorted ls can
     # pick a stale build config), BEFORE codesign — the last cargo call allowed.
     testbin="$(cargo test -p minvmd --test krun_smoke_integration --no-run --locked --message-format=json 2>/dev/null \
       | sed -n 's/.*"executable":"\([^"]*krun_smoke_integration[^"]*\)".*/\1/p' | head -1)"
     [ -n "$testbin" ] && [ -x "$testbin" ] || { echo "krun_smoke_integration test binary not resolved via cargo" >&2; exit 1; }
     codesign --entitlements crates/minvmd/minvmd.entitlements --force -s - "{{minvmd-bin}}"
-    # The FFI smoke boots libkrun IN-PROCESS from the unsigned test binary:
-    # run it kernel-less and directly — never via cargo, never from the filterset.
-    env -u MINVMD_KERNEL_PATH -u MINVMD_ROOTFS_PATH -u MINVMD_INITRAMFS \
-      "$testbin" --include-ignored --nocapture
+    # The smoke starts no VM, so its unsigned binary will do: run it directly,
+    # never via cargo, which would relink minvmd.
+    "$testbin" --include-ignored --nocapture
     cargo-nextest nextest run --archive-file "{{scratch}}/nextest-archive.tar.zst" \
       --workspace-remap "{{justfile_directory()}}" --profile vm \
       --run-ignored all --no-tests=fail \

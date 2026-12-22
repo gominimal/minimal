@@ -38,6 +38,12 @@ runs:
       # --no-tests=fail: an empty selection is a broken filter or a dropped
       # target, not a pass.
       run: cargo nextest run --workspace --locked --profile ci --no-tests=fail
+    - name: Run minvmd's tests without VM support
+      shell: bash
+      # The stub the `min` CLI links. The workspace run above builds minvmd with
+      # libkrun, so its stub-only tests compile only here. The default profile
+      # keeps the workspace run's JUnit file for the summary below.
+      run: cargo nextest run -p minvmd --no-default-features --lib --locked --no-tests=fail
     - name: Run doctests
       shell: bash
       run: cargo test --workspace --doc --locked

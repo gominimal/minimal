@@ -2,7 +2,7 @@
 //! libkrun VM from the `MINVMD_*` environment and starts it. libkrun then runs the VM on this
 //! thread and exits the process with the guest's exit status.
 //!
-//! Without libkrun this subcommand bails immediately with a "no libkrun" error.
+//! In a minvmd built without VM support this subcommand bails immediately.
 
 use anyhow::{Result, bail};
 
@@ -12,7 +12,7 @@ pub fn run() -> Result<()> {
     return run_vmm();
 
     #[cfg(not(minvmd_libkrun))]
-    bail!("`minvmd __krun-vmm` requires libkrun (macOS, or Linux with libkrun installed)");
+    bail!("cannot run a VM: {}", super::NO_VM_SUPPORT);
 }
 
 #[cfg(minvmd_libkrun)]

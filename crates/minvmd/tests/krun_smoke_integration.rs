@@ -1,7 +1,6 @@
 //! libkrun bring-up smoke test, run through the `krun_smoke_child` helper binary.
 //!
-//! Runs only on macOS with `--include-ignored` and `MINVMD_E2E=1`. Setting both
-//! `MINVMD_KERNEL_PATH` and `MINVMD_ROOTFS_PATH` also makes the child call `start_enter`.
+//! Runs only on macOS with `--include-ignored` and `MINVMD_E2E=1`. It starts no VM.
 
 #![cfg(target_os = "macos")]
 
@@ -9,7 +8,7 @@ mod common;
 
 use std::process::Command;
 
-/// Markers the helper must print before any branch.
+/// Markers the helper must print.
 const BRING_UP_MARKERS: &[&str] = &["STAGE: create_ctx ok", "STAGE: set_vm_config ok"];
 
 #[test]
@@ -45,26 +44,8 @@ fn krun_smoke_bring_up() {
         );
     }
 
-    let kernel_set = std::env::var("MINVMD_KERNEL_PATH").is_ok();
-    let rootfs_set = std::env::var("MINVMD_ROOTFS_PATH").is_ok();
-
-    if kernel_set && rootfs_set {
-        assert!(
-            stderr.contains("STAGE: start_enter"),
-            "missing start_enter marker (full path)\n--- stderr ---\n{stderr}",
-        );
-        assert!(
-            matches!(code, 0 | 2),
-            "unexpected child exit code {code} on full path; expected 0 | 2",
-        );
-    } else {
-        assert!(
-            stderr.contains("STAGE: skip_start_enter"),
-            "missing skip_start_enter marker (bring-up path)\n--- stderr ---\n{stderr}",
-        );
-        assert_eq!(
-            code, 0,
-            "bring-up path must exit 0; got {code}\n--- stderr ---\n{stderr}",
-        );
-    }
+    assert_eq!(
+        code, 0,
+        "bring-up must exit 0; got {code}\n--- stderr ---\n{stderr}",
+    );
 }

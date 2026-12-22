@@ -268,7 +268,7 @@ impl VmConfig {
             &self.kernel_path,
             crate::image::kernel_format(),
             Some(&self.initramfs),
-            Some(cmdline.as_ref()),
+            cmdline.as_ref(),
         )?;
         ctx.add_disk(
             "root",

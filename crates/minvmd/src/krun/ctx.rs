@@ -19,9 +19,8 @@ use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 
 use ::krun::{
-    BalloonDevice, BlockDevice, ConsoleDevice, DeviceManager as _, DiskFormat, FsDevice,
-    KernelFormat, MmioDeviceManager, Payload, RngDevice, SyncMode, TermSize, TsiFlags, VmmBuilder,
-    VsockDevice,
+    BalloonDevice, BlockDevice, ConsoleDevice, DeviceManager as _, DiskFormat, KernelFormat,
+    MmioDeviceManager, Payload, RngDevice, SyncMode, TermSize, TsiFlags, VmmBuilder, VsockDevice,
 };
 
 use crate::error::VmError;
@@ -32,18 +31,13 @@ const GUEST_CID: u64 = 3;
 /// The size the guest's `hvc0` reports. The console is a log, not a terminal, so the size is fixed.
 const CONSOLE_SIZE: TermSize = TermSize { cols: 80, rows: 24 };
 
-/// The boot line for a kernel that was given none. It is libkrun's default line, which boots a
-/// root shared over virtio-fs ([`Context::set_root`]).
-const DEFAULT_CMDLINE: &str = "reboot=k panic=-1 panic_print=0 nomodule console=hvc0 \
-                                   rootfstype=virtiofs rw quiet no-kvmapf";
-
 /// The kernel a VM boots, as [`Context::set_kernel`] was given it.
 #[derive(Debug)]
 struct Kernel {
     path: PathBuf,
     format: KernelFormat,
     initramfs: Option<PathBuf>,
-    cmdline: Option<String>,
+    cmdline: String,
 }
 
 /// A disk a VM attaches, as [`Context::add_disk`] was given it.
@@ -66,7 +60,6 @@ pub struct Context {
     vcpus: Option<u8>,
     ram_mib: Option<u32>,
     kernel: Option<Kernel>,
-    root: Option<PathBuf>,
     disks: Vec<Disk>,
     vsock_ports: Vec<(u32, PathBuf, bool)>,
     console_output: Option<File>,
@@ -99,26 +92,19 @@ impl Context {
         Ok(())
     }
 
-    /// Set the host directory backing the guest root filesystem, shared over virtio-fs.
-    pub fn set_root(&mut self, root_path: impl AsRef<Path>) -> Result<(), VmError> {
-        self.root = Some(root_path.as_ref().to_path_buf());
-        Ok(())
-    }
-
-    /// Set the kernel image to boot, its format, optional initramfs, and optional boot line.
-    /// Without a boot line the guest gets libkrun's default one.
+    /// Set the kernel image to boot, its format, optional initramfs, and the boot line.
     pub fn set_kernel(
         &mut self,
         kernel_path: impl AsRef<Path>,
         kernel_format: KernelFormat,
         initramfs: Option<impl AsRef<Path>>,
-        cmdline: Option<&str>,
+        cmdline: &str,
     ) -> Result<(), VmError> {
         self.kernel = Some(Kernel {
             path: kernel_path.as_ref().to_path_buf(),
             format: kernel_format,
             initramfs: initramfs.map(|p| p.as_ref().to_path_buf()),
-            cmdline: cmdline.map(str::to_owned),
+            cmdline: cmdline.to_owned(),
         });
         Ok(())
     }
@@ -136,9 +122,9 @@ impl Context {
     /// Register a host UNIX socket path with direction control.
     ///
     /// When `listen = true`, libkrun listens on the host UDS and bridges each accepted connection
-    /// to a guest process listening on `port` (host→guest, used for the minimald bridge, R3.1).
+    /// to a guest process listening on `port` (host→guest, used for the minimald bridge).
     /// When `listen = false`, libkrun dials the socket for the guest's connection to `port`
-    /// (guest→host, used for the READY marker, R2.4).
+    /// (guest→host, used for the READY marker).
     ///
     /// A second registration of one port replaces the first.
     pub fn add_vsock_port2(
@@ -253,10 +239,6 @@ impl Context {
         }
         devices.add(vsock);
 
-        if let Some(root) = &self.root {
-            devices.add(FsDevice::new("/dev/root", root).map_err(backend("FsDevice::new"))?);
-        }
-
         for disk in &self.disks {
             let mut block = BlockDevice::new(&disk.id, &disk.path, disk.format)
                 .map_err(backend("BlockDevice::new"))?;
@@ -296,7 +278,7 @@ impl Context {
             &kernel.path,
             kernel.format,
             kernel.initramfs.as_deref(),
-            kernel.cmdline.as_deref().unwrap_or(DEFAULT_CMDLINE),
+            &kernel.cmdline,
         )
         .map_err(backend("Payload::load_external"))
     }

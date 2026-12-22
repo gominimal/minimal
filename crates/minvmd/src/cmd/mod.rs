@@ -8,6 +8,11 @@ pub mod status;
 pub mod stop;
 pub mod vmm_child;
 
+/// Why a `minvmd` built without the `libkrun` backend refuses to run a VM.
+#[cfg(not(minvmd_libkrun))]
+const NO_VM_SUPPORT: &str = "this minvmd was built without VM support, which needs Linux on \
+                             x86_64 or aarch64, or macOS on Apple Silicon";
+
 /// vsock port the guest's init writes `READY\n` to. libkrun forwards the connection to the host
 /// UNIX socket the parent registered before spawning the VMM child. It must match the guest
 /// rootfs's `vsock_port_ready` (`etc/microvm/manifest`).
