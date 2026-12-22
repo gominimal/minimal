@@ -72,7 +72,7 @@ fn run_vmm() -> Result<()> {
             }
         }
         Err(e) => {
-            tracing::warn!(path = %boot_log.display(), error = %e, "cannot create boot log; console discarded");
+            tracing::warn!(path = %boot_log.display(), error = %e, "cannot set up the boot log; console discarded");
         }
     }
 
