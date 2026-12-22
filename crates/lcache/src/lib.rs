@@ -22,6 +22,9 @@ mod read_tracker;
 pub use read_tracker::ReadSnapshot;
 use read_tracker::ReadTracker;
 
+mod tree_digest;
+pub use tree_digest::{RECORD_TREE_DIGEST_ENV, tree_digest};
+
 /// A directory tree in the cache you can read or write.
 #[derive(Debug, Clone)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -96,7 +99,20 @@ impl PendingDir {
         &self.hash
     }
 
+    /// Moves this entry into the cache under its hash and writes `meta` for it.
+    ///
+    /// When [RECORD_TREE_DIGEST_ENV] is `1` and `meta` has no tree digest yet, the digest of
+    /// the entry's tree is computed and recorded in `meta` first.
     pub fn finalize(self, meta: EntryMeta) -> Result<(), CacheErr> {
+        let record = tree_digest::record_tree_digest_enabled();
+        self.finalize_with(meta, record)
+    }
+
+    fn finalize_with(self, mut meta: EntryMeta, record_digest: bool) -> Result<(), CacheErr> {
+        if record_digest {
+            fill_tree_digest(&mut meta, self.tempdir.path());
+        }
+
         let hash_hex = self.hash.0.to_hex();
         let subpath: PathBuf = [&hash_hex.as_str()[0..2], &hash_hex.as_str()[2..]]
             .iter()
@@ -170,6 +186,22 @@ impl FileSystem for PendingDir {
     }
     fn remove_dir<P: AsRef<Path>>(&self, _: P) -> Result<(), std::io::Error> {
         todo!()
+    }
+}
+
+/// Records the digest of the tree at `root` in `meta`, unless `meta` already has one. A
+/// failure is logged and leaves `meta` as it was: the digest is not needed to use the entry.
+fn fill_tree_digest(meta: &mut EntryMeta, root: &Path) {
+    if meta.tree_digest.is_some() {
+        return;
+    }
+    match tree_digest(root) {
+        Ok(digest) => meta.tree_digest = Some(digest),
+        Err(err) => tracing::warn!(
+            path = %root.display(),
+            error = %err,
+            "could not compute the cache entry's tree digest"
+        ),
     }
 }
 
@@ -447,6 +479,108 @@ mod tests {
 
     use super::*;
     use tempfile::TempDir;
+
+    fn pending_with_file(cache: &Cache<LocalDir>, key: &SpecHash) -> PendingDir {
+        use std::io::Write;
+        let w = cache.write_dir(key).unwrap();
+        w.open_write("file_name")
+            .unwrap()
+            .write_all(b"contents")
+            .unwrap();
+        w
+    }
+
+    #[test]
+    fn finalize_records_the_tree_digest_of_the_stored_entry() {
+        let tmp_dir = TempDir::new().unwrap();
+        let cache = Cache::at_dir(tmp_dir.path()).unwrap();
+        let key = SpecHash(blake3::hash(b"digest"));
+
+        pending_with_file(&cache, &key)
+            .finalize_with(EntryMeta::default(), true)
+            .unwrap();
+
+        let meta = EntryMeta::read(&cache.inner().fs, &key).unwrap();
+        let stored = cache.read_dir(&key).unwrap();
+        // The digest taken before the move matches the tree as it sits in the cache.
+        assert_eq!(meta.tree_digest, Some(tree_digest(stored.path()).unwrap()));
+    }
+
+    #[test]
+    fn finalize_leaves_the_tree_digest_out_when_not_asked() {
+        let tmp_dir = TempDir::new().unwrap();
+        let cache = Cache::at_dir(tmp_dir.path()).unwrap();
+        let key = SpecHash(blake3::hash(b"no digest"));
+
+        pending_with_file(&cache, &key)
+            .finalize_with(EntryMeta::default(), false)
+            .unwrap();
+
+        let meta = EntryMeta::read(&cache.inner().fs, &key).unwrap();
+        assert_eq!(meta.tree_digest, None);
+    }
+
+    #[test]
+    fn finalize_keeps_a_tree_digest_the_caller_set() {
+        let tmp_dir = TempDir::new().unwrap();
+        let cache = Cache::at_dir(tmp_dir.path()).unwrap();
+        let key = SpecHash(blake3::hash(b"preset digest"));
+
+        pending_with_file(&cache, &key)
+            .finalize_with(
+                EntryMeta {
+                    tree_digest: Some("v1:preset".to_string()),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+
+        let meta = EntryMeta::read(&cache.inner().fs, &key).unwrap();
+        assert_eq!(meta.tree_digest.as_deref(), Some("v1:preset"));
+    }
+
+    #[test]
+    fn finalize_stores_the_entry_without_a_digest_when_the_walk_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Root reads a mode 0o000 file, so the walk would not fail there.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: running as root, which can read a mode 0o000 file");
+            return;
+        }
+        let tmp_dir = TempDir::new().unwrap();
+        let cache = Cache::at_dir(tmp_dir.path()).unwrap();
+        let key = SpecHash(blake3::hash(b"unreadable"));
+
+        let w = pending_with_file(&cache, &key);
+        std::fs::set_permissions(
+            w.path().join("file_name"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        w.finalize_with(EntryMeta::default(), true).unwrap();
+
+        let meta = EntryMeta::read(&cache.inner().fs, &key).unwrap();
+        assert_eq!(meta.tree_digest, None);
+        assert!(
+            cache
+                .read_dir(&key)
+                .unwrap()
+                .path()
+                .join("file_name")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn a_failed_walk_leaves_the_meta_without_a_digest() {
+        // The same branch as above, reached as any user: the root to walk is missing.
+        let tmp_dir = TempDir::new().unwrap();
+        let mut meta = EntryMeta::default();
+        fill_tree_digest(&mut meta, &tmp_dir.path().join("absent"));
+        assert_eq!(meta.tree_digest, None);
+    }
 
     #[test]
     fn an_io_error_prints_once_in_the_chain() {

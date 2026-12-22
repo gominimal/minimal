@@ -266,9 +266,10 @@ const PROBES: &[Probe] = &[
 ];
 
 /// Runs one probe in a child, so its credential changes end with it. A
-/// probe that could not run is no verdict on the kernel: it is a skip.
+/// probe that could not be started, or that ended without an answer, says
+/// nothing of the kernel: it has no result, and the run fails.
 fn run_isolated(probe: fn() -> Verdict) -> (Status, String) {
-    let none = |why: &str| (Status::Skip, why.to_owned());
+    let none = |why: &str| (Status::NoResult, why.to_owned());
     let Ok((read_end, write_end)) = sys::pipe() else {
         return none("the probe could not be started");
     };
@@ -337,6 +338,12 @@ fn no_result(timed_out: bool, ended: sys::Answer<i32>) -> String {
     }
 }
 
+/// Whether a probe that ends with `status` fails the run: its axiom is
+/// broken, or nothing is known of it.
+fn fails_the_run(status: Status) -> bool {
+    matches!(status, Status::Broken | Status::NoResult)
+}
+
 /// Every probe, a line for each.
 fn axioms() -> std::process::ExitCode {
     use std::io::Write as _;
@@ -353,7 +360,7 @@ fn axioms() -> std::process::ExitCode {
     let mut broken = false;
     for (name, probe) in PROBES {
         let (status, detail) = run_isolated(*probe);
-        broken |= matches!(status, Status::Broken | Status::NoResult);
+        broken |= fails_the_run(status);
         let _ = writeln!(out, "AXIOM {name} {} {detail}", status.word());
         let _ = out.flush();
     }
@@ -398,7 +405,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{no_result, sys};
+    use super::{Status, fails_the_run, no_result, run_isolated, sys};
 
     #[test]
     fn a_probe_with_no_result_says_how_it_ended() {
@@ -431,11 +438,33 @@ mod tests {
         assert!(!said.contains("exited with"), "{said}");
     }
 
-    /// A wait that the kernel refuses, here because there is no child to
-    /// wait for, is an error and not a status.
+    /// A wait that the kernel refuses is an error and not a status. The pid
+    /// waited for is this process's own, which is never its child and never
+    /// means any child, so the wait takes no other test's child.
     #[test]
     fn a_refused_wait_is_an_error_not_a_status() {
-        assert_eq!(sys::wait_status(-1), Err(sys::Errno(libc::ECHILD)));
-        assert_eq!(sys::wait(-1), -1);
+        let own = sys::pid();
+        assert_eq!(sys::wait_status(own), Err(sys::Errno(libc::ECHILD)));
+        assert_eq!(sys::wait(own), -1);
+    }
+
+    /// A probe that ends without writing an answer has no result, and the
+    /// detail says how it ended.
+    #[test]
+    fn a_probe_that_exits_without_an_answer_has_no_result() {
+        let (status, detail) = run_isolated(|| sys::exit_now(3));
+        assert_eq!(status, Status::NoResult);
+        assert_eq!(detail, "the probe exited with 3 and no result");
+    }
+
+    /// A broken axiom and a probe with no result fail the run. No other
+    /// status does.
+    #[test]
+    fn only_a_broken_axiom_and_no_result_fail_the_run() {
+        assert!(fails_the_run(Status::Broken));
+        assert!(fails_the_run(Status::NoResult));
+        for status in [Status::Holds, Status::Unsupported, Status::Skip] {
+            assert!(!fails_the_run(status), "{}", status.word());
+        }
     }
 }
