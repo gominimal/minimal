@@ -2089,18 +2089,19 @@ fn bep_exit_reason(status: std::process::ExitStatus, log: &std::path::Path, from
     }
 }
 
-/// How long the watcher waits for this supervisor's stop-signal thread to
-/// record a stop after the proxy died by SIGTERM or SIGINT. A stop sent to
-/// the whole process group reaches both at once, and the watcher can reap
-/// the proxy before that thread has run.
+/// How long to wait for this supervisor's stop-signal thread to record a
+/// stop after a child, the VM process or the proxy, died by SIGTERM or
+/// SIGINT. A stop sent to the whole process group reaches both at once, and
+/// the child can be reaped before that thread has run.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
-const BEP_STOP_SIGNAL_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+const STOP_SIGNAL_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Whether this supervisor has received a stop signal, checked once more
-/// after [`BEP_STOP_SIGNAL_GRACE`] when the proxy died by SIGTERM or SIGINT
-/// and no stop is recorded yet. A thread that has not run within the grace
-/// still leaves the exit at warn: the check narrows the race, it does not
-/// close it.
+/// after [`STOP_SIGNAL_GRACE`] when the child that ended with `status` died
+/// by SIGTERM or SIGINT and no stop is recorded yet. The check narrows the
+/// race, it does not close it. When the thread has not run within the grace,
+/// the boot wait fails with the VM process's exit, and the proxy's watcher
+/// logs the proxy's exit at warn.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 fn supervisor_stop_seen(status: std::process::ExitStatus) -> bool {
     use std::os::unix::process::ExitStatusExt as _;
@@ -2110,7 +2111,7 @@ fn supervisor_stop_seen(status: std::process::ExitStatus) -> bool {
     if !matches!(status.signal(), Some(libc::SIGTERM | libc::SIGINT)) {
         return false;
     }
-    std::thread::sleep(BEP_STOP_SIGNAL_GRACE);
+    std::thread::sleep(STOP_SIGNAL_GRACE);
     crate::control::stop_signal_received().is_some()
 }
 
