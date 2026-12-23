@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::{
     Backend, Deliverable, DeliverableInner, DeliverableRef, DeliverableState, Orchestrator,
@@ -15,7 +16,7 @@ use op::{Runnable, SourceFetcher};
 use ot::OpTracker;
 use rcache::RemoteCache;
 use sandbox::config::LayerName;
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, Semaphore};
 
 use crate::Error;
 
@@ -142,6 +143,7 @@ pub struct LocalBackend<SF: SourceFetcher + 'static> {
     /// The build boxes of the box these builds run for, if any.
     /// Every spec build this backend schedules runs in one of them.
     pub(crate) build_boxes: Option<std::sync::Arc<dyn op::BuildBoxes>>,
+    pub(crate) tree_digests: TreeDigestWalks,
 }
 
 impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
@@ -453,6 +455,31 @@ async fn with_tree_digest(artifact: Artifact) -> Artifact {
     }
 }
 
+/// The walks now running for the tree digests of cache entries. Builds that mount the same entry
+/// at once share one walk of it. A later build finds the digest in the entry's metadata.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TreeDigestWalks(Arc<Mutex<HashMap<SpecHash, Arc<OnceCell<Option<String>>>>>>);
+
+impl TreeDigestWalks {
+    /// What `walk` gives for the entry cached as `hash`, or what a walk of it that is already
+    /// running gives.
+    async fn get(
+        &self,
+        hash: &SpecHash,
+        walk: impl Future<Output = Option<String>>,
+    ) -> Option<String> {
+        let running = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let cell = running().entry(hash.clone()).or_default().clone();
+        cell.get_or_init(|| async {
+            let digest = walk.await;
+            running().remove(hash);
+            digest
+        })
+        .await
+        .clone()
+    }
+}
+
 /// A dependency layer of a build: where it is, what it is, and what the action key needs of it.
 struct DepLayer {
     path: PathBuf,
@@ -505,7 +532,7 @@ async fn named_dep_layers<SF: SourceFetcher + 'static>(
     Vec<(LayerName, PathBuf)>,
     Option<HashMap<LayerName, String>>,
 ) {
-    let (cache, named) = {
+    let (record_in, named) = {
         let shared = shared_hnd.inner().read().await;
         let named: Vec<_> = layers
             .into_iter()
@@ -515,13 +542,14 @@ async fn named_dep_layers<SF: SourceFetcher + 'static>(
                 (name, l)
             })
             .collect();
-        (record.then(|| shared.cache.clone()), named)
+        let record_in = record.then(|| (shared.cache.clone(), shared.backend.tree_digests.clone()));
+        (record_in, named)
     };
     let override_deps = named
         .iter()
         .map(|(name, layer)| (name.clone(), layer.path.clone()))
         .collect();
-    let Some(cache) = cache else {
+    let Some((cache, walks)) = record_in else {
         return (override_deps, None);
     };
 
@@ -532,21 +560,24 @@ async fn named_dep_layers<SF: SourceFetcher + 'static>(
             None if layer.in_cache => {
                 let cache = cache.clone();
                 let hash = layer.spec_hash.clone();
-                match tokio::task::spawn_blocking(move || cache.tree_digest_of(&hash)).await {
-                    Ok(Ok(digest)) => Some(digest),
-                    Ok(Err(err)) => {
-                        tracing::warn!(
-                            layer = %name,
-                            error = %err,
-                            "could not compute a cached layer's tree digest"
-                        );
-                        None
+                let walk = async {
+                    match tokio::task::spawn_blocking(move || cache.tree_digest_of(&hash)).await {
+                        Ok(Ok(digest)) => Some(digest),
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                layer = %name,
+                                error = %err,
+                                "could not compute a cached layer's tree digest"
+                            );
+                            None
+                        }
+                        Err(err) => {
+                            tracing::warn!(layer = %name, error = %err, "tree digest task failed");
+                            None
+                        }
                     }
-                    Err(err) => {
-                        tracing::warn!(layer = %name, error = %err, "tree digest task failed");
-                        None
-                    }
-                }
+                };
+                walks.get(&layer.spec_hash, walk).await
             }
             None => op::action_key::tree_digest_of_dir(layer.path).await,
         };
@@ -584,6 +615,7 @@ impl<SF: SourceFetcher> LocalBackend<SF> {
                 ot,
                 cancel,
                 build_boxes,
+                tree_digests: TreeDigestWalks::default(),
             },
             graph,
             cache,
@@ -628,5 +660,37 @@ impl<SF: SourceFetcher> LocalBackend<SF> {
                 .collect(),
             result,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn builds_that_need_an_entrys_digest_at_once_share_one_walk() {
+        let walks = TreeDigestWalks::default();
+        let hash = SpecHash::from_bytes([7; 32]);
+        let started = &AtomicUsize::new(0);
+        let walk = |result: Option<&'static str>| async move {
+            started.fetch_add(1, Ordering::Relaxed);
+            // Lets every other build ask before the walk ends.
+            tokio::task::yield_now().await;
+            result.map(str::to_string)
+        };
+
+        let got =
+            futures::future::join_all((0..8).map(|_| walks.get(&hash, walk(Some("v1:a"))))).await;
+        assert_eq!(got, vec![Some("v1:a".to_string()); 8]);
+        assert_eq!(started.load(Ordering::Relaxed), 1);
+
+        // Nothing is kept once the walk has ended: the entry can have been replaced since.
+        assert_eq!(walks.get(&hash, walk(None)).await, None);
+        assert_eq!(
+            walks.get(&hash, walk(Some("v1:b"))).await.as_deref(),
+            Some("v1:b")
+        );
+        assert_eq!(started.load(Ordering::Relaxed), 3);
     }
 }
