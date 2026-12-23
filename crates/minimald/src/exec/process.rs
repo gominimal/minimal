@@ -645,54 +645,8 @@ impl Process for RefusedProcess {
     }
 }
 
-/// Runs an unsandboxed process to service an ssh execution. See [`TaskExec`],
-/// this must only be used to service specific safe invocations like `git recieve-pack`.
-#[derive(Debug, Clone)]
-pub struct TokioExec {
-    pub argv: String,
-    pub cwd: DaemonAbsPath,
-    pub env: BTreeMap<String, String>,
-    /// Environment variables to strip from the child, so inherited Git repository-location
-    /// variables cannot redirect `git init` / `git upload-pack` away from the box workspace.
-    pub drop_env: BTreeSet<String>,
-}
-
-impl Exec for TokioExec {
-    type Process = TokioProcess;
-
-    // The process runs on the daemon's host, not in the box, so the
-    // destroy's host teardown does not stop it.
-    const ENDED_BY_BOX_DESTROY: bool = false;
-
-    /// One program (`git receive-pack`, `git upload-pack`): input it leaves
-    /// unread after closing its stdin has no other reader, as for a
-    /// box exec.
-    fn unread_stdin(&self) -> UnreadStdin {
-        UnreadStdin::Discard
-    }
-
-    fn exec(self, _box_handle: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
-        stream::once(async move {
-            let mut cmd = Command::new("/bin/sh");
-            cmd.arg("-c")
-                .arg(&self.argv)
-                .current_dir(<DaemonAbsPath as AsRef<std::path::Path>>::as_ref(&self.cwd))
-                .envs(&self.env)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            for name in &self.drop_env {
-                cmd.env_remove(name);
-            }
-            cmd.spawn().map(TokioProcess::new)
-        })
-        .boxed()
-    }
-}
-
 /// Git environment variables that relocate a repository away from the working directory. They are
-/// stripped from the child so `git init` / `git upload-pack` target the box workspace.
+/// stripped from the git the daemon runs itself, so it uses the repository it is given.
 pub(super) fn git_repo_location_env() -> BTreeSet<String> {
     [
         "GIT_DIR",

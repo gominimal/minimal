@@ -16,7 +16,6 @@ use futures::{
     StreamExt,
     stream::{self, BoxStream, Stream},
 };
-use paths::DaemonAbsPath;
 use russh::{
     Channel, ChannelId,
     server::{Msg, Session},
@@ -50,6 +49,7 @@ use crate::{
 mod bridge;
 mod git;
 mod git_dir;
+mod git_sandbox;
 mod process;
 mod run;
 

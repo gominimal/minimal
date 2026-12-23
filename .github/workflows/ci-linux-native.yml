@@ -224,6 +224,17 @@ jobs:
         run: |
           cargo nextest run -p minimald --profile ci \
             --run-ignored all --no-tests=fail -E 'binary(/_root_integration$/)'
+      - name: Run the git push tests that start a sandbox, none skipped
+        env:
+          SANDBOX_NO_SKIP: "1"
+        # The daemon runs git in a sandbox. In the workspace suite, whose
+        # runner restricts user namespaces, these tests print why they skip
+        # and pass. Here a skip is a failure.
+        run: |
+          cargo nextest run -p minimald --profile ci --no-tests=fail \
+            -E 'test(/exec::git_sandbox::/)'
+          cargo nextest run -p minimal --profile ci --no-tests=fail \
+            -E 'binary(git_remote)'
       - name: Run the box launcher's real-kernel tests, none skipped
         env:
           BOXLAUNCH_NO_SKIP: "1"

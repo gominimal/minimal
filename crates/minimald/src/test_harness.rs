@@ -20,6 +20,40 @@ use minimald_rpc::OneshotSshRpc;
 use crate::connection::Connection;
 use crate::server::{Config, HostKey, ServerStateHandle};
 
+/// Whether `test`, which starts a sandbox with its files in `dir`, must be skipped on this host. It
+/// prints the reason.
+///
+/// # Panics
+///
+/// With `SANDBOX_NO_SKIP` set, instead of skipping. CI sets it in the job where these tests are known
+/// to run.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn skip_without_sandbox(test: &str, dir: &Path) -> bool {
+    use nix::sys::statvfs::{FsFlags, statvfs};
+    let restriction = sandbox::user_namespaces_restriction().map(|reason| reason.to_string());
+    // The sandbox remounts its root file system, which a sandbox in a sandbox cannot do on such a
+    // mount, and runs from it.
+    let mount = || {
+        statvfs(dir)
+            .is_ok_and(|found| {
+                found
+                    .flags()
+                    .intersects(FsFlags::ST_NODEV | FsFlags::ST_NOEXEC)
+            })
+            .then(|| format!("{} is mounted nodev or noexec", dir.display()))
+    };
+    let Some(reason) = restriction.or_else(mount) else {
+        return false;
+    };
+    assert!(
+        std::env::var_os("SANDBOX_NO_SKIP").is_none(),
+        "{test} cannot start a sandbox: {reason}"
+    );
+    eprintln!("skipping {test}: this host cannot start a sandbox: {reason}");
+    true
+}
+
 /// A `MakeWriter` that accumulates writes in a shared buffer, so a test can assert on the fields
 /// of an emitted `tracing` event.
 #[derive(Clone, Default)]

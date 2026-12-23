@@ -9,7 +9,8 @@
 //! own.
 //!
 //! This is about programs, not about files. The links are by path, so a box that puts a link in place
-//! of `.git` or of a directory in it while a command runs still chooses where git reads and writes.
+//! of `.git` or of a directory in it while a command runs still chooses the files git uses. Git runs
+//! in a sandbox that has no files of the host's to choose, see `git_sandbox`.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -18,6 +19,7 @@ use std::process::{Command, Stdio};
 
 use tempfile::TempDir;
 
+use super::git_sandbox;
 use super::process::git_repo_location_env;
 use crate::workspace_delta::read_untrusted_file;
 
@@ -49,6 +51,19 @@ const CARRIED: [&str; 8] = [
     "extensions.objectformat",
 ];
 
+/// The extensions that leave the box's objects, refs and index in the layout this code gives git.
+/// `refstorage` has a check of its own.
+const KNOWN_EXTENSIONS: [&str; 8] = [
+    "extensions.noop",
+    "extensions.noop-v1",
+    "extensions.objectformat",
+    "extensions.partialclone",
+    "extensions.preciousobjects",
+    "extensions.refstorage",
+    "extensions.relativeworktrees",
+    "extensions.worktreeconfig",
+];
+
 /// Why the daemon does not run git on a box's repository. The text is for the person who pushes or
 /// fetches.
 #[derive(Debug, thiserror::Error)]
@@ -64,8 +79,15 @@ pub(super) enum Refusal {
     )]
     RefStorage,
     #[error(
-        "the box's repository was not used: .git/{0} could not be read as a file. \
-         Run git status in the box to see what is wrong with the repository."
+        "the box's repository was not used: its .git/config has {0}, \
+         a repository format that min does not support."
+    )]
+    Format(String),
+    #[error("the box's repository was not used: it has no .git/HEAD.")]
+    NoHead,
+    #[error(
+        "the box's repository was not used: .git/{0} is not a regular file, \
+         is too large, or could not be opened."
     )]
     Unreadable(&'static str),
     #[error(
@@ -81,54 +103,123 @@ pub(super) enum Refusal {
 #[derive(Debug)]
 pub(super) struct OwnGitDir {
     dir: TempDir,
+    /// The box's `.git`, as it was when this was made.
+    box_git: BoxGitDir,
+    /// Where git finds the directories.
+    seen: Seen,
+}
+
+/// The paths of the two directories, for the commands that use them.
+#[derive(Debug, Clone)]
+struct Seen {
+    own: PathBuf,
     work_tree: PathBuf,
 }
 
+/// The box's `.git`, held open: the box can put a link in its place at any moment.
+#[derive(Debug)]
+struct BoxGitDir {
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    _held: std::fs::File,
+}
+
+impl BoxGitDir {
+    fn open(path: &Path) -> Result<Self, Refusal> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|e| match e.raw_os_error() {
+                Some(libc::ELOOP | libc::ENOTDIR) => Refusal::NotADirectory,
+                _ => Refusal::Host(e),
+            })?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd as _;
+            Ok(Self {
+                path: format!("/proc/self/fd/{}", held.as_raw_fd()).into(),
+                _held: held,
+            })
+        }
+        // The daemon runs only on Linux. Its tests run elsewhere too, where no path names a handle.
+        #[cfg(not(target_os = "linux"))]
+        {
+            drop(held);
+            Ok(Self { path: path.into() })
+        }
+    }
+}
+
 impl OwnGitDir {
-    /// Makes the directory for the repository at `work_tree`, whose `.git` exists. It blocks.
+    /// Makes the directory for the repository at `work_tree`, whose `.git` exists, for a command in
+    /// a [`git_sandbox`]. It blocks.
     ///
     /// # Errors
     ///
     /// A [`Refusal`] for a repository git cannot use this way, or a failure of the host.
-    pub(super) fn create(work_tree: &Path) -> Result<Self, Refusal> {
-        let box_git = work_tree.join(".git");
-        if !std::fs::symlink_metadata(&box_git)?.is_dir() {
-            return Err(Refusal::NotADirectory);
-        }
-        let head = read_box_file(&box_git, "HEAD")?.ok_or(Refusal::Unreadable("HEAD"))?;
+    pub(super) fn create_for_sandbox(work_tree: &Path) -> Result<Self, Refusal> {
+        let seen = Seen {
+            own: git_sandbox::OWN_GIT_DIR.into(),
+            work_tree: git_sandbox::WORK_TREE.into(),
+        };
+        Self::create_seen(work_tree, TempDir::new()?, seen)
+    }
 
+    /// As [`Self::create_for_sandbox`], for a command outside of one.
+    #[cfg(test)]
+    fn create(work_tree: &Path) -> Result<Self, Refusal> {
         let dir = TempDir::new()?;
+        let seen = Seen {
+            own: dir.path().to_owned(),
+            work_tree: work_tree.to_owned(),
+        };
+        Self::create_seen(work_tree, dir, seen)
+    }
+
+    fn create_seen(work_tree: &Path, dir: TempDir, seen: Seen) -> Result<Self, Refusal> {
+        let held = BoxGitDir::open(&work_tree.join(".git"))?;
+        let box_git = &held.path;
+        let head = read_box_file(box_git, "HEAD")?.ok_or(Refusal::NoHead)?;
+
         let own = dir.path();
+        let link_to = seen.work_tree.join(".git");
         std::fs::write(own.join("HEAD"), head)?;
         std::fs::create_dir(own.join("hooks"))?;
         std::fs::create_dir(own.join("info"))?;
         for name in LINKED {
-            std::os::unix::fs::symlink(box_git.join(name), own.join(name))?;
+            std::os::unix::fs::symlink(link_to.join(name), own.join(name))?;
         }
-        for entry in std::fs::read_dir(&box_git)? {
+        for entry in std::fs::read_dir(box_git)? {
             let name = entry?.file_name();
             if name.as_encoded_bytes().starts_with(SHARED_INDEX.as_bytes()) {
-                std::os::unix::fs::symlink(box_git.join(&name), own.join(&name))?;
+                std::os::unix::fs::symlink(link_to.join(&name), own.join(&name))?;
             }
         }
 
-        let settings = carried_settings(&box_git, own)?;
+        let settings = carried_settings(box_git, own)?;
         std::fs::write(own.join("config"), own_config(&settings))?;
         if settings.contains_key("core.sparsecheckout")
-            && let Some(patterns) = read_box_file(&box_git, "info/sparse-checkout")?
+            && let Some(patterns) = read_box_file(box_git, "info/sparse-checkout")?
         {
             std::fs::write(own.join("info/sparse-checkout"), patterns)?;
         }
         Ok(Self {
             dir,
-            work_tree: work_tree.to_owned(),
+            box_git: held,
+            seen,
         })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        self.dir.path()
     }
 
     /// Lets a push write reflogs. A repository with no commit has no `logs`, and git does not make
     /// one through a link. A fetch writes nothing in the box's repository, so it does not call this.
     pub(super) fn allow_reflogs(&self) -> io::Result<()> {
-        match std::fs::create_dir(self.work_tree.join(".git/logs")) {
+        match std::fs::create_dir(self.box_git.path.join("logs")) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
             _ => Ok(()),
         }
@@ -142,9 +233,9 @@ impl OwnGitDir {
     /// The variables that name the directories to a command line and to the hooks it runs.
     pub(super) fn env(&self) -> BTreeMap<String, String> {
         [
-            ("OWN_GIT_DIR", self.dir.path().to_owned()),
-            ("BOX_GIT_DIR", self.work_tree.join(".git")),
-            ("BOX_WORK_TREE", self.work_tree.clone()),
+            ("OWN_GIT_DIR", self.seen.own.clone()),
+            ("BOX_GIT_DIR", self.seen.work_tree.join(".git")),
+            ("BOX_WORK_TREE", self.seen.work_tree.clone()),
         ]
         .into_iter()
         .map(|(name, path)| (name.to_owned(), path.to_string_lossy().into_owned()))
@@ -160,6 +251,7 @@ fn read_box_file(dir: &Path, name: &'static str) -> Result<Option<Vec<u8>>, Refu
 /// The [`CARRIED`] settings of the box's configuration. `own` holds the copy git parses.
 fn carried_settings(box_git: &Path, own: &Path) -> Result<BTreeMap<String, String>, Refusal> {
     let mut all = parse_config(box_git, own, "config")?;
+    check_format(&all)?;
     if all
         .get("extensions.worktreeconfig")
         .is_some_and(|value| is_true(value))
@@ -185,6 +277,27 @@ fn carried_settings(box_git: &Path, own: &Path) -> Result<BTreeMap<String, Strin
         all.remove("core.sparsecheckout");
     }
     Ok(all)
+}
+
+/// Refuses a repository whose layout is not one this code knows. Git makes this check itself, and
+/// here it sees only the daemon's configuration. As git does, it reads the extensions of a version 0
+/// repository as if they were not there.
+fn check_format(settings: &BTreeMap<String, String>) -> Result<(), Refusal> {
+    let version = settings
+        .get("core.repositoryformatversion")
+        .map_or("0", String::as_str);
+    match version {
+        "0" => Ok(()),
+        "1" => match settings.iter().find(|(key, _)| {
+            key.starts_with("extensions.") && !KNOWN_EXTENSIONS.contains(&key.as_str())
+        }) {
+            Some((key, value)) => Err(Refusal::Format(format!("{key} = {value}"))),
+            None => Ok(()),
+        },
+        _ => Err(Refusal::Format(format!(
+            "core.repositoryformatversion = {version}"
+        ))),
+    }
 }
 
 /// Every setting of the box's file `name`, with the key as git prints it. An include is not followed.
@@ -744,7 +857,8 @@ mod tests {
     #[test]
     fn a_fetch_serves_the_box_s_commits_and_writes_nothing_there() {
         let fixture = Fixture::new();
-        fixture.name_programs();
+        let ran = fixture.name_programs();
+        let _ = std::fs::remove_file(&ran);
         let logs = fixture.work_tree().join(".git/logs");
         std::fs::remove_dir_all(&logs).unwrap();
         let own = OwnGitDir::create(&fixture.work_tree()).unwrap();
@@ -756,6 +870,7 @@ mod tests {
         let file = std::fs::read_to_string(fixture.tmp.path().join("fetched/file")).unwrap();
         assert_eq!(file, "one\n");
         assert!(!logs.exists());
+        assert!(!ran.exists());
     }
 
     #[test]
@@ -791,6 +906,57 @@ mod tests {
         std::fs::write(&git_dir, "gitdir: ../moved\n").unwrap();
         let refused = OwnGitDir::create(&fixture.work_tree());
         assert!(matches!(refused, Err(Refusal::NotADirectory)));
+    }
+
+    #[test]
+    fn a_repository_format_this_code_does_not_know_is_refused() {
+        let fixture = Fixture::new();
+        let config = fixture.work_tree().join(".git/config");
+        let own_dir = |version: &str, extensions: &str| {
+            std::fs::write(
+                &config,
+                format!(
+                    "[core]\n\trepositoryformatversion = {version}\n[extensions]\n{extensions}"
+                ),
+            )
+            .unwrap();
+            OwnGitDir::create(&fixture.work_tree())
+        };
+        let known = "\tnoop\n\tpreciousObjects = true\n\tobjectFormat = sha1\n";
+        let unknown = "\tcompatObjectFormat = sha256\n";
+
+        assert!(own_dir("1", known).is_ok());
+        // Git too ignores the extensions of a version 0 repository.
+        assert!(own_dir("0", unknown).is_ok());
+        for (version, extensions, named) in [
+            ("1", unknown, "extensions.compatobjectformat = sha256"),
+            ("2", known, "core.repositoryformatversion = 2"),
+        ] {
+            match own_dir(version, extensions) {
+                Err(Refusal::Format(what)) => assert_eq!(what, named),
+                other => panic!("{version}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_push_of_a_sha256_repository_is_checked_out() {
+        let fixture = Fixture::new();
+        let (work_tree, clone) = (fixture.work_tree(), fixture.clone());
+        for dir in [&work_tree, &clone] {
+            std::fs::remove_dir_all(dir).unwrap();
+            std::fs::create_dir(dir).unwrap();
+            ok(dir, &["init", "-q", "-b", "main", "--object-format=sha256"]);
+        }
+        fixture.commit("two\n");
+
+        let out = fixture.push(&fixture.own(), "main");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(!stderr.contains("skipping checkout"), "{stderr}");
+        let file = std::fs::read_to_string(work_tree.join("file")).unwrap();
+        assert_eq!(file, "two\n");
     }
 
     #[test]
