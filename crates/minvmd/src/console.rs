@@ -15,6 +15,9 @@ use std::path::PathBuf;
 /// long as the VM runs. The write end is never closed, since libkrun opens the path only when the
 /// VM starts.
 ///
+/// Output still in the pipe when this process ends is lost, and it can hold the guest's last lines.
+/// libkrun ends the process with `_exit`, so no exit hook can copy the rest.
+///
 /// # Errors
 ///
 /// Fails when the pipe or the thread cannot be created.
