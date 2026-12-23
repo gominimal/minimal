@@ -49,7 +49,15 @@ fn a_daemon_whose_caller_ignores_sigchld_does_not() {
         .arg("--minimal-cache-dir")
         .arg(dir.path().join("c"))
         .arg("run")
-        .args(["--hostname-proxy-port", "0", "--zone-answerer-port", &hook])
+        .args(["--hostname-proxy-port", "0", "--zone-answerer-port", &hook]);
+    // What the developer's shell sets must not reach this daemon.
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if name.starts_with("OTEL_") || name.starts_with("MINIMAL_") || name == "RUST_LOG" {
+            command.env_remove(&key);
+        }
+    }
+    command
         .env("DO_NOT_TRACK", "1")
         .env(
             "MINIMAL_ANSWERER_CHANNEL_SOCK",
