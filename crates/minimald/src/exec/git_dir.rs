@@ -540,6 +540,26 @@ mod tests {
     }
 
     #[test]
+    fn a_head_that_cannot_be_moved_leaves_no_lock() {
+        let fixture = Fixture::new();
+        let work_tree = fixture.work_tree();
+        std::fs::remove_dir_all(&work_tree).unwrap();
+        std::fs::create_dir(&work_tree).unwrap();
+        ok(&work_tree, &["init", "-q", "-b", "main"]);
+        let own = fixture.own();
+        // A directory is not replaced by a file.
+        let head = work_tree.join(".git/HEAD");
+        std::fs::remove_file(&head).unwrap();
+        std::fs::create_dir(&head).unwrap();
+
+        let out = fixture.push(&own, "main:topic");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("could not switch"), "{stderr}");
+        assert!(!work_tree.join(".git/HEAD.lock").exists());
+    }
+
+    #[test]
     fn a_moved_head_replaces_a_link_and_is_not_put_where_it_leads() {
         let fixture = Fixture::new();
         let work_tree = fixture.work_tree();

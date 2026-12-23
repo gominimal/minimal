@@ -41,8 +41,13 @@ g() { git --git-dir="$OWN_GIT_DIR" --work-tree="$BOX_WORK_TREE" "$@"; }
 # a file, a link or a FIFO. `mv -T` replaces a link at HEAD, where `mv`
 # would move the file into a directory the link names.
 publish_head() {
-    dd if="$OWN_GIT_DIR/HEAD" of="$BOX_GIT_DIR/HEAD.lock" conv=excl 2>/dev/null &&
-        mv -fT "$BOX_GIT_DIR/HEAD.lock" "$BOX_GIT_DIR/HEAD"
+    lock=$BOX_GIT_DIR/HEAD.lock
+    dd if=/dev/null of="$lock" conv=excl 2>/dev/null || return 1
+    dd if="$OWN_GIT_DIR/HEAD" of="$lock" oflag=nofollow,nonblock 2>/dev/null &&
+        mv -fT "$lock" "$BOX_GIT_DIR/HEAD" && return 0
+    # The lock is this hook's: left there, it would stop git in the box.
+    rm -f "$lock"
+    return 1
 }
 # Prints something when going from commit $1 to $2 takes away a nested
 # repository that the worktree still has. The comparison below does not
