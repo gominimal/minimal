@@ -61,10 +61,15 @@ fn run_vmm() -> Result<()> {
     let boot_log = crate::cmd::boot_log_path();
     // A capture failure warns and boots on. The log is 0640 so the login can read it through the
     // `minimal-vmm` group for `min diag`.
-    if let Err(e) = create_boot_log(&boot_log) {
-        tracing::warn!(path = %boot_log.display(), error = %e, "cannot create boot log; console discarded");
-    } else if let Err(e) = ctx.set_console_output(&boot_log) {
-        tracing::warn!(path = %boot_log.display(), error = %e, "cannot wire console to boot log; console discarded");
+    match create_boot_log(&boot_log).and_then(crate::console::pipe_to_log) {
+        Ok(console) => {
+            if let Err(e) = ctx.set_console_output(&console) {
+                tracing::warn!(path = %boot_log.display(), error = %e, "cannot wire console to boot log; console discarded");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(path = %boot_log.display(), error = %e, "cannot set up the boot log; console discarded");
+        }
     }
 
     // The plain `krun_add_vsock_port` is `krun_add_vsock_port2(.., listen=false)`: the parent
@@ -190,7 +195,7 @@ fn start_timekeep(ctx: &mut crate::krun::Context) -> Result<()> {
 /// The mode is set on the descriptor too, because the umask narrows `mode` and an existing log
 /// keeps its own.
 #[cfg(any(minvmd_libkrun, test))]
-fn create_boot_log(path: &std::path::Path) -> std::io::Result<()> {
+fn create_boot_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -198,7 +203,8 @@ fn create_boot_log(path: &std::path::Path) -> std::io::Result<()> {
         .truncate(true)
         .mode(0o640)
         .open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o640))
+    file.set_permissions(std::fs::Permissions::from_mode(0o640))?;
+    Ok(file)
 }
 
 #[cfg(test)]

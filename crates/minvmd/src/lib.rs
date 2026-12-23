@@ -9,6 +9,8 @@ pub mod box_registry;
 pub mod build_grants;
 pub mod cmd;
 pub mod config;
+#[cfg(any(minvmd_libkrun, test))]
+mod console;
 pub mod control;
 pub mod diag;
 pub mod error;
