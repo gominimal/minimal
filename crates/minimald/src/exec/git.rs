@@ -17,15 +17,19 @@ pub(super) const UPLOAD_PACK: &str = r#"git upload-pack "$OWN_GIT_DIR""#;
 const POST_RECEIVE: &str = r#"#!/bin/sh
 unset GIT_DIR GIT_WORK_TREE GIT_QUARANTINE_PATH
 g() { git --git-dir="$OWN_GIT_DIR" --work-tree="$BOX_WORK_TREE" "$@"; }
-# The box may have switched branches while the pack arrived.
-if [ -f "$BOX_GIT_DIR/HEAD" ] && [ ! -L "$BOX_GIT_DIR/HEAD" ]; then
-    cp "$BOX_GIT_DIR/HEAD" "$OWN_GIT_DIR/HEAD"
+# The box may have switched branches while the pack arrived. The box can
+# put a link or a FIFO at HEAD at any moment, so the open follows no link
+# and does not wait, and the read is one block.
+if dd if="$BOX_GIT_DIR/HEAD" of="$OWN_GIT_DIR/HEAD.new" iflag=nofollow,nonblock \
+    bs=4096 count=1 2>/dev/null && [ -s "$OWN_GIT_DIR/HEAD.new" ]; then
+    mv -f "$OWN_GIT_DIR/HEAD.new" "$OWN_GIT_DIR/HEAD"
 fi
 # HEAD is the one file git would replace in a directory the box does not
 # read, so a moved HEAD is put in the box's repository here. The lock is
-# git's own, and `set -C` refuses one that exists, a link included.
+# git's own. `conv=excl` creates it, and refuses anything that is there:
+# a file, a link or a FIFO.
 publish_head() {
-    (set -C; cat "$OWN_GIT_DIR/HEAD" >"$BOX_GIT_DIR/HEAD.lock") &&
+    dd if="$OWN_GIT_DIR/HEAD" of="$BOX_GIT_DIR/HEAD.lock" conv=excl 2>/dev/null &&
         mv -f "$BOX_GIT_DIR/HEAD.lock" "$BOX_GIT_DIR/HEAD"
 }
 # The branch currently checked out in the worktree, and
@@ -88,7 +92,12 @@ while read -r old new ref; do
     # post-receive runs after the ref has already moved, so a
     # plain `diff --cached` (index vs the NEW tip) would flag
     # the pushed delta itself and skip every checkout.
-    if ! g diff --quiet "$old" || ! g diff --cached --quiet "$old"; then
+    # Git compares a nested repository in the worktree by running
+    # `git status` inside it, with the configuration the box gave it.
+    # Only the option stops that: the box's .gitmodules overrides the
+    # setting. The index alone (`--cached`) opens no nested repository.
+    if ! g diff --ignore-submodules=all --quiet "$old" ||
+        ! g diff --cached --quiet "$old"; then
         echo "remote worktree has uncommitted changes; skipping checkout of $branch" >&2
         continue
     fi

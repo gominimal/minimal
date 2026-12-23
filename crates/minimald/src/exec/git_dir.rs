@@ -4,7 +4,8 @@
 //! of which can name a program for git to start. The daemon runs git outside the box, so it gives git
 //! a directory the box cannot write. That directory has a configuration, hooks and attributes of its
 //! own, and links to the box's objects, refs, reflogs and index. Git opens the box's configuration at
-//! no point, so a change the box makes while a command runs has no effect either.
+//! no point, so a change the box makes while a command runs has no effect either. Nor does git open
+//! a nested repository, or one the box borrows objects from, which have configurations of their own.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -18,7 +19,19 @@ use crate::workspace_delta::read_untrusted_file;
 
 /// What git reads and writes in the box's repository. Git writes `index`, `packed-refs` and
 /// `shallow` by renaming a lock file beside the link's target, so the links stay links.
-const LINKED: [&str; 6] = ["objects", "refs", "logs", "packed-refs", "index", "shallow"];
+const LINKED: [&str; 7] = [
+    "objects",
+    "refs",
+    "logs",
+    "packed-refs",
+    "index",
+    "shallow",
+    // Git does not delete or move a branch that a linked worktree has checked out.
+    "worktrees",
+];
+
+/// The start of the name of a file that a split `index` reads the rest of its entries from.
+const SHARED_INDEX: &str = "sharedindex.";
 
 /// The box's settings that change which bytes git reads or writes. None names a program or a path.
 const CARRIED: [&str; 8] = [
@@ -87,6 +100,12 @@ impl OwnGitDir {
         std::fs::create_dir(own.join("info"))?;
         for name in LINKED {
             std::os::unix::fs::symlink(box_git.join(name), own.join(name))?;
+        }
+        for entry in std::fs::read_dir(&box_git)? {
+            let name = entry?.file_name();
+            if name.as_encoded_bytes().starts_with(SHARED_INDEX.as_bytes()) {
+                std::os::unix::fs::symlink(box_git.join(&name), own.join(&name))?;
+            }
         }
 
         let settings = carried_settings(&box_git, own)?;
@@ -211,10 +230,14 @@ fn is_true(value: &str) -> bool {
 }
 
 fn own_config(settings: &BTreeMap<String, String>) -> String {
-    // The box's linked worktrees are not visible from this directory, so a collection here could
-    // drop objects only they use.
+    // `splitIndex`: git writes a shared index file beside its own `index`, which the box would not
+    // have, so git writes a whole index.
+    // `alternateRefsCommand`: without it git runs `git for-each-ref` in each repository that
+    // `objects/info/alternates` names, the box's own included, with the configuration it has there.
+    // Collection stays off: it is the box's to start.
     let mut text = "[core]\n\trepositoryformatversion = 1\n\tbare = false\n\
-                    \tlogallrefupdates = true\n\
+                    \tlogallrefupdates = true\n\tsplitIndex = false\n\
+                    \talternateRefsCommand = true\n\
                     [gc]\n\tauto = 0\n\
                     [maintenance]\n\tauto = false\n\
                     [receive]\n\tautogc = false\n"
@@ -396,6 +419,160 @@ mod tests {
             let file = std::fs::read_to_string(fixture.work_tree().join("file")).unwrap();
             assert_eq!(file, "two\n");
         }
+    }
+
+    /// The box's .gitmodules asks for the comparison that would run `git status` in there.
+    #[test]
+    fn a_push_runs_no_program_a_nested_repository_names() {
+        let fixture = Fixture::new();
+        let (work_tree, clone) = (fixture.work_tree(), fixture.clone());
+        let nested = work_tree.join("nested");
+        ok(&work_tree, &["init", "-q", "nested"]);
+        std::fs::write(nested.join("n"), "n\n").unwrap();
+        ok(&nested, &["add", "."]);
+        ok(&nested, &["commit", "-qm", "n"]);
+        std::fs::write(
+            work_tree.join(".gitmodules"),
+            "[submodule \"nested\"]\n\tpath = nested\n\turl = ./nested\n\tignore = none\n",
+        )
+        .unwrap();
+        ok(&work_tree, &["add", "."]);
+        ok(&work_tree, &["commit", "-qm", "nested"]);
+        ok(&clone, &["fetch", "-q", "origin"]);
+        ok(&clone, &["reset", "-q", "--hard", "origin/main"]);
+        fixture.commit("three\n");
+        let ran = fixture.tmp.path().join("ran");
+        let program = fixture.script("program", &format!("echo ran >> '{}'", ran.display()));
+        ok(&nested, &["config", "core.fsmonitor", &program]);
+        std::fs::write(nested.join("n"), "edited\n").unwrap();
+        // The control: the comparison without the option runs the program.
+        git(&work_tree, &["diff", "--quiet"]);
+        assert!(ran.exists());
+        std::fs::remove_file(&ran).unwrap();
+
+        let out = fixture.push(&fixture.own(), "main");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(!ran.exists(), "{stderr}");
+        let file = std::fs::read_to_string(work_tree.join("file")).unwrap();
+        assert_eq!(file, "three\n");
+    }
+
+    #[test]
+    fn a_push_does_not_run_git_in_a_repository_the_box_borrows_from() {
+        let fixture = Fixture::new();
+        let work_tree = fixture.work_tree();
+        ok(fixture.tmp.path(), &["clone", "-q", "box", "lender"]);
+        let lender = fixture.tmp.path().join("lender/.git/objects");
+        let alternates = work_tree.join(".git/objects/info/alternates");
+        std::fs::write(alternates, format!("{}\n", lender.display())).unwrap();
+        let own = fixture.own();
+        let trace = fixture.tmp.path().join("trace");
+        let served = fixture.served(
+            &own,
+            &format!("export GIT_TRACE='{}'\n{RECEIVE_PACK}", trace.display()),
+        );
+
+        let receive = format!("--receive-pack={served}");
+        ok(
+            &fixture.clone(),
+            &["push", "-q", &receive, "../box", "main"],
+        );
+
+        let trace = std::fs::read_to_string(trace).unwrap();
+        assert!(trace.contains("receive-pack"), "{trace}");
+        assert!(!trace.contains("for-each-ref"), "{trace}");
+    }
+
+    #[test]
+    fn a_push_does_not_delete_the_branch_of_a_linked_worktree() {
+        let fixture = Fixture::new();
+        let work_tree = fixture.work_tree();
+        ok(&work_tree, &["branch", "feature"]);
+        ok(&work_tree, &["worktree", "add", "-q", "../wt", "feature"]);
+        let out = fixture.push(&fixture.own(), ":feature");
+        assert!(!out.status.success());
+        ok(&work_tree, &["rev-parse", "--verify", "feature"]);
+    }
+
+    #[test]
+    fn a_push_reads_a_split_index_and_leaves_a_whole_one() {
+        let fixture = Fixture::new();
+        let work_tree = fixture.work_tree();
+        ok(&work_tree, &["update-index", "--split-index"]);
+        let shared = || {
+            std::fs::read_dir(work_tree.join(".git"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.to_string_lossy().contains(SHARED_INDEX))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shared().len(), 1);
+
+        let out = fixture.push(&fixture.own(), "main");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("skipping checkout"), "{stderr}");
+        for path in shared() {
+            std::fs::remove_file(path).unwrap();
+        }
+        assert_eq!(ok(&work_tree, &["status", "--porcelain"]), "");
+        let file = std::fs::read_to_string(work_tree.join("file")).unwrap();
+        assert_eq!(file, "two\n");
+    }
+
+    /// A link to an endless file, then a FIFO nobody writes to: neither is read, and the push ends.
+    #[test]
+    fn a_head_that_is_no_longer_a_file_is_not_read() {
+        for fifo in [false, true] {
+            let fixture = Fixture::new();
+            let own = fixture.own();
+            let head = fixture.work_tree().join(".git/HEAD");
+            let before = std::fs::read(&head).unwrap();
+            std::fs::remove_file(&head).unwrap();
+            if fifo {
+                assert!(
+                    Command::new("mkfifo")
+                        .arg(&head)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            } else {
+                std::os::unix::fs::symlink("/dev/zero", &head).unwrap();
+            }
+
+            let out = fixture.push(&own, "main");
+
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stderr}");
+            assert_eq!(std::fs::read(own.dir.path().join("HEAD")).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn a_head_lock_the_box_made_is_not_written_to() {
+        let fixture = Fixture::new();
+        let work_tree = fixture.work_tree();
+        std::fs::remove_dir_all(&work_tree).unwrap();
+        std::fs::create_dir(&work_tree).unwrap();
+        ok(&work_tree, &["init", "-q", "-b", "main"]);
+        let own = fixture.own();
+        let lock = work_tree.join(".git/HEAD.lock");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&lock)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let out = fixture.push(&own, "main:topic");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("could not switch"), "{stderr}");
+        assert_eq!(ok(&work_tree, &["symbolic-ref", "HEAD"]), "refs/heads/main");
     }
 
     #[test]
