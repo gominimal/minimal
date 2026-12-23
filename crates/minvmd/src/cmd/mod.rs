@@ -82,6 +82,8 @@ const VMM_EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(500
 pub(crate) enum NoBeacon {
     TimedOut,
     VmmExited(std::process::ExitStatus),
+    /// Nothing listens for the guest's report any more, so none can arrive.
+    ListenerStopped,
 }
 
 /// The next event from the guest, or why none can come. `vmm_exit` returns the VMM child's exit
@@ -100,7 +102,7 @@ pub(crate) fn recv_until_vmm_exit<T>(
         match events.recv_timeout(remaining.min(VMM_EXIT_POLL)) {
             Ok(event) => return Ok(event),
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(vmm_exit().map_or(NoBeacon::TimedOut, NoBeacon::VmmExited));
+                return Err(vmm_exit().map_or(NoBeacon::ListenerStopped, NoBeacon::VmmExited));
             }
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(status) = vmm_exit() {
@@ -137,6 +139,9 @@ pub(crate) fn no_beacon_error(
         NoBeacon::VmmExited(status) => anyhow::anyhow!(
             "the VM process ended before the guest was ready ({status}). Any error it printed is \
              above this one. {console}"
+        ),
+        NoBeacon::ListenerStopped => anyhow::anyhow!(
+            "minvmd stopped listening for the guest's READY marker before it arrived. {console}"
         ),
     }
 }

@@ -3820,6 +3820,17 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_listener_is_not_reported_as_a_timeout() {
+        let (gate, events) = std::sync::mpsc::channel();
+        drop(gate);
+        let ended = super::await_boot_beacon(&events, LONG_WAIT, 1, || None).unwrap_err();
+        assert_eq!(ended, crate::cmd::NoBeacon::ListenerStopped);
+        let log = std::path::Path::new("/state/boot.log");
+        let error = crate::cmd::no_beacon_error(&ended, LONG_WAIT, log).to_string();
+        assert!(!error.contains("timed out"), "{error}");
+    }
+
+    #[test]
     fn a_boot_without_a_beacon_says_how_it_ended_and_where_the_console_is() {
         let log = std::path::Path::new("/state/boot.log");
         let died = crate::cmd::NoBeacon::VmmExited(exited(1));
