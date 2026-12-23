@@ -4,7 +4,7 @@ plan c609f7332367e1bd5450196427a13e03f08ca04f5c9089664f4e7514392ad238
 ==== the crate's files
 whole a9673accec2019d87f3e10e3212b909dea7921d53cca3c1d34766ff4494252f4 Cargo.toml
 whole 826b38170f6affe666f69a7b8f8adf93ae34be87e5f14ad91b369147676b7006 README.md
-whole 782a2c760b991ef98d474efb6aa3101107c73572913f606d1ffa8aaedbe9507f axioms/AXIOMS.md
+whole 9fd2a9a6a8635192c40addf921e553e62455d87d222faa952d10039d71c91482 axioms/AXIOMS.md
 whole 61fd0f3cb8352025e518561b089458a644e127eaed8342af5e64b4bb700bddfc axioms/proto/launch_proto.c
 whole 208c808edf05356ae611cce5f5205f2f12fcdab46bdfecb5beb66e27ba45bd90 axioms/proto/traces/lifeline-daemon-ends.log
 whole b8f73e0e0734ceb806c7500eab97b4b67f4f3453c4522c311bcc3839f653bce6 axioms/proto/traces/lifeline-exec-fails.log
@@ -7809,7 +7809,7 @@ source src/status.rs
 
 ==== beside the crate
 tables ../boxplan-lock/controls.toml
-  runs = ["run-37"]
+  runs = ["run-38"]
   [[control]]
     id = "creds:1"
     module = "creds"
@@ -10769,6 +10769,7 @@ whole ef9c9c5212ee786b0d7f63557a2de07027502c4189aa0ae1706b0a661b7ff90c ../boxpla
 whole 85d948097f5a945042e18d35523ff8d2a8ab86acb7c643456a5b7ce4d89056ba ../boxplan-lock/results/run-32.tsv
 whole 44abedb21db4051f9e6dff95670a1b7b82121b8349ddb3aa70c6f5d4285bebe6 ../boxplan-lock/results/run-33.tsv
 whole 38b1917fe1ace6d43cd3059685e7ab2afc042228a1e2fd89921fa9bb8136d0ed ../boxplan-lock/results/run-37.tsv
+whole 937c9be1f45985bb1592fd955fdfcbc8e35e1b2651f1a00f8d70ae1bdd53af42 ../boxplan-lock/results/run-38.tsv
 whole 7ee391a8c51bfcb252fd235fafb99282b721e767706da7d1e3eb935c863f0f8a ../boxplan-lock/refusals.toml
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
 whole 12a10b924453b1a7495d46599370b23c7e9cf50d84f2e804b24e1a5ea8322a2a ../boxplan-model/src/design.rs
@@ -10790,14 +10791,14 @@ whole aa20eeae96f499b2f3194fad34f6736d8d3fc310f40f710e86e1fbe8873c4f37 ../boxpla
 whole 7cba7ff664e5df05430da7fc86bd334201a1b7285896f70f888bae163a00d4e1 ../boxplan-probe/src/groups_sys.rs
 whole e259a9c1637b1bb5c6e72ce42e5d3ca6541ded50b8b891264c3b96b5ffb13808 ../boxplan-probe/src/handover.rs
 whole ec555a86b674fd6d89ea60e8cd36ad9066424a6343cd2f8ee3ea8cb849e8fbe5 ../boxplan-probe/src/lifetime.rs
-whole 07c33ac72391d83f1fde8c7b4b6044c10c5ed88ab0eb79ef36e522ae7530eb3e ../boxplan-probe/src/main.rs
+whole 88319b826e0dafb2ad128cad98e864e913ac3d4766988f62486a38c1d5b71e07 ../boxplan-probe/src/main.rs
 whole ef53bac2331d1ae843df921a4e9fe9a325feed1bbed3b351bd00753f88a4fdc4 ../boxplan-probe/src/mounts.rs
 whole 8801e2e6149d3fcebe2ba8350aa26fbf62a48595997ddc712207f953af203fa9 ../boxplan-probe/src/mounts_sys.rs
 whole aed47e596cf287a3f0b3cd61eebf6539dec5ebefe644c61eaad18d65c0b22a4d ../boxplan-probe/src/network.rs
 whole 3e54ef5321ddcdb4b2c01eaf5a594340f95dc709c27a7397662d8089d290ad32 ../boxplan-probe/src/network_sys.rs
 whole f930c7d07fee91621d037c99a837957de8ce6e2aa94f99b381b0387a8883925b ../boxplan-probe/src/orphan.rs
 whole bbd56ef1b295b5d73fef974ae852927bbea8e615b4e35a11bceea14a7bd82f97 ../boxplan-probe/src/shared.rs
-whole 4fdd8c64318108d6b5919c98bb1ef4f6523f3db8b1796114429135ef9a8e5ef8 ../boxplan-probe/src/sys.rs
+whole 7d315a89fd2b279cbc5e628ce3f1d1103e9c3abd149dc8f038224e35dff4bf8b ../boxplan-probe/src/sys.rs
 whole ebbd7f00c174c25e4ffdada3cbaf695e71a73d698b61f28ef5520d895838a131 ../boxplan-probe/Cargo.toml
 whole b782388a8aaa351cfd4848142d07691dc6cf7ba0ff7e6ec5052440ce8bce5667 ../fv-boxplan/Cargo.toml
 whole a1f6b32bc62151ce1975cef2e68b5cbb4fe188af1d078bf118ba5f792040b55e ../fv-model/Cargo.toml
