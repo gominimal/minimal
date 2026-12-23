@@ -127,7 +127,7 @@ const SWITCH_QUEUE_FRAMES: usize = 512;
 /// The switch sends a TCP window in one burst, faster than the guest's end of the connection takes
 /// it. At 512 frames each burst overflowed the queue, and a 4 MiB upload to a box could crawl for
 /// tens of seconds, one retransmission timeout after another. Worst case is [`MAX_LIVE_RELAYS`]
-/// relays x 4096 x 1520 bytes, about 400 MB.
+/// relays x 4096 x 1520 bytes, about 400 MB, and about 450 MB with [`SWITCH_QUEUE_FRAMES`].
 const GUEST_QUEUE_FRAMES: usize = 4096;
 
 /// How long teardown lets a writer drain its queue after the leg feeding it ended on a clean close.
