@@ -132,8 +132,8 @@ pub(crate) fn no_beacon_error(
     );
     match ended {
         NoBeacon::TimedOut => anyhow::anyhow!(
-            "boot timed out waiting for READY marker after {} s (raise {READY_TIMEOUT_ENV} to \
-             wait longer). {console}",
+            "boot timed out after {} s: the VM did not report that it was ready (raise \
+             {READY_TIMEOUT_ENV} to wait longer). {console}",
             ready_timeout.as_secs(),
         ),
         NoBeacon::VmmExited(status) => anyhow::anyhow!(
@@ -141,7 +141,8 @@ pub(crate) fn no_beacon_error(
              above this one. {console}"
         ),
         NoBeacon::ListenerStopped => anyhow::anyhow!(
-            "minvmd stopped listening for the guest's READY marker before it arrived. {console}"
+            "the start failed: minvmd stopped waiting before the VM reported that it was ready. \
+             {console}"
         ),
     }
 }

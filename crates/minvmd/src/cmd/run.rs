@@ -3829,6 +3829,7 @@ mod tests {
         let log = std::path::Path::new("/state/boot.log");
         let error = crate::cmd::no_beacon_error(&ended, LONG_WAIT, log).to_string();
         assert!(!error.contains("timed out"), "{error}");
+        assert!(error.contains("/state/boot.log"), "{error}");
     }
 
     #[test]
