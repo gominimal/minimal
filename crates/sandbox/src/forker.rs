@@ -16,7 +16,9 @@ fn sender() -> &'static mpsc::Sender<Job> {
     SENDER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
         std::thread::Builder::new()
-            .name("sandbox-fork".into())
+            // A box's first process has this name until its exec, and an
+            // init after it. The box launcher gives its launch the same.
+            .name("box-fork".into())
             .spawn(move || {
                 for job in rx {
                     job();

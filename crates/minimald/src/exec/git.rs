@@ -1,6 +1,193 @@
 //! `git-receive-pack` and `git-upload-pack` against a box's workspace.
 
+use super::git_dir::{OwnGitDir, Refusal};
 use super::*;
+
+/// Receives a push, with the variables of [`OwnGitDir::env`].
+///
+/// The workspace is a non-bare repo with the pushed branch typically checked out, and stock git
+/// refuses that ref update before any hook runs. `ignore` accepts it and the post-receive hook syncs
+/// the worktree. `updateInstead` would reject the whole push on a dirty worktree.
+pub(super) const RECEIVE_PACK: &str = r#"git -c core.hooksPath="$OWN_GIT_DIR/hooks" -c receive.denyCurrentBranch=ignore receive-pack "$OWN_GIT_DIR""#;
+
+/// Serves a fetch, with the variables of [`OwnGitDir::env`].
+pub(super) const UPLOAD_PACK: &str = r#"git upload-pack "$OWN_GIT_DIR""#;
+
+/// Takes over the box's HEAD, with the variables of [`OwnGitDir::env`]. The box may have switched
+/// branches while the pack arrived. Git reads HEAD after this hook, to refuse a push that deletes
+/// the branch checked out there.
+const PRE_RECEIVE: &str = r#"#!/bin/sh
+# The box can put a link or a FIFO at HEAD at any moment, so the open
+# follows no link and does not wait, and the read is one block.
+if dd if="$BOX_GIT_DIR/HEAD" of="$OWN_GIT_DIR/HEAD.new" iflag=nofollow,nonblock \
+    bs=4096 count=1 2>/dev/null && [ -s "$OWN_GIT_DIR/HEAD.new" ]; then
+    mv -f "$OWN_GIT_DIR/HEAD.new" "$OWN_GIT_DIR/HEAD"
+fi
+exit 0
+"#;
+
+/// Checks a pushed branch out in the box's worktree, with the variables of [`OwnGitDir::env`].
+const POST_RECEIVE: &str = r#"#!/bin/sh
+unset GIT_DIR GIT_WORK_TREE GIT_QUARANTINE_PATH
+"$OWN_GIT_DIR/hooks/pre-receive" </dev/null
+# The box may have split its index since, too.
+for shared in "$BOX_GIT_DIR"/sharedindex.*; do
+    [ -e "$shared" ] && ln -sf "$shared" "$OWN_GIT_DIR/"
+done
+g() { git --git-dir="$OWN_GIT_DIR" --work-tree="$BOX_WORK_TREE" "$@"; }
+# HEAD is the one file git would replace in a directory the box does not
+# read, so a moved HEAD is put in the box's repository here. The lock is
+# git's own. `conv=excl` creates it, and refuses anything that is there:
+# a file, a link or a FIFO. `mv -T` replaces a link at HEAD, where `mv`
+# would move the file into a directory the link names.
+publish_head() {
+    lock=$BOX_GIT_DIR/HEAD.lock
+    dd if=/dev/null of="$lock" conv=excl 2>/dev/null || return 1
+    dd if="$OWN_GIT_DIR/HEAD" of="$lock" oflag=nofollow,nonblock 2>/dev/null &&
+        mv -fT "$lock" "$BOX_GIT_DIR/HEAD" && return 0
+    # The lock is this hook's: left there, it would stop git in the box.
+    rm -f "$lock"
+    return 1
+}
+# Prints something when going from commit $1 to $2 takes away a nested
+# repository that the worktree still has. The comparison below does not
+# look inside one, and the checkout would delete it, edits included.
+lost_nested() {
+    g -c core.quotePath=off diff-tree -r --no-renames --ignore-submodules=none "$1" "$2" |
+        while IFS='	' read -r change path; do
+            case "$change" in
+            ":160000 160000 "*) ;;
+            ":160000 "*)
+                # Git still quotes a name with a quote, a tab, a newline or
+                # a backslash; take it as there.
+                case "$path" in \"*) echo lost ;; esac
+                [ -e "$BOX_WORK_TREE/$path/.git" ] && echo lost
+                ;;
+            esac
+        done
+}
+# The branch currently checked out in the worktree, and
+# whether HEAD resolves to a commit (`born`). The first push
+# into a fresh workspace has no commit on HEAD, so the first
+# pushed branch that checks out cleanly populates the
+# worktree and becomes HEAD. After that, a push to any branch
+# other than the checked-out one must not move HEAD or touch
+# the worktree. post-receive runs after the refs moved, so a
+# first push that includes HEAD's own branch already reads as
+# born, and that branch is the one checked out.
+cur=$(g symbolic-ref -q HEAD)
+born=
+detached_moved=
+g rev-parse -q --verify HEAD >/dev/null && born=yes
+
+zero=0000000000000000000000000000000000000000
+while read -r old new ref; do
+    case "$ref" in refs/heads/*) ;; *) continue ;; esac
+    # A deleted branch (new = zeros) has nothing to check out.
+    # Deleting the CURRENT branch never reaches here: git's own
+    # receive.denyDeleteCurrent refuses it during receive-pack.
+    [ "$new" = "$zero" ] && continue
+    branch=${ref#refs/heads/}
+
+    # A push to a branch that is not the one checked out
+    # leaves HEAD and the worktree alone: the ref itself has
+    # already moved in receive-pack, so there is nothing more
+    # to do. Only on the still-unborn first push does the
+    # hook check out the first arriving branch.
+    # A detached HEAD (`cur` empty) matches no branch, so
+    # every push lands here; note it for the message below.
+    if [ "$ref" != "$cur" ] && [ -n "$born" ]; then
+        [ -z "$cur" ] && detached_moved=yes
+        continue
+    fi
+
+    if [ "$old" = "$zero" ]; then
+        # Previously-unborn branch: nothing tracked, so tracked
+        # dirtiness cannot exist — but uploaded/untracked files
+        # may collide with the pushed tree, and -f would
+        # silently clobber them. -B pins the branch at the
+        # pushed tip and checks it out; WITHOUT -f, git refuses
+        # to overwrite untracked files (its stderr names them),
+        # and we surface the skip like the dirty case below.
+        if g checkout -q -B "$branch" "$new"; then
+            publish_head ||
+                echo "could not switch the remote worktree to $branch; run git switch $branch in the session" >&2
+            # HEAD is born now: later refs in this same push
+            # are other branches and must not move it.
+            cur=$ref
+            born=yes
+        else
+            echo "remote worktree has local files the push would overwrite; skipping checkout of $branch" >&2
+        fi
+        continue
+    fi
+
+    # Dirtiness is measured against the PRE-push tip ($old):
+    # post-receive runs after the ref has already moved, so a
+    # plain `diff --cached` (index vs the NEW tip) would flag
+    # the pushed delta itself and skip every checkout.
+    # Git compares a nested repository in the worktree by running
+    # `git status` inside it, with the configuration the box gave it.
+    # Only the option stops that: the box's .gitmodules overrides the
+    # setting. The index alone (`--cached`) opens no nested repository.
+    if ! g diff --ignore-submodules=all --quiet "$old" ||
+        ! g diff --cached --quiet "$old"; then
+        echo "remote worktree has uncommitted changes; skipping checkout of $branch" >&2
+        continue
+    fi
+    if [ -n "$(lost_nested "$old" "$new")" ]; then
+        echo "the push removes a git repository nested in the remote worktree; skipping checkout of $branch" >&2
+        continue
+    fi
+    g checkout -qf "$branch"
+done
+
+# A detached HEAD stays detached, as with plain git; say so
+# once, so the pusher knows the worktree did not change.
+if [ -n "$detached_moved" ]; then
+    echo "remote worktree HEAD is detached; moved refs without checking out (run git switch <branch> in the session)" >&2
+fi
+"#;
+
+/// Writes the [`PRE_RECEIVE`] and [`POST_RECEIVE`] hooks into the hooks directory `hooks`.
+pub(super) fn write_hooks(hooks: &std::path::Path) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    for (name, text) in [("pre-receive", PRE_RECEIVE), ("post-receive", POST_RECEIVE)] {
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o755)
+            .open(hooks.join(name))?
+            .write_all(text.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Makes the git directory for one command on the box's repository, and lets `prepare` add to it.
+async fn own_git_dir(
+    work_tree: std::path::PathBuf,
+    prepare: impl FnOnce(&OwnGitDir) -> io::Result<()> + Send + 'static,
+) -> Result<OwnGitDir, Refusal> {
+    crate::traced::spawn_blocking(move || {
+        let own = OwnGitDir::create(&work_tree)?;
+        prepare(&own)?;
+        Ok(own)
+    })
+    .await
+    .unwrap_or_else(|e| Err(Refusal::Host(io::Error::other(e))))
+}
+
+/// Tells the client why its `service` was refused, and ends the channel.
+async fn refuse(channel: &Channel<Msg>, service: &str, refusal: &Refusal) {
+    tracing::warn!(error = %refusal, "{service} refused");
+    let _ = channel
+        .extended_data(1, format!("{refusal}\n").as_bytes())
+        .await;
+    let _ = channel.exit_status(1).await;
+    let _ = channel.eof().await;
+    let _ = channel.close().await;
+}
 
 /// Serves `git-receive-pack min://<session>` on channel `id`.
 ///
@@ -86,94 +273,18 @@ pub(super) async fn handle_git_receive(
                 return;
             }
         }
-        let hooks_tmp = TempDir::new().unwrap();
-        tokio::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o755)
-            .open(hooks_tmp.path().join("post-receive"))
-            .await
-            .unwrap()
-            .write_all(
-                r#"#!/bin/sh
-                GIT_DIR_ABS=$(pwd -P)
-                WORK_TREE=$(dirname "$GIT_DIR_ABS")
-                unset GIT_DIR GIT_WORK_TREE GIT_QUARANTINE_PATH
-                g() { git --git-dir="$GIT_DIR_ABS" --work-tree="$WORK_TREE" "$@"; }
-                # The branch currently checked out in the worktree, and
-                # whether HEAD resolves to a commit (`born`). The first push
-                # into a fresh workspace has no commit on HEAD, so the first
-                # pushed branch that checks out cleanly populates the
-                # worktree and becomes HEAD. After that, a push to any branch
-                # other than the checked-out one must not move HEAD or touch
-                # the worktree. post-receive runs after the refs moved, so a
-                # first push that includes HEAD's own branch already reads as
-                # born, and that branch is the one checked out.
-                cur=$(g symbolic-ref -q HEAD)
-                born=
-                detached_moved=
-                g rev-parse -q --verify HEAD >/dev/null && born=yes
-
-                zero=0000000000000000000000000000000000000000
-                while read -r old new ref; do
-                    case "$ref" in refs/heads/*) ;; *) continue ;; esac
-                    # A deleted branch (new = zeros) has nothing to check out.
-                    # Deleting the CURRENT branch never reaches here: git's own
-                    # receive.denyDeleteCurrent refuses it during receive-pack.
-                    [ "$new" = "$zero" ] && continue
-                    branch=${ref#refs/heads/}
-
-                    # A push to a branch that is not the one checked out
-                    # leaves HEAD and the worktree alone: the ref itself has
-                    # already moved in receive-pack, so there is nothing more
-                    # to do. Only on the still-unborn first push does the
-                    # hook check out the first arriving branch.
-                    # A detached HEAD (`cur` empty) matches no branch, so
-                    # every push lands here; note it for the message below.
-                    if [ "$ref" != "$cur" ] && [ -n "$born" ]; then
-                        [ -z "$cur" ] && detached_moved=yes
-                        continue
-                    fi
-
-                    if [ "$old" = "$zero" ]; then
-                        # Previously-unborn branch: nothing tracked, so tracked
-                        # dirtiness cannot exist — but uploaded/untracked files
-                        # may collide with the pushed tree, and -f would
-                        # silently clobber them. -B pins the branch at the
-                        # pushed tip and checks it out; WITHOUT -f, git refuses
-                        # to overwrite untracked files (its stderr names them),
-                        # and we surface the skip like the dirty case below.
-                        if g checkout -q -B "$branch" "$new"; then
-                            # HEAD is born now: later refs in this same push
-                            # are other branches and must not move it.
-                            cur=$ref
-                            born=yes
-                        else
-                            echo "remote worktree has local files the push would overwrite; skipping checkout of $branch" >&2
-                        fi
-                        continue
-                    fi
-
-                    # Dirtiness is measured against the PRE-push tip ($old):
-                    # post-receive runs after the ref has already moved, so a
-                    # plain `diff --cached` (index vs the NEW tip) would flag
-                    # the pushed delta itself and skip every checkout.
-                    if ! g diff --quiet "$old" || ! g diff --cached --quiet "$old"; then
-                        echo "remote worktree has uncommitted changes; skipping checkout of $branch" >&2
-                        continue
-                    fi
-                    g checkout -qf "$branch"
-                done
-
-                # A detached HEAD stays detached, as with plain git; say so
-                # once, so the pusher knows the worktree did not change.
-                if [ -n "$detached_moved" ]; then
-                    echo "remote worktree HEAD is detached; moved refs without checking out (run git switch <branch> in the session)" >&2
-                fi"#
-                    .as_bytes(),
-            )
-            .await
-            .unwrap();
+        let own = match own_git_dir(paths.working.as_utf8_path().into(), |own| {
+            own.allow_reflogs()?;
+            write_hooks(&own.hooks())
+        })
+        .await
+        {
+            Ok(own) => own,
+            Err(refusal) => {
+                refuse(&channel, "git-receive-pack", &refusal).await;
+                return;
+            }
+        };
 
         let exec_task = ExecTask {
             conn,
@@ -181,21 +292,14 @@ pub(super) async fn handle_git_receive(
             box_handle,
             channel_id: id,
             exec: TokioExec {
-                // The workspace is a non-bare repo with the pushed branch typically checked out,
-                // and stock git refuses that ref update before any hook runs. `ignore` accepts
-                // it and the post-receive hook syncs the worktree. `updateInstead` would reject
-                // the whole push on a dirty worktree.
-                argv: format!(
-                    "git -c core.hooksPath={} -c receive.denyCurrentBranch=ignore receive-pack .",
-                    hooks_tmp.path().to_str().unwrap()
-                ),
+                argv: RECEIVE_PACK.to_owned(),
                 cwd: paths.working,
-                env: BTreeMap::new(),
+                env: own.env(),
                 drop_env: git_repo_location_env(),
             },
         };
         exec_task.run(channel).await;
-        drop(hooks_tmp);
+        drop(own);
     };
     span.in_scope(|| crate::traced::spawn(task));
 
@@ -288,19 +392,28 @@ pub(super) async fn handle_git_upload(
             return;
         }
 
+        let own = match own_git_dir(paths.working.as_utf8_path().into(), |_| Ok(())).await {
+            Ok(own) => own,
+            Err(refusal) => {
+                refuse(&channel, "git-upload-pack", &refusal).await;
+                return;
+            }
+        };
+
         let exec_task = ExecTask {
             conn,
             serv,
             box_handle,
             channel_id: id,
             exec: TokioExec {
-                argv: "git upload-pack .".to_string(),
+                argv: UPLOAD_PACK.to_owned(),
                 cwd: paths.working,
-                env: BTreeMap::new(),
+                env: own.env(),
                 drop_env: git_repo_location_env(),
             },
         };
         exec_task.run(channel).await;
+        drop(own);
     };
     span.in_scope(|| crate::traced::spawn(task));
 

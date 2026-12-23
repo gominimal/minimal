@@ -768,10 +768,23 @@ test *args: _nextest
 # argument stays one word.
 #
 # Run the tests whose name contains a substring (`just test-one own_ip [-p minimald]`).
+#
+# With no `-p`, only the packages that define a matching test are built
+# (scripts/test-packages.sh), because a spec's `verify:` line names a test and no
+# crate, and the whole workspace's test binaries are more than a cold build can
+# hold on a 19G disk. A filter that no package defines runs against the
+# recipe's usual scope.
 [positional-arguments]
 test-one filter *args: _nextest
-    cargo nextest run {{ if args == "" { scope } else { "" } }} \
-        --locked --no-tests=fail --no-capture "$@"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    packages=""
+    if [ "$#" -eq 1 ]; then
+        packages="$(scripts/test-packages.sh "$1")"
+        [ -n "$packages" ] || packages="{{ scope }}"
+    fi
+    # shellcheck disable=SC2086 # the packages are `-p name` words
+    exec cargo nextest run $packages --locked --no-tests=fail --no-capture "$@"
 
 # Doctests — nextest can't run them, so they are their own surface.
 doctest:

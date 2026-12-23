@@ -1,0 +1,59 @@
+[package]
+name = "boxlaunch"
+description = "The effectful shell of a box launch: a supervisor outside the box's pid namespace, the box's first process made by it in new pid and mount namespaces, and the daemon's side of the status, control and lifeline pipes. boxplan decides; this crate executes."
+rust-version.workspace = true
+version = "0.0.1"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Test hooks: a launch made to fail at a stage, or to die between its last
+# record and its exec. Only this crate's own tests turn it on, through the
+# dev-dependency below; a daemon never does.
+test-faults = []
+# The launch as spans and events (`telemetry::Telemetry`). Off by default: the
+# crate itself then depends on nothing but boxplan, boxinit and libc.
+telemetry = ["dep:tracing"]
+
+[dependencies]
+boxplan.workspace = true
+tracing = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+boxinit.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+# The crate's own test build turns its fault hooks on, so `cargo test -p
+# boxlaunch` builds the recorded-run tests without a `--features` flag. Cargo
+# unifies features across one invocation: a build with this crate's tests
+# among its targets, such as `cargo test --workspace`, builds every dependent
+# against a `boxlaunch` with these features on. A build of `minimald` alone
+# does not.
+boxlaunch = { path = ".", features = ["test-faults", "telemetry"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Kept in sync with [workspace.lints.clippy] by hand: this crate cannot inherit
+# the workspace table because it also sets `pedantic` above.
+unchecked_time_subtraction = "warn"
+let_underscore_future = "warn"
+await_holding_lock = "warn"
+await_holding_refcell_ref = "warn"
+unnecessary_safety_doc = "warn"
+float_cmp = "warn"
+float_cmp_const = "warn"
+lossy_float_literal = "warn"
+invalid_upcast_comparisons = "warn"
+rc_mutex = "warn"
+debug_assert_with_mut_call = "warn"
+iter_not_returning_iterator = "warn"
+expl_impl_clone_on_copy = "warn"
+infallible_try_from = "warn"
+dbg_macro = "warn"

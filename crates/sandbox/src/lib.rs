@@ -23,6 +23,8 @@ use std::time::SystemTime;
 pub mod error;
 pub mod forker;
 #[cfg(target_os = "linux")]
+pub mod launch_plan;
+#[cfg(target_os = "linux")]
 use crate::config::Invocation;
 use crate::config::WdSetup;
 #[cfg(target_os = "linux")]
@@ -30,9 +32,9 @@ use crate::error::ExecutionError;
 pub use error::Error;
 #[cfg(target_os = "linux")]
 pub use hakoniwa::Command;
-
 #[cfg(target_os = "linux")]
-mod init;
+pub use launch_plan::{BoxStreams, Mounted, Origin, PlanError, PlannedBox, PlannedMount, Refusal};
+
 mod listener;
 #[cfg(target_os = "linux")]
 mod session_bind;
@@ -1141,6 +1143,12 @@ fn install_box_credentials(
     unstarted_code: i32,
     pid1_init: bool,
 ) -> Result<(), Error> {
+    // The init's image is made here, where a machine that cannot run it is an error of the launch.
+    let init = if pid1_init {
+        Some(boxinit::image().map_err(ExecutionError::NoInit)?)
+    } else {
+        None
+    };
     let program = command.get_program().to_string();
     let args = command.get_args();
     let current_dir = command.get_current_dir().map(Path::to_path_buf);
@@ -1187,7 +1195,7 @@ fn install_box_credentials(
                 new_session,
                 &session_binds,
                 unstarted_code,
-                pid1_init,
+                init,
             )
         })
     };
@@ -1340,7 +1348,7 @@ fn exec_box_program(
     new_session: bool,
     session_binds: &[session_bind::SessionBind],
     unstarted_code: i32,
-    pid1_init: bool,
+    init: Option<&'static boxinit::Image>,
 ) -> ! {
     let exit = ChildExit {
         report: closure_report,
@@ -1524,7 +1532,7 @@ fn exec_box_program(
     // The init's report is opened while the box still holds its user namespace's root,
     // close-on-exec so the program never holds it. The program can still replace the file in
     // `/run`, so the daemon reads it as untrusted input. A box that cannot open it still runs.
-    let init_end = if pid1_init {
+    let init_end = if init.is_some() {
         open_init_end_report()
     } else {
         None
@@ -1542,11 +1550,6 @@ fn exec_box_program(
             exit_child("installing the socket-family filter", &e, &exit);
         }
     }
-    // Held until the daemon releases the gate. The box is complete (placed, credentialed, sealed),
-    // so processes injected into its namespaces find the box the program will run in.
-    if let Some(gate) = start_gate {
-        wait_at_start_gate(gate);
-    }
     // Nothing past the standard streams goes with the exec. hakoniwa closes the descriptors it does
     // not keep before it builds the container, so this marks only what the container's own steps
     // opened since.
@@ -1560,13 +1563,22 @@ fn exec_box_program(
             &exit,
         );
     }
-    // Under the init, the child goes on to the exec below and this process stays the namespace's
-    // first process until the program ends.
-    if pid1_init {
-        // SAFETY: this child is single-threaded and the init is
-        // async-signal-safe: it forks, then only calls `sigaction`, `kill`,
-        // `waitpid` and `_exit`.
-        unsafe { init::fork_into_init(init_end.as_ref()) };
+    // Under the init, the process made here goes on to the exec below, and this one becomes the
+    // init by an exec of its own: it stays the namespace's first process until the program ends.
+    if let Some(init) = init {
+        use std::os::fd::AsRawFd as _;
+        let report = init_end.as_ref().map(|report| report.as_raw_fd());
+        // SAFETY: this child is single-threaded, and the call is async-signal-safe.
+        if let Err(failed) = unsafe { init.fork_under_init(report) } {
+            let e = std::io::Error::from_raw_os_error(failed.errno());
+            exit_child("making the box's init", &e, &exit);
+        }
+    }
+    // Held until the daemon releases the gate. The box is complete (placed, credentialed, sealed,
+    // under its init when it has one), so processes injected into its namespaces find the box the
+    // program will run in.
+    if let Some(gate) = start_gate {
+        wait_at_start_gate(gate);
     }
     exec_or_exit(program, args, &exit)
 }
@@ -1898,28 +1910,11 @@ fn cloexec_walk_refusal_hint(err: &std::io::Error) -> Option<&'static str> {
 pub unsafe fn assume_box_credentials() -> std::io::Result<()> {
     // no_new_privs, first: nothing that follows, and no file the box execs
     // later, can grant a privilege the process does not already hold.
-    // SAFETY: prctl with valid arguments; async-signal-safe.
-    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
+    set_no_new_privs()?;
 
     // The bounding set, dropped while CAP_SETPCAP is still held: it survives
     // exec, so it is the only set that has to be dropped rather than cleared.
-    for cap in config::BOX_FORBIDDEN_CAPABILITIES {
-        // SAFETY: prctl with valid arguments; async-signal-safe.
-        if unsafe {
-            libc::prctl(
-                libc::PR_CAPBSET_DROP,
-                libc::c_ulong::from(cap.number),
-                0,
-                0,
-                0,
-            )
-        } == -1
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
+    drop_forbidden_from_bounding_set()?;
 
     // Every other set, cleared by hand: exec recomputes them empty for a
     // process that is not root in its user namespace and carries no file
@@ -1940,6 +1935,152 @@ pub unsafe fn assume_box_credentials() -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
 
+    Ok(())
+}
+
+/// Sets `no_new_privs` on this process. Async-signal-safe.
+#[cfg(target_os = "linux")]
+fn set_no_new_privs() -> std::io::Result<()> {
+    // SAFETY: prctl with valid arguments; async-signal-safe.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Drops each capability no box may hold
+/// ([`config::BOX_FORBIDDEN_CAPABILITIES`]) from this process's bounding
+/// set. Needs `CAP_SETPCAP`. Async-signal-safe.
+#[cfg(target_os = "linux")]
+fn drop_forbidden_from_bounding_set() -> std::io::Result<()> {
+    for cap in config::BOX_FORBIDDEN_CAPABILITIES {
+        // SAFETY: prctl with valid arguments; async-signal-safe.
+        if unsafe {
+            libc::prctl(
+                libc::PR_CAPBSET_DROP,
+                libc::c_ulong::from(cap.number),
+                0,
+                0,
+                0,
+            )
+        } == -1
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// [`assume_box_credentials`] for a process that joined the user namespace
+/// of a box with a range of ids. It holds every capability in the namespace
+/// and an id the box's map does not hold, so it is not yet the box user and
+/// [`assume_box_credentials`], which clears the capability sets before it
+/// asserts the ids, would leave it unable to become that user.
+///
+/// It becomes the namespace's root, as that box's first process is born,
+/// and takes the steps of the launch's own plan from there, in the plan's
+/// order ([`boxplan::creds::drop_plan`] for a namespace's root): the
+/// supplementary groups, the gid and the uid change while the capabilities
+/// that allow it are held, and a new session keyring is joined as the box
+/// user. The plan's steps that are not about credentials are the caller's.
+///
+/// An id switch clears the parent-death signal. The one the caller armed is
+/// armed again where the plan arms it.
+///
+/// # Safety
+///
+/// Only async-signal-safe syscalls are used, so this is safe to call from a
+/// pre-exec closure; it is `unsafe` because it takes over the calling
+/// process's credentials.
+#[cfg(target_os = "linux")]
+pub unsafe fn assume_box_credentials_from_outside_the_map() -> std::io::Result<()> {
+    use boxplan::creds::{DropStep, StartsAs, drop_plan};
+    const KEYCTL_JOIN_SESSION_KEYRING: libc::c_int = 1;
+    let failed = |returned: libc::c_long| -> std::io::Result<()> {
+        if returned == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    };
+
+    let mut armed: libc::c_int = 0;
+    // SAFETY: prctl writes the signal's number into `armed`, on this stack.
+    failed(libc::c_long::from(unsafe {
+        libc::prctl(libc::PR_GET_PDEATHSIG, &raw mut armed)
+    }))?;
+
+    // SAFETY: both take three ids and no pointer; async-signal-safe.
+    failed(libc::c_long::from(unsafe { libc::setresgid(0, 0, 0) }))?;
+    // SAFETY: as above.
+    failed(libc::c_long::from(unsafe { libc::setresuid(0, 0, 0) }))?;
+
+    for step in drop_plan(StartsAs::NamespaceRoot) {
+        match step {
+            DropStep::NoNewPrivs => set_no_new_privs()?,
+            DropStep::DropBoundingSet => drop_forbidden_from_bounding_set()?,
+            DropStep::ClearGroups => {
+                // SAFETY: setgroups with no groups reads no memory.
+                failed(libc::c_long::from(unsafe {
+                    libc::setgroups(0, std::ptr::null())
+                }))?;
+            }
+            DropStep::SetGid => {
+                let gid = config::BOX_GID;
+                // SAFETY: setresgid with three ids.
+                failed(libc::c_long::from(unsafe {
+                    libc::setresgid(gid, gid, gid)
+                }))?;
+            }
+            DropStep::SetUid => {
+                let uid = config::BOX_UID;
+                // SAFETY: setresuid with three ids.
+                failed(libc::c_long::from(unsafe {
+                    libc::setresuid(uid, uid, uid)
+                }))?;
+            }
+            DropStep::NewKeyring => {
+                // SAFETY: keyctl with a null name makes an anonymous keyring
+                // and touches no memory of ours.
+                let joined = unsafe {
+                    libc::syscall(
+                        libc::SYS_keyctl,
+                        KEYCTL_JOIN_SESSION_KEYRING,
+                        std::ptr::null::<libc::c_char>(),
+                    )
+                };
+                // A kernel built without keyrings has none to leave.
+                if joined == -1
+                    && std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            DropStep::ClearDumpable => {
+                // SAFETY: prctl with valid arguments; async-signal-safe.
+                failed(libc::c_long::from(unsafe {
+                    libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0)
+                }))?;
+            }
+            DropStep::ClearCapabilitySets => clear_capability_sets()?,
+            DropStep::ArmParentDeathSignal => {
+                // SAFETY: prctl with a signal number it gave; async-signal-safe.
+                failed(libc::c_long::from(unsafe {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, armed, 0, 0, 0)
+                }))?;
+            }
+            // The caller's own: the session or group, the working directory,
+            // the descriptors, the filter and the exec.
+            DropStep::SetLimits
+            | DropStep::SetUmask
+            | DropStep::ResetSignals
+            | DropStep::NewSession
+            | DropStep::EnterWorkingDirectory
+            | DropStep::MarkDescriptors
+            | DropStep::InstallSeccomp
+            | DropStep::Exec
+            | DropStep::ExecUnderInit => {}
+        }
+    }
     Ok(())
 }
 
@@ -2005,19 +2146,26 @@ fn execv_in_child(program: &str, args: &[String]) -> std::io::Error {
 }
 
 /// Opens the box's init report in its `/run` for writing, created and
-/// emptied, close-on-exec. `None` when it cannot be opened.
+/// emptied, close-on-exec. `None` when it cannot be opened. A program of
+/// the box can write `/run`: the open does not wait on a FIFO, and anything
+/// but a regular file is no report.
 #[cfg(target_os = "linux")]
 fn open_init_end_report() -> Option<std::os::fd::OwnedFd> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    fs::OpenOptions::new()
+    let report = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(Path::new("/run").join(INIT_END_NAME))
-        .ok()
-        .map(std::os::fd::OwnedFd::from)
+        .ok()?;
+    report
+        .metadata()
+        .ok()?
+        .file_type()
+        .is_file()
+        .then(|| std::os::fd::OwnedFd::from(report))
 }
 
 /// Opens the box's end of its start gate, read-only. Non-blocking for the
@@ -2589,8 +2737,7 @@ impl<C: Channel> Sandbox<C> {
         let mounts = session_bind::plan(&trees, self.config.wd.fs_mappings(), locked_ms_flags)
             .map_err(|path| {
                 Error::Execution(ExecutionError::MountError {
-                    msg: "an attachment read from the session's home or workbench must land in the \
-                          home or workbench. Put the entry's path under one of them",
+                    msg: session_bind::LANDS_OUTSIDE_THE_TREES,
                     path,
                 })
             })?;
@@ -2607,13 +2754,7 @@ impl<C: Channel> Sandbox<C> {
         let session_binds = mounts.binds;
 
         if let Some(hn) = &self.config.hostname {
-            let etc_hostname = self.rootfs().join("etc").join("hostname");
-            if !std::fs::exists(&etc_hostname)
-                .map_err(|e| Error::IO("checking for /etc/hostname", etc_hostname.clone(), e))?
-            {
-                std::fs::write(&etc_hostname, format!("{}\n", hn))
-                    .map_err(|e| Error::IO("writing /etc/hostname", etc_hostname.clone(), e))?;
-            }
+            write_etc_hostname(&self.rootfs(), hn)?;
             container.unshare(hakoniwa::Namespace::Uts);
             container.hostname(hn);
         }
@@ -2684,6 +2825,16 @@ impl<C: Channel> Sandbox<C> {
         EnvK: AsRef<str>,
         EnvV: AsRef<str>,
     {
+        let program = self.resolve_program(program)?;
+        container.command_inner(self, &program, args, env_vars)
+    }
+
+    /// The program a command names, as the box execs it: one that is not
+    /// absolute becomes `/usr/bin/{program}` when it is not a file in the
+    /// working directory and `/usr/bin/{program}` exists in the rootfs.
+    /// Shared by [`Self::command`] and the box launcher's plan, so the two
+    /// launch paths exec the same file.
+    pub(crate) fn resolve_program(&self, program: &str) -> Result<String, Error> {
         let rootfs = self.rootfs();
         let mut program = program.to_string();
 
@@ -2704,8 +2855,7 @@ impl<C: Channel> Sandbox<C> {
                 program = format!("/usr/bin/{program}");
             }
         }
-
-        container.command_inner(self, &program, args, env_vars)
+        Ok(program)
     }
 
     /// Runs the invocations in the sandbox to completion.
@@ -3199,45 +3349,31 @@ fn layer_label(layer: &Path) -> String {
     )
 }
 
-/// Logs the paths that more than one rootfs layer shipped: a WARN per differing path, then a
-/// summary that is INFO when some paths differ and DEBUG when all match. `labels` name
-/// `layers`, index for index: a package layer by its package and outputs.
+/// Logs the paths that more than one rootfs layer shipped. When some differ, one WARN per box
+/// sums them up by (winner, loser) layer pair, with a few example paths each
+/// ([`differing_by_pair`]); each differing path gets its own line at debug. When all match, the
+/// usual case, the summary is at debug. `labels` name `layers`, index for index: a package
+/// layer by its package and outputs.
 fn log_rootfs_collisions(
     c: &common::LinkCollisions,
     layers: &[PathBuf],
     labels: &[String],
     rootfs: &Path,
 ) {
-    let label = |p: &Path| {
-        layers
-            .iter()
-            .position(|l| l == p)
-            .and_then(|i| labels.get(i))
-            .cloned()
-            .unwrap_or_else(|| p.display().to_string())
-    };
-    for d in &c.differing {
-        let winner = collision_winner(rootfs, layers, &d.rel);
-        tracing::warn!(
-            path = %d.rel.display(),
-            winner = winner.map(label).as_deref().unwrap_or("unknown"),
-            loser = %label(d.loser.as_path()),
-            why = d.why,
-            "rootfs: two layers ship this path with different contents; the \
-             first-linked file, the winner's, stays"
-        );
-    }
     if c.differ > 0 {
-        // Differing paths past the first `DIFFERING_KEPT` are only counted, so they get no line.
+        let pairs = differing_by_pair(c, layers, labels, rootfs);
+        // Differing paths past the first `DIFFERING_KEPT` are only counted, so no pair has them.
         let kept = c.differing.len();
-        tracing::info!(
+        tracing::warn!(
             same = c.same,
             unchecked = c.unchecked,
             differ = c.differ,
             named = kept,
             unnamed = c.differ.saturating_sub(kept as u64),
+            pairs = %format_collision_pairs(&pairs),
             layers = %labels.join(","),
-            "rootfs: paths shipped by more than one layer; the first-linked file stays"
+            "rootfs: layers ship paths with different contents; the first-linked file, the \
+             winner's, stays"
         );
     } else if c.total() > 0 {
         tracing::debug!(
@@ -3247,6 +3383,105 @@ fn log_rootfs_collisions(
             "rootfs: paths shipped by more than one layer; the first-linked file stays"
         );
     }
+}
+
+/// Example paths a [`CollisionPair`] keeps.
+const PAIR_EXAMPLES: usize = 3;
+/// Pairs the rootfs WARN names; the rest are counted.
+const PAIRS_SHOWN: usize = 8;
+
+/// The named differing paths one layer won over another.
+#[derive(Debug, PartialEq, Eq)]
+struct CollisionPair {
+    winner: String,
+    loser: String,
+    count: u64,
+    /// The first [`PAIR_EXAMPLES`] paths, in the order found.
+    examples: Vec<PathBuf>,
+}
+
+/// Groups the named differing paths of `c` by the layer whose file stays and the layer whose
+/// copy was refused, most paths first (ties in the order first found), and logs each path at
+/// debug. A winner [`collision_winner`] cannot name is `unknown`.
+fn differing_by_pair(
+    c: &common::LinkCollisions,
+    layers: &[PathBuf],
+    labels: &[String],
+    rootfs: &Path,
+) -> Vec<CollisionPair> {
+    let label = |p: &Path| {
+        layers
+            .iter()
+            .position(|l| l == p)
+            .and_then(|i| labels.get(i))
+            .cloned()
+            .unwrap_or_else(|| p.display().to_string())
+    };
+    let mut pairs: Vec<CollisionPair> = Vec::new();
+    for d in &c.differing {
+        let winner =
+            collision_winner(rootfs, layers, &d.rel).map_or_else(|| "unknown".to_string(), label);
+        let loser = label(d.loser.as_path());
+        tracing::debug!(
+            path = %d.rel.display(),
+            winner = %winner,
+            loser = %loser,
+            why = d.why,
+            "rootfs: two layers ship this path with different contents; the \
+             first-linked file, the winner's, stays"
+        );
+        match pairs
+            .iter_mut()
+            .find(|p| p.winner == winner && p.loser == loser)
+        {
+            Some(p) => {
+                p.count += 1;
+                if p.examples.len() < PAIR_EXAMPLES {
+                    p.examples.push(d.rel.clone());
+                }
+            }
+            None => pairs.push(CollisionPair {
+                winner,
+                loser,
+                count: 1,
+                examples: vec![d.rel.clone()],
+            }),
+        }
+    }
+    // A stable sort keeps the first-found order among equal counts.
+    pairs.sort_by_key(|p| std::cmp::Reverse(p.count));
+    pairs
+}
+
+/// The rootfs WARN's `pairs` field: the first [`PAIRS_SHOWN`] pairs as
+/// `winner over loser: count (path, ...)`, then how many more pairs there are. Labels carry
+/// brackets of their own (`gcc-runtime[libgcc,libstdcpp]`), so the examples go in parentheses.
+fn format_collision_pairs(pairs: &[CollisionPair]) -> String {
+    let mut out = pairs
+        .iter()
+        .take(PAIRS_SHOWN)
+        .map(|p| {
+            let examples: Vec<String> =
+                p.examples.iter().map(|e| e.display().to_string()).collect();
+            let more = if p.count > p.examples.len() as u64 {
+                ", ..."
+            } else {
+                ""
+            };
+            format!(
+                "{} over {}: {} ({}{more})",
+                p.winner,
+                p.loser,
+                p.count,
+                examples.join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    if pairs.len() > PAIRS_SHOWN {
+        out.push_str(&format!("; and {} more pairs", pairs.len() - PAIRS_SHOWN));
+    }
+    out
 }
 
 /// The layer whose file stands at `rel` in the assembled `rootfs`.
@@ -3711,6 +3946,18 @@ pub struct SocketFamilyFilter {
 }
 
 #[cfg(target_os = "linux")]
+impl SocketFamilyFilter {
+    /// The filter's classic BPF program, as the kernel's `sock_filter`
+    /// instructions: for a launcher that installs the filter itself (the box
+    /// launcher's `Confinement`) rather than through
+    /// [`install_socket_family_filter`].
+    #[must_use]
+    pub fn program(&self) -> &[libc::sock_filter] {
+        &self.program
+    }
+}
+
+#[cfg(target_os = "linux")]
 const SYS_SOCKET: i64 = libc::SYS_socket;
 #[cfg(target_os = "linux")]
 const SYS_SOCKETPAIR: i64 = libc::SYS_socketpair;
@@ -4013,6 +4260,21 @@ fn socket_family_filter_for_plan(
     fresh_netns: bool,
 ) -> &'static SocketFamilyFilter {
     socket_family_filter_for_seal(plan.seal().in_netns(fresh_netns))
+}
+
+/// Writes `<rootfs>/etc/hostname` with the box's host name unless the rootfs
+/// already has one: before the launch, because the box's `/etc` is bound
+/// read-only.
+#[cfg(target_os = "linux")]
+fn write_etc_hostname(rootfs: &Path, hostname: &str) -> Result<(), Error> {
+    let etc_hostname = rootfs.join("etc").join("hostname");
+    if !std::fs::exists(&etc_hostname)
+        .map_err(|e| Error::IO("checking for /etc/hostname", etc_hostname.clone(), e))?
+    {
+        std::fs::write(&etc_hostname, format!("{hostname}\n"))
+            .map_err(|e| Error::IO("writing /etc/hostname", etc_hostname.clone(), e))?;
+    }
+    Ok(())
 }
 
 /// The host's resolver is synthesized only if the rootfs has none. Named servers replace whatever
@@ -4349,6 +4611,100 @@ mod tests {
             Some(a.as_path()),
             "the first-linked layer's target is the one the rootfs link carries"
         );
+    }
+
+    #[test]
+    fn differing_paths_sum_up_by_layer_pair_with_bounded_examples() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [gcc, runtime, bash, boot] =
+            ["gcc", "gcc-runtime", "bash", "bash-bootstrap"].map(|n| tmp.path().join(n));
+        let rootfs = tmp.path().join("rootfs");
+        let libs = [
+            "libgcc_s.so.1",
+            "libstdc++.so",
+            "libstdc++.so.6",
+            "libgomp.so",
+            "libgomp.so.1",
+        ];
+        for lib in libs {
+            for (layer, body) in [(&gcc, "gcc's"), (&runtime, "the runtime's copy")] {
+                let p = layer.join("usr/lib").join(lib);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, body).unwrap();
+            }
+        }
+        for (layer, body) in [(&bash, "bash 5.3"), (&boot, "bootstrap bash")] {
+            std::fs::create_dir_all(layer.join("usr/bin")).unwrap();
+            std::fs::write(layer.join("usr/bin/bash"), body).unwrap();
+            // Identical in both: counted as same, in no pair.
+            std::fs::write(layer.join("usr/bin/bashbug"), "same").unwrap();
+        }
+        let layers = [gcc, runtime, bash, boot];
+        let labels = [
+            "gcc",
+            "gcc-runtime[libgcc,libstdcpp]",
+            "bash",
+            "bash-bootstrap",
+        ]
+        .map(String::from);
+        let mut c = common::LinkCollisions::recording();
+        for layer in &layers {
+            super::hardlink_dir_contents_counted(layer, &rootfs, &mut c).unwrap();
+        }
+        assert_eq!((c.differ, c.same), (6, 1));
+
+        let pairs = super::differing_by_pair(&c, &layers, &labels, &rootfs);
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(
+            (
+                pairs[0].winner.as_str(),
+                pairs[0].loser.as_str(),
+                pairs[0].count
+            ),
+            ("gcc", "gcc-runtime[libgcc,libstdcpp]", 5)
+        );
+        assert_eq!(pairs[0].examples.len(), super::PAIR_EXAMPLES);
+        for e in &pairs[0].examples {
+            assert!(
+                e.starts_with("usr/lib"),
+                "{e:?} is one of the pair's own paths"
+            );
+        }
+        assert_eq!(
+            (
+                pairs[1].winner.as_str(),
+                pairs[1].loser.as_str(),
+                pairs[1].count
+            ),
+            ("bash", "bash-bootstrap", 1)
+        );
+        assert_eq!(pairs[1].examples, [std::path::Path::new("usr/bin/bash")]);
+
+        let line = super::format_collision_pairs(&pairs);
+        assert!(
+            line.starts_with("gcc over gcc-runtime[libgcc,libstdcpp]: 5 (usr/lib/"),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(", ...); bash over bash-bootstrap: 1 (usr/bin/bash)"),
+            "{line}"
+        );
+        assert!(!line.contains("more pairs"), "{line}");
+    }
+
+    #[test]
+    fn the_pair_summary_names_a_bounded_number_of_pairs() {
+        let pairs: Vec<super::CollisionPair> = (0..super::PAIRS_SHOWN + 3)
+            .map(|i| super::CollisionPair {
+                winner: format!("w{i}"),
+                loser: format!("l{i}"),
+                count: 1,
+                examples: vec![std::path::PathBuf::from(format!("p{i}"))],
+            })
+            .collect();
+        let line = super::format_collision_pairs(&pairs);
+        assert_eq!(line.matches(" over ").count(), super::PAIRS_SHOWN, "{line}");
+        assert!(line.ends_with("; and 3 more pairs"), "{line}");
     }
 
     use super::*;
@@ -6859,6 +7215,7 @@ int main(void) {
     #[cfg(target_os = "linux")]
     const CGROUP_PROBE_C: &str = r#"
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -6935,7 +7292,10 @@ int main(int argc, char **argv) {
                         without its leading slash, so no -lrt is needed);
          MQOPEN:<name>  open that queue without creating it;
          MARK:<path>    create that file, telling the test the operations
-                        before it have run. */
+                        before it have run;
+         FIRST:<name>   the file the box's first process runs, how many bytes
+                        its environment has and whether they name <name>,
+                        the descriptors it holds, and this process's own pid. */
     const char *release = NULL;
     int msq = -1, sem = -1, shm = -1;
     const char *mq = NULL;
@@ -7037,6 +7397,46 @@ int main(int argc, char **argv) {
             long fd = syscall(SYS_mq_open, argv[i] + 7, O_RDWR, 0, NULL);
             printf("mq open: errno %d\n", fd >= 0 ? 0 : errno);
             if (fd >= 0) close((int)fd);
+        } else if (strncmp(argv[i], "FIRST:", 6) == 0) {
+            static char env[65536];
+            char link[128];
+            ssize_t n = readlink("/proc/1/exe", link, sizeof link - 1);
+            if (n >= 0) {
+                link[n] = 0;
+                printf("first exe: %s\n", link);
+            } else {
+                printf("first exe: errno %d\n", errno);
+            }
+            int fd = open("/proc/1/environ", O_RDONLY | O_CLOEXEC);
+            if (fd < 0) {
+                printf("first environ: errno %d\n", errno);
+            } else {
+                size_t len = 0, want = strlen(argv[i] + 6);
+                while ((n = read(fd, env + len, sizeof env - len)) > 0) len += (size_t)n;
+                close(fd);
+                int named = 0;
+                for (size_t at = 0; want && at + want < len; at++)
+                    if (memcmp(env + at, argv[i] + 6, want) == 0 && env[at + want] == '=') named = 1;
+                printf("first environ: %zu bytes\n", len);
+                printf("first environ names it: %d\n", named);
+            }
+            DIR *fds = opendir("/proc/1/fd");
+            if (!fds) {
+                printf("first descriptors: errno %d\n", errno);
+            } else {
+                struct dirent *entry;
+                printf("first descriptors:");
+                while ((entry = readdir(fds))) {
+                    if (entry->d_name[0] == '.') continue;
+                    n = readlinkat(dirfd(fds), entry->d_name, link, sizeof link - 1);
+                    if (n < 0) n = 0;
+                    link[n] = 0;
+                    printf(" %s=%s", entry->d_name, link);
+                }
+                printf("\n");
+                closedir(fds);
+            }
+            printf("own pid: %d\n", (int)getpid());
         } else if (strncmp(argv[i], "MARK:", 5) == 0) {
             int fd = open(argv[i] + 5, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
             printf("mark: errno %d\n", fd >= 0 ? 0 : errno);
@@ -7115,7 +7515,7 @@ int main(int argc, char **argv) {
     /// The first directory on this host that can host a box. Panics with each candidate's
     /// refusal when none can.
     #[cfg(target_os = "linux")]
-    fn box_base_dir(name: &str) -> PathBuf {
+    pub(crate) fn box_base_dir(name: &str) -> PathBuf {
         let candidates = vec![
             std::env::temp_dir(),
             PathBuf::from("/var/tmp"),
@@ -7379,6 +7779,101 @@ int main(int argc, char **argv) {
         let held = launch_box_probe(name, leaf, probe_args, false).await;
         held.release_hold();
         held.report().await
+    }
+
+    /// Under the init, the box's first process runs the init's own program and has no environment,
+    /// and the box's program is its child: nothing of the process that launched the box is read
+    /// from it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn under_the_init_the_first_process_holds_nothing_of_its_launcher() {
+        use std::io::Read as _;
+
+        if let Some(reason) = user_namespaces_restriction() {
+            eprintln!(
+                "skipping under_the_init_the_first_process_holds_nothing_of_its_launcher: \
+                 this host denies the unprivileged user namespace every \
+                 sandbox starts by unsharing: {reason}"
+            );
+            return;
+        }
+        assert!(
+            std::env::var_os("PATH").is_some(),
+            "this process has the variable the probe looks for"
+        );
+
+        let name = "init-holds-nothing";
+        let base_dir = box_base_dir(name);
+        let build = tempfile::tempdir_in(&base_dir)
+            .unwrap_or_else(|e| panic!("a temp dir under {}: {e}", base_dir.display()));
+        let probe = compile_cgroup_probe(build.path());
+        let source = build.path().join("rootfs-src");
+        probe_rootfs(&source, &probe);
+        let sandbox_home = tempfile::tempdir_in(&base_dir)
+            .unwrap_or_else(|e| panic!("a temp dir under {}: {e}", base_dir.display()));
+        let mut sandbox = Config::new(name)
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(source)))
+            .with_dns(false)
+            .build(sandbox_home.path().join("sandbox"), ())
+            .await
+            .expect("building the box");
+
+        let plan = sandbox.built_in_plan();
+        let mut container = sandbox
+            .new_container(&plan)
+            .expect("building the box's container");
+        container.run_program_under_init();
+        let mut command = sandbox
+            .command(
+                &container,
+                "/usr/bin/probe",
+                ["FIRST:PATH".to_string()],
+                std::iter::empty::<(&str, &str)>(),
+            )
+            .expect("building the probe command");
+        command.stdout(hakoniwa::Stdio::MakePipe);
+        let mut child = command.spawn().expect("spawning the probe in the box");
+        let mut stdout = child.stdout.take().expect("the probe's stdout");
+        let said = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || {
+                let mut said = String::new();
+                stdout
+                    .read_to_string(&mut said)
+                    .expect("reading the probe's report");
+                said
+            }),
+        )
+        .await
+        .expect("the probe reports within 30s")
+        .expect("joining the reader");
+        let status = child.wait().expect("waiting for the box");
+
+        let report: std::collections::BTreeMap<&str, &str> = said
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .collect();
+        assert_eq!(report.get("own pid"), Some(&"2"), "{said}{status:?}");
+        assert!(
+            report
+                .get("first exe")
+                .is_some_and(|exe| exe.starts_with("/memfd:box-init")),
+            "the first process runs the init's program: {said}"
+        );
+        assert_eq!(report.get("first environ"), Some(&"0 bytes"), "{said}");
+        assert_eq!(report.get("first environ names it"), Some(&"0"), "{said}");
+        let held: Vec<&str> = said
+            .lines()
+            .find_map(|line| line.strip_prefix("first descriptors:"))
+            .unwrap_or_else(|| panic!("the probe lists the first process's descriptors: {said}"))
+            .split_whitespace()
+            .collect();
+        assert!(
+            held.iter()
+                .all(|descriptor| descriptor.ends_with(&format!("/run/{INIT_END_NAME}"))),
+            "the first process holds its report and nothing else: {said}"
+        );
+        assert!(held.len() <= 1, "{said}");
     }
 
     /// A command whose container holds its start builds its box and waits, before it execs its

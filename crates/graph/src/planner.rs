@@ -1,5 +1,6 @@
 use crate::{BinProvider, BuildDep, BuildSpecRef, Graph, SubsetInput, Transitives, transitives};
 use nickel_lang_core::term::IndexMap;
+use petgraph::{algo::kosaraju_scc, graphmap::DiGraphMap};
 use std::{
     collections::{HashMap, HashSet},
     env,
@@ -187,6 +188,58 @@ pub struct ExecPlan<'a, BP: BinProvider> {
     // All transitive dependencies of toplevel, along with any cycle-breakers that were included,
     // should be enumerated here.
     builds: IndexMap<BuildSpecRef, BuildInfo>,
+
+    // The dependency cycle each build-spec belongs to, see [cycle_components].
+    components: HashMap<BuildSpecRef, usize>,
+}
+
+/// The specs that must be buildable before the given spec can have its final build.
+///
+/// These are its build deps, its runtime deps, and its replace_on_cycle spec. A prebuilt
+/// replace_on_cycle spec is left out: it only downloads and unpacks, so it waits for nothing.
+fn needed_to_build(bsr: &BuildSpecRef, graph: &Graph) -> Vec<BuildSpecRef> {
+    let build = graph.get(bsr).unwrap();
+    build
+        .build_deps
+        .iter()
+        .filter_map(|dep| match dep {
+            BuildDep::Build(bsr) | BuildDep::Subset(SubsetInput { from: bsr, .. }) => Some(*bsr),
+            BuildDep::Source(_) | BuildDep::Local { .. } => None,
+        })
+        .chain(build.runtime_deps.iter().map(|dep| *dep.bsr()))
+        .chain(
+            build
+                .replace_on_cycle
+                .filter(|breaker| !graph.get(breaker).unwrap().is_pure_prebuilt()),
+        )
+        .collect()
+}
+
+/// Numbers the strongly connected components of the given specs and everything they need, over
+/// [needed_to_build]. Two specs have the same number exactly when each needs the other.
+fn cycle_components(
+    graph: &Graph,
+    specs: impl IntoIterator<Item = BuildSpecRef>,
+) -> HashMap<BuildSpecRef, usize> {
+    let mut needs: DiGraphMap<BuildSpecRef, ()> = DiGraphMap::new();
+    let mut todo: Vec<BuildSpecRef> = specs.into_iter().collect();
+    let mut seen: HashSet<BuildSpecRef> = HashSet::with_capacity(todo.len());
+    while let Some(bsr) = todo.pop() {
+        if !seen.insert(bsr) {
+            continue;
+        }
+        needs.add_node(bsr);
+        for need in needed_to_build(&bsr, graph) {
+            needs.add_edge(bsr, need, ());
+            todo.push(need);
+        }
+    }
+
+    kosaraju_scc(&needs)
+        .into_iter()
+        .enumerate()
+        .flat_map(|(component, specs)| specs.into_iter().map(move |bsr| (bsr, component)))
+        .collect()
 }
 
 /// ensures the given build-spec is represented in the builds map, including all necessary transitive
@@ -315,11 +368,14 @@ impl<'a, BP: BinProvider> ExecPlan<'a, BP> {
             make_reachable(bsr, graph, &mut bin_provider, &mut builds, &mut path).unwrap();
         }
 
+        let components = cycle_components(graph, builds.keys().copied());
+
         Self {
             bin_provider,
             graph,
             toplevels,
             builds,
+            components,
         }
     }
 
@@ -377,6 +433,31 @@ impl<'a, BP: BinProvider> ExecPlan<'a, BP> {
                 None
             }
         }
+    }
+
+    /// Returns something that can be put in the build box of `candidate` for `dependency`, if
+    /// possible.
+    ///
+    /// Inside a cycle a build has to make do with a cycle-breaker or a first build, because the
+    /// final build of the dependency may itself need `candidate`. Outside of it nothing forces
+    /// that, so `candidate` waits for the final build. Otherwise it would be built from bytes
+    /// that differ from the ones the cache ends up holding for the dependency.
+    ///
+    /// Waiting cannot block the plan: the dependency does not need `candidate`, so all waits point
+    /// one way along a graph of components, which has no cycles.
+    fn dep_for(&self, candidate: &BuildSpecRef, dependency: &BuildSpecRef) -> Option<Dep> {
+        if self.components.get(candidate) == self.components.get(dependency) {
+            return self.dep_candidate(dependency, true);
+        }
+        self.dep_candidate(dependency, false).filter(|dep| {
+            !matches!(
+                dep,
+                Dep::Built {
+                    built_with_breakers: true,
+                    ..
+                }
+            )
+        })
     }
 
     /// Returns true when the build plan is complete.
@@ -596,7 +677,7 @@ impl<'a, BP: BinProvider> Iterator for ExecPlan<'a, BP> {
                 Transitives::new(self.graph, candidate, true)
                     .transitive_runtime_deps
                     .into_iter()
-                    .map(|(bsr, info)| (self.dep_candidate(&bsr, true), info))
+                    .map(|(bsr, info)| (self.dep_for(candidate, &bsr), info))
                     .collect();
 
             // Determine if all deps are satisfied somehow (can_build_breakers=true), as well
@@ -713,6 +794,7 @@ mod tests {
     use super::*;
     use decode::Layer;
     use indoc::indoc;
+    use proptest::prelude::*;
 
     #[test]
     fn build_deps_and_runtime_deps_reachable_when_not_built() {
@@ -958,48 +1040,38 @@ mod tests {
                     },],
                 },
                 BuildPhase {
-                    builds: vec![
-                        Build {
-                            spec: *dp.by_name("top").unwrap(),
-                            with_deps: vec![Dep::Built {
-                                bsr: *dp.by_name("breaker").unwrap(),
-                                cycle_breaker_for: Some(*dp.by_name("self ref").unwrap()),
-                                built_with_breakers: false,
-                                outputs: None
-                            },],
-                        },
-                        Build {
-                            spec: *dp.by_name("self ref").unwrap(),
-                            with_deps: vec![Dep::Built {
-                                bsr: *dp.by_name("breaker").unwrap(),
-                                cycle_breaker_for: Some(*dp.by_name("self ref").unwrap()),
-                                built_with_breakers: false,
-                                outputs: None
-                            },],
-                        },
-                    ]
+                    builds: vec![Build {
+                        spec: *dp.by_name("self ref").unwrap(),
+                        with_deps: vec![Dep::Built {
+                            bsr: *dp.by_name("breaker").unwrap(),
+                            cycle_breaker_for: Some(*dp.by_name("self ref").unwrap()),
+                            built_with_breakers: false,
+                            outputs: None
+                        },],
+                    },],
                 },
                 BuildPhase {
-                    builds: vec![
-                        Build {
-                            spec: *dp.by_name("top").unwrap(),
-                            with_deps: vec![Dep::Built {
-                                bsr: *dp.by_name("self ref").unwrap(),
-                                cycle_breaker_for: None,
-                                built_with_breakers: true,
-                                outputs: None
-                            },],
-                        },
-                        Build {
-                            spec: *dp.by_name("self ref").unwrap(),
-                            with_deps: vec![Dep::Built {
-                                bsr: *dp.by_name("self ref").unwrap(),
-                                cycle_breaker_for: None,
-                                built_with_breakers: true,
-                                outputs: None
-                            },],
-                        },
-                    ]
+                    builds: vec![Build {
+                        spec: *dp.by_name("self ref").unwrap(),
+                        with_deps: vec![Dep::Built {
+                            bsr: *dp.by_name("self ref").unwrap(),
+                            cycle_breaker_for: None,
+                            built_with_breakers: true,
+                            outputs: None
+                        },],
+                    },],
+                },
+                // "top" is not part of the cycle, so it is built once, from the final build.
+                BuildPhase {
+                    builds: vec![Build {
+                        spec: *dp.by_name("top").unwrap(),
+                        with_deps: vec![Dep::Built {
+                            bsr: *dp.by_name("self ref").unwrap(),
+                            cycle_breaker_for: None,
+                            built_with_breakers: false,
+                            outputs: None
+                        },],
+                    },],
                 },
             ],
         );
@@ -1404,7 +1476,7 @@ mod tests {
 
     /// The planner reads the runtime_deps of a replace_on_cycle spec only to find what to build.
     /// Package "c" is reachable from "b" through the inline spec of "a" alone. With the list, the
-    /// plan builds "c" two times and fetches "c (prebuilt)", and no build box of "a" or of "b"
+    /// plan builds "c", once because "c" is outside the cycle, and fetches "c (prebuilt)", and no build box of "a" or of "b"
     /// holds either. Without the list, the plan has no "c" and each box is the same.
     #[test]
     fn breaker_runtime_deps_add_builds_to_the_plan_but_nothing_to_a_build_box() {
@@ -1417,10 +1489,7 @@ mod tests {
                     "c (prebuilt) <- (nothing)",
                     "d <- (nothing)",
                 ],
-                vec![
-                    "b <- a (prebuilt) [in place of a], d",
-                    "c <- a (prebuilt) [in place of a], d",
-                ],
+                vec!["b <- a (prebuilt) [in place of a], d"],
                 vec!["a <- b [first build], d"],
                 vec!["b <- a, d", "c <- a, d"],
             ],
@@ -1453,10 +1522,7 @@ mod tests {
                     "c (prebuilt) <- (nothing)",
                     "d <- (nothing)",
                 ],
-                vec![
-                    "b <- a (prebuilt) [in place of a], d",
-                    "c <- a (prebuilt) [in place of a], d",
-                ],
+                vec!["b <- a (prebuilt) [in place of a], d"],
                 vec!["a <- b [first build], d"],
                 vec!["b <- a, d", "c <- a, d"],
             ],
@@ -1509,5 +1575,179 @@ mod tests {
 
         assert_eq!(hash_of(&no_list, "d"), hash_of(&names_c, "d"));
         assert_eq!(hash_of(&names_c, "d"), hash_of(&c_names_d, "d"));
+    }
+
+    fn ingest(src: String) -> Graph {
+        let layer = Layer::new_for_test(src).unwrap_or_else(|e| {
+            e.report_to_stderr();
+            panic!("spec parsing failed");
+        });
+        Graph::new().ingest(layer).unwrap()
+    }
+
+    /// Package "f" can only be bootstrapped by a replace_on_cycle spec that is itself built, with
+    /// "c", which needs "d", which needs "f" by way of "e". So "c" has to take the first build of
+    /// "d": the final one waits for "c". Only the replace_on_cycle spec of "f" closes that loop.
+    #[test]
+    fn a_loop_through_a_built_breaker_takes_a_first_build() {
+        let dp = ingest(
+            indoc! {r#"
+                let {BuildSpec, Source, ..} = import "minimal.ncl" in
+
+                let rec c = {name = "c", build_deps = [d], cmd = ""} | BuildSpec,
+                d = {name = "d", build_deps = [e], cmd = ""} | BuildSpec,
+                e = {
+                    name = "e",
+                    build_deps = [e, f],
+                    cmd = "",
+                    replace_on_cycle = {
+                        name = "e (prebuilt)",
+                        prebuilt = true,
+                        build_deps = [
+                            {url = "http://uwu.com/e", sha256 = "eeeeee"} | Source,
+                        ],
+                    } | BuildSpec,
+                } | BuildSpec,
+                f = {
+                    name = "f",
+                    build_deps = [f],
+                    cmd = "",
+                    replace_on_cycle = {
+                        name = "f (bootstrap)",
+                        build_deps = [c],
+                        cmd = "",
+                    } | BuildSpec,
+                } | BuildSpec,
+                in
+                d
+            "#}
+            .to_string(),
+        );
+        let plan: Vec<BuildPhase> = ExecPlan::new(&dp).collect::<Result<_, _>>().unwrap();
+
+        let c = *dp.by_name("c").unwrap();
+        let first_c = plan
+            .iter()
+            .flat_map(|phase| &phase.builds)
+            .find(|build| build.spec == c)
+            .unwrap();
+        assert_eq!(
+            first_c.with_deps,
+            vec![Dep::Built {
+                bsr: *dp.by_name("d").unwrap(),
+                cycle_breaker_for: None,
+                built_with_breakers: true,
+                outputs: None
+            }],
+        );
+    }
+
+    /// How a random package can be bootstrapped.
+    #[derive(Debug, Clone)]
+    enum Breaker {
+        None,
+        Prebuilt,
+        /// Built, with the packages of the given numbers.
+        Built(Vec<usize>),
+    }
+
+    #[derive(Debug, Clone)]
+    struct Package {
+        build_deps: Vec<usize>,
+        runtime_deps: Vec<usize>,
+        breaker: Breaker,
+    }
+
+    fn some_of(count: usize) -> impl Strategy<Value = Vec<usize>> {
+        proptest::collection::btree_set(0..count, 0..3).prop_map(|set| set.into_iter().collect())
+    }
+
+    fn packages() -> impl Strategy<Value = Vec<Package>> {
+        (2..7usize).prop_flat_map(|count| {
+            let breaker = prop_oneof![
+                1 => Just(Breaker::None),
+                4 => Just(Breaker::Prebuilt),
+                2 => some_of(count).prop_map(Breaker::Built),
+            ];
+            let package = (some_of(count), some_of(count), breaker).prop_map(
+                |(build_deps, runtime_deps, breaker)| Package {
+                    build_deps,
+                    runtime_deps,
+                    breaker,
+                },
+            );
+            proptest::collection::vec(package, count)
+        })
+    }
+
+    /// The packages "p0", "p1", ... and a package "top" that needs all of them to build.
+    fn graph_of(packages: &[Package]) -> Graph {
+        let list = |numbers: &[usize]| {
+            let names: Vec<String> = numbers.iter().map(|n| format!("p{n}")).collect();
+            names.join(", ")
+        };
+        let mut src =
+            String::from("let {BuildSpec, Source, ..} = import \"minimal.ncl\" in\nlet rec\n");
+        for (n, package) in packages.iter().enumerate() {
+            let breaker = match &package.breaker {
+                Breaker::None => String::new(),
+                Breaker::Prebuilt => format!(
+                    "replace_on_cycle = {{name = \"p{n} (prebuilt)\", prebuilt = true, build_deps = \
+                     [{{url = \"http://uwu.com/{n}\", sha256 = \"aaaaa{n}\"}} | Source]}} | BuildSpec,"
+                ),
+                Breaker::Built(deps) => format!(
+                    "replace_on_cycle = {{name = \"p{n} (bootstrap)\", build_deps = [{}], \
+                     cmd = \"\"}} | BuildSpec,",
+                    list(deps)
+                ),
+            };
+            src.push_str(&format!(
+                "p{n} = {{name = \"p{n}\", build_deps = [{}], runtime_deps = [{}], cmd = \"\", \
+                 {breaker}}} | BuildSpec,\n",
+                list(&package.build_deps),
+                list(&package.runtime_deps),
+            ));
+        }
+        let all: Vec<usize> = (0..packages.len()).collect();
+        src.push_str(&format!(
+            "top = {{name = \"top\", build_deps = [{}], cmd = \"\"}} | BuildSpec,\nin\ntop\n",
+            list(&all)
+        ));
+        ingest(src)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        /// Waiting for final builds never makes a plan fail, and a build is only ever given a
+        /// cycle-breaker or a first build of a dependency that is in a cycle with it.
+        #[test]
+        fn only_a_cycle_uses_a_build_that_is_not_final(packages in packages()) {
+            let dp = graph_of(&packages);
+
+            // With every spec in one component, nothing waits for a final build.
+            let mut without_waiting = ExecPlan::new(&dp);
+            for component in without_waiting.components.values_mut() {
+                *component = 0;
+            }
+            let without_waiting: Result<Vec<BuildPhase>, _> = without_waiting.take(100).collect();
+            prop_assume!(without_waiting.is_ok());
+
+            let mut planner = ExecPlan::new(&dp);
+            let components = planner.components.clone();
+            let plan: Result<Vec<BuildPhase>, _> = planner.by_ref().take(100).collect();
+            prop_assert!(plan.is_ok(), "{plan:?}");
+            prop_assert!(planner.finished());
+
+            for build in plan.unwrap().iter().flat_map(|phase| &phase.builds) {
+                for dep in &build.with_deps {
+                    let wanted = dep.cycle_breaker().unwrap_or(*dep.bsr());
+                    let first_build = matches!(dep, Dep::Built { built_with_breakers: true, .. });
+                    if first_build || dep.cycle_breaker().is_some() {
+                        prop_assert_eq!(components[&build.spec], components[&wanted]);
+                    }
+                }
+            }
+        }
     }
 }

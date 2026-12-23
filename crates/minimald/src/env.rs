@@ -403,6 +403,10 @@ pub struct EnvArgs {
     /// privileged step installs is absent. Such a box is never refused for lacking one.
     classifier_leaf: Option<ClassifierLeaf>,
 
+    /// The box's id slot under the box launcher, held from before the
+    /// build. `None` leaves the box without one.
+    id_slot: Option<sandbox::config::IdSlot>,
+
     /// The PEM-encoded CAs [`Env::build`] adds to the box's trust store: the spec's `trusted_cas`, then
     /// its `infrastructure_cas`. Empty when the box trusts no added CA.
     trust_cas: Vec<String>,
@@ -431,6 +435,7 @@ impl EnvArgs {
             session_id: None,
             include_package_attr_wiring: true,
             classifier_leaf: None,
+            id_slot: None,
             trust_cas: Vec::new(),
         }
     }
@@ -513,6 +518,14 @@ impl EnvArgs {
     #[must_use]
     pub fn with_classifier_leaf(mut self, leaf: ClassifierLeaf) -> Self {
         self.classifier_leaf = Some(leaf);
+        self
+    }
+
+    /// Gives this environment's box the id slot `slot`, for the box
+    /// launcher to give it the slot's range of ids where it needs one.
+    #[must_use]
+    pub fn with_id_slot(mut self, slot: sandbox::config::IdSlot) -> Self {
+        self.id_slot = Some(slot);
         self
     }
 
@@ -782,6 +795,10 @@ impl Env {
             Some(leaf) => config.with_classifier_leaf(leaf),
             None => config,
         };
+        let config = match args.id_slot {
+            Some(slot) => config.with_id_slot(slot),
+            None => config,
+        };
 
         let (tx, rx) = mpsc::channel(8);
         let base_dir = ctx.tasks_base_dir();
@@ -886,6 +903,35 @@ impl Env {
 
     pub fn container(&mut self, plan: &sandbox::NetPlan) -> std::io::Result<Container> {
         self.sandbox.new_container(plan).map_err(sandbox_err_to_io)
+    }
+
+    /// Plans this environment's box as a launch of the box launcher, as
+    /// [`Self::container`] and [`Self::command`] would build it for hakoniwa
+    /// (`MINIMALD_BOX_LAUNCHER=boxlaunch`; see `sandbox::launch_plan`), under
+    /// `planned`, the launch the caller holds and attaches after the spawn.
+    ///
+    /// # Errors
+    ///
+    /// The sandbox's refusal of a box outside the launcher's slice, by name,
+    /// or what the plan failed on.
+    pub(crate) fn boxlaunch_spec<I, A, E, K, V>(
+        &self,
+        planned: &sandbox::PlannedLaunch,
+        program: &str,
+        args: I,
+        env: E,
+        cwd: Option<&str>,
+        streams: sandbox::BoxStreams,
+    ) -> Result<sandbox::PlannedBox, sandbox::PlanError>
+    where
+        I: IntoIterator<Item = A>,
+        A: AsRef<str>,
+        E: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        self.sandbox
+            .boxlaunch_spec_attaching(planned, program, args, env, cwd, streams)
     }
 
     /// The host-side path of the report file a leaf-bearing box's pre-exec closure writes into its
@@ -1726,8 +1772,11 @@ impl BoxChannel {
             .await
             .map_err(std::io::Error::other)?;
 
-            res.outputs
-                .finalize(res.meta)
+            // With tree digests turned on, finalizing reads every byte of the entry.
+            let (outputs, meta) = (res.outputs, res.meta);
+            crate::traced::spawn_blocking(move || outputs.finalize(meta))
+                .await
+                .map_err(std::io::Error::other)?
                 .map_err(std::io::Error::other)?;
             Ok(())
         }

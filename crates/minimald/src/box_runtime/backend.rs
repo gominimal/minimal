@@ -46,6 +46,20 @@ pub(crate) trait BoxProcess: Send + 'static {
     fn kill(&mut self) -> io::Result<()>;
     /// `None` until [`Self::try_wait`] has returned `Some` or [`Self::wait`] has returned.
     fn exit_reason(&self) -> Option<ExitReason>;
+    /// The box's first process and the parent it must still have, for a box
+    /// whose launcher's supervisor stays outside the box's PID namespace
+    /// (the box launcher's): a stop reads the box's namespace from the first
+    /// process ([`BoxProcesses::of_box`]). `None` where the namespace is the
+    /// one [`Self::container_pid`]'s children run in (hakoniwa's).
+    fn box_init(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// Lets the box's program start, for a box whose launcher holds the
+    /// program at a gate of the launch's own (the box launcher's held gate,
+    /// for a program the spec names). The host calls it where it opens
+    /// [`Launched::program_gate`](super::Launched), on the box actor's word.
+    /// Nothing to do for a box held by that gate alone.
+    fn release_program(&mut self) {}
 }
 
 /// A backend's answer to a reap.
@@ -66,7 +80,14 @@ pub(crate) trait ProcessBackend: Send + 'static {
     /// Logs the backend's account of an observed exit, `killed` saying whether the daemon itself
     /// had killed the process (see [`exit_log_level`]). Called once per box by
     /// [`HostProcess::record_exit`].
-    fn log_exit(_reason: &ExitReason, _killed: bool) {}
+    fn log_exit(&self, _reason: &ExitReason, _killed: bool) {}
+    /// See [`BoxProcess::box_init`]; `None` unless the backend says.
+    fn box_init(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// See [`BoxProcess::release_program`]; nothing unless the backend holds
+    /// the program itself.
+    fn release_program(&mut self) {}
 }
 
 /// The level a box's exit is logged at.
@@ -98,9 +119,9 @@ pub(crate) struct HostProcess<B: ProcessBackend> {
 }
 
 impl<B: ProcessBackend> HostProcess<B> {
-    pub(super) fn new(backend: B) -> Self {
+    pub(super) fn new(backend: impl Into<B>) -> Self {
         Self {
-            backend,
+            backend: backend.into(),
             exit: None,
             killed: false,
         }
@@ -110,7 +131,7 @@ impl<B: ProcessBackend> HostProcess<B> {
     /// after a `try_wait` that saw the death would otherwise log it twice.
     fn record_exit(&mut self, report: ExitReport) -> i32 {
         if self.exit.is_none() {
-            B::log_exit(&report.reason, self.killed);
+            self.backend.log_exit(&report.reason, self.killed);
             self.exit = Some(report.reason);
         }
         report.code
@@ -152,6 +173,14 @@ impl<B: ProcessBackend> BoxProcess for HostProcess<B> {
 
     fn exit_reason(&self) -> Option<ExitReason> {
         self.exit.clone()
+    }
+
+    fn box_init(&self) -> Option<(u32, u32)> {
+        self.backend.box_init()
+    }
+
+    fn release_program(&mut self) {
+        self.backend.release_program();
     }
 }
 
@@ -261,7 +290,7 @@ impl ProcessBackend for SandboxBackend {
             .map_err(|e| io::Error::other(format!("kill failed: {e}")))
     }
 
-    fn log_exit(reason: &ExitReason, killed: bool) {
+    fn log_exit(&self, reason: &ExitReason, killed: bool) {
         let level = exit_log_level(reason, killed);
         // A non-zero exit keeps its text at info so a search for it finds every one.
         if level == tracing::Level::INFO && reason.code != 0 {
@@ -357,4 +386,77 @@ pub(super) fn remove_box_leaf_patiently(
     sandbox::classifier::remove_box_leaf(leaf)
 }
 
-pub(crate) type SandboxProcess = HostProcess<SandboxBackend>;
+/// The launcher behind a box's process: hakoniwa's child, or a box the box
+/// launcher made (`MINIMALD_BOX_LAUNCHER=boxlaunch`, see
+/// [`super::box_launcher`]). Each call goes to the one it holds.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per session, held for its life; a box would only add an allocation"
+)]
+pub(crate) enum LaunchBackend {
+    /// A [`hakoniwa::Child`], as every box until the switch.
+    Hakoniwa(SandboxBackend),
+    /// A box of the box launcher.
+    Boxlaunch(super::box_launcher::BoxlaunchBackend),
+}
+
+impl From<SandboxBackend> for LaunchBackend {
+    fn from(backend: SandboxBackend) -> Self {
+        Self::Hakoniwa(backend)
+    }
+}
+
+impl ProcessBackend for LaunchBackend {
+    fn container_pid(&self) -> u32 {
+        match self {
+            Self::Hakoniwa(b) => b.container_pid(),
+            Self::Boxlaunch(b) => b.container_pid(),
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitReport>> {
+        match self {
+            Self::Hakoniwa(b) => b.try_wait(),
+            Self::Boxlaunch(b) => b.try_wait(),
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<ExitReport> {
+        match self {
+            Self::Hakoniwa(b) => b.wait(),
+            Self::Boxlaunch(b) => b.wait(),
+        }
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        match self {
+            Self::Hakoniwa(b) => b.kill(),
+            Self::Boxlaunch(b) => b.kill(),
+        }
+    }
+
+    fn log_exit(&self, reason: &ExitReason, killed: bool) {
+        match self {
+            Self::Hakoniwa(b) => b.log_exit(reason, killed),
+            Self::Boxlaunch(b) => b.log_exit(reason, killed),
+        }
+    }
+
+    fn box_init(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::Hakoniwa(b) => b.box_init(),
+            Self::Boxlaunch(b) => b.box_init(),
+        }
+    }
+
+    fn release_program(&mut self) {
+        match self {
+            Self::Hakoniwa(b) => b.release_program(),
+            Self::Boxlaunch(b) => b.release_program(),
+        }
+    }
+}
+
+/// A launched session process: a sandboxed [`hakoniwa::Child`], or a box
+/// the box launcher made.
+pub(crate) type SandboxProcess = HostProcess<LaunchBackend>;
