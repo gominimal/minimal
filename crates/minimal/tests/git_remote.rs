@@ -4,7 +4,7 @@
 // The in-process daemon's async bodies are deep: rustc's default query depth (128) overflows
 // computing their layout.
 #![recursion_limit = "256"]
-use minimald::test_harness::{TestServer, create_configured_box};
+use minimald::test_harness::{TestServer, create_configured_box, skip_without_sandbox};
 
 async fn run_git(cwd: &std::path::Path, args: &[&str]) {
     let out = tokio::process::Command::new("git")
@@ -22,6 +22,12 @@ async fn run_git(cwd: &std::path::Path, args: &[&str]) {
 
 #[tokio::test]
 async fn git_push_through_min_binary_lands_commit_in_workspace() {
+    if skip_without_sandbox(
+        "git_push_through_min_binary_lands_commit_in_workspace",
+        &std::env::temp_dir(),
+    ) {
+        return;
+    }
     // The helper resolves the daemon socket from the default state dir under XDG_STATE_HOME.
     let state_home = tempfile::TempDir::new().unwrap();
     let sock_dir = state_home.path().join("minimal/providers/local-minimald0");
@@ -122,6 +128,12 @@ async fn rev_parse(cwd: &std::path::Path, rev: &str) -> String {
 
 #[tokio::test]
 async fn git_push_of_other_branch_leaves_workspace_on_current_branch() {
+    if skip_without_sandbox(
+        "git_push_of_other_branch_leaves_workspace_on_current_branch",
+        &std::env::temp_dir(),
+    ) {
+        return;
+    }
     let state_home = tempfile::TempDir::new().unwrap();
     let sock_dir = state_home.path().join("minimal/providers/local-minimald0");
     std::fs::create_dir_all(&sock_dir).unwrap();
@@ -184,6 +196,12 @@ async fn git_push_of_other_branch_leaves_workspace_on_current_branch() {
 
 #[tokio::test]
 async fn git_push_of_several_refs_syncs_only_the_current_branch() {
+    if skip_without_sandbox(
+        "git_push_of_several_refs_syncs_only_the_current_branch",
+        &std::env::temp_dir(),
+    ) {
+        return;
+    }
     let state_home = tempfile::TempDir::new().unwrap();
     let sock_dir = state_home.path().join("minimal/providers/local-minimald0");
     std::fs::create_dir_all(&sock_dir).unwrap();
@@ -251,6 +269,12 @@ async fn git_push_of_several_refs_syncs_only_the_current_branch() {
 
 #[tokio::test]
 async fn git_first_push_of_several_refs_checks_out_only_the_first() {
+    if skip_without_sandbox(
+        "git_first_push_of_several_refs_checks_out_only_the_first",
+        &std::env::temp_dir(),
+    ) {
+        return;
+    }
     let state_home = tempfile::TempDir::new().unwrap();
     let sock_dir = state_home.path().join("minimal/providers/local-minimald0");
     std::fs::create_dir_all(&sock_dir).unwrap();
@@ -311,6 +335,12 @@ async fn git_first_push_of_several_refs_checks_out_only_the_first() {
 
 #[tokio::test]
 async fn git_push_into_detached_head_moves_ref_and_says_so() {
+    if skip_without_sandbox(
+        "git_push_into_detached_head_moves_ref_and_says_so",
+        &std::env::temp_dir(),
+    ) {
+        return;
+    }
     let state_home = tempfile::TempDir::new().unwrap();
     let sock_dir = state_home.path().join("minimal/providers/local-minimald0");
     std::fs::create_dir_all(&sock_dir).unwrap();

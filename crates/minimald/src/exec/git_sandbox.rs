@@ -286,12 +286,12 @@ mod tests {
         argv: &'static str,
         prepare: impl FnOnce(&Path, &Path),
     ) -> Option<(TempDir, String)> {
-        if let Some(reason) = sandbox::user_namespaces_restriction() {
-            eprintln!("skipping: this host cannot start a sandbox: {reason}");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if crate::test_harness::skip_without_sandbox("a git sandbox test", dir) {
             return None;
         }
         // Not in `/tmp`: a sandbox in a sandbox cannot make a `nodev` mount read-only.
-        let tmp = TempDir::new_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let tmp = TempDir::new_in(dir).unwrap();
         let (work_tree, outside) = (tmp.path().join("box"), tmp.path().join("outside"));
         std::fs::create_dir(&work_tree).unwrap();
         std::fs::create_dir(&outside).unwrap();
