@@ -119,10 +119,16 @@ const fn max_frame() -> usize {
     DEFAULT_MTU as usize + 14 + 4
 }
 
-/// Worst case is [`MAX_LIVE_RELAYS`] relays x 2 directions x 512 x 1520 bytes, about 100 MB. A full
-/// queue drops the frame ([`QueueDirection`]): TCP recovers a drop, while a blocked write wedges
-/// the VM through the shared paths.
-const RELAY_QUEUE_FRAMES: usize = 512;
+/// A full queue drops the frame ([`QueueDirection`]): TCP recovers a drop, while a blocked write
+/// wedges the VM through the shared paths. A frame is allocated when it is queued, so only a far end
+/// that falls behind costs the memory: [`MAX_LIVE_RELAYS`] relays x 512 x 1520 bytes, about 50 MB.
+const SWITCH_QUEUE_FRAMES: usize = 512;
+
+/// The switch sends a TCP window in one burst, faster than the guest's end of the connection takes
+/// it. At 512 frames each burst overflowed the queue, and a 4 MiB upload to a box could crawl for
+/// tens of seconds, one retransmission timeout after another. Worst case is [`MAX_LIVE_RELAYS`]
+/// relays x 4096 x 1520 bytes, about 400 MB.
+const GUEST_QUEUE_FRAMES: usize = 4096;
 
 /// How long teardown lets a writer drain its queue after the leg feeding it ended on a clean close.
 /// A far end that stopped reading holds teardown no longer, and the rest of its queue is discarded.
@@ -887,8 +893,8 @@ async fn relay_frames(
     // stall. A leg blocked on its peer would hold paths the whole VM shares (the vsock bridge's
     // proxy under its mutex, the switch's write lock). A full queue drops the frame under its
     // direction's rule.
-    let (switch_queue, switch_drain) = mpsc::channel::<Vec<u8>>(RELAY_QUEUE_FRAMES);
-    let (guest_queue, guest_drain) = mpsc::channel::<Vec<u8>>(RELAY_QUEUE_FRAMES);
+    let (switch_queue, switch_drain) = mpsc::channel::<Vec<u8>>(SWITCH_QUEUE_FRAMES);
+    let (guest_queue, guest_drain) = mpsc::channel::<Vec<u8>>(GUEST_QUEUE_FRAMES);
     // One writer task per direction owns that direction's write half. A failed write ends the
     // relay, so the select below races the writers with the readers.
     let mut switch_writer = tokio::spawn(drain_frames(switch_drain, switch_tx).in_current_span());
@@ -20338,8 +20344,7 @@ mod tests {
     }
 
     /// Full-size frames sent into a far end that is not reading: more bytes than a socket buffer
-    /// holds, and fewer frames than [`RELAY_QUEUE_FRAMES`](super::RELAY_QUEUE_FRAMES), so the queue
-    /// drops none of them.
+    /// holds, and fewer frames than either queue holds, so neither drops any of them.
     const CLOSING_FRAMES: u16 = 400;
 
     fn full_size(mut frame: Vec<u8>) -> Vec<u8> {
@@ -20423,6 +20428,42 @@ mod tests {
         assert!(
             !h.log.contents().contains("backpressure"),
             "the queue held every frame, got: {}",
+            h.log.contents()
+        );
+    }
+
+    /// The guest reads nothing until the whole burst is sent, so all of it waits in the guest-bound
+    /// queue, apart from what the socket buffers hold.
+    #[tokio::test]
+    async fn a_burst_of_tcp_windows_toward_a_box_waits_for_the_guest() {
+        const BURST_FRAMES: u16 = 3000;
+        let registry = BoxRegistry::new(SUBNET);
+        tcp_lan_box(&registry, LEASE);
+        let mut h = gate_over(registry).await;
+
+        let segment = |round: u16| {
+            let [high, low] = round.to_be_bytes();
+            full_size(dns_pins::tests::tcp_frame(
+                Ipv4Addr::new(10, 1, high, low),
+                40000,
+                Ipv4Addr::from(LEASE),
+                8080,
+                boxes::core::egress::TCP_ACK,
+            ))
+        };
+        for round in 0..BURST_FRAMES {
+            send_frame(&mut h.switch, &segment(round)).await;
+        }
+        for round in 0..BURST_FRAMES {
+            assert_eq!(
+                expect_frame(&mut h.guest).await,
+                segment(round),
+                "frame {round} of the burst reaches the guest, in order"
+            );
+        }
+        assert!(
+            !h.log.contents().contains("backpressure"),
+            "the queue held the burst, got: {}",
             h.log.contents()
         );
     }
