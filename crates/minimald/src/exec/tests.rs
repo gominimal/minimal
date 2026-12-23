@@ -2,8 +2,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 use super::testing::{MockEndpoints, build_mock, build_mock_seq};
 use super::{
-    BoxExec, SHUTDOWN_NOTICE, TaskExec, TokioExec, bridge, bridge_noting_reason, destroy_signal,
-    exit_notice,
+    BoxExec, SHUTDOWN_NOTICE, TaskExec, bridge, bridge_noting_reason, destroy_signal, exit_notice,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -654,7 +653,7 @@ async fn a_task_ending_during_a_destroy_gets_no_destroy_notice() {
     let destroyed = CancellationToken::new();
     assert!(destroy_signal::<BoxExec>(|| destroyed.clone()).is_some());
     assert!(destroy_signal::<TaskExec>(|| destroyed.clone()).is_none());
-    assert!(destroy_signal::<TokioExec>(|| destroyed.clone()).is_none());
+    assert!(destroy_signal::<super::git_sandbox::GitExec>(|| destroyed.clone()).is_none());
     assert_eq!(exit_notice(true, 137, false), Some(SHUTDOWN_NOTICE));
     assert_eq!(exit_notice(false, 137, false), None);
 

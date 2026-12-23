@@ -1,6 +1,7 @@
 //! `git-receive-pack` and `git-upload-pack` against a box's workspace.
 
 use super::git_dir::{OwnGitDir, Refusal};
+use super::git_sandbox::{self, GitExec};
 use super::*;
 
 /// Receives a push, with the variables of [`OwnGitDir::env`].
@@ -172,12 +173,20 @@ async fn own_git_dir(
     prepare: impl FnOnce(&OwnGitDir) -> io::Result<()> + Send + 'static,
 ) -> Result<OwnGitDir, Refusal> {
     crate::traced::spawn_blocking(move || {
-        let own = OwnGitDir::create(&work_tree)?;
+        let own = OwnGitDir::create_for_sandbox(&work_tree)?;
         prepare(&own)?;
         Ok(own)
     })
     .await
     .unwrap_or_else(|e| Err(Refusal::Host(io::Error::other(e))))
+}
+
+async fn sandbox_host(serv: &ServerStateHandle) -> git_sandbox::Host {
+    let ctx = serv.daemon_context().await;
+    git_sandbox::Host {
+        base: ctx.tasks_base_dir(),
+        daemon_id: ctx.daemon_id(),
+    }
 }
 
 /// Tells the client why its `service` was refused, and ends the channel.
@@ -263,15 +272,9 @@ pub(super) async fn handle_git_receive(
         let dotgit_dir = paths.working.as_utf8_path().join(".git");
         if let Ok(false) = tokio::fs::try_exists(&dotgit_dir).await {
             // No .git directory exists, so this is likely the first push.
-            let mut init = tokio::process::Command::new("git");
-            init.arg("init").current_dir(paths.working.as_utf8_path());
-            for name in git_repo_location_env() {
-                init.env_remove(name);
-            }
-            let res = init.output().await;
-            if let Err(e) = res {
-                tracing::warn!(error = %e, "git init failed");
-                channel.close().await.unwrap();
+            let work_tree = paths.working.as_utf8_path().as_std_path();
+            if let Err(e) = git_sandbox::init(work_tree, sandbox_host(&serv).await).await {
+                refuse(&channel, "git-receive-pack", &Refusal::Host(e)).await;
                 return;
             }
         }
@@ -288,20 +291,20 @@ pub(super) async fn handle_git_receive(
             }
         };
 
+        let host = sandbox_host(&serv).await;
         let exec_task = ExecTask {
             conn,
             serv,
             box_handle,
             channel_id: id,
-            exec: TokioExec {
-                argv: RECEIVE_PACK.to_owned(),
-                cwd: paths.working,
-                env: own.env(),
-                drop_env: git_repo_location_env(),
+            exec: GitExec {
+                argv: RECEIVE_PACK,
+                work_tree: paths.working.as_utf8_path().into(),
+                own: Some(own),
+                host,
             },
         };
         exec_task.run(channel).await;
-        drop(own);
     };
     span.in_scope(|| crate::traced::spawn(task));
 
@@ -402,20 +405,20 @@ pub(super) async fn handle_git_upload(
             }
         };
 
+        let host = sandbox_host(&serv).await;
         let exec_task = ExecTask {
             conn,
             serv,
             box_handle,
             channel_id: id,
-            exec: TokioExec {
-                argv: UPLOAD_PACK.to_owned(),
-                cwd: paths.working,
-                env: own.env(),
-                drop_env: git_repo_location_env(),
+            exec: GitExec {
+                argv: UPLOAD_PACK,
+                work_tree: paths.working.as_utf8_path().into(),
+                own: Some(own),
+                host,
             },
         };
         exec_task.run(channel).await;
-        drop(own);
     };
     span.in_scope(|| crate::traced::spawn(task));
 
