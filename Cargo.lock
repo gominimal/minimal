@@ -1056,6 +1056,7 @@ dependencies = [
  "futures",
  "globset",
  "google-cloud-auth",
+ "google-cloud-gax",
  "google-cloud-storage",
  "hex",
  "jaq-all",
@@ -2656,6 +2657,8 @@ dependencies = [
  "indoc",
  "mfile",
  "nickel-lang-core",
+ "petgraph",
+ "proptest",
  "serde",
  "serde_json_lenient",
  "smallvec",
@@ -6122,9 +6125,11 @@ dependencies = [
 name = "rcache"
 version = "0.0.1"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "common",
  "crc32c",
+ "google-cloud-auth",
  "google-cloud-storage",
  "graph",
  "hex",

@@ -64,6 +64,11 @@ pub struct EntryMeta {
 
     pub epoch_millis: u128,
     pub origin: Option<SpecOrigin>,
+
+    /// The content digest of the entry's directory tree (see [crate::tree_digest()]), recorded
+    /// when the entry was written. `None` when it was not recorded, which is the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_digest: Option<String>,
 }
 
 impl Default for EntryMeta {
@@ -79,6 +84,7 @@ impl Default for EntryMeta {
                 .unwrap()
                 .as_millis(),
             origin: None,
+            tree_digest: None,
         }
     }
 }
@@ -195,7 +201,32 @@ mod tests {
                 epoch_millis: 1760653637323,
                 inner: MetaInner::Spec("setuptools".to_string()),
                 origin: None,
+                tree_digest: None,
             }
         )
+    }
+
+    #[test]
+    fn tree_digest_round_trips_and_is_omitted_when_absent() {
+        let without = EntryMeta {
+            inner: MetaInner::Spec("zlib".to_string()),
+            ..Default::default()
+        };
+        let json = serde_json_lenient::to_string(&without).unwrap();
+        assert!(!json.contains("tree_digest"), "{json}");
+        assert_eq!(
+            serde_json_lenient::from_str::<EntryMeta>(&json).unwrap(),
+            without
+        );
+
+        let with = EntryMeta {
+            tree_digest: Some("v1:abc".to_string()),
+            ..without
+        };
+        let json = serde_json_lenient::to_string(&with).unwrap();
+        assert_eq!(
+            serde_json_lenient::from_str::<EntryMeta>(&json).unwrap(),
+            with
+        );
     }
 }
