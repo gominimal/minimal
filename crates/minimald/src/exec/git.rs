@@ -48,12 +48,13 @@ publish_head() {
 # repository that the worktree still has. The comparison below does not
 # look inside one, and the checkout would delete it, edits included.
 lost_nested() {
-    g diff-tree -r --no-renames --ignore-submodules=none "$1" "$2" |
+    g -c core.quotePath=off diff-tree -r --no-renames --ignore-submodules=none "$1" "$2" |
         while IFS='	' read -r change path; do
             case "$change" in
             ":160000 160000 "*) ;;
             ":160000 "*)
-                # Git quotes a name with unusual characters; take it as there.
+                # Git still quotes a name with a quote, a tab, a newline or
+                # a backslash; take it as there.
                 case "$path" in \"*) echo lost ;; esac
                 [ -e "$BOX_WORK_TREE/$path/.git" ] && echo lost
                 ;;

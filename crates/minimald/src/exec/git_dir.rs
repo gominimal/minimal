@@ -486,6 +486,30 @@ mod tests {
         assert!(nested.join(".git").is_dir());
     }
 
+    /// Git quotes such a name by default, and the hook cannot look for a quoted one.
+    #[test]
+    fn a_push_removes_a_nested_repository_that_is_gone_whatever_its_name() {
+        let fixture = Fixture::new();
+        let (work_tree, clone) = (fixture.work_tree(), fixture.clone());
+        let nested = work_tree.join("n\u{e9}");
+        ok(&work_tree, &["init", "-q", "n\u{e9}"]);
+        ok(&nested, &["commit", "-q", "--allow-empty", "-m", "n"]);
+        ok(&work_tree, &["add", "."]);
+        ok(&work_tree, &["commit", "-qm", "nested"]);
+        std::fs::remove_dir_all(&nested).unwrap();
+        ok(&clone, &["fetch", "-q", "origin"]);
+        ok(&clone, &["reset", "-q", "--hard", "origin/main"]);
+        ok(&clone, &["rm", "-q", "--cached", "n\u{e9}"]);
+        fixture.commit("three\n");
+
+        let out = fixture.push(&fixture.own(), "main");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("skipping checkout"), "{stderr}");
+        let file = std::fs::read_to_string(work_tree.join("file")).unwrap();
+        assert_eq!(file, "three\n");
+    }
+
     #[test]
     fn a_push_does_not_delete_a_branch_the_box_has_just_switched_to() {
         let fixture = Fixture::new();
