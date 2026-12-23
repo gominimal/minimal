@@ -34,7 +34,7 @@ pub(crate) fn pipe_to_log(log: File) -> io::Result<PathBuf> {
 
 fn copy(mut console: impl Read, mut log: impl Write) {
     let mut buf = [0u8; 16 * 1024];
-    let mut lost = 0;
+    let mut gap = Gap::default();
     loop {
         let read = match console.read(&mut buf) {
             Ok(0) => return,
@@ -45,8 +45,8 @@ fn copy(mut console: impl Read, mut log: impl Write) {
                 return;
             }
         };
-        let was_lost = lost;
-        if let Err(e) = append(&mut log, read, &mut lost)
+        let was_lost = gap.lost;
+        if let Err(e) = append(&mut log, read, &mut gap)
             && was_lost == 0
         {
             tracing::warn!(error = %e, "cannot write the guest console's log; dropping output until it can be written");
@@ -54,31 +54,67 @@ fn copy(mut console: impl Read, mut log: impl Write) {
     }
 }
 
+/// Console output that the log did not take and does not mention in full yet.
+#[derive(Default)]
+struct Gap {
+    /// Bytes dropped that no note counts yet.
+    lost: usize,
+    /// The rest of a note that was cut short. It is written first, so the log gets each note whole and once.
+    note: Vec<u8>,
+}
+
 /// Writes `chunk`, after a line that says how much is missing when earlier output was dropped.
-/// `lost` counts the bytes dropped since the last write that worked.
-fn append(log: &mut impl Write, chunk: &[u8], lost: &mut usize) -> io::Result<()> {
-    if *lost > 0 {
-        let note = format!("\n[minvmd: {lost} bytes of console output could not be written]\n");
-        if let Err(e) = log.write_all(note.as_bytes()) {
-            *lost += chunk.len();
-            return Err(e);
-        }
-        *lost = 0;
+/// After an error, `gap.lost` is not zero.
+fn append(log: &mut impl Write, chunk: &[u8], gap: &mut Gap) -> io::Result<()> {
+    if let Err(e) = write_notes(log, gap) {
+        gap.lost += chunk.len();
+        return Err(e);
     }
-    let mut rest = chunk;
-    while !rest.is_empty() {
-        match log.write(rest) {
-            Ok(0) => {
-                *lost = rest.len();
-                return Err(ErrorKind::WriteZero.into());
-            }
-            Ok(written) => rest = rest.get(written..).unwrap_or_default(),
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => {
-                *lost = rest.len();
-                return Err(e);
-            }
+    write_counted(log, chunk).map_err(|(written, e)| {
+        gap.lost = chunk.len() - written;
+        e
+    })
+}
+
+fn write_notes(log: &mut impl Write, gap: &mut Gap) -> io::Result<()> {
+    if let Err((written, e)) = write_counted(log, &gap.note) {
+        gap.note.drain(..written);
+        return Err(e);
+    }
+    gap.note.clear();
+    if gap.lost == 0 {
+        return Ok(());
+    }
+    let lost = gap.lost;
+    let mut note =
+        format!("\n[minvmd: {lost} bytes of console output could not be written]\n").into_bytes();
+    if let Err((written, e)) = write_counted(log, &note) {
+        // A note that was not started is made again later, with the count of that moment.
+        if written > 0 {
+            note.drain(..written);
+            gap.note = note;
+            gap.lost = 0;
         }
+        return Err(e);
+    }
+    gap.lost = 0;
+    Ok(())
+}
+
+/// `write_all`, but a failure also says how many bytes were written before it.
+fn write_counted(log: &mut impl Write, bytes: &[u8]) -> Result<(), (usize, io::Error)> {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let e: io::Error = match log.write(rest) {
+            Ok(0) => ErrorKind::WriteZero.into(),
+            Ok(written) => {
+                rest = rest.get(written..).unwrap_or_default();
+                continue;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => e,
+        };
+        return Err((bytes.len() - rest.len(), e));
     }
     Ok(())
 }
@@ -116,20 +152,43 @@ mod tests {
             written: Vec::new(),
             room: 6,
         };
-        let mut lost = 0;
-        append(&mut disk, b"one\n", &mut lost).unwrap();
-        let full = append(&mut disk, b"two\n", &mut lost).unwrap_err();
+        let mut gap = Gap::default();
+        append(&mut disk, b"one\n", &mut gap).unwrap();
+        let full = append(&mut disk, b"two\n", &mut gap).unwrap_err();
         assert_eq!(full.kind(), ErrorKind::StorageFull);
-        assert_eq!(lost, 2, "the two bytes that did not fit");
-        append(&mut disk, b"three\n", &mut lost).unwrap_err();
-        assert_eq!(lost, 8);
+        assert_eq!(gap.lost, 2, "the two bytes that did not fit");
+        append(&mut disk, b"three\n", &mut gap).unwrap_err();
+        assert_eq!(gap.lost, 8);
 
         disk.room = 1024;
-        append(&mut disk, b"four\n", &mut lost).unwrap();
-        assert_eq!(lost, 0);
+        append(&mut disk, b"four\n", &mut gap).unwrap();
+        assert_eq!(gap.lost, 0);
         assert_eq!(
             String::from_utf8(disk.written).unwrap(),
             "one\ntw\n[minvmd: 8 bytes of console output could not be written]\nfour\n"
+        );
+    }
+
+    #[test]
+    fn a_note_that_is_cut_short_is_finished_and_not_written_again() {
+        let mut disk = Disk {
+            written: Vec::new(),
+            room: 0,
+        };
+        let mut gap = Gap::default();
+        append(&mut disk, b"one\n", &mut gap).unwrap_err();
+        disk.room = 10;
+        append(&mut disk, b"two\n", &mut gap).unwrap_err();
+        disk.room = 5;
+        append(&mut disk, b"three\n", &mut gap).unwrap_err();
+        assert_eq!(gap.lost, 10, "what was dropped after the note was started");
+
+        disk.room = 1024;
+        append(&mut disk, b"four\n", &mut gap).unwrap();
+        assert_eq!(
+            String::from_utf8(disk.written).unwrap(),
+            "\n[minvmd: 4 bytes of console output could not be written]\n\
+             \n[minvmd: 10 bytes of console output could not be written]\nfour\n"
         );
     }
 
