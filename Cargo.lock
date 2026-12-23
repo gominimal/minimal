@@ -617,6 +617,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "boxinit"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
+name = "boxlaunch"
+version = "0.0.1"
+dependencies = [
+ "boxinit",
+ "boxlaunch",
+ "boxplan",
+ "libc",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "boxplan"
 version = "0.0.1"
 dependencies = [
@@ -1036,6 +1056,7 @@ dependencies = [
  "futures",
  "globset",
  "google-cloud-auth",
+ "google-cloud-gax",
  "google-cloud-storage",
  "hex",
  "jaq-all",
@@ -4098,7 +4119,6 @@ dependencies = [
  "minimal-client",
  "minimald",
  "minimald-rpc",
- "minvmd",
  "mlog",
  "nix 0.32.0",
  "op",
@@ -4126,7 +4146,9 @@ dependencies = [
  "url",
  "uuid",
  "version",
+ "vmhost",
  "zeroize",
+ "zoneanswerer",
 ]
 
 [[package]]
@@ -4174,6 +4196,8 @@ dependencies = [
  "bep",
  "blake3",
  "boxes",
+ "boxlaunch",
+ "boxplan",
  "bytes",
  "camino",
  "check",
@@ -6100,9 +6124,11 @@ dependencies = [
 name = "rcache"
 version = "0.0.1"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "common",
  "crc32c",
+ "google-cloud-auth",
  "google-cloud-storage",
  "graph",
  "hex",
@@ -6585,6 +6611,9 @@ dependencies = [
 name = "sandbox"
 version = "0.0.1"
 dependencies = [
+ "boxinit",
+ "boxlaunch",
+ "boxplan",
  "common",
  "globset",
  "hakoniwa",

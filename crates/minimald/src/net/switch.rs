@@ -864,6 +864,14 @@ where
             if let Some(pkt) = &udp {
                 gate.conntrack.record_egress(pkt);
             }
+            // A query that leaves for the resolver records its question, and only the answer that
+            // carries that question's name, id and port admits addresses.
+            if let Some(pkt) = &udp
+                && let Some(payload) = udp_payload(&buf[..n], pkt)
+            {
+                gate.dns
+                    .record_question(&pkt.dst, pkt.src.port(), payload, Instant::now());
+            }
         }
         // The guest's root namespace, shared by the daemon and every host-address box, sends its
         // lookups to the switch's resolver through here. The node's DNS layer answers AAAA, HTTPS
@@ -3603,7 +3611,8 @@ where
             && is_ipv4_udp(&frame[..n])
             && let Some((pkt, payload)) = udp_datagram(&frame[..n])
         {
-            gate.dns.observe_response(&pkt.src, payload, Instant::now());
+            gate.dns
+                .observe_response(&pkt.src, pkt.dst.port(), payload, Instant::now());
         }
         // Records the inbound flow the frame belongs to before delivering it, which is what lets
         // the box answer it. A record is opened only by an opening packet (a bare SYN or a
