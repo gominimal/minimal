@@ -34,28 +34,58 @@ impl<'a> Runnable for SubsetBuild<'a> {
 
         // The walk and the copies block, so they leave the async worker.
         let written = tokio::task::spawn_blocking(move || {
-            write_subset(&build_dir, &globs, out.path()).map(|()| out)
+            write_subset(&build_dir, &globs, out.path()).map(|left_out| (out, left_out))
         })
         .await
         .map_err(anyhow::Error::from)?;
-        match written {
-            Ok(out) => Ok(out),
-            Err(GlobError::IO(e)) => Err(e.into()),
-            Err(e) => Err(anyhow::Error::from(e).into()),
+        let (out, left_out) = match written {
+            Ok(written) => written,
+            Err(GlobError::IO(e)) => return Err(e.into()),
+            Err(e) => return Err(anyhow::Error::from(e).into()),
+        };
+        for LeftOut { link, target } in left_out {
+            let held_by = build
+                .outputs
+                .iter()
+                .filter(|(_, output)| {
+                    common::output_glob(output.glob()).is_ok_and(|glob| glob.is_match(&target))
+                })
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>();
+            tracing::warn!(
+                package = %build.name,
+                subset = %self.subset.outputs.join(","),
+                link = %link.display(),
+                target = %target.display(),
+                outputs_with_target = %held_by.join(","),
+                "the subset has a link to a file it leaves out: the link leads nowhere in a box \
+                 unless another layer has the file"
+            );
         }
+        Ok(out)
     }
 }
 
-/// Fills `out` with what `globs` select from the package tree at `build_dir`.
-fn write_subset(build_dir: &Path, globs: &[String], out: &Path) -> Result<(), GlobError> {
+/// A link in a subset to something in the package that the subset does not hold. Both paths are
+/// relative to the package.
+#[derive(Debug, PartialEq, Eq)]
+struct LeftOut {
+    link: PathBuf,
+    target: PathBuf,
+}
+
+/// Fills `out` with what `globs` select from the package tree at `build_dir`. Returns the links
+/// it wrote that lead to a file in the package and to nothing in `out`.
+fn write_subset(build_dir: &Path, globs: &[String], out: &Path) -> Result<Vec<LeftOut>, GlobError> {
     let globs = globs.iter().map(String::as_str).collect::<Vec<_>>();
-    for entry in common::subset_entries(build_dir, &globs)? {
-        let (SubsetEntry::File(path) | SubsetEntry::Link(path)) = &entry;
+    let entries = common::subset_entries(build_dir, &globs)?;
+    for entry in &entries {
+        let (SubsetEntry::File(path) | SubsetEntry::Link(path)) = entry;
         let to = out.join(path.strip_prefix(build_dir).unwrap());
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        match &entry {
+        match entry {
             SubsetEntry::File(path) => {
                 std::fs::copy(path, to)?;
             }
@@ -66,7 +96,30 @@ fn write_subset(build_dir: &Path, globs: &[String], out: &Path) -> Result<(), Gl
             SubsetEntry::Link(path) => std::os::unix::fs::symlink(std::fs::read_link(path)?, to)?,
         }
     }
-    Ok(())
+
+    // Only once everything is written, since a link can come before its target.
+    let package = std::fs::canonicalize(build_dir)?;
+    let mut left_out = Vec::new();
+    for entry in &entries {
+        let SubsetEntry::Link(path) = entry else {
+            continue;
+        };
+        // A link to nothing, or out of the package, leads nowhere in the package either.
+        let Ok(target) = std::fs::canonicalize(path) else {
+            continue;
+        };
+        let Ok(target) = target.strip_prefix(&package) else {
+            continue;
+        };
+        let link = path.strip_prefix(build_dir).unwrap();
+        if std::fs::metadata(out.join(link)).is_err() {
+            left_out.push(LeftOut {
+                link: link.to_path_buf(),
+                target: target.to_path_buf(),
+            });
+        }
+    }
+    Ok(left_out)
 }
 
 #[cfg(test)]
@@ -220,6 +273,51 @@ mod tests {
         let lib = std::fs::symlink_metadata(out.path().join("lib/libfoo.so.1")).unwrap();
         assert!(lib.is_file());
         assert_eq!(std::fs::read(&link).unwrap(), b"ELF");
+    }
+
+    #[test]
+    fn reports_a_link_to_a_file_the_subset_leaves_out() {
+        let pkg = TempDir::new().unwrap();
+        let p = pkg.path();
+        for dir in ["bin", "lib", "libexec"] {
+            std::fs::create_dir(p.join(dir)).unwrap();
+        }
+        std::fs::write(p.join("libexec/cc1"), b"cc1").unwrap();
+        std::fs::write(p.join("bin/tool"), b"tool").unwrap();
+        let link = |target: &str, at: &str| std::os::unix::fs::symlink(target, p.join(at)).unwrap();
+        link("../libexec/cc1", "bin/cc");
+        // leads out of the subset through a link the subset holds
+        link("cc", "bin/c99");
+        link("../libexec", "bin/helpers");
+        // these lead to the same place as in the package, or to nothing in either
+        link("tool", "bin/alias");
+        link("gone", "bin/dangling");
+        link("/bin/sh", "bin/host-sh");
+
+        let subset = |globs: &[&str]| {
+            let out = TempDir::new().unwrap();
+            let globs = globs.iter().map(|g| g.to_string()).collect::<Vec<_>>();
+            let left_out = write_subset(p, &globs, out.path()).unwrap();
+            assert_eq!(
+                std::fs::read_link(out.path().join("bin/cc")).unwrap(),
+                Path::new("../libexec/cc1")
+            );
+            left_out
+        };
+        let left_out = |link: &str, target: &str| LeftOut {
+            link: link.into(),
+            target: target.into(),
+        };
+
+        assert_eq!(
+            subset(&["bin/*"]),
+            [
+                left_out("bin/c99", "libexec/cc1"),
+                left_out("bin/cc", "libexec/cc1"),
+                left_out("bin/helpers", "libexec"),
+            ]
+        );
+        assert_eq!(subset(&["bin/*", "libexec/*"]), []);
     }
 
     #[test]

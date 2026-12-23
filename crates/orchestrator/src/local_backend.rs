@@ -400,8 +400,6 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                 },
             )
         };
-        // As in build: let the lock's next waiter run before the synchronous subset copy.
-        tokio::task::yield_now().await;
 
         let shared_hnd2 = shared_hnd.clone();
         let subset2 = subset.clone();

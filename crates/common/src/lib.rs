@@ -529,7 +529,7 @@ fn dir_id(path: &Path) -> std::io::Result<(u64, u64)> {
 }
 
 /// Compiles an output glob: `*` stays within one directory, and `{a,}` may be empty.
-fn output_glob(glob: &str) -> Result<globset::GlobMatcher, GlobError> {
+pub fn output_glob(glob: &str) -> Result<globset::GlobMatcher, GlobError> {
     Ok(globset::GlobBuilder::new(glob)
         .literal_separator(true)
         .empty_alternates(true)
@@ -581,6 +581,7 @@ pub enum SubsetEntry {
 /// subset leaves out, or to one outside the package, resolves in a box only if another layer
 /// ships the target, as the same link in the package's full layer does. Nothing outside the
 /// package is read, so a link to the host's `/usr/lib` cannot pull host files into the subset.
+/// `op::SubsetBuild` warns of each link to a file of the package that the subset leaves out.
 ///
 /// A real directory is walked. A link to a directory whose own path no glob matches is walked
 /// through as well, so a glob naming files beneath `lib64 -> lib` still takes them (as copies
