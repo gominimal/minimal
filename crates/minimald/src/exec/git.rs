@@ -13,24 +13,52 @@ pub(super) const RECEIVE_PACK: &str = r#"git -c core.hooksPath="$OWN_GIT_DIR/hoo
 /// Serves a fetch, with the variables of [`OwnGitDir::env`].
 pub(super) const UPLOAD_PACK: &str = r#"git upload-pack "$OWN_GIT_DIR""#;
 
-/// Checks a pushed branch out in the box's worktree, with the variables of [`OwnGitDir::env`].
-const POST_RECEIVE: &str = r#"#!/bin/sh
-unset GIT_DIR GIT_WORK_TREE GIT_QUARANTINE_PATH
-g() { git --git-dir="$OWN_GIT_DIR" --work-tree="$BOX_WORK_TREE" "$@"; }
-# The box may have switched branches while the pack arrived. The box can
-# put a link or a FIFO at HEAD at any moment, so the open follows no link
-# and does not wait, and the read is one block.
+/// Takes over the box's HEAD, with the variables of [`OwnGitDir::env`]. The box may have switched
+/// branches while the pack arrived. Git reads HEAD after this hook, to refuse a push that deletes
+/// the branch checked out there.
+const PRE_RECEIVE: &str = r#"#!/bin/sh
+# The box can put a link or a FIFO at HEAD at any moment, so the open
+# follows no link and does not wait, and the read is one block.
 if dd if="$BOX_GIT_DIR/HEAD" of="$OWN_GIT_DIR/HEAD.new" iflag=nofollow,nonblock \
     bs=4096 count=1 2>/dev/null && [ -s "$OWN_GIT_DIR/HEAD.new" ]; then
     mv -f "$OWN_GIT_DIR/HEAD.new" "$OWN_GIT_DIR/HEAD"
 fi
+exit 0
+"#;
+
+/// Checks a pushed branch out in the box's worktree, with the variables of [`OwnGitDir::env`].
+const POST_RECEIVE: &str = r#"#!/bin/sh
+unset GIT_DIR GIT_WORK_TREE GIT_QUARANTINE_PATH
+"$OWN_GIT_DIR/hooks/pre-receive" </dev/null
+# The box may have split its index since, too.
+for shared in "$BOX_GIT_DIR"/sharedindex.*; do
+    [ -e "$shared" ] && ln -sf "$shared" "$OWN_GIT_DIR/"
+done
+g() { git --git-dir="$OWN_GIT_DIR" --work-tree="$BOX_WORK_TREE" "$@"; }
 # HEAD is the one file git would replace in a directory the box does not
 # read, so a moved HEAD is put in the box's repository here. The lock is
 # git's own. `conv=excl` creates it, and refuses anything that is there:
-# a file, a link or a FIFO.
+# a file, a link or a FIFO. `mv -T` replaces a link at HEAD, where `mv`
+# would move the file into a directory the link names.
 publish_head() {
     dd if="$OWN_GIT_DIR/HEAD" of="$BOX_GIT_DIR/HEAD.lock" conv=excl 2>/dev/null &&
-        mv -f "$BOX_GIT_DIR/HEAD.lock" "$BOX_GIT_DIR/HEAD"
+        mv -fT "$BOX_GIT_DIR/HEAD.lock" "$BOX_GIT_DIR/HEAD"
+}
+# Prints something when going from commit $1 to $2 takes away a nested
+# repository that the worktree still has. The comparison below does not
+# look inside one, and the checkout would delete it, edits included.
+lost_nested() {
+    g diff-tree -r --no-renames --ignore-submodules=none "$1" "$2" |
+        while IFS='	' read -r change path; do
+            case "$change" in
+            ":160000 160000 "*) ;;
+            ":160000 "*)
+                # Git quotes a name with unusual characters; take it as there.
+                case "$path" in \"*) echo lost ;; esac
+                [ -e "$BOX_WORK_TREE/$path/.git" ] && echo lost
+                ;;
+            esac
+        done
 }
 # The branch currently checked out in the worktree, and
 # whether HEAD resolves to a commit (`born`). The first push
@@ -101,6 +129,10 @@ while read -r old new ref; do
         echo "remote worktree has uncommitted changes; skipping checkout of $branch" >&2
         continue
     fi
+    if [ -n "$(lost_nested "$old" "$new")" ]; then
+        echo "the push removes a git repository nested in the remote worktree; skipping checkout of $branch" >&2
+        continue
+    fi
     g checkout -qf "$branch"
 done
 
@@ -111,16 +143,19 @@ if [ -n "$detached_moved" ]; then
 fi
 "#;
 
-/// Writes the [`POST_RECEIVE`] hook into the hooks directory `hooks`.
-pub(super) fn write_post_receive(hooks: &std::path::Path) -> io::Result<()> {
+/// Writes the [`PRE_RECEIVE`] and [`POST_RECEIVE`] hooks into the hooks directory `hooks`.
+pub(super) fn write_hooks(hooks: &std::path::Path) -> io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o755)
-        .open(hooks.join("post-receive"))?
-        .write_all(POST_RECEIVE.as_bytes())
+    for (name, text) in [("pre-receive", PRE_RECEIVE), ("post-receive", POST_RECEIVE)] {
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o755)
+            .open(hooks.join(name))?
+            .write_all(text.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Makes the git directory for one command on the box's repository, and lets `prepare` add to it.
@@ -234,7 +269,7 @@ pub(super) async fn handle_git_receive(
         }
         let own = match own_git_dir(paths.working.as_utf8_path().into(), |own| {
             own.allow_reflogs()?;
-            write_post_receive(&own.hooks())
+            write_hooks(&own.hooks())
         })
         .await
         {

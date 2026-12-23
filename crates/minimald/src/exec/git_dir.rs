@@ -253,7 +253,7 @@ fn own_config(settings: &BTreeMap<String, String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::git::{RECEIVE_PACK, UPLOAD_PACK, write_post_receive};
+    use crate::exec::git::{RECEIVE_PACK, UPLOAD_PACK, write_hooks};
     use std::os::unix::fs::PermissionsExt as _;
 
     fn git(dir: &Path, args: &[&str]) -> std::process::Output {
@@ -331,7 +331,7 @@ mod tests {
         fn own(&self) -> OwnGitDir {
             let own = OwnGitDir::create(&self.work_tree()).unwrap();
             own.allow_reflogs().unwrap();
-            write_post_receive(&own.hooks()).unwrap();
+            write_hooks(&own.hooks()).unwrap();
             own
         }
 
@@ -382,7 +382,7 @@ mod tests {
         let fixture = Fixture::new();
         let ran = fixture.name_programs();
         let hooks = TempDir::new().unwrap();
-        write_post_receive(hooks.path()).unwrap();
+        write_hooks(hooks.path()).unwrap();
         let served = fixture.script(
             "served",
             &format!(
@@ -457,6 +457,80 @@ mod tests {
         assert!(!ran.exists(), "{stderr}");
         let file = std::fs::read_to_string(work_tree.join("file")).unwrap();
         assert_eq!(file, "three\n");
+    }
+
+    #[test]
+    fn a_push_that_removes_a_nested_repository_leaves_the_worktree() {
+        let fixture = Fixture::new();
+        let (work_tree, clone) = (fixture.work_tree(), fixture.clone());
+        let nested = work_tree.join("nested");
+        ok(&work_tree, &["init", "-q", "nested"]);
+        std::fs::write(nested.join("n"), "n\n").unwrap();
+        ok(&nested, &["add", "."]);
+        ok(&nested, &["commit", "-qm", "n"]);
+        ok(&work_tree, &["add", "."]);
+        ok(&work_tree, &["commit", "-qm", "nested"]);
+        ok(&clone, &["fetch", "-q", "origin"]);
+        ok(&clone, &["reset", "-q", "--hard", "origin/main"]);
+        std::fs::remove_dir(clone.join("nested")).unwrap();
+        std::fs::write(clone.join("nested"), "a file now\n").unwrap();
+        fixture.commit("three\n");
+        std::fs::write(nested.join("n"), "edited\n").unwrap();
+
+        let out = fixture.push(&fixture.own(), "main");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("nested in the remote worktree"), "{stderr}");
+        let kept = std::fs::read_to_string(nested.join("n")).unwrap();
+        assert_eq!(kept, "edited\n");
+        assert!(nested.join(".git").is_dir());
+    }
+
+    #[test]
+    fn a_push_does_not_delete_a_branch_the_box_has_just_switched_to() {
+        let fixture = Fixture::new();
+        let work_tree = fixture.work_tree();
+        ok(&work_tree, &["branch", "topic"]);
+        let own = fixture.own();
+        ok(&work_tree, &["checkout", "-q", "topic"]);
+        let out = fixture.push(&own, ":topic");
+        assert!(!out.status.success());
+        ok(&work_tree, &["rev-parse", "--verify", "topic"]);
+    }
+
+    #[test]
+    fn a_push_reads_an_index_the_box_has_just_split() {
+        let fixture = Fixture::new();
+        let work_tree = fixture.work_tree();
+        let own = fixture.own();
+        ok(&work_tree, &["update-index", "--split-index"]);
+        let out = fixture.push(&own, "main");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("skipping checkout"), "{stderr}");
+        let file = std::fs::read_to_string(work_tree.join("file")).unwrap();
+        assert_eq!(file, "two\n");
+    }
+
+    #[test]
+    fn a_moved_head_replaces_a_link_and_is_not_put_where_it_leads() {
+        let fixture = Fixture::new();
+        let work_tree = fixture.work_tree();
+        std::fs::remove_dir_all(&work_tree).unwrap();
+        std::fs::create_dir(&work_tree).unwrap();
+        ok(&work_tree, &["init", "-q", "-b", "main"]);
+        let own = fixture.own();
+        let elsewhere = TempDir::new().unwrap();
+        let head = work_tree.join(".git/HEAD");
+        std::fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &head).unwrap();
+
+        let out = fixture.push(&own, "main:topic");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        let head = std::fs::read_to_string(&head).unwrap();
+        assert_eq!(head, "ref: refs/heads/topic\n");
     }
 
     #[test]
