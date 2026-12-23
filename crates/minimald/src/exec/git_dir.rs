@@ -85,11 +85,6 @@ impl OwnGitDir {
         std::fs::write(own.join("HEAD"), head)?;
         std::fs::create_dir(own.join("hooks"))?;
         std::fs::create_dir(own.join("info"))?;
-        // A repository with no commit has no `logs`, and git does not make one through a link.
-        match std::fs::create_dir(box_git.join("logs")) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
-            _ => {}
-        }
         for name in LINKED {
             std::os::unix::fs::symlink(box_git.join(name), own.join(name))?;
         }
@@ -105,6 +100,15 @@ impl OwnGitDir {
             dir,
             work_tree: work_tree.to_owned(),
         })
+    }
+
+    /// Lets a push write reflogs. A repository with no commit has no `logs`, and git does not make
+    /// one through a link. A fetch writes nothing in the box's repository, so it does not call this.
+    pub(super) fn allow_reflogs(&self) -> io::Result<()> {
+        match std::fs::create_dir(self.work_tree.join(".git/logs")) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// The directory of the hooks git runs with this git directory. It starts empty.
@@ -303,6 +307,7 @@ mod tests {
 
         fn own(&self) -> OwnGitDir {
             let own = OwnGitDir::create(&self.work_tree()).unwrap();
+            own.allow_reflogs().unwrap();
             write_post_receive(&own.hooks()).unwrap();
             own
         }
@@ -432,15 +437,18 @@ mod tests {
             ok(&work_tree, &["symbolic-ref", "HEAD"]),
             "refs/heads/topic"
         );
+        assert!(work_tree.join(".git/logs/refs/heads/topic").is_file());
         assert_eq!(ok(&work_tree, &["status", "--porcelain"]), "");
         assert!(!work_tree.join(".git/HEAD.lock").exists());
     }
 
     #[test]
-    fn a_fetch_serves_the_box_s_commits() {
+    fn a_fetch_serves_the_box_s_commits_and_writes_nothing_there() {
         let fixture = Fixture::new();
         fixture.name_programs();
-        let own = fixture.own();
+        let logs = fixture.work_tree().join(".git/logs");
+        std::fs::remove_dir_all(&logs).unwrap();
+        let own = OwnGitDir::create(&fixture.work_tree()).unwrap();
         let served = fixture.served(&own, UPLOAD_PACK);
         ok(
             fixture.tmp.path(),
@@ -448,6 +456,7 @@ mod tests {
         );
         let file = std::fs::read_to_string(fixture.tmp.path().join("fetched/file")).unwrap();
         assert_eq!(file, "one\n");
+        assert!(!logs.exists());
     }
 
     #[test]

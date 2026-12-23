@@ -224,6 +224,7 @@ pub(super) async fn handle_git_receive(
             }
         }
         let own = match own_git_dir(paths.working.as_utf8_path().into(), |own| {
+            own.allow_reflogs()?;
             write_post_receive(&own.hooks())
         })
         .await
