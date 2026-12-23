@@ -773,6 +773,8 @@ impl<'a, BP: BinProvider> Iterator for ExecPlan<'a, BP> {
             if !added_cycle_breaker {
                 return Some(Err(PlanErr::Cycles(cycles)));
             } else {
+                // A cycle-breaker brings in what it needs, which can be new to the plan.
+                self.components = cycle_components(self.graph, self.builds.keys().copied());
                 return self.next();
             }
         }
@@ -1376,9 +1378,14 @@ mod tests {
     /// A member of a box that stands in for a package says so, and so does a member that is a
     /// first build (a build that itself had a replace_on_cycle spec in its box).
     fn breaker_runtime_deps_plan(dp: &Graph) -> Vec<Vec<String>> {
+        plan_by_name(dp, (), "b")
+    }
+
+    /// Plans the build of `top`, and renders the plan as [breaker_runtime_deps_plan] says.
+    fn plan_by_name(dp: &Graph, bin_provider: impl BinProvider, top: &str) -> Vec<Vec<String>> {
         let name = |bsr: &BuildSpecRef| dp.get(bsr).unwrap().name.clone();
-        let top = *dp.by_name("b").unwrap();
-        let plan: Vec<BuildPhase> = ExecPlan::with_toplevels((), dp, &[top])
+        let top = *dp.by_name(top).unwrap();
+        let plan: Vec<BuildPhase> = ExecPlan::with_toplevels(bin_provider, dp, &[top])
             .collect::<Result<_, _>>()
             .unwrap();
 
@@ -1474,10 +1481,89 @@ mod tests {
         }
     }
 
+    /// "z" is cached and needs "x" at run time, so the plan learns only once it is stuck that "x"
+    /// needs its cycle-breaker, and through that "p" and "q". Those two are in no cycle, so "q"
+    /// waits for "p" as it would have from the start.
+    #[test]
+    fn specs_a_late_breaker_brings_in_are_not_taken_for_a_cycle() {
+        let layer = Layer::new_for_test(
+            indoc! {r#"
+                let {BuildSpec, Source, ..} = import "minimal.ncl" in
+
+                let rec x = {
+                    name = "x",
+                    build_deps = [z],
+                    cmd = "",
+                    replace_on_cycle = {
+                        name = "x (prebuilt)",
+                        prebuilt = true,
+                        build_deps = [
+                            {url = "http://uwu.com/x", sha256 = "aaaaaa"} | Source,
+                        ],
+                        runtime_deps = [p, q],
+                    } | BuildSpec,
+                } | BuildSpec,
+                z = {
+                    name = "z",
+                    build_deps = [],
+                    runtime_deps = [x],
+                    cmd = "",
+                } | BuildSpec,
+                p = {
+                    name = "p",
+                    build_deps = [d],
+                    cmd = "",
+                    replace_on_cycle = {
+                        name = "p (prebuilt)",
+                        prebuilt = true,
+                        build_deps = [
+                            {url = "http://uwu.com/p", sha256 = "cccccc"} | Source,
+                        ],
+                    } | BuildSpec,
+                } | BuildSpec,
+                q = {
+                    name = "q",
+                    build_deps = [p],
+                    cmd = "",
+                } | BuildSpec,
+                d = {
+                    name = "d",
+                    build_deps = [],
+                    cmd = "",
+                } | BuildSpec,
+                in
+                z
+            "#}
+            .to_string(),
+        )
+        .unwrap_or_else(|e| {
+            e.report_to_stderr();
+            panic!("spec parsing failed");
+        });
+        let dp = Graph::new().ingest(layer).unwrap();
+        let cached = BinProviderFake::from(HashMap::from([(*dp.by_name("z").unwrap(), ())]));
+
+        let plan = plan_by_name(&dp, cached, "z");
+
+        assert_eq!(
+            earliest_build_of(&plan, "p (prebuilt)"),
+            "p (prebuilt) <- (nothing)"
+        );
+        assert_eq!(earliest_build_of(&plan, "p"), "p <- d");
+        assert!(
+            !plan
+                .iter()
+                .flatten()
+                .any(|line| line.contains("[in place of p]")),
+            "{plan:?}"
+        );
+    }
+
     /// The planner reads the runtime_deps of a replace_on_cycle spec only to find what to build.
     /// Package "c" is reachable from "b" through the inline spec of "a" alone. With the list, the
-    /// plan builds "c", once because "c" is outside the cycle, and fetches "c (prebuilt)", and no build box of "a" or of "b"
-    /// holds either. Without the list, the plan has no "c" and each box is the same.
+    /// plan builds "c" once, because "c" is outside the cycle, and fetches "c (prebuilt)". No build
+    /// box of "a" or of "b" holds either. Without the list, the plan has no "c" and each box is the
+    /// same.
     #[test]
     fn breaker_runtime_deps_add_builds_to_the_plan_but_nothing_to_a_build_box() {
         let with_list = breaker_runtime_deps_plan(&breaker_runtime_deps_graph("c", ""));
