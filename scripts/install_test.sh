@@ -347,6 +347,17 @@ case "${1:-}" in
         fi
         ;;
     box)
+        # The listing covers the provider this `min` selects: MIN_PROVIDER,
+        # else the one `provider list` prints. Each call adds that provider
+        # to $HOME/boxlist.providers. $HOME/boxes.provider names the one
+        # provider that has boxes, and the listing of the other is empty.
+        _bprov="${MIN_PROVIDER:-local}"
+        [ -z "${MIN_PROVIDER:-}" ] && [ -f "$HOME/provider.vm" ] && _bprov=local-minvmd
+        printf '%s\n' "$_bprov" >>"$HOME/boxlist.providers"
+        if [ -f "$HOME/boxes.provider" ] && [ "$(cat "$HOME/boxes.provider")" != "$_bprov" ]; then
+            printf '[]\n'
+            exit 0
+        fi
         # $HOME/boxlist.json: the listing prints this file, as a `min` with
         # boxes in several projects does.
         if [ -f "$HOME/boxlist.json" ]; then
@@ -3093,6 +3104,36 @@ stop" "$(cat "$HL12/stop.calls")" \
     want_ok "the abort names the escape hatch (BCLI-042)" grep -q -- "--force-stop" "$OUT"
     want_err "no host is stopped without consent (BCLI-042)" test -e "$HS3/stop.calls"
     check "stale" "$(cat "$HS3/bin/minimald")" "nothing is installed without consent (BCLI-042)"
+
+    # The box runs on the native host, and `min` selects the VM provider, as
+    # it does on Linux where /dev/kvm opens. The VM's own listing has no box,
+    # so the installer must ask for the native host's boxes too. It does not
+    # ask for those of a VM that is stopped, since that would start the VM.
+    HS3P="$root/hs3p"; mkdir -p "$HS3P"
+    stage_host_stop_upgrade "$HS3P" hoststopotherprovider
+    : >"$HS3P/sessions.live"
+    : >"$HS3P/provider.vm"
+    : >"$HS3P/hostlist.vm_stopped"
+    printf 'local\n' >"$HS3P/boxes.provider"
+    rm -f "$HS3P/boxlist.providers"
+    run hoststopotherprovider "$HS3P"
+    check 1 "$rc" "a box on the provider min does not select stops an unconfirmed upgrade (R5.5)"
+    want_ok "the box on the other provider is named (R5.5)" grep -q "session-alpha" "$OUT"
+    want_err "the host of the other provider is not stopped without consent (R5.5)" \
+        test -e "$HS3P/stop.calls"
+    check "stale" "$(cat "$HS3P/bin/minimald")" \
+        "nothing is installed over a box on the other provider (R5.5)"
+    check "local" "$(sort -u "$HS3P/boxlist.providers")" \
+        "the boxes of a stopped VM are not listed, so it does not start (R5.5)"
+
+    # Both hosts run: the boxes of both providers are listed.
+    printf 'local-minvmd0    local-minvmd   running\n' >"$HS3P/hostlist.rows"
+    rm -f "$HS3P/hostlist.vm_stopped" "$HS3P/boxlist.providers"
+    run hoststopbothproviders "$HS3P"
+    check 1 "$rc" "a box on one of two hosts that run stops an unconfirmed upgrade (R5.5)"
+    check "local
+local-minvmd" "$(sort -u "$HS3P/boxlist.providers")" \
+        "the boxes of each provider with a host that runs are listed (R5.5)"
 
     # A box listing that fails proves nothing: the installer asks, and says
     # why, instead of a stop that can end a running box.

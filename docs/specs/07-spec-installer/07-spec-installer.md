@@ -599,6 +599,10 @@ what R2.6 puts back for a return to 0.7.
   non-zero, names the escape hatch and stops nothing. `--force-stop` runs
   `host stop --force local0` and asks nothing. A host that is already stopped
   is not stopped again.
+- **Test** (R5.5): `min box list` covers only the provider that `min` selects.
+  A box on a running host of the other provider also makes the installer ask,
+  and with no terminal nothing is stopped or installed. The boxes of a provider
+  whose hosts are all stopped are not listed, because that would start a host.
 - **Test** (R5.5): a box listing that fails, and one that exits 0 but did not
   reach a host, both make the installer say that the daemon did not list its
   boxes. With no terminal, the upgrade exits non-zero, stops nothing and
