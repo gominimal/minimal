@@ -455,10 +455,13 @@ async fn with_tree_digest(artifact: Artifact) -> Artifact {
     }
 }
 
+/// One walk of an entry's tree: the digest, or `None` when the walk failed.
+type TreeDigestWalk = Arc<OnceCell<Option<String>>>;
+
 /// The walks now running for the tree digests of cache entries. Builds that mount the same entry
 /// at once share one walk of it. A later build finds the digest in the entry's metadata.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct TreeDigestWalks(Arc<Mutex<HashMap<SpecHash, Arc<OnceCell<Option<String>>>>>>);
+pub(crate) struct TreeDigestWalks(Arc<Mutex<HashMap<SpecHash, TreeDigestWalk>>>);
 
 impl TreeDigestWalks {
     /// What `walk` gives for the entry cached as `hash`, or what a walk of it that is already
