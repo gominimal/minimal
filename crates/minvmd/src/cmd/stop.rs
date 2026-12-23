@@ -50,7 +50,7 @@ pub(crate) enum SignalStop {
 ///
 /// A signal during `Starting` aborts the boot instead: there is no guest daemon to ask, so the
 /// recorded VMM child, if any, is signalled without a quiesce and `Stopped` is written here. The
-/// main thread is in its READY wait and neither reaps the child nor returns in time, so dying by
+/// main thread is in its READY wait and leaves a child that a stop ended to this path, so dying by
 /// the signal would orphan the VMM, which holds the inherited alive lock.
 ///
 /// Everything runs against `deadline`. The guest ask gets what is left after
