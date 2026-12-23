@@ -3516,7 +3516,7 @@ fn udp_reply_frame(request: &[u8], pkt: &L4Packet, payload: &[u8]) -> Vec<u8> {
 
 /// switch → tap: read a 2-byte LE length, then that many bytes of Ethernet frame, apply the inbound
 /// ingress gate, and write the frame to the tap device. The stream is read through a buffer
-/// ([`SWITCH_READ_BUFFER`]), and every frame is still gated on its own, when it is delivered.
+/// ([`SWITCH_READ_BUFFER`]). Each frame is gated on its own, when it is delivered.
 #[expect(
     clippy::indexing_slicing,
     reason = "every `frame[..n]` is bounded by the explicit `n > frame.len()` rejection above"
@@ -7196,8 +7196,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Frames that wait in the switch's stream together are taken in one read, and each still
-    /// reaches the box whole, alone and in order. Two reads a frame slow every direction of a VM
+    /// Frames that wait in the switch's stream together are taken in one read, and each reaches
+    /// the box whole, alone and in order. Two reads a frame slow every direction of a VM
     /// box's traffic.
     #[tokio::test]
     async fn frames_waiting_together_are_taken_in_one_read() {
