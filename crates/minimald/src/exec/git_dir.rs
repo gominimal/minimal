@@ -4,8 +4,12 @@
 //! of which can name a program for git to start. The daemon runs git outside the box, so it gives git
 //! a directory the box cannot write. That directory has a configuration, hooks and attributes of its
 //! own, and links to the box's objects, refs, reflogs and index. Git opens the box's configuration at
-//! no point, so a change the box makes while a command runs has no effect either. Nor does git open
-//! a nested repository, or one the box borrows objects from, which have configurations of their own.
+//! no point, so a change the box makes to it while a command runs has no effect either. Nor does git
+//! open a nested repository, or one the box borrows objects from, which have configurations of their
+//! own.
+//!
+//! This is about programs, not about files. The links are by path, so a box that puts a link in place
+//! of `.git` or of a directory in it while a command runs still chooses where git reads and writes.
 
 use std::collections::BTreeMap;
 use std::io;
