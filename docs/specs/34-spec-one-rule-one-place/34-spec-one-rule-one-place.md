@@ -56,7 +56,7 @@ After this ships, the command line, the dashboard, the daemon, the VM program, t
     verify:   cargo nextest run -p netcore node_address_is_refused
     property: for every box rule set and every plan, a connection to the node address of the plan's box network that is not one of the openings of ORP-003 is refused
     proof:    crates/netcore/src/row.rs#theorem_node_is_never_admitted
-    <!-- the row_spec arm `dst == spec_node(plan) => RowArm::InfraPlane`, the theorem and the test are planned in #4596 and are not in the tree yet -->
+    <!-- the one opening of ORP-003 at the node address is TCP at the node's hostname proxy port; the row_spec arm that refuses the node address except there, the theorem and the test are planned in #4690 (which carries #4596) and are not in the tree yet -->
   - WHILE a box runs with an address of its own, IF an IPv6 packet leaves the box THEN THE SYSTEM SHALL refuse it, whatever its destination.
     tier:   T0
     verify: cargo nextest run -p minimald own_address_box_sends_no_ipv6
@@ -84,6 +84,11 @@ After this ships, the command line, the dashboard, the daemon, the VM program, t
   verify:   cargo nextest run -p minimald declared_openings_stay_reachable
   verify:   cargo nextest run -p minvmd declared_openings_stay_reachable_outside_vm
   <!-- S1/AC2; ubiquitous; the openings of the architecture, networking design 5.3 -->
+  - WHILE a box runs with an address of its own, WHEN it opens a TCP connection to the node address of its box network at the port of the node's hostname proxy THE SYSTEM SHALL decide the connection by the box's rules.
+    tier:     T0
+    verify:   cargo nextest run -p netcore node_proxy_port_is_decided_by_rules
+    verify:   bash scripts/session-e2e.sh proxy_refuses_like_direct
+    <!-- interim: boxes reach the hostname proxy at the node address on native and VM hosts until host-OS name resolution is deployed, and #4650 removes this opening then; the port is the node's configuration (MINVMD_NODE_PROXY_PORT for each VM boot, the shared decision's rules on native hosts), not a constant; the e2e case sends to the node address at the proxy port and expects the proxy's own 403; planned in #4690 -->
 
 - **ORP-004** IF a name on a box's allow list resolves to an address that ORP-001 or ORP-002 refuses THEN THE SYSTEM SHALL refuse the connection with the reason name it gives when the box connects to that address directly.
   tier:     T0
