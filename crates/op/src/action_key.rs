@@ -141,6 +141,10 @@ fn put_bytes(h: &mut blake3::Hasher, bytes: &[u8]) {
 /// The digest of everything about a box besides its layers that a build can see: the command
 /// environment, the user and host names, the host paths bound read-only, and whether the
 /// internal mirror layer is linked. Its contents are not hashed, only its presence.
+///
+/// The box also has a layer the sandbox writes, with `/etc/passwd` and `/etc/group`. It is made
+/// from the user name and `HOME` alone, which are both here. Bump [KEY_EPOCH] when what it is made
+/// from changes. The resolver of a box that needs DNS is the host's, and is not covered.
 #[must_use]
 pub fn box_env_digest(config: &Config, cs_mirror: bool) -> String {
     let mut h = blake3::Hasher::new_derive_key(BOX_ENV_CONTEXT);
