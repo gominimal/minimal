@@ -591,7 +591,7 @@ pub enum SubsetEntry {
 /// The subset holds a real directory where the package has the walked-through link, so a relative
 /// link beneath it can lead somewhere else: `usr/lib/cpp -> ../bin/cpp`, reached through
 /// `lib64 -> usr/lib`, is `usr/bin/cpp` in the package and would be `bin/cpp` at `lib64/cpp`. The
-/// file such a link means is taken instead of the link, and such a directory is walked.
+/// file such a link means is taken instead of the link. For a directory, everything in it is.
 pub fn subset_entries(package: &Path, globs: &[&str]) -> Result<Vec<SubsetEntry>, GlobError> {
     struct Walk<'a> {
         root: &'a Path,
@@ -599,13 +599,16 @@ pub fn subset_entries(package: &Path, globs: &[&str]) -> Result<Vec<SubsetEntry>
         matchers: Vec<globset::GlobMatcher>,
         /// The directories from the root down to the one being walked, by device and inode.
         inside: Vec<(u64, u64)>,
+        /// Whether the walk is in a directory taken in place of a link that a glob matched, so
+        /// everything in it is taken.
+        whole: bool,
         found: Vec<SubsetEntry>,
     }
 
     impl Walk<'_> {
         fn matches(&self, path: &Path) -> bool {
             let rel = path.strip_prefix(self.root).unwrap();
-            self.matchers.iter().any(|m| m.is_match(rel))
+            self.whole || self.matchers.iter().any(|m| m.is_match(rel))
         }
 
         /// Whether the link at `path`, which means `target` in the package, means it too in a tree
@@ -660,7 +663,10 @@ pub fn subset_entries(package: &Path, globs: &[&str]) -> Result<Vec<SubsetEntry>
                                     && !self.link_holds_in_subset(&path, &target)? =>
                         {
                             if target.is_dir() {
-                                self.enter(&path, true)?;
+                                let whole = std::mem::replace(&mut self.whole, matched);
+                                let walked = self.enter(&path, true);
+                                self.whole = whole;
+                                walked?;
                             } else if matched && target.is_file() {
                                 self.found.push(SubsetEntry::File(path));
                             }
@@ -684,6 +690,7 @@ pub fn subset_entries(package: &Path, globs: &[&str]) -> Result<Vec<SubsetEntry>
             .map(|glob| output_glob(glob))
             .collect::<Result<_, _>>()?,
         inside: Vec::new(),
+        whole: false,
         found: Vec::new(),
     };
     walk.enter(package, false)?;

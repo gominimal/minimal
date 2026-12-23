@@ -309,4 +309,44 @@ mod tests {
         // at its own path the link is kept, though the subset leaves its target out
         assert_eq!(target("usr/lib/cpp").unwrap(), Path::new("../bin/cpp"));
     }
+
+    /// The glob matches the link and nothing beneath it, and the link would lead elsewhere from
+    /// `lib64/`, so the subset takes the whole directory it means.
+    #[test]
+    fn a_directory_link_that_is_not_kept_brings_the_whole_directory() {
+        let pkg = TempDir::new().unwrap();
+        let p = pkg.path();
+        for dir in ["usr/lib", "usr/share/data/sub"] {
+            std::fs::create_dir_all(p.join(dir)).unwrap();
+        }
+        std::fs::write(p.join("usr/share/data/d"), b"data").unwrap();
+        std::fs::write(p.join("usr/share/data/sub/e"), b"deep").unwrap();
+        std::fs::write(p.join("usr/share/other"), b"other").unwrap();
+        let link = |target: &str, at: &str| std::os::unix::fs::symlink(target, p.join(at)).unwrap();
+        link("usr/lib", "lib64");
+        link("../share/data", "usr/lib/data");
+        link("d", "usr/share/data/near");
+        link("../other", "usr/share/data/far");
+
+        let dg = one_package(&[("lib64", "lib64/*")]);
+        let (_cache, out) = build_subset(&dg, p, &["lib64"]);
+        let data = out.path().join("lib64/data");
+
+        assert_eq!(std::fs::read(data.join("d")).unwrap(), b"data");
+        assert_eq!(std::fs::read(data.join("sub/e")).unwrap(), b"deep");
+        assert_eq!(
+            std::fs::read_link(data.join("near")).unwrap(),
+            Path::new("d")
+        );
+        // out of the directory, `../other` would mean `lib64/other`
+        assert!(
+            std::fs::symlink_metadata(data.join("far"))
+                .unwrap()
+                .is_file()
+        );
+        assert_eq!(std::fs::read(data.join("far")).unwrap(), b"other");
+        // nothing the link does not mean comes along
+        assert!(!out.path().join("lib64/other").exists());
+        assert!(!out.path().join("usr").exists());
+    }
 }
