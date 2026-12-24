@@ -21,6 +21,9 @@ trait SpecEncoder {
     fn index(&mut self, idx: usize);
     fn number(&mut self, n: f64);
     fn target(&mut self, target: &Target);
+    /// Ends a variable-length group: one command's argv, a list or a map. The legacy encoding
+    /// writes nothing here, which is why it cannot tell `[[a, b], [c]]` from `[[a], [b, c]]`.
+    fn close(&mut self) {}
     fn finish(self) -> SpecHash;
 }
 
@@ -55,6 +58,83 @@ impl SpecEncoder for LegacyEncoder {
     fn finish(self) -> SpecHash {
         SpecHash(self.h.finalize())
     }
+}
+
+/// Frames every call: a one-byte kind, then the length of the content as a u64 LE, then the
+/// content, and writes group ends. No two different sequences of calls give the same bytes.
+struct FramedEncoder {
+    h: Hasher,
+}
+
+impl FramedEncoder {
+    fn new(context: &str) -> Self {
+        Self {
+            h: Hasher::new_derive_key(context),
+        }
+    }
+
+    fn framed(&mut self, kind: u8, content: &[u8]) {
+        self.h.update(&[kind]);
+        self.h.update(&(content.len() as u64).to_le_bytes());
+        self.h.update(content);
+    }
+}
+
+impl SpecEncoder for FramedEncoder {
+    fn tag(&mut self, tag: &[u8]) {
+        self.framed(b't', tag);
+    }
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.framed(b'b', bytes);
+    }
+    fn index(&mut self, idx: usize) {
+        self.framed(b'i', &(idx as u64).to_le_bytes());
+    }
+    fn number(&mut self, n: f64) {
+        self.framed(b'n', &n.to_le_bytes());
+    }
+    fn target(&mut self, target: &Target) {
+        let mut h = Hasher::new();
+        target.hash_to(&mut h);
+        self.framed(b'T', h.finalize().as_bytes());
+    }
+    fn close(&mut self) {
+        self.h.update(b".");
+    }
+    fn finish(self) -> SpecHash {
+        SpecHash(self.h.finalize())
+    }
+}
+
+/// The digest of a build spec's own fields, with every field framed.
+///
+/// It covers what [SpecHasher::hash] encodes for the spec itself (name, commands, build args,
+/// sources and local files, outputs, target, needs) and the names of its runtime dependencies,
+/// with the outputs of a subset. It does not walk the spec's dependencies or include their spec
+/// hashes, so a change to a dependency's recipe leaves it unchanged. An action key pairs it with
+/// the content of what the build box mounts.
+///
+/// `None` when `bsr` or one of its runtime dependencies is not in `graph`.
+pub fn own_spec_digest(graph: &Graph, bsr: &BuildSpecRef) -> Option<blake3::Hash> {
+    let spec = graph.get(bsr)?;
+    let mut enc = FramedEncoder::new("minimal own spec digest v1");
+    build_attrs_hash(spec, &mut enc);
+
+    enc.tag(b"-runtime deps");
+    for dep in spec.runtime_deps.iter() {
+        let (from, outputs) = match dep {
+            RuntimeDep::Build(bsr) => (bsr, None),
+            RuntimeDep::Subset(si) => (&si.from, Some(&si.outputs)),
+        };
+        enc.bytes(graph.get(from)?.name.as_bytes());
+        if let Some(outputs) = outputs {
+            enc.tag(b"ss");
+            outputs.iter().for_each(|o| enc.bytes(o.as_bytes()));
+            enc.close();
+        }
+    }
+    enc.close();
+    Some(enc.finish().0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +341,7 @@ fn build_attrs_hash<E: SpecEncoder>(spec: &BuildSpec, enc: &mut E) {
     }
     for cmd in &spec.cmds {
         cmd.iter().for_each(|e| enc.bytes(e.as_bytes()));
+        enc.close();
     }
     if let Some(build_args) = &spec.build_args
         && !build_args.is_empty()
@@ -324,6 +405,7 @@ fn build_attrvalue_hash<E: SpecEncoder>(v: &AttrValue, enc: &mut E) {
             if !v.is_empty() {
                 v.iter().for_each(|av| build_attrvalue_hash(av, enc));
             }
+            enc.close();
         }
         AttrValue::Map(m) => {
             enc.tag(b"m");
@@ -333,6 +415,7 @@ fn build_attrvalue_hash<E: SpecEncoder>(v: &AttrValue, enc: &mut E) {
                     build_attrvalue_hash(av, enc);
                 });
             }
+            enc.close();
         }
         AttrValue::EnumVariant(name, v) => {
             enc.tag(b"ev");
@@ -782,6 +865,93 @@ mod tests {
             ))
             .unwrap(),
         );
+    }
+
+    /// A graph with `top`, which builds with `dep` and runs with `rt`. `dep` runs `dep_cmd`.
+    fn top_with_deps(dep_cmd: &str, rt_name: &str) -> (Graph, BuildSpecRef) {
+        let mut g = Graph::new();
+        let dep = g.insert_build(BuildSpec {
+            name: "dep".into(),
+            cmds: vec![vec![dep_cmd.into()]],
+            ..Default::default()
+        });
+        let rt = g.insert_build(BuildSpec {
+            name: rt_name.into(),
+            ..Default::default()
+        });
+        let top = g.insert_build(BuildSpec {
+            name: "top".into(),
+            cmds: vec![vec!["make".into(), "install".into()]],
+            build_deps: [BuildDep::Build(dep)].into_iter().collect(),
+            runtime_deps: [RuntimeDep::Build(rt)].into_iter().collect(),
+            ..Default::default()
+        });
+        (g, top)
+    }
+
+    #[test]
+    fn own_spec_digest_ignores_a_dependency_recipe_change() {
+        let (g1, top1) = top_with_deps("./configure", "rt");
+        let (g2, top2) = top_with_deps("./configure --fast", "rt");
+
+        assert_ne!(SpecHasher::hash(&g1, &top1), SpecHasher::hash(&g2, &top2));
+        assert_eq!(
+            own_spec_digest(&g1, &top1).unwrap(),
+            own_spec_digest(&g2, &top2).unwrap()
+        );
+    }
+
+    #[test]
+    fn own_spec_digest_names_runtime_deps() {
+        let (g1, top1) = top_with_deps("./configure", "rt");
+        let (g2, top2) = top_with_deps("./configure", "other-rt");
+        assert_ne!(
+            own_spec_digest(&g1, &top1).unwrap(),
+            own_spec_digest(&g2, &top2).unwrap()
+        );
+    }
+
+    #[test]
+    fn own_spec_digest_changes_with_the_spec_itself() {
+        let mut g = Graph::new();
+        let a = representative_spec(&mut g);
+        let mut changed = g.get(&a).unwrap().clone();
+        changed.cmds = vec![vec!["something".into(), "else".into()]];
+        let b = g.insert_build(changed);
+        assert_ne!(
+            own_spec_digest(&g, &a).unwrap(),
+            own_spec_digest(&g, &b).unwrap()
+        );
+        // Stable for the same spec.
+        assert_eq!(
+            own_spec_digest(&g, &a).unwrap(),
+            own_spec_digest(&g, &a).unwrap()
+        );
+    }
+
+    #[test]
+    fn own_spec_digest_frames_command_boundaries() {
+        let mut g = Graph::new();
+        let split_after_b = g.insert_build(BuildSpec {
+            name: "x".into(),
+            cmds: vec![vec!["a".into(), "b".into()], vec!["c".into()]],
+            ..Default::default()
+        });
+        let split_after_a = g.insert_build(BuildSpec {
+            name: "x".into(),
+            cmds: vec![vec!["a".into()], vec!["b".into(), "c".into()]],
+            ..Default::default()
+        });
+        let joined = g.insert_build(BuildSpec {
+            name: "x".into(),
+            cmds: vec![vec!["ab".into(), "c".into()]],
+            ..Default::default()
+        });
+        let digests =
+            [split_after_b, split_after_a, joined].map(|s| own_spec_digest(&g, &s).unwrap());
+        assert_ne!(digests[0], digests[1]);
+        assert_ne!(digests[0], digests[2]);
+        assert_ne!(digests[1], digests[2]);
     }
 
     #[test]

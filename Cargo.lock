@@ -4958,6 +4958,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "blake3",
  "common",
  "decode",
  "flate2",

@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::{
     Backend, Deliverable, DeliverableInner, DeliverableRef, DeliverableState, Orchestrator,
@@ -13,7 +15,8 @@ use lcache::{Cache, CacheErr, DirCacheEntry, EntryMeta, LocalDir, MetaInner, Pen
 use op::{Runnable, SourceFetcher};
 use ot::OpTracker;
 use rcache::RemoteCache;
-use tokio::sync::Semaphore;
+use sandbox::config::LayerName;
+use tokio::sync::{OnceCell, Semaphore};
 
 use crate::Error;
 
@@ -140,6 +143,7 @@ pub struct LocalBackend<SF: SourceFetcher + 'static> {
     /// The build boxes of the box these builds run for, if any.
     /// Every spec build this backend schedules runs in one of them.
     pub(crate) build_boxes: Option<std::sync::Arc<dyn op::BuildBoxes>>,
+    pub(crate) tree_digests: TreeDigestWalks,
 }
 
 impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
@@ -153,11 +157,12 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
         shared_hnd: &mut SharedHandle<Self>,
         state_hnd: &mut StateHandle<Self>,
     ) -> Result<Self::Artifact, Error> {
-        let (dep_paths, breaker_build, cost, depended_on_by) = {
+        let record_action_key = op::action_key::record_action_key_enabled();
+        let (dep_layers, breaker_build, cost, depended_on_by) = {
             let s = state_hnd.lock().await;
             // Each layer keeps what it is (package, subset outputs, hash), so the sandbox can
             // link it by name: its path is a temporary directory when it was made in this run.
-            let dep_paths: Vec<(BuildSpecRef, Vec<String>, SpecHash, PathBuf)> = dependencies
+            let dep_layers: Vec<DepLayer> = dependencies
                 .into_iter()
                 .map(|dr| match s.get(&dr).unwrap() {
                     Deliverable {
@@ -169,16 +174,7 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                             Either::Left((pd, _meta)) => pd.path().to_path_buf(),
                             Either::Right(c) => c.path().to_path_buf(),
                         };
-                        let (bsr, outputs, hash) = match inner {
-                            DeliverableInner::Build { bsr, spec_hash, .. }
-                            | DeliverableInner::CacheFill { bsr, spec_hash } => {
-                                (*bsr, Vec::new(), spec_hash.clone())
-                            }
-                            DeliverableInner::Subset {
-                                subset, spec_hash, ..
-                            } => (subset.from, subset.outputs.to_vec(), spec_hash.clone()),
-                        };
-                        (bsr, outputs, hash, path)
+                        DepLayer::new(path, inner, a)
                     }
                     _ => unreachable!(),
                 })
@@ -195,7 +191,7 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                 };
             drop(s);
 
-            (dep_paths, breaker_build, cost, depended_on_by)
+            (dep_layers, breaker_build, cost, depended_on_by)
         };
         // Dropping the guard hands the lock to the next waiter and wakes it into this worker's
         // LIFO slot, which no other worker steals, so it runs only once this poll returns. What
@@ -203,6 +199,8 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
         // before its first await parks, so yield first: otherwise every build queued on the lock,
         // and every finished build waiting to mark itself complete, waits behind this hydrate.
         tokio::task::yield_now().await;
+        let (override_deps, action_key_layers) =
+            named_dep_layers(shared_hnd, dep_layers, record_action_key).await;
 
         let shared_hnd2 = shared_hnd.clone();
         let artifact = async move {
@@ -226,13 +224,6 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                 })
                 .ok();
             });
-            let override_deps = dep_paths
-                .into_iter()
-                .map(|(dep, outputs, hash, path)| {
-                    let name = op::layer_name(&shared.graph, &dep, Some(&outputs[..]), &hash);
-                    (name, path)
-                })
-                .collect();
             let mut b = op::SpecBuild {
                 override_deps: Some(override_deps),
                 spec: &bsr,
@@ -260,6 +251,7 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                     )
                 }),
                 patched: false,
+                action_key_layers,
             };
 
             // The run ends the build box when the build ends, and also when
@@ -293,10 +285,10 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
         }
         .await?;
 
-        {
+        let built = {
             let shared = shared_hnd.inner().read().await;
             let build = shared.graph.get(&bsr).unwrap();
-            Ok(Either::Left((
+            Either::Left((
                 artifact.outputs,
                 EntryMeta {
                     breaker_build,
@@ -305,8 +297,9 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                     build_ms: Some(artifact.build_ms),
                     ..Default::default()
                 },
-            )))
-        }
+            ))
+        };
+        Ok(with_tree_digest(built).await)
     }
 
     async fn cache_hydrate(
@@ -326,7 +319,7 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
         }
 
         let shared_hnd2 = shared_hnd.clone();
-        async move {
+        let res = async move {
             let shared = shared_hnd2.inner().read().await;
             let sema = shared.fetch_semaphore.acquire().await;
             let res = if let Some(remote_cache) = shared.backend.remote_cache.as_ref() {
@@ -371,7 +364,11 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
             drop(shared);
             res
         }
-        .await
+        .await;
+        match res {
+            Ok(fetched) => Ok(with_tree_digest(fetched).await),
+            Err(e) => Err(e),
+        }
     }
 
     async fn materialize_subset(
@@ -427,7 +424,7 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
         let subset_spec = subset.as_spec(&shared.graph);
         drop(shared);
 
-        Ok(Either::Left((
+        Ok(with_tree_digest(Either::Left((
             pending_dir,
             EntryMeta {
                 inner: MetaInner::Subset(subset_spec),
@@ -435,7 +432,161 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                 ..Default::default()
             },
         )))
+        .await)
     }
+}
+
+type Artifact = Either<(PendingDir, EntryMeta), DirCacheEntry<LocalDir>>;
+
+/// With [op::action_key::RECORD_ACTION_KEY_ENV] on, an artifact made in this run gets its tree
+/// digest in its metadata, so the builds that mount it can name its content and finalizing it
+/// does not walk it again. An entry already in the cache is left as it is.
+async fn with_tree_digest(artifact: Artifact) -> Artifact {
+    match artifact {
+        Either::Left((pd, mut meta))
+            if meta.tree_digest.is_none() && op::action_key::record_action_key_enabled() =>
+        {
+            meta.tree_digest = op::action_key::tree_digest_of_dir(pd.path().to_path_buf()).await;
+            Either::Left((pd, meta))
+        }
+        other => other,
+    }
+}
+
+/// One walk of an entry's tree: the digest, or `None` when the walk failed.
+type TreeDigestWalk = Arc<OnceCell<Option<String>>>;
+
+/// The walks now running for the tree digests of cache entries. Builds that mount the same entry
+/// at once share one walk of it. A later build finds the digest in the entry's metadata.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TreeDigestWalks(Arc<Mutex<HashMap<SpecHash, TreeDigestWalk>>>);
+
+impl TreeDigestWalks {
+    /// What `walk` gives for the entry cached as `hash`, or what a walk of it that is already
+    /// running gives.
+    async fn get(
+        &self,
+        hash: &SpecHash,
+        walk: impl Future<Output = Option<String>>,
+    ) -> Option<String> {
+        let running = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let cell = running().entry(hash.clone()).or_default().clone();
+        cell.get_or_init(|| async {
+            let digest = walk.await;
+            running().remove(hash);
+            digest
+        })
+        .await
+        .clone()
+    }
+}
+
+/// A dependency layer of a build: where it is, what it is, and what the action key needs of it.
+struct DepLayer {
+    path: PathBuf,
+    bsr: BuildSpecRef,
+    /// The outputs of a subset, sorted; empty for a whole package.
+    outputs: Vec<String>,
+    spec_hash: SpecHash,
+    /// The tree digest an artifact made in this run carries.
+    recorded: Option<String>,
+    /// The layer is an entry of the local cache, not an artifact made in this run.
+    in_cache: bool,
+}
+
+impl DepLayer {
+    fn new(path: PathBuf, inner: &DeliverableInner, artifact: &Artifact) -> Self {
+        let (bsr, spec_hash, mut outputs) = match inner {
+            DeliverableInner::Build { bsr, spec_hash, .. }
+            | DeliverableInner::CacheFill { bsr, spec_hash } => (*bsr, spec_hash.clone(), vec![]),
+            DeliverableInner::Subset {
+                subset, spec_hash, ..
+            } => (subset.from, spec_hash.clone(), subset.outputs.to_vec()),
+        };
+        outputs.sort();
+        let (recorded, in_cache) = match artifact {
+            Either::Left((_pd, meta)) => (meta.tree_digest.clone(), false),
+            Either::Right(_) => (None, true),
+        };
+        Self {
+            path,
+            bsr,
+            outputs,
+            spec_hash,
+            recorded,
+            in_cache,
+        }
+    }
+}
+
+/// Names each dependency layer of a build (`op::layer_name`). The sandbox links named layers in
+/// name order, and the action key records them in that order, so both use these names.
+///
+/// With `record` set, also gives each layer's tree digest, by name. A cache entry without a
+/// recorded digest gets one computed and recorded. A layer whose digest cannot be had is left
+/// out, and the build then has no action key.
+async fn named_dep_layers<SF: SourceFetcher + 'static>(
+    shared_hnd: &SharedHandle<LocalBackend<SF>>,
+    layers: Vec<DepLayer>,
+    record: bool,
+) -> (
+    Vec<(LayerName, PathBuf)>,
+    Option<HashMap<LayerName, String>>,
+) {
+    let (record_in, named) = {
+        let shared = shared_hnd.inner().read().await;
+        let named: Vec<_> = layers
+            .into_iter()
+            .map(|l| {
+                let name =
+                    op::layer_name(&shared.graph, &l.bsr, Some(&l.outputs[..]), &l.spec_hash);
+                (name, l)
+            })
+            .collect();
+        let record_in = record.then(|| (shared.cache.clone(), shared.backend.tree_digests.clone()));
+        (record_in, named)
+    };
+    let override_deps = named
+        .iter()
+        .map(|(name, layer)| (name.clone(), layer.path.clone()))
+        .collect();
+    let Some((cache, walks)) = record_in else {
+        return (override_deps, None);
+    };
+
+    let mut digests = HashMap::with_capacity(named.len());
+    for (name, layer) in named {
+        let tree_digest = match layer.recorded {
+            Some(digest) => Some(digest),
+            None if layer.in_cache => {
+                let cache = cache.clone();
+                let hash = layer.spec_hash.clone();
+                let walk = async {
+                    match tokio::task::spawn_blocking(move || cache.tree_digest_of(&hash)).await {
+                        Ok(Ok(digest)) => Some(digest),
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                layer = %name,
+                                error = %err,
+                                "could not compute a cached layer's tree digest"
+                            );
+                            None
+                        }
+                        Err(err) => {
+                            tracing::warn!(layer = %name, error = %err, "tree digest task failed");
+                            None
+                        }
+                    }
+                };
+                walks.get(&layer.spec_hash, walk).await
+            }
+            None => op::action_key::tree_digest_of_dir(layer.path).await,
+        };
+        if let Some(digest) = tree_digest {
+            digests.insert(name, digest);
+        }
+    }
+    (override_deps, Some(digests))
 }
 
 impl<SF: SourceFetcher> LocalBackend<SF> {
@@ -465,6 +616,7 @@ impl<SF: SourceFetcher> LocalBackend<SF> {
                 ot,
                 cancel,
                 build_boxes,
+                tree_digests: TreeDigestWalks::default(),
             },
             graph,
             cache,
@@ -509,5 +661,37 @@ impl<SF: SourceFetcher> LocalBackend<SF> {
                 .collect(),
             result,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn builds_that_need_an_entrys_digest_at_once_share_one_walk() {
+        let walks = TreeDigestWalks::default();
+        let hash = SpecHash::from_bytes([7; 32]);
+        let started = &AtomicUsize::new(0);
+        let walk = |result: Option<&'static str>| async move {
+            started.fetch_add(1, Ordering::Relaxed);
+            // Lets every other build ask before the walk ends.
+            tokio::task::yield_now().await;
+            result.map(str::to_string)
+        };
+
+        let got =
+            futures::future::join_all((0..8).map(|_| walks.get(&hash, walk(Some("v1:a"))))).await;
+        assert_eq!(got, vec![Some("v1:a".to_string()); 8]);
+        assert_eq!(started.load(Ordering::Relaxed), 1);
+
+        // Nothing is kept once the walk has ended: the entry can have been replaced since.
+        assert_eq!(walks.get(&hash, walk(None)).await, None);
+        assert_eq!(
+            walks.get(&hash, walk(Some("v1:b"))).await.as_deref(),
+            Some("v1:b")
+        );
+        assert_eq!(started.load(Ordering::Relaxed), 3);
     }
 }
