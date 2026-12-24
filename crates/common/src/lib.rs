@@ -521,89 +521,182 @@ impl From<std::io::Error> for GlobError {
     }
 }
 
-/// Enumerates files which match the given glob within the given directory.
-/// Symlinked directories are followed, so a file under `lib64 -> lib` matches at both paths. A
-/// link to a directory the walk is already inside (`a -> .`) is not entered again. For a tree a
-/// build wrote, use [`match_files_for_glob_no_follow`].
-pub fn match_files_for_glob(dir: &Path, glob: &str) -> Result<Vec<PathBuf>, GlobError> {
-    match_files_for_glob_with(dir, glob, true)
+/// The device and inode of the directory at `path`, through any link.
+fn dir_id(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = std::fs::metadata(path)?;
+    Ok((m.dev(), m.ino()))
 }
 
-/// [`match_files_for_glob`] that does not descend into a symlinked directory. A symlinked file
-/// still matches.
-pub fn match_files_for_glob_no_follow(dir: &Path, glob: &str) -> Result<Vec<PathBuf>, GlobError> {
-    match_files_for_glob_with(dir, glob, false)
-}
-
-fn match_files_for_glob_with(
-    dir: &Path,
-    glob: &str,
-    follow_symlinked_dirs: bool,
-) -> Result<Vec<PathBuf>, GlobError> {
-    let mut results = Vec::new();
-
-    let matcher = globset::GlobBuilder::new(glob)
+/// Compiles an output glob: `*` stays within one directory, and `{a,}` may be empty.
+pub fn output_glob(glob: &str) -> Result<globset::GlobMatcher, GlobError> {
+    Ok(globset::GlobBuilder::new(glob)
         .literal_separator(true)
         .empty_alternates(true)
         .build()?
-        .compile_matcher();
+        .compile_matcher())
+}
 
-    /// The device and inode of the directory at `path`, through any link.
-    fn dir_id(path: &Path) -> Result<(u64, u64), GlobError> {
-        use std::os::unix::fs::MetadataExt as _;
-        let m = std::fs::metadata(path)?;
-        Ok((m.dev(), m.ino()))
-    }
-
-    // `inside` holds the directories from the root down to `dir`. A link back to any of them is a
-    // loop and is not entered.
+/// Enumerates files which match the given glob within the given directory. A symlinked directory
+/// is not entered. A symlinked file matches.
+pub fn match_files_for_glob_no_follow(dir: &Path, glob: &str) -> Result<Vec<PathBuf>, GlobError> {
+    // A walk that enters no link cannot loop.
     fn walk_dir(
         dir: &Path,
         root_dir: &Path,
         matcher: &globset::GlobMatcher,
-        follow: bool,
-        inside: &mut Vec<(u64, u64)>,
         results: &mut Vec<PathBuf>,
     ) -> Result<(), GlobError> {
-        let entries = std::fs::read_dir(dir)?;
-
-        for entry in entries {
+        for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-
             let path = entry.path();
-            let subset = path.strip_prefix(root_dir).unwrap();
-            // a symlinked directory is a directory only to the walk that follows links
-            let descend = if follow {
-                path.is_dir()
-            } else {
-                entry.file_type()?.is_dir()
-            };
-            if path.is_file() && matcher.is_match(subset) {
+            if entry.file_type()?.is_dir() {
+                walk_dir(&path, root_dir, matcher, results)?;
+            } else if path.is_file() && matcher.is_match(path.strip_prefix(root_dir).unwrap()) {
                 results.push(path);
-            } else if descend {
-                let id = dir_id(&path)?;
-                if inside.contains(&id) {
-                    continue;
-                }
-                inside.push(id);
-                walk_dir(&path, root_dir, matcher, follow, inside, results)?;
-                inside.pop();
             }
         }
-
         Ok(())
     }
 
-    let mut inside = vec![dir_id(dir)?];
-    walk_dir(
-        dir,
-        dir,
-        &matcher,
-        follow_symlinked_dirs,
-        &mut inside,
-        &mut results,
-    )?;
+    let mut results = Vec::new();
+    walk_dir(dir, dir, &output_glob(glob)?, &mut results)?;
     Ok(results)
+}
+
+/// A path [`subset_entries`] takes from a package.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SubsetEntry {
+    /// The contents of the file at this path, read through a link if it is one.
+    File(PathBuf),
+    /// The symlink at this path, with the target it has.
+    Link(PathBuf),
+}
+
+/// What a subset with these output `globs` takes from the package tree at `package`, sorted: each
+/// regular file and each symlink whose path (relative to `package`) a glob matches.
+///
+/// A symlink is taken as a link, whatever it points at: a file, a directory, a path outside the
+/// package (absolute or `../`), or nothing. Its target is kept verbatim, so a link to a file the
+/// subset leaves out, or to one outside the package, resolves in a box only if another layer
+/// ships the target, as the same link in the package's full layer does. Nothing outside the
+/// package is read, so a link to the host's `/usr/lib` cannot pull host files into the subset.
+/// `op::SubsetBuild` warns of each link to a file of the package that the subset leaves out.
+///
+/// A real directory is walked. A link to a directory whose own path no glob matches is walked
+/// through as well, so a glob naming files beneath `lib64 -> lib` still takes them (as copies
+/// under `lib64/`), but only when the link resolves to a directory inside `package`; one pointing
+/// outside the package is skipped. A directory link back to a directory the walk is already
+/// inside is not entered again.
+///
+/// The subset holds a real directory where the package has the walked-through link, so a relative
+/// link beneath it can lead somewhere else: `usr/lib/cpp -> ../bin/cpp`, reached through
+/// `lib64 -> usr/lib`, is `usr/bin/cpp` in the package and would be `bin/cpp` at `lib64/cpp`. The
+/// file such a link means is taken instead of the link. For a directory, everything in it is.
+pub fn subset_entries(package: &Path, globs: &[&str]) -> Result<Vec<SubsetEntry>, GlobError> {
+    struct Walk<'a> {
+        root: &'a Path,
+        root_canonical: PathBuf,
+        matchers: Vec<globset::GlobMatcher>,
+        /// The directories from the root down to the one being walked, by device and inode.
+        inside: Vec<(u64, u64)>,
+        /// Whether the walk is in a directory taken in place of a link that a glob matched, so
+        /// everything in it is taken.
+        whole: bool,
+        found: Vec<SubsetEntry>,
+    }
+
+    impl Walk<'_> {
+        fn matches(&self, path: &Path) -> bool {
+            let rel = path.strip_prefix(self.root).unwrap();
+            self.whole || self.matchers.iter().any(|m| m.is_match(rel))
+        }
+
+        /// Whether the link at `path`, which means `target` in the package, means it too in a tree
+        /// where every directory above `path` is a real one.
+        fn link_holds_in_subset(&self, path: &Path, target: &Path) -> std::io::Result<bool> {
+            let written = std::fs::read_link(path)?;
+            if written.is_absolute() {
+                return Ok(true);
+            }
+            let mut from_subset = path.parent().unwrap().to_path_buf();
+            for part in written.components() {
+                match part {
+                    std::path::Component::ParentDir if from_subset == self.root => {
+                        return Ok(false);
+                    }
+                    std::path::Component::ParentDir => {
+                        from_subset.pop();
+                    }
+                    part => from_subset.push(part),
+                }
+            }
+            Ok(std::fs::canonicalize(from_subset).is_ok_and(|to| to == target))
+        }
+
+        fn enter(&mut self, dir: &Path, through_link: bool) -> std::io::Result<()> {
+            let id = dir_id(dir)?;
+            if self.inside.contains(&id) {
+                return Ok(());
+            }
+            self.inside.push(id);
+            let walked = self.walk(dir, through_link);
+            self.inside.pop();
+            walked
+        }
+
+        fn walk(&mut self, dir: &Path, through_link: bool) -> std::io::Result<()> {
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    self.enter(&path, through_link)?;
+                } else if kind.is_symlink() {
+                    let target = std::fs::canonicalize(&path)
+                        .ok()
+                        .filter(|target| target.starts_with(&self.root_canonical));
+                    let matched = self.matches(&path);
+                    match target {
+                        Some(target)
+                            if !matched
+                                || through_link
+                                    && !self.link_holds_in_subset(&path, &target)? =>
+                        {
+                            if target.is_dir() {
+                                let whole = std::mem::replace(&mut self.whole, matched);
+                                let walked = self.enter(&path, true);
+                                self.whole = whole;
+                                walked?;
+                            } else if matched && target.is_file() {
+                                self.found.push(SubsetEntry::File(path));
+                            }
+                        }
+                        _ if matched => self.found.push(SubsetEntry::Link(path)),
+                        _ => {}
+                    }
+                } else if kind.is_file() && self.matches(&path) {
+                    self.found.push(SubsetEntry::File(path));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut walk = Walk {
+        root: package,
+        root_canonical: std::fs::canonicalize(package)?,
+        matchers: globs
+            .iter()
+            .map(|glob| output_glob(glob))
+            .collect::<Result<_, _>>()?,
+        inside: Vec::new(),
+        whole: false,
+        found: Vec::new(),
+    };
+    walk.enter(package, false)?;
+    walk.found.sort();
+    Ok(walk.found)
 }
 
 pub fn synth_dns_config(p: &Path) -> Result<(), io::Error> {
@@ -1052,7 +1145,7 @@ mod tests {
     /// Without the loop check, `loop -> .` and `bin/up -> ..` double the walk at each level up to
     /// the kernel's 40-link limit.
     #[test]
-    fn the_glob_walk_keeps_sibling_links_and_ends_a_loop() {
+    fn the_subset_walk_goes_through_sibling_links_and_ends_a_loop() {
         let t = tempfile::tempdir().unwrap();
         let r = t.path();
         std::fs::create_dir_all(r.join("usr/lib")).unwrap();
@@ -1062,15 +1155,12 @@ mod tests {
         std::os::unix::fs::symlink("lib", r.join("usr/lib64")).unwrap();
         std::os::unix::fs::symlink(".", r.join("loop")).unwrap();
         std::os::unix::fs::symlink("..", r.join("bin/up")).unwrap();
-        let mut got = match_files_for_glob(r, "**/*").unwrap();
-        got.sort();
+        // a glob that names no link, so the walk goes through each of them
+        let got = subset_entries(r, &["{bin,loop/bin,bin/up/bin}/x", "**/libfoo.so.1"]).unwrap();
         assert_eq!(
             got,
-            vec![
-                r.join("bin/x"),
-                r.join("usr/lib/libfoo.so.1"),
-                r.join("usr/lib64/libfoo.so.1"),
-            ]
+            ["bin/x", "usr/lib/libfoo.so.1", "usr/lib64/libfoo.so.1",]
+                .map(|p| SubsetEntry::File(r.join(p)))
         );
     }
 
@@ -1084,9 +1174,6 @@ mod tests {
         let mut got = match_files_for_glob_no_follow(t.path(), "**/*").unwrap();
         got.sort();
         assert_eq!(got, vec![t.path().join("bin/x"), t.path().join("y")]);
-        let mut following = match_files_for_glob(t.path(), "**/*").unwrap();
-        following.sort();
-        assert_eq!(following, got, "the following walk entered the loop");
     }
 
     #[test]

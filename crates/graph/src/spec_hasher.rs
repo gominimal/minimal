@@ -370,7 +370,9 @@ impl SubsetHasher {
     /// Computes the [SpecHash] of the given [SubsetSpec].
     pub fn hash(subset_spec: &SubsetSpec) -> SpecHash {
         let mut enc = LegacyEncoder::new();
-        enc.tag(b"subset");
+        // Subset hashes name entries of the local cache only and enter no spec hash. Change this
+        // tag whenever a subset's contents change for the same package, so each is cut again.
+        enc.tag(b"subset, links kept");
         for (spec, sorted_outputs) in subset_spec.iter_components() {
             enc.bytes(spec.as_bytes());
             for output in sorted_outputs {
@@ -790,7 +792,7 @@ mod tests {
         // println!("{}", SubsetHasher::hash_single(&g, &a, vec!["uwu_tool", "something"]).0.to_hex());
         assert_eq!(
             SubsetHasher::hash_single(&g, &a, vec!["uwu_tool", "something"]),
-            SpecHash::from_hex("c5c005aebf5871b30387126e5052e48206f19112fb9d2c5127c5303195726780")
+            SpecHash::from_hex("f3a0667023378c8d1bfcd26b000d5ea7dd6ad7f3c41a18398ce62a137a0e6b36")
                 .unwrap(),
         );
     }
