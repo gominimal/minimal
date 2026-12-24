@@ -127,6 +127,9 @@ impl FileCache {
     }
 
     /// Reads a file at the given directory with the given hash and file base of the URL.
+    ///
+    /// This hashes the whole file and blocks the calling thread; async code calls
+    /// [Self::read_cached_async] instead.
     pub fn read_cached(
         &self,
         filename: &str,
@@ -154,8 +157,35 @@ impl FileCache {
         }
     }
 
+    /// [Self::read_cached] on tokio's blocking pool, so hashing a large cached file does not hold
+    /// an async worker thread. The check and its errors are the same.
+    pub async fn read_cached_async(
+        &self,
+        filename: &str,
+        sha256: &str,
+    ) -> Result<Option<PathBuf>, FileCacheError> {
+        let cache = self.clone();
+        let (filename, sha256) = (filename.to_owned(), sha256.to_owned());
+        off_worker(move || cache.read_cached(&filename, &sha256)).await
+    }
+
+    /// [Self::adopt] on tokio's blocking pool: the copy, the hash and the `sync_all` do not hold
+    /// an async worker thread. The check and its errors are the same.
+    pub async fn adopt_async(
+        &self,
+        filename: &str,
+        sha256: &str,
+        from: &std::path::Path,
+    ) -> Result<PathBuf, FileCacheError> {
+        let cache = self.clone();
+        let (filename, sha256, from) = (filename.to_owned(), sha256.to_owned(), from.to_owned());
+        off_worker(move || cache.adopt(&filename, &sha256, &from)).await
+    }
+
     /// Moves the file at `from` into the cache with the given filename and hash, after checking its
     /// SHA-256. A mismatch leaves the cache as it was.
+    ///
+    /// This blocks the calling thread; async code calls [Self::adopt_async] instead.
     ///
     /// # Errors
     ///
@@ -198,6 +228,11 @@ impl FileCache {
     /// matches, so readers see either nothing or the whole verified file. `sha256` must be the
     /// lowercase hexadecimal digest.
     ///
+    /// The file work (writes, hashing, `sync_all`, the rename) runs on tokio's blocking pool, in
+    /// batches of [WRITE_BATCH] bytes, so it does not hold an async worker thread. Dropping the
+    /// future before it returns removes the temp file and leaves the cache as it was, except that
+    /// once the final step has started it still publishes the verified file.
+    ///
     /// # Errors
     ///
     /// Returns `Either::Right` for response stream errors. Returns `Either::Left` for
@@ -217,64 +252,123 @@ impl FileCache {
     {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = self.sha_dir(sha256).map_err(Either::Left)?;
+        let cache = self.clone();
+        let want = sha256.to_owned();
+        let (dir, tmp) = off_worker(move || {
+            let dir = cache.sha_dir(&want)?;
+            // Dropping `tmp` on any early return removes the temp file. The prefix is fixed rather
+            // than derived from `filename`, so a filename near NAME_MAX still fits.
+            let tmp = tempfile::Builder::new()
+                .prefix(".dl.")
+                .suffix(".part")
+                .permissions(fs::Permissions::from_mode(0o666))
+                .tempfile_in(&dir)?;
+            Ok((dir, tmp))
+        })
+        .await
+        .map_err(Either::Left)?;
         let cached_path = dir.join(filename);
 
-        // Dropping `tmp` on any early return removes the temp file. The prefix is fixed rather than
-        // derived from `filename`, so a filename near NAME_MAX still fits.
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".dl.")
-            .suffix(".part")
-            .permissions(fs::Permissions::from_mode(0o666))
-            .tempfile_in(&dir)
-            .map_err(|e| Either::Left(e.into()))?;
-
-        let mut hasher = super::HashWriter(Sha256::new());
-        {
-            let f = tmp.as_file_mut();
-            let mut w = Tee::new(&mut *f, &mut hasher);
-
-            if let Some(size) = response.content_length() {
-                op.set_length(size);
-            }
-            loop {
-                match response.chunk().await {
-                    Ok(Some(chunk)) => {
-                        op.increment(chunk.len() as u64);
-                        w.write_all(&chunk).map_err(|e| Either::Left(e.into()))?;
-                    }
-                    Ok(None) => {
-                        break;
-                    }
-                    Err(e) => {
-                        return Err(Either::Right(e));
+        let mut pending = Pending {
+            tmp,
+            hasher: super::HashWriter(Sha256::new()),
+            chunks: Vec::new(),
+            len: 0,
+        };
+        if let Some(size) = response.content_length() {
+            op.set_length(size);
+        }
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    op.increment(chunk.len() as u64);
+                    pending.len += chunk.len();
+                    pending.chunks.push(chunk);
+                    if pending.len >= WRITE_BATCH {
+                        pending = off_worker(move || pending.flush())
+                            .await
+                            .map_err(Either::Left)?;
                     }
                 }
+                Ok(None) => {
+                    break;
+                }
+                Err(e) => {
+                    return Err(Either::Right(e));
+                }
+            }
+        }
+
+        let want = sha256.to_owned();
+        off_worker(move || {
+            let Pending { tmp, hasher, .. } = pending.flush()?;
+            tmp.as_file().sync_all()?;
+
+            let computed_hex = hex::encode(hasher.0.finalize());
+            if computed_hex != want {
+                return Err(FileCacheError::HashMismatch {
+                    want,
+                    got: computed_hex,
+                });
             }
 
-            f.sync_all().map_err(|e| Either::Left(e.into()))?;
-        }
+            // Renaming over an existing entry is fine: it holds the same verified bytes.
+            tmp.persist(&cached_path).map_err(|e| e.error)?;
+            // Fsync the directory so the rename itself survives a crash. This buys durability, not
+            // integrity (`read_cached` re-hashes every read), so a failure only warns: some
+            // filesystems refuse a directory fsync.
+            if let Err(e) = fs::File::open(&dir).and_then(|d| d.sync_all()) {
+                tracing::warn!("could not fsync cache directory {}: {e}", dir.display());
+            }
+            Ok(cached_path)
+        })
+        .await
+        .map_err(Either::Left)
+    }
+}
 
-        let computed_hash = hasher.0.finalize();
-        let computed_hex = hex::encode(computed_hash);
+/// How many received bytes [FileCache::write_through] holds before it writes them out on the
+/// blocking pool. Larger batches mean fewer hand-offs and more memory per download.
+const WRITE_BATCH: usize = 1 << 20;
 
-        if computed_hex != sha256 {
-            return Err(Either::Left(FileCacheError::HashMismatch {
-                want: sha256.to_string(),
-                got: computed_hex,
-            }));
-        }
+/// A download's temp file, the hash of what it holds so far, and the chunks not yet written.
+struct Pending {
+    tmp: tempfile::NamedTempFile,
+    hasher: super::HashWriter<Sha256>,
+    chunks: Vec<bytes::Bytes>,
+    len: usize,
+}
 
-        // Renaming over an existing entry is fine: it holds the same verified bytes.
-        tmp.persist(&cached_path)
-            .map_err(|e| Either::Left(e.error.into()))?;
-        // Fsync the directory so the rename itself survives a crash. This buys durability, not
-        // integrity (`read_cached` re-hashes every read), so a failure only warns: some
-        // filesystems refuse a directory fsync.
-        if let Err(e) = fs::File::open(&dir).and_then(|d| d.sync_all()) {
-            tracing::warn!("could not fsync cache directory {}: {e}", dir.display());
+impl Pending {
+    /// Writes and hashes the held chunks. Blocks; runs on the blocking pool. On an error the temp
+    /// file is dropped, which removes it.
+    fn flush(mut self) -> Result<Self, FileCacheError> {
+        {
+            let mut w = Tee::new(self.tmp.as_file_mut(), &mut self.hasher);
+            for chunk in self.chunks.drain(..) {
+                w.write_all(&chunk)?;
+            }
         }
-        Ok(cached_path)
+        self.len = 0;
+        Ok(self)
+    }
+}
+
+/// Runs `f` on tokio's blocking pool in the caller's span, so blocking file work does not hold an
+/// async worker thread. A panic in `f` resumes in the caller. Dropping the returned future does
+/// not stop `f`; whatever `f` returns is then dropped, which removes any temp file it holds.
+async fn off_worker<T, F>(f: F) -> Result<T, FileCacheError>
+where
+    F: FnOnce() -> Result<T, FileCacheError> + Send + 'static,
+    T: Send + 'static,
+{
+    let span = tracing::Span::current();
+    match tokio::task::spawn_blocking(move || span.in_scope(f)).await {
+        Ok(r) => r,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(FileCacheError::Internal(format!(
+            "blocking cache work did not finish: {e}"
+        ))),
     }
 }
 
@@ -309,7 +403,8 @@ impl<B: fetchers::FetchBackend> CachingDownloader<B> for (&B, &FileCache) {
 
         if let Some(p) = self
             .1
-            .read_cached(&filename, sha256)
+            .read_cached_async(&filename, sha256)
+            .await
             .map_err(Either::Left)?
         {
             return Ok(p);
@@ -595,6 +690,88 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), content);
     }
 
+    /// A download bigger than one write batch: the first part on disk, the rest still to come.
+    fn batched_response(
+        paused: std::sync::Arc<tokio::sync::Notify>,
+        resume: std::sync::Arc<tokio::sync::Notify>,
+    ) -> (PausingResponse, Vec<u8>) {
+        let head = vec![b'a'; WRITE_BATCH + 1];
+        let mut content = head.clone();
+        content.extend_from_slice(b"the rest");
+        let resp = PausingResponse {
+            head: Some(Bytes::from(head)),
+            tail: Some(Ok(Bytes::from_static(b"the rest"))),
+            paused,
+            resume,
+        };
+        (resp, content)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn write_through_across_batches_caches_the_exact_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(tmp.path().to_path_buf()).unwrap();
+        let op = OpTracker::new_with_root(&None);
+        let resume = std::sync::Arc::new(tokio::sync::Notify::new());
+        resume.notify_one();
+        let (mut resp, content) =
+            batched_response(std::sync::Arc::new(tokio::sync::Notify::new()), resume);
+        let sha = sha256_hex(&content);
+
+        let path = cache
+            .write_through("big.tar.gz", &sha, &mut resp, &op)
+            .await
+            .map_err(|e| format!("{e:?}"))
+            .expect("a download across batches should cache");
+        assert_eq!(fs::read(&path).unwrap(), content);
+        assert_eq!(
+            cache.read_cached_async("big.tar.gz", &sha).await.unwrap(),
+            Some(path)
+        );
+    }
+
+    #[tokio::test]
+    async fn write_through_dropped_mid_stream_leaves_no_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(tmp.path().to_path_buf()).unwrap();
+        let op = OpTracker::new_with_root(&None);
+        let paused = std::sync::Arc::new(tokio::sync::Notify::new());
+        let resume = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (mut resp, content) = batched_response(paused.clone(), resume);
+        let sha = sha256_hex(&content);
+
+        let writer = {
+            let cache = cache.clone();
+            let sha = sha.clone();
+            tokio::spawn(async move {
+                cache
+                    .write_through("big.tar.gz", &sha, &mut resp, &op)
+                    .await
+                    .map_err(|e| format!("{e:?}"))
+            })
+        };
+
+        paused.notified().await;
+        let dir = cache.sha_dir(&sha).unwrap();
+        let written: Vec<u64> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .collect();
+        assert_eq!(
+            written,
+            [WRITE_BATCH as u64 + 1],
+            "the first batch should be in the temp file before the drop"
+        );
+
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        assert_eq!(dir_entries(&dir), Vec::<String>::new(), "temp file leaked");
+        assert_eq!(
+            cache.read_cached_async("big.tar.gz", &sha).await.unwrap(),
+            None
+        );
+    }
+
     #[derive(Debug, Clone)]
     struct FakeUrl {
         filename: String,
@@ -682,6 +859,39 @@ mod tests {
             .await
             .expect("cache hit should succeed in offline mode");
         assert_eq!(path, cached_path);
+    }
+
+    /// The re-hash of a cache hit runs on the blocking pool and still refuses, and removes, an
+    /// entry whose bytes changed, under the multi-thread runtime the daemon uses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_corrupted_cache_hit_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = FileCache::new_with_offline(tmp.path().to_path_buf(), true).unwrap();
+        let op = OpTracker::new_with_root(&None);
+        let sha = sha256_hex(b"the real source");
+        let entry = cache.sha_dir(&sha).unwrap().join("src.tar.gz");
+        std::fs::write(&entry, b"the real source").unwrap();
+        let url = FakeUrl {
+            filename: "src.tar.gz".into(),
+        };
+
+        let hit = (&PanickingBackend, &cache)
+            .download(url.clone(), &sha, &op)
+            .await
+            .expect("an intact entry is a hit");
+        assert_eq!(hit, entry);
+
+        std::fs::write(&entry, b"the real sourcE").unwrap();
+        let err = (&PanickingBackend, &cache)
+            .download(url, &sha, &op)
+            .await
+            .unwrap_err()
+            .unwrap_left();
+        assert!(
+            matches!(err, FileCacheError::OfflineCacheMiss { .. }),
+            "{err}"
+        );
+        assert!(!entry.exists(), "a corrupted entry is removed");
     }
 
     #[tokio::test]

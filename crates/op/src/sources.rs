@@ -33,14 +33,23 @@ pub trait SourceFetcher: Send + Sync + std::fmt::Debug {
 
     /// The cached file of this name and hash, if there is one. A build box
     /// asks before it opens any network.
-    fn cached(&self, _filename: &str, _sha256: &str) -> Result<Option<PathBuf>, anyhow::Error> {
-        Ok(None)
+    fn cached(
+        &self,
+        _filename: &str,
+        _sha256: &str,
+    ) -> impl Future<Output = Result<Option<PathBuf>, anyhow::Error>> + Send {
+        std::future::ready(Ok(None))
     }
 
     /// Takes the file a build box fetched into the cache, after the sha256
     /// check, and returns its path.
-    fn adopt(&self, filename: &str, _sha256: &str, _from: &Path) -> Result<PathBuf, anyhow::Error> {
-        Err(anyhow!("this fetcher takes no file for {filename}"))
+    fn adopt(
+        &self,
+        filename: &str,
+        _sha256: &str,
+        _from: &Path,
+    ) -> impl Future<Output = Result<PathBuf, anyhow::Error>> + Send {
+        std::future::ready(Err(anyhow!("this fetcher takes no file for {filename}")))
     }
 }
 
@@ -66,12 +75,17 @@ impl SourceFetcher for common::RemoteStorage {
             .await
     }
 
-    fn cached(&self, filename: &str, sha256: &str) -> Result<Option<PathBuf>, anyhow::Error> {
-        common::RemoteStorage::cached(self, filename, sha256)
+    async fn cached(&self, filename: &str, sha256: &str) -> Result<Option<PathBuf>, anyhow::Error> {
+        common::RemoteStorage::cached(self, filename, sha256).await
     }
 
-    fn adopt(&self, filename: &str, sha256: &str, from: &Path) -> Result<PathBuf, anyhow::Error> {
-        common::RemoteStorage::adopt(self, filename, sha256, from)
+    async fn adopt(
+        &self,
+        filename: &str,
+        sha256: &str,
+        from: &Path,
+    ) -> Result<PathBuf, anyhow::Error> {
+        common::RemoteStorage::adopt(self, filename, sha256, from).await
     }
 }
 
@@ -296,7 +310,7 @@ mod tests {
             Ok(self.archive.clone())
         }
 
-        fn cached(&self, _filename: &str, _sha256: &str) -> anyhow::Result<Option<PathBuf>> {
+        async fn cached(&self, _filename: &str, _sha256: &str) -> anyhow::Result<Option<PathBuf>> {
             Ok(self.cached.then(|| self.archive.clone()))
         }
 
