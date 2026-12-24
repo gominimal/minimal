@@ -31,7 +31,8 @@ pub fn a1_id_change_clears_the_parent_death_signal() -> Verdict {
     ))
 }
 
-/// A2: leaving uid 0 for another uid clears the permitted and effective sets.
+/// A2: leaving uid 0 for another uid clears the permitted and effective
+/// sets, and with keep-caps set only the effective one.
 pub fn a2_leaving_root_clears_the_capability_sets() -> Verdict {
     let other = match Setting::read().another_id() {
         Ok(other) => other,
@@ -43,12 +44,36 @@ pub fn a2_leaving_root_clears_the_capability_sets() -> Verdict {
     }
     let before = status_field("CapEff");
     let had = status_hex("CapEff") != 0;
+    let held = status_hex("CapPrm");
+    // With keep-caps, in a child: the switch is made once by a process.
+    let (read_end, write_end) = sys::pipe()?;
+    let child = sys::fork()?;
+    if child == 0 {
+        let switched = prctl(libc::PR_SET_KEEPCAPS, 1, 0).and_then(|_| setresuid(other));
+        if switched.is_ok() {
+            let sets = format!("{:x} {:x}", status_hex("CapEff"), status_hex("CapPrm"));
+            sys::write(write_end, sets.as_bytes());
+        }
+        sys::exit_now(0);
+    }
+    sys::close(write_end);
+    let kept = String::from_utf8_lossy(&sys::read(read_end, 64)).into_owned();
+    sys::close(read_end);
+    sys::wait(child);
+    let kept_sets: Vec<u64> = kept
+        .split_whitespace()
+        .filter_map(|set| u64::from_str_radix(set, 16).ok())
+        .collect();
     setresuid(other)?;
     let (effective, permitted) = (status_field("CapEff"), status_field("CapPrm"));
-    let ok = had && status_hex("CapEff") == 0 && status_hex("CapPrm") == 0;
+    let ok =
+        had && status_hex("CapEff") == 0 && status_hex("CapPrm") == 0 && kept_sets == [0, held];
     Ok((
         Status::of(ok),
-        format!("CapEff {before} -> {effective}, CapPrm -> {permitted}"),
+        format!(
+            "CapEff {before} -> {effective}, CapPrm -> {permitted}; with keep-caps: CapEff \
+             CapPrm -> {kept}"
+        ),
     ))
 }
 

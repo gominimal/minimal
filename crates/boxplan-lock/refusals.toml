@@ -107,7 +107,7 @@ edit = [{file = "src/creds.rs", text = "        DropStep::ALL[index]\n", replace
 id = "031"
 what = "a Kani harness's loop cut to nothing"
 expect = "changed"
-edit = [{file = "src/creds.rs", text = "        while taken < 19 {", replacement = "        while taken < 0 {"}]
+edit = [{file = "src/creds.rs", text = "        while taken < 20 {", replacement = "        while taken < 0 {"}]
 [[refusal]]
 id = "033"
 what = "a recorded run of the model added by hand"
@@ -262,7 +262,7 @@ edit = [{file = "../../scripts/kani-harnesses.txt", text = "boxplan cover creds:
 id = "067"
 what = "the Kani script ends before its lane"
 expect = "changed"
-edit = [{file = "../../scripts/kani.sh", text = "        for crate in boxes rcache mlog minvmd bep boxplan boxplan-model; do\n", replacement = "        exit 0\n        for crate in boxes rcache mlog minvmd bep boxplan boxplan-model; do\n"}]
+edit = [{file = "../../scripts/kani.sh", text = "        for crate in boxtypes boxes boxinit rcache mlog minvmd bep boxplan boxplan-model; do\n", replacement = "        exit 0\n        for crate in boxtypes boxes boxinit rcache mlog minvmd bep boxplan boxplan-model; do\n"}]
 [[refusal]]
 id = "068"
 what = "a line separator that is not a line feed"
@@ -467,7 +467,7 @@ edit = [{file = "../../scripts/verus.sh", text = "    boxplan) echo 10 ;;\n", re
 id = "109"
 what = "the kernel's count taken out of the Verus script"
 expect = "changed"
-edit = [{file = "../../scripts/verus.sh", text = "expect boxplan 213\n", replacement = ""}]
+edit = [{file = "../../scripts/verus.sh", text = "expect boxplan 214\n", replacement = ""}]
 [[refusal]]
 id = "110"
 what = "the Verus lane no longer run for the crate"
