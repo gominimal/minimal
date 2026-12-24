@@ -1648,13 +1648,17 @@ live_host_providers() {
     awk 'NR > 1 && $2 ~ /^local(-minvmd)?$/ && $3 != "stopped" && !seen[$2]++ { print $2 }'
 }
 
-# boxes_on <providers>: every box on the hosts of each provider, as `min box
-# list --all -o json` prints them, one array per provider. That command covers
-# only the provider `min` selects, and starts its host. So a box on the native
-# host is not in the listing of a `min` that selects the VM, and only the
-# providers with a host that runs are asked.
+# boxes_on <min host list output>: every box on the hosts of each provider with
+# a host that runs, as `min box list --all -o json` prints them, one array per
+# provider. That command covers only the provider `min` selects, so a box on
+# the native host is not in the listing of a `min` that selects the VM. It also
+# starts that provider's default host, <provider>0. So when only named VMs of a
+# provider run, this fails instead of starting the default one: the boxes on
+# them are unknown.
 boxes_on() {
-    for _bo_p in $1; do
+    _bo_live="$(printf '%s\n' "$1" | live_host_rows)"
+    for _bo_p in $(printf '%s\n' "$1" | live_host_providers); do
+        printf '%s\n' "$_bo_live" | grep -qxF "${_bo_p}0" || return 1
         MIN_PROVIDER="$_bo_p" "$bindir/min" box list --all -o json </dev/null || return 1
     done
 }
@@ -1686,7 +1690,7 @@ min_stop() {
     if [ "${1:-}" != --force ]; then
         # stderr rides with the JSON, so a host the listing did not reach
         # shows up beside the rows.
-        if ! _boxes="$(boxes_on "$(printf '%s\n' "$_hl_out" | live_host_providers)" 2>&1)"; then
+        if ! _boxes="$(boxes_on "$_hl_out" 2>&1)"; then
             echo "$boxes_unknown_msg" >&2
             return 1
         fi
@@ -1817,7 +1821,7 @@ listed_box_ids() {
     _lerr="$(mktemp 2>/dev/null || mktemp -t minimal)" || return 1
     if min_has_host_stop; then
         _json="$(_lh="$("$bindir/min" host list 2>/dev/null </dev/null)" \
-            && boxes_on "$(printf '%s\n' "$_lh" | live_host_providers)" 2>"$_lerr")"
+            && boxes_on "$_lh" 2>"$_lerr")"
     else
         _json="$("$bindir/min" box list --all -o json 2>"$_lerr" </dev/null)"
     fi || {

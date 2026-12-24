@@ -3114,11 +3114,14 @@ stop" "$(cat "$HL12/stop.calls")" \
     : >"$HS3P/sessions.live"
     : >"$HS3P/provider.vm"
     : >"$HS3P/hostlist.vm_stopped"
+    : >"$HS3P/ls_raw.gone"
     printf 'local\n' >"$HS3P/boxes.provider"
     rm -f "$HS3P/boxlist.providers"
     run hoststopotherprovider "$HS3P"
     check 1 "$rc" "a box on the provider min does not select stops an unconfirmed upgrade (R5.5)"
-    want_ok "the box on the other provider is named (R5.5)" grep -q "session-alpha" "$OUT"
+    # The id alone on its line comes from the box listing. The `min ls` rows,
+    # which the question falls back to, also show the state.
+    want_ok "the box on the other provider is named (R5.5)" grep -qx "  session-alpha" "$OUT"
     want_err "the host of the other provider is not stopped without consent (R5.5)" \
         test -e "$HS3P/stop.calls"
     check "stale" "$(cat "$HS3P/bin/minimald")" \
@@ -3134,6 +3137,25 @@ stop" "$(cat "$HL12/stop.calls")" \
     check "local
 local-minvmd" "$(sort -u "$HS3P/boxlist.providers")" \
         "the boxes of each provider with a host that runs are listed (R5.5)"
+
+    # A named VM runs and the default VM is stopped. A box listing of the VM
+    # provider would start the default VM, so none runs, and the boxes on the
+    # named VM count as unlisted.
+    HS3V="$root/hs3v"; mkdir -p "$HS3V"
+    stage_host_stop_upgrade "$HS3V" hoststopnamedvm
+    : >"$HS3V/hostlist.vm_stopped"
+    printf 'alpha.local-minvmd0  local-minvmd  running\n' >"$HS3V/hostlist.rows"
+    rm -f "$HS3V/boxlist.providers"
+    run hoststopnamedvm "$HS3V"
+    check 1 "$rc" "an upgrade with only a named VM running aborts without a terminal (R5.5)"
+    want_ok "the warning says the named VM's boxes were not listed (R5.5)" \
+        grep -q "did not list its boxes" "$OUT"
+    check "local" "$(sort -u "$HS3V/boxlist.providers")" \
+        "no box listing starts the stopped default VM (R5.5)"
+    want_err "no host is stopped when a named VM's boxes are unknown (R5.5)" \
+        test -e "$HS3V/stop.calls"
+    check "stale" "$(cat "$HS3V/bin/minimald")" \
+        "nothing is installed when a named VM's boxes are unknown (R5.5)"
 
     # A box listing that fails proves nothing: the installer asks, and says
     # why, instead of a stop that can end a running box.
