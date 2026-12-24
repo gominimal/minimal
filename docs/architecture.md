@@ -18,6 +18,7 @@ The domain model lives in [gominimal/arch](https://github.com/gominimal/arch).
 - `remote-proto`: protobuf types for the Remote Execution Service.
 - `stdlib`: the embedded Minimal standard library.
 - `switch`: subnet, MAC, vsock and config helpers for the gvproxy switch.
+- `user-policy`: reads the Cedar user policy file and checks it against the embedded schema.
 - `version`: the build-time version of `min`, `mip`, `minimald` and `minvmd`.
 
 ## Shared

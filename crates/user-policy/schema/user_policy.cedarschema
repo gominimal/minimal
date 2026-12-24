@@ -1,0 +1,179 @@
+// The Cedar schema of `user_policy.cedar`. `min` embeds this file when it is built and checks
+// the user policy against it each time it loads the policy.
+
+// The box that a request is for. `name` is the box's entry name in `minimal.toml`, and `type`
+// is its Box Type.
+type Box = {
+  name: String,
+  "type": String,
+  packages: Set<String>,
+  variables: Set<String>,
+  spec_digest?: String,
+};
+
+// Every action takes this context.
+type RequestContext = {
+  box: Box,
+};
+
+// Principals.
+
+// A project, by the canonical path of its root.
+entity Project = {
+  path: String,
+  sha256: String,
+  upstream_url: String,
+  upstream_commit?: String,
+};
+
+// A loadout, by the canonical path of its root. Each variable that the loadout declares is a
+// tag: the tag name is the variable name, and the tag value is its literal value, or "" for an
+// inherited variable.
+entity Loadout = {
+  path: String,
+  sha256: String,
+  packages: Set<String>,
+  name: String,
+  description?: String,
+} tags String;
+
+// A package from an upstream other than https://github.com/gominimal/pkgs, as
+// "<upstream url>#<package name>".
+entity Package = {
+  branch: String,
+  locked_commit: String,
+};
+
+// Resources. Each `path` and `name` equals the entity id.
+
+entity HostFile = {
+  path: String,
+};
+
+entity HostVariable = {
+  name: String,
+};
+
+entity BoxVariable = {
+  name: String,
+};
+
+entity BoxFile = {
+  path: String,
+};
+
+// A hook, as "<source>#<hook>:<event>".
+entity LifecycleHook;
+
+// A credential, as "broker:<mode>:<scopes>", "store:<store>:<item>" or "client_env:<name>".
+entity BoxCredential = {
+  source: String,
+  mode?: String,
+  scopes?: Set<String>,
+  store?: String,
+  item?: String,
+  name?: String,
+};
+
+// Egress, as "host:<name>" or "subnet:<cidr>".
+entity BoxEgress = {
+  kind: String,
+  value: String,
+};
+
+// Ingress, as "<proto>/<external port>:<internal port>" for a port mapping and
+// "<proto>/<from>-<to>" for a range.
+entity BoxIngress = {
+  kind: String,
+  proto: String,
+  external_port?: Long,
+  internal_port?: Long,
+  from?: Long,
+  to?: Long,
+  stance?: String,
+};
+
+// The host network mode, as "host_ip".
+entity BoxNetworkMode = {
+  name: String,
+};
+
+// A CA certificate, by its SHA-256 fingerprint in lower-case hexadecimal.
+entity BoxCertificate = {
+  subject: String,
+  issuer: String,
+};
+
+// Actions.
+
+action readHostFile, coexistWithHostFile appliesTo {
+  principal: [Project, Loadout, Package],
+  resource: [HostFile],
+  context: RequestContext,
+};
+
+action writeHostFile appliesTo {
+  principal: [Project, Loadout, Package],
+  resource: [HostFile],
+  context: RequestContext,
+};
+
+action readHostVariable, coexistWithHostVariable appliesTo {
+  principal: [Project, Loadout, Package],
+  resource: [HostVariable],
+  context: RequestContext,
+};
+
+action setBoxVariable appliesTo {
+  principal: [Project, Loadout, Package],
+  resource: [BoxVariable],
+  context: RequestContext,
+};
+
+action writeBoxFile appliesTo {
+  principal: [Project, Loadout, Package],
+  resource: [BoxFile],
+  context: RequestContext,
+};
+
+action installPackage appliesTo {
+  principal: [Project, Loadout],
+  resource: [Package],
+  context: RequestContext,
+};
+
+action executeLifecycleHook appliesTo {
+  principal: [Project, Loadout],
+  resource: [LifecycleHook],
+  context: RequestContext,
+};
+
+action accessBoxCredential, coexistWithBoxCredential appliesTo {
+  principal: [Project, Loadout, Package],
+  resource: [BoxCredential],
+  context: RequestContext,
+};
+
+action setBoxEgress, coexistWithBoxEgress appliesTo {
+  principal: [Project, Loadout, Package],
+  resource: [BoxEgress],
+  context: RequestContext,
+};
+
+action setBoxIngress, coexistWithBoxIngress appliesTo {
+  principal: [Project, Loadout, Package],
+  resource: [BoxIngress],
+  context: RequestContext,
+};
+
+action setBoxNetworkMode, coexistWithBoxNetworkMode appliesTo {
+  principal: [Project, Loadout, Package],
+  resource: [BoxNetworkMode],
+  context: RequestContext,
+};
+
+action setBoxCertificate, coexistWithBoxCertificate appliesTo {
+  principal: [Project, Loadout, Package],
+  resource: [BoxCertificate],
+  context: RequestContext,
+};
