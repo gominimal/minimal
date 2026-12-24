@@ -15,12 +15,17 @@ Pass the SYN to the protocol's default handler, which is the forwarder, when
 no listening endpoint takes it. A SYN that also carries an ACK no longer
 counts as one that reopens the connection.
 
-The changes to the vendored gVisor are those of
-https://github.com/google/gvisor/pull/15019 at
+Segments still in a connection's queue when it closes get the same offer
+before they are answered with a reset, as segments that match no connection
+do. A copy of the SYN can wait there while the first one ends the old
+connection, and the reset would refuse the new one.
+
+The change for queued segments is ours. The other changes to the vendored
+gVisor are those of https://github.com/google/gvisor/pull/15019 at
 ed8a800c0c2d10916616ad2e0a791976fbd60274, without its tests. The report
 against the switch is
 https://github.com/containers/gvisor-tap-vsock/issues/757. Drop this patch
-when the pinned release carries the change.
+when the pinned release carries both changes.
 
 timewait_test.go is ours. Each changed file carries a notice that it was
 modified, as section 4(b) of the Apache License 2.0 asks.
@@ -30,10 +35,10 @@ Applies to containers/gvisor-tap-vsock v0.9.0
 ---
 diff --git a/pkg/services/forwarder/timewait_test.go b/pkg/services/forwarder/timewait_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..f431b23ba2de5598f05512c1e9a4835205add7e7
+index 0000000000000000000000000000000000000000..c68a00bce6ce70922224b44b9e65fd1d7faa8f29
 --- /dev/null
 +++ b/pkg/services/forwarder/timewait_test.go
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,228 @@
 +// Added by gominimal/minimal (vendor/gvproxy/patches/0002): proves that a
 +// client may open a connection again on a port whose last connection the
 +// forwarder closed first.
@@ -46,6 +51,7 @@ index 0000000000000000000000000000000000000000..f431b23ba2de5598f05512c1e9a48352
 +	"net"
 +	"strings"
 +	"sync"
++	"sync/atomic"
 +	"testing"
 +	"time"
 +
@@ -63,6 +69,8 @@ index 0000000000000000000000000000000000000000..f431b23ba2de5598f05512c1e9a48352
 +	queue      chan *stack.PacketBuffer
 +	mu         sync.Mutex
 +	dispatcher stack.NetworkDispatcher
++	// synCopies is how often a SYN without an ACK is sent; 0 counts as 1.
++	synCopies atomic.Int32
 +}
 +
 +func newWires(t *testing.T) (*wire, *wire) {
@@ -97,7 +105,14 @@ index 0000000000000000000000000000000000000000..f431b23ba2de5598f05512c1e9a48352
 +func (w *wire) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
 +	n := 0
 +	for _, pkt := range pkts.AsSlice() {
-+		w.peer.queue <- stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: pkt.ToBuffer()})
++		copies := 1
++		if tcpHeader := header.TCP(pkt.TransportHeader().Slice()); len(tcpHeader) >= header.TCPMinimumSize &&
++			tcpHeader.Flags()&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn {
++			copies = max(copies, int(w.synCopies.Load()))
++		}
++		for range copies {
++			w.peer.queue <- stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: pkt.ToBuffer()})
++		}
 +		n++
 +	}
 +	return n, nil
@@ -147,11 +162,14 @@ index 0000000000000000000000000000000000000000..f431b23ba2de5598f05512c1e9a48352
 +	return s
 +}
 +
-+func TestForwarderReopensAConnectionInTimeWait(t *testing.T) {
++// reopen opens a connection from each of the ports, waits until the forwarder's
++// side is in TIME-WAIT, and opens it again with the SYN sent synCopies times.
++func reopen(t *testing.T, ports, synCopies int) {
++	t.Helper()
 +	client := tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
 +	gateway := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
 +	server := tcpip.AddrFrom4([4]byte{10, 0, 0, 3})
-+	const clientPort = 40000
++	const firstPort = 40000
 +
 +	// The server answers and closes first, so the forwarder closes first
 +	// toward the client and its side is the one in TIME-WAIT.
@@ -182,7 +200,7 @@ index 0000000000000000000000000000000000000000..f431b23ba2de5598f05512c1e9a48352
 +	switchStack.SetTransportProtocolHandler(tcp.ProtocolNumber,
 +		TCP(switchStack, nat, &natLock, false, 0, 0).HandlePacket)
 +
-+	dial := func(timeout time.Duration) (*gonet.TCPConn, error) {
++	dial := func(clientPort uint16, timeout time.Duration) (*gonet.TCPConn, error) {
 +		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 +		defer cancel()
 +		return gonet.DialTCPWithBind(ctx, clientStack,
@@ -199,39 +217,55 @@ index 0000000000000000000000000000000000000000..f431b23ba2de5598f05512c1e9a48352
 +		_ = conn.Close()
 +	}
 +
-+	first, err := dial(5 * time.Second)
-+	if err != nil {
-+		t.Fatalf("first connection: %v", err)
-+	}
-+	exchange(first)
++	for i := range ports {
++		clientPort := uint16(firstPort + i)
++		near.synCopies.Store(1)
++		first, err := dial(clientPort, 5*time.Second)
++		if err != nil {
++			t.Fatalf("port %d, first connection: %v", clientPort, err)
++		}
++		exchange(first)
 +
-+	// The case holds only while the forwarder's side is in TIME-WAIT.
-+	id := stack.TransportEndpointID{
-+		LocalAddress: server, LocalPort: serverPort,
-+		RemoteAddress: client, RemotePort: clientPort,
-+	}
-+	inTimeWait := func() bool {
-+		ep, ok := switchStack.FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, id, 1).(*tcp.Endpoint)
-+		return ok && tcp.EndpointState(ep.State()) == tcp.StateTimeWait
-+	}
-+	for deadline := time.Now().Add(5 * time.Second); !inTimeWait(); time.Sleep(5 * time.Millisecond) {
-+		if time.Now().After(deadline) {
-+			t.Fatal("the forwarder's side of the first connection never reached TIME-WAIT")
++		// The case holds only while the forwarder's side is in TIME-WAIT.
++		id := stack.TransportEndpointID{
++			LocalAddress: server, LocalPort: serverPort,
++			RemoteAddress: client, RemotePort: clientPort,
 +		}
-+	}
++		inTimeWait := func() bool {
++			ep, ok := switchStack.FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, id, 1).(*tcp.Endpoint)
++			return ok && tcp.EndpointState(ep.State()) == tcp.StateTimeWait
++		}
++		for deadline := time.Now().Add(5 * time.Second); !inTimeWait(); time.Sleep(time.Millisecond) {
++			if time.Now().After(deadline) {
++				t.Fatalf("port %d: the forwarder's side of the first connection never reached TIME-WAIT", clientPort)
++			}
++		}
 +
-+	// The client's own stack may hold the port for a moment after its close.
-+	var second *gonet.TCPConn
-+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-+		second, err = dial(3 * time.Second)
-+		if err == nil {
-+			break
++		// The client's own stack may hold the port for a moment after its close.
++		near.synCopies.Store(int32(synCopies))
++		var second *gonet.TCPConn
++		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
++			second, err = dial(clientPort, 3*time.Second)
++			if err == nil {
++				break
++			}
++			if !strings.Contains(err.Error(), (&tcpip.ErrPortInUse{}).String()) || time.Now().After(deadline) {
++				t.Fatalf("port %d, second connection: %v", clientPort, err)
++			}
 +		}
-+		if !strings.Contains(err.Error(), (&tcpip.ErrPortInUse{}).String()) || time.Now().After(deadline) {
-+			t.Fatalf("second connection from the same port: %v", err)
-+		}
++		exchange(second)
 +	}
-+	exchange(second)
++}
++
++func TestForwarderReopensAConnectionInTimeWait(t *testing.T) {
++	reopen(t, 1, 1)
++}
++
++// Copies of the SYN that still wait at the old connection when the first one
++// ends it must not refuse the new connection. Whether a copy waits there is a
++// race, so the test opens many connections, each with many copies.
++func TestForwarderReopensAConnectionWhenItsSynIsRepeated(t *testing.T) {
++	reopen(t, 100, 50)
 +}
 diff --git a/vendor/gvisor.dev/gvisor/pkg/tcpip/stack/stack.go b/vendor/gvisor.dev/gvisor/pkg/tcpip/stack/stack.go
 index 6f6dbcc8eab73a16eadbff82ec69b449395e2d1a..e49917e8c663b6a68abf0d4eb7ebb223d0013bee 100644
@@ -264,17 +298,32 @@ index 6f6dbcc8eab73a16eadbff82ec69b449395e2d1a..e49917e8c663b6a68abf0d4eb7ebb223
  // scheduling work.
  func (s *Stack) Clock() tcpip.Clock {
 diff --git a/vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/connect.go b/vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/connect.go
-index 76d3474377e43001e9fed81d214ba1c7aedb0cf2..afe5a6185f478a4f2e407f8b8041a90f53f8157a 100644
+index 76d3474377e43001e9fed81d214ba1c7aedb0cf2..68bb4c74ba9c81860dab3e2976d809991a7e15b2 100644
 --- a/vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/connect.go
 +++ b/vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/connect.go
-@@ -1,3 +1,6 @@
+@@ -1,3 +1,7 @@
 +// Modified by gominimal/minimal (vendor/gvproxy/patches/0002): a SYN
-+// that reopens a connection in TIME-WAIT goes to the default handler.
++// that reopens a connection in TIME-WAIT, or waits in the queue of an
++// endpoint that closes, goes to the default handler.
 +
  // Copyright 2018 The gVisor Authors.
  //
  // Licensed under the Apache License, Version 2.0 (the "License");
-@@ -1484,6 +1487,30 @@ func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()
+@@ -1143,6 +1147,13 @@ func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
+ 		)
+ 	}
+ 	if ep == nil {
++		// Offer the segment to the default handler before the reset, as
++		// nic.DeliverTransportPacket does for a segment no endpoint matches.
++		// A SYN that waits in this queue while the endpoint closes opens a
++		// new connection; a reset here would refuse it.
++		if handler := e.stack.TransportProtocolDefaultHandler(e.TransProto); handler != nil && handler(s.id, s.pkt) {
++			return
++		}
+ 		if !s.flags.Contains(header.TCPFlagRst) {
+ 			replyWithReset(e.stack, s, stack.DefaultTOS, tcpip.UseDefaultIPv4TTL, tcpip.UseDefaultIPv6HopLimit)
+ 		}
+@@ -1484,6 +1495,30 @@ func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()
  					}
  				}
  			}
