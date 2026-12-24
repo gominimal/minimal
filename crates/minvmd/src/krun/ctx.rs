@@ -1,456 +1,525 @@
-//! Safe wrappers around libkrun's context API. Each wrapper validates its inputs in safe Rust
-//! before crossing the FFI boundary.
+//! Safe wrapper over libkrun's native Rust API.
+//!
+//! libkrun 2.x is a Rust library: a [`Payload`] names what the VM boots, devices are added to a
+//! device manager, and a [`VmmBuilder`] takes both with the vCPU and memory settings. Nothing here
+//! crosses a C boundary, so this module has no `unsafe` and no hand-written declarations.
+//!
+//! [`Context`] collects the configuration and validates what it can as each setter is called.
+//! [`Context::start_enter`] builds the VM and runs it, and takes `self` so a configuration cannot
+//! be started twice.
+//!
+//! libkrun 2.x adds no device on its own, so the context adds the ones the guest relies on: the
+//! console, the entropy source, the balloon and the vsock device, then the disks in the order they
+//! were registered.
 
-use std::ffi::{CString, OsStr, c_char};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io;
+use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
-use std::ptr;
-use std::sync::OnceLock;
+
+use ::krun::{
+    BalloonDevice, BlockDevice, ConsoleDevice, DeviceManager as _, DiskFormat, KernelFormat,
+    MmioDeviceManager, Payload, RngDevice, SyncMode, TermSize, TsiFlags, VmmBuilder, VsockDevice,
+};
 
 use crate::error::VmError;
-use crate::krun::raw;
 
-/// A libkrun configuration context, freed on drop. It is neither `Clone` nor `Copy`, so the id
-/// cannot be duplicated.
-#[must_use = "dropping the Context immediately frees the libkrun configuration"]
+/// The guest's vsock context id. The host is always 2, and 3 is the first id a guest may hold.
+const GUEST_CID: u64 = 3;
+
+/// The size the guest's `hvc0` reports. The console is a log, not a terminal, so the size is fixed.
+const CONSOLE_SIZE: TermSize = TermSize { cols: 80, rows: 24 };
+
+/// The file the guest console is written to: `output`, or `/dev/null`. A write to `/dev/null` never
+/// fails. libkrun writes the same output again after any error but a broken pipe, and the guest
+/// waits for it.
+fn console_file(output: Option<File>) -> Result<File, VmError> {
+    match output {
+        Some(file) => Ok(file),
+        None => File::options()
+            .write(true)
+            .open("/dev/null")
+            .map_err(|source| VmError::Io { source }),
+    }
+}
+
+/// The kernel a VM boots, as [`Context::set_kernel`] was given it.
 #[derive(Debug)]
+struct Kernel {
+    path: PathBuf,
+    format: KernelFormat,
+    initramfs: Option<PathBuf>,
+    cmdline: String,
+}
+
+/// A disk a VM attaches, as [`Context::add_disk`] was given it.
+#[derive(Debug)]
+struct Disk {
+    id: String,
+    path: PathBuf,
+    format: DiskFormat,
+    read_only: bool,
+    direct_io: bool,
+    sync_mode: SyncMode,
+}
+
+/// A libkrun VM configuration.
+///
+/// The context is non-`Clone` so one configuration starts at most one VM.
+#[must_use = "a Context does nothing until it is started"]
+#[derive(Debug, Default)]
 pub struct Context {
-    ctx_id: u32,
+    vcpus: Option<u8>,
+    ram_mib: Option<u32>,
+    kernel: Option<Kernel>,
+    disks: Vec<Disk>,
+    vsock_ports: Vec<(u32, PathBuf, bool)>,
+    console_output: Option<File>,
 }
 
 impl Context {
+    /// Create an empty VM configuration.
+    ///
+    /// libkrun's log level is set first, so bring-up itself is captured: at error level by
+    /// default, or at the level named by the `MINVMD_KRUN_LOG` environment variable (see
+    /// [`KRUN_LOG_ENV`]).
     pub fn create() -> Result<Self, VmError> {
         configure_logging()?;
-        // SAFETY: krun_create_ctx takes no arguments and either returns a
-        // non-negative ctx_id (owned by the caller until krun_free_ctx) or a
-        // negative errno. No pointer or lifetime invariants apply.
-        let ret = unsafe { raw::krun_create_ctx() };
-        let id = raw::check_backend("krun_create_ctx", ret)?;
-        Ok(Self { ctx_id: id as u32 })
+        Ok(Self::default())
     }
 
-    #[inline]
-    #[must_use]
-    pub fn id(&self) -> u32 {
-        self.ctx_id
-    }
-
+    /// Set vcpu count and RAM (MiB). Both must be at least 1; libkrun caps vcpus by hypervisor
+    /// support when the VM is built.
     pub fn set_vm_config(&mut self, num_vcpus: u8, ram_mib: u32) -> Result<(), VmError> {
-        // SAFETY: all arguments are passed by value; ctx_id refers to a
-        // context owned by `self` and not yet freed. No pointer invariants.
-        let ret = unsafe { raw::krun_set_vm_config(self.ctx_id, num_vcpus, ram_mib) };
-        raw::check_backend("krun_set_vm_config", ret)?;
+        // Checked by the same code that checks it at build time, so the refusal is libkrun's.
+        let mut probe = VmmBuilder::new();
+        probe
+            .vcpus(num_vcpus)
+            .map_err(backend("VmmBuilder::vcpus"))?;
+        probe
+            .ram_mib(ram_mib)
+            .map_err(backend("VmmBuilder::ram_mib"))?;
+        self.vcpus = Some(num_vcpus);
+        self.ram_mib = Some(ram_mib);
         Ok(())
     }
 
-    pub fn set_root(&mut self, root_path: impl AsRef<Path>) -> Result<(), VmError> {
-        let path = root_path.as_ref();
-        let cstr = cstring_from_path(path, "root")?;
-        // SAFETY: `cstr` is a CString owned by this stack frame; its pointer
-        // is valid (NUL-terminated, non-null) until the call returns. The
-        // ctx_id is owned by `self`.
-        let ret = unsafe { raw::krun_set_root(self.ctx_id, cstr.as_ptr()) };
-        raw::check_backend("krun_set_root", ret)?;
-        drop(cstr);
-        Ok(())
-    }
-
-    /// `envp = None` inherits the host environment. `argv` excludes argv[0], which libkrun derives
-    /// from `exec_path`.
-    pub fn set_exec(
-        &mut self,
-        exec_path: impl AsRef<Path>,
-        argv: &[impl AsRef<str>],
-        envp: Option<&[impl AsRef<str>]>,
-    ) -> Result<(), VmError> {
-        let exec_cstr = cstring_from_path(exec_path.as_ref(), "exec")?;
-
-        let argv_cstrs = cstrings_from_strs(argv, "argv")?;
-        let mut argv_ptrs: Vec<*const c_char> = argv_cstrs.iter().map(|c| c.as_ptr()).collect();
-        argv_ptrs.push(ptr::null());
-
-        // The storage and its pointer vector live at this scope so both outlive the unsafe block.
-        // `None` passes NULL to inherit the host environment. `Some(&[])` still gets a
-        // NULL-terminated array.
-        let envp_cstrs: Option<Vec<CString>> = envp
-            .map(|entries| cstrings_from_strs(entries, "envp"))
-            .transpose()?;
-        let (envp_ptrs, envp_ptr): (Vec<*const c_char>, *const *const c_char) =
-            match envp_cstrs.as_ref() {
-                Some(cstrs) => {
-                    let mut ptrs: Vec<*const c_char> = cstrs.iter().map(|c| c.as_ptr()).collect();
-                    ptrs.push(ptr::null());
-                    let p = ptrs.as_ptr();
-                    (ptrs, p)
-                }
-                None => (Vec::new(), ptr::null()),
-            };
-
-        // SAFETY:
-        //  - `exec_cstr` is a CString owned by this stack frame; its pointer
-        //    is NUL-terminated and valid for the call.
-        //  - `argv_ptrs` is owned by this stack frame, NULL-terminated, and
-        //    each element points into a CString in `argv_cstrs` that is
-        //    likewise owned by this stack frame for the call duration.
-        //  - `envp_ptr` is either NULL (inherit host env) or points to
-        //    `envp_ptrs`, a stack-owned NULL-terminated array whose elements
-        //    point into `envp_cstrs`. All three locals are bound at the
-        //    method scope and outlive this `unsafe` block.
-        //  - `ctx_id` is owned by `self`.
-        let ret = unsafe {
-            raw::krun_set_exec(
-                self.ctx_id,
-                exec_cstr.as_ptr(),
-                argv_ptrs.as_ptr(),
-                envp_ptr,
-            )
-        };
-        // Keeps the backing storage alive through the call.
-        drop(exec_cstr);
-        drop(argv_ptrs);
-        drop(argv_cstrs);
-        drop(envp_ptrs);
-        drop(envp_cstrs);
-        raw::check_backend("krun_set_exec", ret)?;
-        Ok(())
-    }
-
+    /// Set the kernel image to boot, its format, optional initramfs, and the boot line.
     pub fn set_kernel(
         &mut self,
         kernel_path: impl AsRef<Path>,
-        kernel_format: raw::KernelFormat,
+        kernel_format: KernelFormat,
         initramfs: Option<impl AsRef<Path>>,
-        cmdline: Option<&str>,
+        cmdline: &str,
     ) -> Result<(), VmError> {
-        let kernel_cstr = cstring_from_path(kernel_path.as_ref(), "kernel")?;
-        let initramfs_cstr = initramfs
-            .map(|p| cstring_from_path(p.as_ref(), "initramfs"))
-            .transpose()?;
-        let cmdline_cstr = cmdline
-            .map(|s| cstring_from_str(s, "cmdline"))
-            .transpose()?;
-
-        let initramfs_ptr = initramfs_cstr.as_ref().map_or(ptr::null(), |c| c.as_ptr());
-        let cmdline_ptr = cmdline_cstr.as_ref().map_or(ptr::null(), |c| c.as_ptr());
-
-        // SAFETY: all *const c_char arguments either point into a CString
-        // owned by this stack frame for the call duration, or are NULL
-        // (libkrun documents NULL as valid for initramfs and cmdline).
-        // `ctx_id` is owned by `self`.
-        let ret = unsafe {
-            raw::krun_set_kernel(
-                self.ctx_id,
-                kernel_cstr.as_ptr(),
-                kernel_format as u32,
-                initramfs_ptr,
-                cmdline_ptr,
-            )
-        };
-        drop(kernel_cstr);
-        drop(initramfs_cstr);
-        drop(cmdline_cstr);
-        raw::check_backend("krun_set_kernel", ret)?;
+        self.kernel = Some(Kernel {
+            path: kernel_path.as_ref().to_path_buf(),
+            format: kernel_format,
+            initramfs: initramfs.map(|p| p.as_ref().to_path_buf()),
+            cmdline: cmdline.to_owned(),
+        });
         Ok(())
     }
 
+    /// Register a host UNIX socket path the guest can reach over the given vsock port: libkrun
+    /// dials the socket for each guest connection to `port`.
     pub fn add_vsock_port(
         &mut self,
         port: u32,
         host_socket: impl AsRef<Path>,
     ) -> Result<(), VmError> {
-        let cstr = cstring_from_path(host_socket.as_ref(), "vsock_port")?;
-        // SAFETY: `cstr` owned by this stack frame for the call duration;
-        // `port` passed by value; `ctx_id` owned by `self`.
-        let ret = unsafe { raw::krun_add_vsock_port(self.ctx_id, port, cstr.as_ptr()) };
-        drop(cstr);
-        raw::check_backend("krun_add_vsock_port", ret)?;
-        Ok(())
+        self.add_vsock_port2(port, host_socket, false)
     }
 
-    /// `listen = true` bridges each connection accepted on the host socket to a guest process
-    /// listening on `port`. `listen = false` behaves like [`add_vsock_port`][Self::add_vsock_port].
+    /// Register a host UNIX socket path with direction control.
+    ///
+    /// When `listen = true`, libkrun listens on the host UDS and bridges each accepted connection
+    /// to a guest process listening on `port` (host→guest, used for the minimald bridge).
+    /// When `listen = false`, libkrun dials the socket for the guest's connection to `port`
+    /// (guest→host, used for the READY marker).
+    ///
+    /// A second registration of one port replaces the first.
     pub fn add_vsock_port2(
         &mut self,
         port: u32,
         host_socket: impl AsRef<Path>,
         listen: bool,
     ) -> Result<(), VmError> {
-        let cstr = cstring_from_path(host_socket.as_ref(), "vsock_port2")?;
-        // SAFETY: `cstr` is a CString owned by this stack frame; its pointer
-        // is NUL-terminated and valid until after the FFI returns. `port` and
-        // `listen` are passed by value. `ctx_id` is owned by `self` and refers
-        // to a context not yet freed.
-        let ret = unsafe { raw::krun_add_vsock_port2(self.ctx_id, port, cstr.as_ptr(), listen) };
-        drop(cstr);
-        raw::check_backend("krun_add_vsock_port2", ret)?;
+        self.vsock_ports.retain(|(p, _, _)| *p != port);
+        self.vsock_ports
+            .push((port, host_socket.as_ref().to_path_buf(), listen));
         Ok(())
     }
 
+    /// Add a disk image as a virtio-blk block device backing `block_id`, with cached I/O and
+    /// libkrun's default sync mode.
     pub fn add_disk(
         &mut self,
         block_id: &str,
         disk_path: impl AsRef<Path>,
-        disk_format: raw::DiskFormat,
+        disk_format: DiskFormat,
         read_only: bool,
     ) -> Result<(), VmError> {
-        let id_cstr = cstring_from_str(block_id, "block_id")?;
-        let path_cstr = cstring_from_path(disk_path.as_ref(), "disk")?;
-        // SAFETY: `id_cstr` and `path_cstr` are CStrings owned by this stack
-        // frame; their pointers are NUL-terminated and valid until after the
-        // FFI returns. `disk_format` and `read_only` are passed by value.
-        // `ctx_id` is owned by `self` and refers to a context not yet freed.
-        let ret = unsafe {
-            raw::krun_add_disk2(
-                self.ctx_id,
-                id_cstr.as_ptr(),
-                path_cstr.as_ptr(),
-                disk_format as u32,
-                read_only,
-            )
-        };
-        drop(id_cstr);
-        drop(path_cstr);
-        raw::check_backend("krun_add_disk2", ret)?;
-        Ok(())
+        self.add_disk_with_sync(
+            block_id,
+            disk_path,
+            disk_format,
+            read_only,
+            false,
+            SyncMode::default(),
+        )
     }
 
-    /// Like [`add_disk`][Self::add_disk], plus `direct_io` (bypass the host page cache) and
-    /// `sync_mode` (how `VIRTIO_BLK_F_FLUSH` is honoured).
+    /// Add a disk image as a virtio-blk device with cache/sync control. Unlike
+    /// [`add_disk`][Self::add_disk], the caller selects `direct_io` (bypass host page cache) and
+    /// `sync_mode` (how `VIRTIO_BLK_F_FLUSH` is honoured). Used for the writable data volume,
+    /// which is attached `read_only=false` with a durability-bounding [`SyncMode`].
+    ///
+    /// Disks reach the guest as `vd{a,b,…}` in the order they are added.
     pub fn add_disk_with_sync(
         &mut self,
         block_id: &str,
         disk_path: impl AsRef<Path>,
-        disk_format: raw::DiskFormat,
+        disk_format: DiskFormat,
         read_only: bool,
         direct_io: bool,
-        sync_mode: raw::SyncMode,
+        sync_mode: SyncMode,
     ) -> Result<(), VmError> {
-        let id_cstr = cstring_from_str(block_id, "block_id")?;
-        let path_cstr = cstring_from_path(disk_path.as_ref(), "disk")?;
-        // SAFETY: `id_cstr` and `path_cstr` are CStrings owned by this stack
-        // frame; their pointers are NUL-terminated and valid until after the
-        // FFI returns. `disk_format`, `read_only`, `direct_io`, and `sync_mode`
-        // are passed by value (the enums are `#[repr(u32)]`). `ctx_id` is owned
-        // by `self` and refers to a context not yet freed.
-        let ret = unsafe {
-            raw::krun_add_disk3(
-                self.ctx_id,
-                id_cstr.as_ptr(),
-                path_cstr.as_ptr(),
-                disk_format as u32,
-                read_only,
-                direct_io,
-                sync_mode as u32,
-            )
-        };
-        drop(id_cstr);
-        drop(path_cstr);
-        raw::check_backend("krun_add_disk3", ret)?;
+        self.disks.push(Disk {
+            id: block_id.to_owned(),
+            path: disk_path.as_ref().to_path_buf(),
+            format: disk_format,
+            read_only,
+            direct_io,
+            sync_mode,
+        });
         Ok(())
     }
 
+    /// Send the guest console (`hvc0`) to a host file, which must exist. Without this the
+    /// console is discarded.
     pub fn set_console_output(&mut self, path: impl AsRef<Path>) -> Result<(), VmError> {
-        let cstr = cstring_from_path(path.as_ref(), "console_output")?;
-        // SAFETY: `cstr` owned by this stack frame for the call duration;
-        // `ctx_id` owned by `self`.
-        let ret = unsafe { raw::krun_set_console_output(self.ctx_id, cstr.as_ptr()) };
-        drop(cstr);
-        raw::check_backend("krun_set_console_output", ret)?;
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path.as_ref())
+            .map_err(|source| VmError::Io { source })?;
+        self.console_output = Some(file);
         Ok(())
     }
 
-    /// Consumes the context because `krun_start_enter` only returns on error. On success libkrun
-    /// exits the host process with the guest workload's exit code, so this never returns success.
+    /// Start the microVM. **Consumes the context.** On success libkrun runs the VM on this
+    /// thread and exits the host process with the guest's exit status, so this function returns
+    /// only when the VM could not be built or started, and what it returns is why.
     pub fn start_enter(self) -> VmError {
-        // Forgetting `self` stops Drop from calling krun_free_ctx, because start_enter consumes the
-        // configuration regardless of outcome. A free would be a double-free.
-        let ctx_id = self.ctx_id;
-        std::mem::forget(self);
-        // SAFETY: `ctx_id` was owned by the consumed `self`; per libkrun's
-        // docs, krun_start_enter takes ownership of the configuration. No
-        // further wrapper calls referring to this id are valid.
-        let ret = unsafe { raw::krun_start_enter(ctx_id) };
-        match raw::check_backend("krun_start_enter", ret) {
-            // start_enter only returns on error, so a non-negative return is a protocol violation.
-            // It gets its own variant and is not reported as errno 0.
-            Ok(ret) => VmError::StartEnterReturnedUnexpectedly { ret },
+        match self.run() {
+            Ok(never) => match never {},
             Err(e) => e,
         }
     }
-}
 
-impl Drop for Context {
-    fn drop(&mut self) {
-        // SAFETY: `ctx_id` was returned by a paired `krun_create_ctx` and
-        // not yet freed (Context is non-Clone/non-Copy and `start_enter`
-        // consumes via `mem::forget`).
-        let ret = unsafe { raw::krun_free_ctx(self.ctx_id) };
-        if ret < 0 {
-            tracing::warn!(
-                ctx_id = self.ctx_id,
-                code = ret.unsigned_abs() as i32,
-                "krun_free_ctx returned non-zero in Drop",
-            );
+    fn run(self) -> Result<std::convert::Infallible, VmError> {
+        let payload = self.payload()?;
+
+        let mut devices = MmioDeviceManager::new();
+
+        // The console holds its descriptor for as long as the VM runs, and the VM ends with the
+        // process, so the handle is never closed.
+        let mut console = ConsoleDevice::builder();
+        let output: &'static File = Box::leak(Box::new(console_file(self.console_output)?));
+        console
+            .add_inout_port("console", None, Some(output.as_fd()), Some(&CONSOLE_SIZE))
+            .map_err(backend("ConsoleBuilder::add_inout_port"))?;
+        devices.add(console.build().map_err(backend("ConsoleBuilder::build"))?);
+
+        devices.add(RngDevice::new().map_err(backend("RngDevice::new"))?);
+        devices.add(BalloonDevice::new().map_err(backend("BalloonDevice::new"))?);
+
+        // No socket impersonation: the guest's networking is minvmd's own, over the ports below.
+        let mut vsock =
+            VsockDevice::new(GUEST_CID, TsiFlags::empty()).map_err(backend("VsockDevice::new"))?;
+        for (port, path, listen) in &self.vsock_ports {
+            vsock.add_unix_port(*port, path, *listen);
         }
+        devices.add(vsock);
+
+        for disk in &self.disks {
+            let mut block = BlockDevice::new(&disk.id, &disk.path, disk.format)
+                .map_err(backend("BlockDevice::new"))?;
+            block.set_read_only(disk.read_only);
+            block.set_direct_io(disk.direct_io);
+            block.set_sync_mode(disk.sync_mode);
+            devices.add(block);
+        }
+
+        let mut builder = VmmBuilder::new();
+        if let Some(vcpus) = self.vcpus {
+            builder.vcpus(vcpus).map_err(backend("VmmBuilder::vcpus"))?;
+        }
+        if let Some(ram_mib) = self.ram_mib {
+            builder
+                .ram_mib(ram_mib)
+                .map_err(backend("VmmBuilder::ram_mib"))?;
+        }
+        builder.payload(payload).devices(devices);
+
+        let vmm = builder.build().map_err(backend("VmmBuilder::build"))?;
+        match vmm.run_and_exit() {
+            Ok(never) => never,
+            Err(e) => Err(backend("Vmm::run_and_exit")(e)),
+        }
+    }
+
+    /// The boot source: the kernel [`set_kernel`][Self::set_kernel] named.
+    fn payload(&self) -> Result<Payload, VmError> {
+        let Some(kernel) = &self.kernel else {
+            return Err(VmError::Configuration {
+                what: "kernel",
+                reason: "no kernel was set; minvmd boots its own kernel image",
+            });
+        };
+        Payload::load_external(
+            &kernel.path,
+            kernel.format,
+            kernel.initramfs.as_deref(),
+            &kernel.cmdline,
+        )
+        .map_err(backend("Payload::load_external"))
     }
 }
 
-/// Environment variable that, when set to a non-empty value, overrides
-/// libkrun's log level. The value is a level name (`off`, `error`, `warn`,
-/// `info`, `debug`, `trace`; case-insensitive) or the equivalent numeric
-/// level `0`–`5`. Unset or empty logs libkrun's errors only.
+/// Map a libkrun error to [`VmError::Backend`], keeping its text. `op` names the libkrun call.
+fn backend<E>(op: &'static str) -> impl Fn(E) -> VmError
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    move |e| VmError::Backend {
+        op,
+        source: io::Error::other(e),
+    }
+}
+
+/// Environment variable that, when set to a non-empty value, overrides libkrun's log level. The
+/// value is a level name (`off`, `error`, `warn`, `info`, `debug`, `trace`; case-insensitive)
+/// or the equivalent numeric level `0`–`5`. Unset or empty logs libkrun's errors only.
 pub const KRUN_LOG_ENV: &str = "MINVMD_KRUN_LOG";
 
-/// Configures libkrun's logging to stderr, which the VMM supervisor captures in `run.log`. With
-/// [`KRUN_LOG_ENV`] unset or empty, libkrun logs errors only and ignores `RUST_LOG`. An
-/// unrecognised value is an error, so a typo surfaces at start-up.
+/// Set the level libkrun logs at.
 ///
-/// `krun_init_log` installs a process-global logger and fails if called twice, so the call is
-/// memoized in a [`OnceLock`]. The env var is read on every call so an invalid value is reported
-/// consistently.
+/// libkrun logs through the `log` crate, and minvmd's tracing subscriber already collects those
+/// records, so they land where minvmd's own do. The level set here is the most verbose one the
+/// `log` crate lets through for the whole process; minvmd's own filter (`RUST_LOG`) applies to
+/// what passes it.
+///
+/// With [`KRUN_LOG_ENV`] unset or empty, libkrun logs at error level, so a failure libkrun
+/// survives (a refused vsock stream, say) still leaves a host-side trace. A set-but-unrecognised
+/// value is a hard error ([`VmError::InvalidLogLevel`]) rather than a silent fallback, so a typo
+/// in the level surfaces at start-up.
 fn configure_logging() -> Result<(), VmError> {
-    static LOG_INIT_RET: OnceLock<i32> = OnceLock::new();
-
-    let (level, options) = log_settings(std::env::var_os(KRUN_LOG_ENV).as_deref())?;
-
-    let ret = *LOG_INIT_RET.get_or_init(|| {
-        // SAFETY: krun_init_log takes four values by value (no pointers). The
-        // `target_fd` is libkrun's sentinel for stderr; `level`, `style`, and
-        // `options` are plain integers. Guarded by the enclosing `OnceLock`
-        // so libkrun's install-once logger is initialized at most once.
-        unsafe {
-            raw::krun_init_log(
-                raw::LOG_TARGET_DEFAULT,
-                level as u32,
-                raw::LOG_STYLE_AUTO,
-                options,
-            )
-        }
-    });
-    raw::check_backend("krun_init_log", ret)?;
+    let level = log_level(std::env::var_os(KRUN_LOG_ENV).as_deref())?;
+    log::set_max_level(level);
     Ok(())
 }
 
-fn log_settings(value: Option<&OsStr>) -> Result<(raw::LogLevel, u32), VmError> {
-    let value = value.map(OsStr::to_string_lossy);
-    let Some(value) = value.filter(|v| !v.trim().is_empty()) else {
-        return Ok((raw::LogLevel::Error, raw::LOG_OPTION_NO_ENV));
-    };
-    let level = parse_log_level(&value).ok_or_else(|| VmError::InvalidLogLevel {
-        value: value.into_owned(),
-    })?;
-    Ok((level, raw::LOG_OPTION_NO_ENV))
+/// The filter directive that lets libkrun's records through minvmd's tracing filter at the level
+/// [`KRUN_LOG_ENV`] names, so `MINVMD_KRUN_LOG=debug` shows libkrun's debug records with no
+/// `RUST_LOG` of its own: the filter's default (`info`) would drop them. libkrun's crates are
+/// `krun` and `krun_*`, and a directive's target matches as a prefix, so `krun` covers them all.
+///
+/// `None` when the variable is unset, empty or not a level. Unset or empty, libkrun logs its
+/// errors only, and `RUST_LOG` can filter those out but not ask for more. A bad value is reported
+/// when the VM is configured.
+pub fn log_directive() -> Option<String> {
+    directive_for(std::env::var_os(KRUN_LOG_ENV).as_deref())
 }
 
-fn parse_log_level(value: &str) -> Option<raw::LogLevel> {
-    use raw::LogLevel;
+fn directive_for(value: Option<&OsStr>) -> Option<String> {
+    let level = parse_log_level(&value?.to_string_lossy())?;
+    Some(format!("krun={}", level.to_string().to_ascii_lowercase()))
+}
+
+/// Resolve the log level from a [`KRUN_LOG_ENV`] value: error level when unset or empty,
+/// otherwise the named level.
+fn log_level(value: Option<&OsStr>) -> Result<log::LevelFilter, VmError> {
+    let value = value.map(OsStr::to_string_lossy);
+    let Some(value) = value.filter(|v| !v.trim().is_empty()) else {
+        return Ok(log::LevelFilter::Error);
+    };
+    parse_log_level(&value).ok_or_else(|| VmError::InvalidLogLevel {
+        value: value.into_owned(),
+    })
+}
+
+/// Map a [`KRUN_LOG_ENV`] value to a level, accepting either a case-insensitive level name or the
+/// numeric level `0`–`5`.
+fn parse_log_level(value: &str) -> Option<log::LevelFilter> {
+    use log::LevelFilter;
     match value.trim().to_ascii_lowercase().as_str() {
-        "off" | "0" => Some(LogLevel::Off),
-        "error" | "1" => Some(LogLevel::Error),
-        "warn" | "2" => Some(LogLevel::Warn),
-        "info" | "3" => Some(LogLevel::Info),
-        "debug" | "4" => Some(LogLevel::Debug),
-        "trace" | "5" => Some(LogLevel::Trace),
+        "off" | "0" => Some(LevelFilter::Off),
+        "error" | "1" => Some(LevelFilter::Error),
+        "warn" | "2" => Some(LevelFilter::Warn),
+        "info" | "3" => Some(LevelFilter::Info),
+        "debug" | "4" => Some(LevelFilter::Debug),
+        "trace" | "5" => Some(LevelFilter::Trace),
         _ => None,
     }
 }
 
-fn cstring_from_path(path: &Path, what: &'static str) -> Result<CString, VmError> {
-    use std::os::unix::ffi::OsStrExt;
-    CString::new(path.as_os_str().as_bytes()).map_err(|_| VmError::NulInPath {
-        what,
-        path: PathBuf::from(path),
-    })
-}
-
-fn cstring_from_str(s: &str, what: &'static str) -> Result<CString, VmError> {
-    CString::new(s.as_bytes()).map_err(|_| VmError::NulInString {
-        what,
-        value: s.to_owned(),
-    })
-}
-
-fn cstrings_from_strs(
-    items: &[impl AsRef<str>],
-    what: &'static str,
-) -> Result<Vec<CString>, VmError> {
-    items
-        .iter()
-        .map(|s| cstring_from_str(s.as_ref(), what))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use log::LevelFilter;
+
     use super::*;
 
     #[test]
-    fn cstring_from_path_rejects_interior_nul() {
-        use std::os::unix::ffi::OsStrExt;
-        let bad = std::ffi::OsStr::from_bytes(b"/tmp/foo\0bar");
-        let p = PathBuf::from(bad);
-        let err = cstring_from_path(&p, "root").unwrap_err();
+    fn a_zero_vcpu_or_zero_ram_config_is_refused_when_set() {
+        let mut ctx = Context::default();
+        let err = ctx.set_vm_config(0, 512).unwrap_err();
         assert!(
-            matches!(err, VmError::NulInPath { what: "root", .. }),
-            "unexpected error: {err:?}"
+            matches!(
+                err,
+                VmError::Backend {
+                    op: "VmmBuilder::vcpus",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let err = ctx.set_vm_config(1, 0).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VmError::Backend {
+                    op: "VmmBuilder::ram_mib",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!((ctx.vcpus, ctx.ram_mib), (None, None));
+        ctx.set_vm_config(2, 512).unwrap();
+        assert_eq!((ctx.vcpus, ctx.ram_mib), (Some(2), Some(512)));
+    }
+
+    #[test]
+    fn a_context_without_a_kernel_does_not_start() {
+        let err = Context::default().start_enter();
+        assert!(
+            matches!(err, VmError::Configuration { what: "kernel", .. }),
+            "{err:?}"
         );
     }
 
     #[test]
-    fn cstring_from_path_accepts_normal_path() {
-        let p = PathBuf::from("/tmp/foo/bar");
-        cstring_from_path(&p, "root").unwrap();
+    fn disks_keep_the_order_they_were_added_in() {
+        let mut ctx = Context::default();
+        ctx.add_disk("root", "/img/root", DiskFormat::Raw, true)
+            .unwrap();
+        ctx.add_disk_with_sync(
+            "data",
+            "/img/data",
+            DiskFormat::Raw,
+            false,
+            true,
+            SyncMode::Full,
+        )
+        .unwrap();
+        let ids: Vec<&str> = ctx.disks.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["root", "data"]);
+        assert!(ctx.disks[0].read_only && !ctx.disks[0].direct_io);
+        assert!(!ctx.disks[1].read_only && ctx.disks[1].direct_io);
+        assert_eq!(ctx.disks[1].sync_mode, SyncMode::Full);
     }
 
     #[test]
-    fn cstring_from_str_rejects_interior_nul() {
-        let err = cstring_from_str("KEY\0VALUE", "envp").unwrap_err();
-        assert!(matches!(err, VmError::NulInString { what: "envp", .. }));
+    fn a_vsock_port_registered_twice_keeps_the_last_registration() {
+        let mut ctx = Context::default();
+        ctx.add_vsock_port(7, "/run/a.sock").unwrap();
+        ctx.add_vsock_port2(8, "/run/b.sock", true).unwrap();
+        ctx.add_vsock_port2(7, "/run/c.sock", true).unwrap();
+        assert_eq!(
+            ctx.vsock_ports,
+            [
+                (8, PathBuf::from("/run/b.sock"), true),
+                (7, PathBuf::from("/run/c.sock"), true),
+            ]
+        );
     }
 
     #[test]
-    fn cstrings_from_strs_propagates_first_error() {
-        let items = ["ok", "ba\0d", "also-ok"];
-        let err = cstrings_from_strs(&items, "argv").unwrap_err();
-        assert!(matches!(err, VmError::NulInString { what: "argv", .. }));
+    fn a_console_with_no_file_is_discarded() {
+        use std::os::unix::fs::MetadataExt as _;
+        let discard = console_file(None).unwrap().metadata().unwrap().rdev();
+        assert_eq!(discard, std::fs::metadata("/dev/null").unwrap().rdev());
+    }
+
+    #[test]
+    fn a_console_file_that_does_not_exist_is_an_io_error() {
+        let mut ctx = Context::default();
+        let err = ctx
+            .set_console_output("/nonexistent-dir/boot.log")
+            .unwrap_err();
+        assert!(matches!(err, VmError::Io { .. }), "{err:?}");
     }
 
     #[test]
     fn parse_log_level_accepts_names_case_insensitively() {
-        use raw::LogLevel;
-        assert_eq!(parse_log_level("off"), Some(LogLevel::Off));
-        assert_eq!(parse_log_level("Error"), Some(LogLevel::Error));
-        assert_eq!(parse_log_level("WARN"), Some(LogLevel::Warn));
-        assert_eq!(parse_log_level("  info  "), Some(LogLevel::Info));
-        assert_eq!(parse_log_level("debug"), Some(LogLevel::Debug));
-        assert_eq!(parse_log_level("trace"), Some(LogLevel::Trace));
+        assert_eq!(parse_log_level("off"), Some(LevelFilter::Off));
+        assert_eq!(parse_log_level("Error"), Some(LevelFilter::Error));
+        assert_eq!(parse_log_level("WARN"), Some(LevelFilter::Warn));
+        assert_eq!(parse_log_level("  info  "), Some(LevelFilter::Info));
+        assert_eq!(parse_log_level("debug"), Some(LevelFilter::Debug));
+        assert_eq!(parse_log_level("trace"), Some(LevelFilter::Trace));
+    }
+
+    #[test]
+    fn the_log_directive_names_libkrun_at_the_requested_level() {
+        let directive = |v: &str| directive_for(Some(OsStr::new(v)));
+        assert_eq!(directive("debug").as_deref(), Some("krun=debug"));
+        assert_eq!(directive("TRACE").as_deref(), Some("krun=trace"));
+        assert_eq!(directive("0").as_deref(), Some("krun=off"));
+        assert_eq!(directive_for(None), None);
+        assert_eq!(directive(""), None);
+        assert_eq!(directive("loud"), None);
+    }
+
+    #[test]
+    fn every_log_directive_parses_as_a_tracing_filter_directive() {
+        for value in ["off", "error", "warn", "info", "debug", "trace"] {
+            let directive = directive_for(Some(OsStr::new(value))).expect("a level");
+            directive
+                .parse::<tracing_subscriber::filter::Directive>()
+                .unwrap_or_else(|e| panic!("{directive:?} does not parse: {e}"));
+        }
     }
 
     #[test]
     fn parse_log_level_accepts_numeric_levels() {
-        use raw::LogLevel;
-        assert_eq!(parse_log_level("0"), Some(LogLevel::Off));
-        assert_eq!(parse_log_level("3"), Some(LogLevel::Info));
-        assert_eq!(parse_log_level("5"), Some(LogLevel::Trace));
+        assert_eq!(parse_log_level("0"), Some(LevelFilter::Off));
+        assert_eq!(parse_log_level("3"), Some(LevelFilter::Info));
+        assert_eq!(parse_log_level("5"), Some(LevelFilter::Trace));
     }
 
     #[test]
-    fn log_settings_default_to_errors_without_env_overrides() {
-        let expected = (raw::LogLevel::Error, raw::LOG_OPTION_NO_ENV);
-        assert_eq!(log_settings(None).unwrap(), expected);
-        assert_eq!(log_settings(Some(OsStr::new("  "))).unwrap(), expected);
+    fn the_log_level_defaults_to_errors() {
+        assert_eq!(log_level(None).unwrap(), LevelFilter::Error);
+        assert_eq!(
+            log_level(Some(OsStr::new("  "))).unwrap(),
+            LevelFilter::Error
+        );
     }
 
     #[test]
-    fn log_settings_honour_the_env_level() {
+    fn the_log_level_honours_the_env_value() {
         assert_eq!(
-            log_settings(Some(OsStr::new("debug"))).unwrap(),
-            (raw::LogLevel::Debug, raw::LOG_OPTION_NO_ENV)
+            log_level(Some(OsStr::new("debug"))).unwrap(),
+            LevelFilter::Debug
         );
         assert_eq!(
-            log_settings(Some(OsStr::new("off"))).unwrap(),
-            (raw::LogLevel::Off, raw::LOG_OPTION_NO_ENV)
+            log_level(Some(OsStr::new("off"))).unwrap(),
+            LevelFilter::Off
         );
-        let err = log_settings(Some(OsStr::new("verbose"))).unwrap_err();
+        let err = log_level(Some(OsStr::new("verbose"))).unwrap_err();
         assert!(matches!(err, VmError::InvalidLogLevel { .. }), "{err:?}");
     }
 

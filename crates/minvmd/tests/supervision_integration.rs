@@ -105,8 +105,8 @@ fn poll_until_stopped(sd: &Path, deadline: Duration) {
     }
 }
 
-/// Uses `/bin/kill` to avoid a libc dev-dependency. SIGKILL because a VMM inside
-/// `krun_start_enter` ignores SIGTERM.
+/// Uses `/bin/kill` to avoid a libc dev-dependency. SIGKILL because a VMM that is
+/// running its VM ignores SIGTERM.
 fn kill9(pid: i64) {
     let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
 }

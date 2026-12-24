@@ -35,14 +35,12 @@ stub() {
 # setup <Darwin|Linux> <arch>: a fresh fake bin dir where every check passes.
 setup() {
     bin="$work/bin-$RANDOM"
-    brew_prefix="$work/brew-$RANDOM"
-    mkdir -p "$bin" "$brew_prefix/lib"
-    touch "$brew_prefix/lib/libkrun.dylib" "$work/kvm"
+    mkdir -p "$bin"
+    touch "$work/kvm"
     stub uname "case \"\$1\" in -s) echo $1 ;; -m) echo $2 ;; esac"
     stub rustup "echo '$channel-aarch64-apple-darwin (active)'; echo '$channel-x86_64-unknown-linux-gnu'"
     stub docker 'exit 0'
     stub protoc 'echo "libprotoc 25.1"'
-    stub brew "echo $brew_prefix"
     stub pkg-config 'exit 0'
     local t
     for t in cross python3 codesign otool install_name_tool jq zstd cpio cc git; do
@@ -80,11 +78,6 @@ setup Darwin arm64
 stub docker 'exit 1'
 run cross
 expect "macOS, Docker daemon down" 1 "FAIL  running Docker daemon"
-
-setup Darwin arm64
-rm "$brew_prefix/lib/libkrun.dylib"
-run all
-expect "macOS, no libkrun" 1 "brew install slp/krun/libkrun"
 
 setup Darwin arm64
 stub protoc 'echo "libprotoc 3.12.4"'

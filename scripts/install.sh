@@ -2995,6 +2995,43 @@ remove_moved_minzoned() {
 }
 remove_moved_minzoned
 
+# --- The libkrun library a previous release shipped -----------------------
+
+# On macOS a release used to ship libkrun as `lib/libkrun.1.dylib`, which
+# `minvmd` loaded. `minvmd` now carries libkrun, the component is in no
+# manifest, and the record written below no longer lists the file, so neither
+# a later install nor uninstall would ever look at it again. Remove it on the
+# same terms as uninstall, only when its bytes are still exactly what was
+# recorded, and only when this run placed a `minvmd` and no `libkrun`: a
+# manifest that still ships the library, or one that ships no `minvmd` and so
+# leaves the old one in place, keeps it.
+remove_dropped_libkrun() {
+    [ -f "$prev_record" ] || return 0
+    cut -f1 "$records" | grep -qx minvmd || return 0
+    if cut -f1 "$records" | grep -qx libkrun; then
+        return 0
+    fi
+    _tab="$(printf '\t')"
+    while IFS="$_tab" read -r _comp _dest _ _want; do
+        [ "$_comp" = libkrun ] || continue
+        [ -n "$_dest" ] || continue
+        [ -f "$_dest" ] || continue
+        [ -L "$_dest" ] && continue
+        if [ "$(sha256 "$_dest")" != "$_want" ]; then
+            say "  libkrun: kept $_dest (modified since install; minvmd no longer uses it)"
+        elif rm -f "$_dest"; then
+            say "  libkrun: removed $_dest (minvmd now carries it)"
+            # Only when that emptied it: the prefix is the user's.
+            rmdir "${_dest%/*}" 2>/dev/null || true
+        else
+            # Carry the row into this run's record so the next run retries.
+            say "  libkrun: could not remove $_dest; will retry on the next install"
+            printf '%s\t%s\t%s\t%s\n' "$_comp" "$_dest" "$_want" "$_want" >>"$records"
+        fi
+    done <"$prev_record"
+}
+remove_dropped_libkrun
+
 # Persist the resolved (component, dest, installed-hash) rows for this
 # platform, replacing the prior record read during the loop. Enables a future
 # uninstall and surfaces prefix drift across XDG changes.

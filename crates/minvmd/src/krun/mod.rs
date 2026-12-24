@@ -1,14 +1,12 @@
-//! libkrun bindings and safe wrappers.
+//! The libkrun VM backend.
 //!
-//! `raw` holds the `extern "C"` declarations and `ctx` the safe wrappers over them. The
-//! `unsafe extern "C"` block in `raw` has one `// SAFETY:` comment for the invariants the bindings
-//! take from the C ABI. Each call from `ctx` into `raw` has its own `// SAFETY:` comment naming the
-//! invariants that wrapper enforces.
+//! libkrun 2.x is a Rust library and minvmd links it as one, so this module is safe Rust over
+//! libkrun's own types: `ctx` holds [`Context`], which collects a VM's configuration and starts
+//! it, and the disk and kernel enums are libkrun's.
 //!
-//! Compiled only under the `minvmd_libkrun` cfg (macOS always, Linux when libkrun is installed).
+//! Compiled only under the `minvmd_libkrun` cfg (the `libkrun` feature on a host libkrun runs on).
 
 mod ctx;
-mod raw;
 
-pub use ctx::Context;
-pub use raw::{DiskFormat, KernelFormat, LogLevel, SyncMode};
+pub use ::krun::{DiskFormat, KernelFormat, SyncMode};
+pub use ctx::{Context, KRUN_LOG_ENV, log_directive};

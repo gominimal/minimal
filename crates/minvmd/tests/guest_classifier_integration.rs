@@ -7,7 +7,7 @@
 //! child boots.
 //!
 //! Gates:
-//! - `#[cfg(minvmd_libkrun)]`: needs libkrun (macOS, or Linux with libkrun).
+//! - `#[cfg(minvmd_libkrun)]`: needs libkrun (Linux on x86_64 or aarch64, or macOS on aarch64).
 //! - `#[ignore]` + `MINVMD_E2E=1`: skipped unless explicitly enabled.
 //! - `MINVMD_KERNEL_PATH`, `MINVMD_ROOTFS_PATH`, `MINVMD_INITRAMFS` must
 //!   point at the kernel, generic rootfs, and minimald initramfs cpio.

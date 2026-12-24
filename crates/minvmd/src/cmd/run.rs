@@ -77,7 +77,7 @@ pub fn run(
     {
         let _ = (detach, timeout_secs);
         drop(root);
-        bail!("`minvmd run` requires libkrun (macOS, or Linux with libkrun installed)");
+        bail!("cannot run a VM: {}", super::NO_VM_SUPPORT);
     }
 }
 
@@ -3674,11 +3674,11 @@ mod tests {
 
     #[cfg(not(minvmd_libkrun))]
     #[test]
-    fn run_bails_without_libkrun() {
+    fn run_bails_without_vm_support() {
         let err = run(false, None, tracing::Span::none().entered()).unwrap_err();
         assert!(
-            err.to_string().contains("requires libkrun"),
-            "expected libkrun-required message, got: {err}"
+            err.to_string().contains("built without VM support"),
+            "expected the no-VM-support message, got: {err}"
         );
     }
 
