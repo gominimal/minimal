@@ -513,3 +513,182 @@ impl<SF: SourceFetcher> LocalBackend<SF> {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+
+    use decode::Layer;
+    use futures::FutureExt;
+    use graph::ExecPlan;
+    use indoc::indoc;
+
+    use super::*;
+    use crate::{Shared, State};
+
+    /// A [SourceFetcher] for builds that fetch nothing.
+    #[derive(Debug)]
+    struct UnusedFetcher;
+
+    impl SourceFetcher for UnusedFetcher {
+        async fn download_web(
+            &self,
+            _url: &str,
+            _sha256: &str,
+            _op: &OpTracker,
+        ) -> anyhow::Result<PathBuf> {
+            unreachable!("a pure collection fetches no sources")
+        }
+
+        async fn download_gcs(
+            &self,
+            _bucket_id: String,
+            _file: &str,
+            _sha256: &str,
+            _op: &OpTracker,
+        ) -> anyhow::Result<PathBuf> {
+            unreachable!("a pure collection fetches no sources")
+        }
+    }
+
+    type Local = LocalBackend<UnusedFetcher>;
+
+    /// The handles for one pure collection, which [op::SpecBuild] completes without a fetch or
+    /// a sandbox, and the deliverable that builds it.
+    struct Collection {
+        shared: SharedHandle<Local>,
+        state: StateHandle<Local>,
+        dr: DeliverableRef,
+        bsr: BuildSpecRef,
+        spec_hash: SpecHash,
+    }
+
+    fn collection(cache_dir: &std::path::Path) -> Collection {
+        let layer = Layer::new_for_test(
+            indoc! {r#"
+                let {BuildSpec, ..} = import "minimal.ncl" in
+                { name = "collection", build_deps = [], cmd = "" } | BuildSpec
+            "#}
+            .to_string(),
+        )
+        .unwrap_or_else(|e| {
+            e.report_to_stderr();
+            panic!("spec parsing failed")
+        });
+        let graph = Graph::new().ingest(layer).unwrap();
+        let state = State::<Local>::from_plan(&graph, ExecPlan::new(&graph)).unwrap();
+        let (dr, bsr, spec_hash) = match state.runnable().collect::<Vec<_>>().as_slice() {
+            [
+                (
+                    dr,
+                    Deliverable {
+                        inner: DeliverableInner::Build { bsr, spec_hash, .. },
+                        ..
+                    },
+                ),
+            ] => (*dr, *bsr, spec_hash.clone()),
+            other => panic!("expected one runnable build, got {other:?}"),
+        };
+        let shared = SharedHandle::new(Shared {
+            cache: Cache::at_dir(cache_dir).unwrap(),
+            graph,
+            backend: LocalBackend {
+                sf: UnusedFetcher,
+                output_base: cache_dir.join("exec"),
+                remote_cache: None,
+                build_semaphore: Semaphore::new(1),
+                num_concurrent_builds: 1,
+                log_sink: None,
+                ot: None,
+                cancel: tokio_util::sync::CancellationToken::new(),
+                build_boxes: None,
+            },
+            daemon_id: None,
+            fetch_semaphore: Semaphore::new(1),
+        });
+        Collection {
+            shared,
+            state: state.into_handle(),
+            dr,
+            bsr,
+            spec_hash,
+        }
+    }
+
+    // The yields after the state lock is released (#4542): a task that goes straight on to its
+    // hydrate holds the worker that the lock's next waiter was woken onto, so queued builds start
+    // one at a time. A pure collection has no await that parks, so without the yield the first
+    // poll would run the whole build and return Ready.
+
+    #[tokio::test]
+    async fn build_returns_pending_once_the_state_lock_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let Collection {
+            mut shared,
+            mut state,
+            dr,
+            bsr,
+            spec_hash,
+        } = collection(dir.path());
+        let lock_probe = state.clone();
+
+        let mut build = pin!(Local::build(
+            dr,
+            bsr,
+            spec_hash,
+            vec![],
+            &mut shared,
+            &mut state
+        ));
+        assert!(
+            futures::poll!(build.as_mut()).is_pending(),
+            "the first poll ran the build to the end without returning to the runtime"
+        );
+        assert!(
+            lock_probe.lock().now_or_never().is_some(),
+            "the build returned to the runtime while still holding the state lock"
+        );
+        let artifact = build.await.unwrap();
+        assert!(matches!(artifact, Either::Left((ref pd, _)) if pd.path().is_dir()));
+    }
+
+    #[tokio::test]
+    async fn materialize_subset_returns_pending_once_the_state_lock_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let Collection {
+            mut shared,
+            mut state,
+            dr,
+            bsr,
+            spec_hash,
+        } = collection(dir.path());
+        let artifact = Local::build(dr, bsr, spec_hash.clone(), vec![], &mut shared, &mut state)
+            .await
+            .unwrap();
+        state.lock().await.get_mut(&dr).unwrap().state = DeliverableState::Complete(artifact);
+        let lock_probe = state.clone();
+
+        let subset = SubsetInput {
+            from: bsr,
+            outputs: Default::default(),
+        };
+        let mut materialize = pin!(Local::materialize_subset(
+            dr,
+            subset,
+            dr,
+            spec_hash,
+            &mut shared,
+            &mut state
+        ));
+        assert!(
+            futures::poll!(materialize.as_mut()).is_pending(),
+            "the first poll ran the subset copy to the end without returning to the runtime"
+        );
+        assert!(
+            lock_probe.lock().now_or_never().is_some(),
+            "materialize_subset returned to the runtime while still holding the state lock"
+        );
+        let artifact = materialize.await.unwrap();
+        assert!(matches!(artifact, Either::Left((ref pd, _)) if pd.path().is_dir()));
+    }
+}
