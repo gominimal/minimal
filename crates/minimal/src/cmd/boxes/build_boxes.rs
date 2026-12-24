@@ -19,22 +19,24 @@ const FILING_BYTES: usize = 48 * 1024;
 /// A whole registry recurses past a runtime thread's stack.
 const EVALUATION_STACK: usize = 128 * 1024 * 1024;
 
-/// How long a start waits for the evaluation. One that has to fetch an upstream can take longer.
-/// The box then gets no table and nothing files one later.
+/// How long a start waits for the evaluation once it needs the table, at `PrepareBuildBoxes`. The
+/// evaluation starts at the beginning of the activation, so the upload and the compose run beside it
+/// first. One that has to fetch an upstream can take longer. The box then gets no table and nothing
+/// files one later.
 const EVALUATION_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
-pub(crate) struct BuildBoxActivation<'a> {
-    pub(crate) global: &'a GlobalArgs,
+pub(crate) struct BuildBoxActivation {
     pub(crate) session_id: boxes::SessionId,
-    pub(crate) project_dir: PathBuf,
     pub(crate) control_sock: Option<PathBuf>,
     pub(crate) task_addresses: Vec<std::net::Ipv4Addr>,
     pub(crate) network: boxes::NetworkMode,
+    /// The evaluation [`BuildTableEvaluation::start`] began earlier in the activation.
+    pub(crate) build_table: BuildTableEvaluation,
 }
 
 pub(crate) async fn prepare_build_boxes(
     client: &mut minimal_client::Client,
-    activation: BuildBoxActivation<'_>,
+    activation: BuildBoxActivation,
 ) {
     prepare_build_boxes_with(activation, async |request| {
         client.oneshot_rpc::<PrepareBuildBoxes>(request).await
@@ -43,23 +45,12 @@ pub(crate) async fn prepare_build_boxes(
 }
 
 async fn prepare_build_boxes_with(
-    activation: BuildBoxActivation<'_>,
+    activation: BuildBoxActivation,
     send: impl AsyncFnOnce(
         PrepareBuildBoxesRequest,
     ) -> anyhow::Result<Errorable<PrepareBuildBoxesResponse>>,
 ) {
-    let started = std::time::Instant::now();
-    let table = box_table(
-        activation.network,
-        EVALUATION_BOUND,
-        table_of_project(&activation),
-    )
-    .await;
-    tracing::info!(
-        grants = table.len(),
-        elapsed_ms = started.elapsed().as_millis(),
-        "made the box's build table"
-    );
+    let (table, _outcome) = activation.build_table.table(EVALUATION_BOUND).await;
     let table = hand_over(
         activation.control_sock.as_deref(),
         activation.session_id,
@@ -79,6 +70,227 @@ async fn prepare_build_boxes_with(
             tracing::info!(%error, "the daemon did not take the box's build table");
         }
         Err(error) => tracing::info!(error = %format!("{error:#}"), "could not reach the daemon"),
+    }
+}
+
+/// How a box's build-table evaluation ended. It is the `outcome` of the `build_table` span and of
+/// the line logged when the table is collected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableOutcome {
+    /// The project evaluated, and the table is its grants.
+    Evaluated,
+    /// A box with no network gets no table, and nothing is evaluated.
+    NoNetwork,
+    /// The evaluation failed or ended without a table. The table is empty.
+    Failed,
+    /// The evaluation was not done within the bound. The table is empty.
+    TimedOut,
+}
+
+impl TableOutcome {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Evaluated => "evaluated",
+            Self::NoNetwork => "no_network",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+struct Evaluated {
+    table: anyhow::Result<BuildGrantTable>,
+    took: std::time::Duration,
+}
+
+enum Evaluating {
+    NoNetwork,
+    Running(tokio::sync::oneshot::Receiver<Evaluated>),
+    Unstarted(anyhow::Error),
+}
+
+/// The evaluation of a box's build table, on a thread of its own from the start of the activation
+/// until the table is collected at `PrepareBuildBoxes`. Neither the upload nor the compose is
+/// waited on: the evaluation reads the project on this machine, not the session's workspace. A
+/// timed-out evaluation still runs to its end on its thread, and its table is dropped.
+pub(crate) struct BuildTableEvaluation {
+    evaluating: Evaluating,
+    span: tracing::Span,
+}
+
+impl BuildTableEvaluation {
+    /// Starts evaluating the project at `project_dir` for the target the box builds for, so the
+    /// table's hashes are the ones the box asks with.
+    pub(crate) fn start(
+        global: &GlobalArgs,
+        project_dir: &Path,
+        network: boxes::NetworkMode,
+    ) -> Self {
+        let mut config = mctx::ConfigBuilder::new().with_repo_dir(project_dir);
+        if let Some(dir) = &global.minimal_dir {
+            config = config.with_state_dir(dir).with_cache_dir(dir);
+        }
+        let config = config.build().context("configuring the evaluation");
+        Self::start_with(network, move || evaluate_table(config?))
+    }
+
+    fn start_with(
+        network: boxes::NetworkMode,
+        evaluate: impl FnOnce() -> anyhow::Result<BuildGrantTable> + Send + 'static,
+    ) -> Self {
+        let span = tracing::info_span!(
+            "build_table",
+            outcome = tracing::field::Empty,
+            grants = tracing::field::Empty,
+            evaluation_ms = tracing::field::Empty,
+            waited_ms = tracing::field::Empty,
+        );
+        if network == boxes::NetworkMode::NoNet {
+            return Self {
+                evaluating: Evaluating::NoNetwork,
+                span,
+            };
+        }
+        let started = std::time::Instant::now();
+        let (send, evaluated) = tokio::sync::oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("build-table".to_string())
+            .stack_size(EVALUATION_STACK)
+            .spawn(move || {
+                let table = evaluate();
+                drop(send.send(Evaluated {
+                    table,
+                    took: started.elapsed(),
+                }));
+            });
+        let evaluating = match spawned {
+            Ok(_) => Evaluating::Running(evaluated),
+            Err(error) => {
+                Evaluating::Unstarted(anyhow::Error::from(error).context("starting the evaluation"))
+            }
+        };
+        Self { evaluating, span }
+    }
+
+    /// The table, waiting for the evaluation at most `bound` from now. A table the evaluation could
+    /// not make, or did not make in time, is empty, and the box's builds follow its own rules.
+    pub(crate) async fn table(self, bound: std::time::Duration) -> (BuildGrantTable, TableOutcome) {
+        use tracing::Instrument as _;
+        let Self { evaluating, span } = self;
+        let waiting = std::time::Instant::now();
+        let (table, outcome, took) = match evaluating {
+            Evaluating::NoNetwork => (BuildGrantTable::new(), TableOutcome::NoNetwork, None),
+            Evaluating::Unstarted(error) => {
+                span.in_scope(|| {
+                    tracing::info!(
+                        outcome = TableOutcome::Failed.name(),
+                        error = %format!("{error:#}"),
+                        "could not evaluate the project's packages"
+                    );
+                });
+                (BuildGrantTable::new(), TableOutcome::Failed, None)
+            }
+            Evaluating::Running(evaluated) => {
+                match tokio::time::timeout(bound, evaluated)
+                    .instrument(span.clone())
+                    .await
+                {
+                    Ok(Ok(Evaluated {
+                        table: Ok(table),
+                        took,
+                    })) => (table, TableOutcome::Evaluated, Some(took)),
+                    Ok(Ok(Evaluated {
+                        table: Err(error),
+                        took,
+                    })) => {
+                        span.in_scope(|| {
+                            tracing::info!(
+                                outcome = TableOutcome::Failed.name(),
+                                error = %format!("{error:#}"),
+                                "could not evaluate the project's packages"
+                            );
+                        });
+                        (BuildGrantTable::new(), TableOutcome::Failed, Some(took))
+                    }
+                    Ok(Err(_closed)) => {
+                        span.in_scope(|| {
+                            tracing::info!(
+                                outcome = TableOutcome::Failed.name(),
+                                "the evaluation of the project's packages ended without a table"
+                            );
+                        });
+                        (BuildGrantTable::new(), TableOutcome::Failed, None)
+                    }
+                    Err(_elapsed) => {
+                        // Loud, as the box's builds then follow its own rules rather than their
+                        // grants. The start goes on regardless.
+                        span.in_scope(|| {
+                            tracing::warn!(
+                                outcome = TableOutcome::TimedOut.name(),
+                                bound = ?bound,
+                                "the evaluation of the project's packages took too long; the \
+                                 box's builds follow its own rules"
+                            );
+                        });
+                        (BuildGrantTable::new(), TableOutcome::TimedOut, None)
+                    }
+                }
+            }
+        };
+        let waited_ms = waiting.elapsed().as_millis();
+        span.record("outcome", outcome.name());
+        span.record("grants", table.len());
+        span.record("waited_ms", waited_ms);
+        if let Some(took) = took {
+            span.record("evaluation_ms", took.as_millis());
+        }
+        span.in_scope(|| {
+            tracing::info!(
+                outcome = outcome.name(),
+                grants = table.len(),
+                evaluation_ms = took.map(|took| took.as_millis()),
+                waited_ms,
+                "made the box's build table"
+            );
+        });
+        (table, outcome)
+    }
+}
+
+/// The row a host-address box's builds attach under, asked of the VM host daemon from the start of
+/// the activation ([`crate::hold_requester_build_row`]) and collected with the build table.
+pub(crate) struct RequesterBuildRow(tokio::task::JoinHandle<Vec<std::net::Ipv4Addr>>);
+
+impl RequesterBuildRow {
+    pub(crate) fn start(
+        control_sock: Option<PathBuf>,
+        session_id: boxes::SessionId,
+        network: boxes::NetworkMode,
+        declared: Option<boxes::EgressPolicy>,
+        opt_out: bool,
+    ) -> Self {
+        use tracing::Instrument as _;
+        Self(tokio::spawn(
+            async move {
+                crate::hold_requester_build_row(
+                    control_sock.as_deref(),
+                    session_id,
+                    network,
+                    declared.as_ref(),
+                    opt_out,
+                )
+                .await
+            }
+            .instrument(tracing::info_span!("hold_build_row")),
+        ))
+    }
+
+    /// The row's task addresses, or none when it was not registered.
+    pub(crate) async fn task_addresses(self) -> Vec<std::net::Ipv4Addr> {
+        self.0.await.unwrap_or_else(|error| {
+            tracing::info!(%error, "the registration of the row of the box's builds did not finish");
+            Vec::new()
+        })
     }
 }
 
@@ -241,57 +453,6 @@ async fn hand_over(
     }
 }
 
-async fn box_table(
-    network: boxes::NetworkMode,
-    bound: std::time::Duration,
-    evaluation: impl std::future::Future<Output = anyhow::Result<BuildGrantTable>>,
-) -> BuildGrantTable {
-    if network == boxes::NetworkMode::NoNet {
-        return BuildGrantTable::new();
-    }
-    table_within(bound, evaluation).await
-}
-
-async fn table_within(
-    bound: std::time::Duration,
-    evaluation: impl std::future::Future<Output = anyhow::Result<BuildGrantTable>>,
-) -> BuildGrantTable {
-    match tokio::time::timeout(bound, evaluation).await {
-        Ok(Ok(table)) => table,
-        Ok(Err(error)) => {
-            tracing::info!(error = %format!("{error:#}"), "could not evaluate the project's packages");
-            BuildGrantTable::new()
-        }
-        Err(_elapsed) => {
-            tracing::info!(
-                bound = ?bound,
-                "the evaluation of the project's packages took too long; the box's builds \
-                 follow its own rules"
-            );
-            BuildGrantTable::new()
-        }
-    }
-}
-
-/// Evaluates for the target the box builds for, so the table's hashes are the ones the box asks
-/// with.
-async fn table_of_project(activation: &BuildBoxActivation<'_>) -> anyhow::Result<BuildGrantTable> {
-    let mut config = mctx::ConfigBuilder::new().with_repo_dir(&activation.project_dir);
-    if let Some(dir) = &activation.global.minimal_dir {
-        config = config.with_state_dir(dir).with_cache_dir(dir);
-    }
-    let config = config.build().context("configuring the evaluation")?;
-    let (send, evaluated) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("build-table".to_string())
-        .stack_size(EVALUATION_STACK)
-        .spawn(move || {
-            drop(send.send(evaluate_table(config)));
-        })
-        .context("starting the evaluation")?;
-    evaluated.await.context("joining the evaluation")?
-}
-
 fn evaluate_table(config: mctx::Config) -> anyhow::Result<BuildGrantTable> {
     let mut ctx = mctx::Context::new(config).map_err(|e| anyhow::anyhow!("{e}"))?;
     let graph = ctx
@@ -414,29 +575,118 @@ mod tests {
         assert_eq!(joined, table);
     }
 
+    /// A stand-in evaluation that runs only once the test lets it, and says when it has started.
+    fn held_evaluation(
+        table: anyhow::Result<BuildGrantTable>,
+    ) -> (
+        BuildTableEvaluation,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (started, has_started) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let evaluation = BuildTableEvaluation::start_with(boxes::NetworkMode::HostNet, move || {
+            let _ = started.send(());
+            let _ = released.recv();
+            table
+        });
+        (evaluation, has_started, release)
+    }
+
+    #[tokio::test]
+    async fn the_evaluation_runs_before_the_table_is_asked_for() {
+        // An evaluation longer than the bound, started well before the table is asked for: it is
+        // done by then only if it ran beside the work in between, as it does beside the upload and
+        // the compose.
+        let evaluation = BuildTableEvaluation::start_with(boxes::NetworkMode::HostNet, || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Ok(one_grant())
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let (table, outcome) = evaluation
+            .table(std::time::Duration::from_millis(100))
+            .await;
+        assert_eq!(outcome, TableOutcome::Evaluated);
+        assert_eq!(table, one_grant());
+    }
+
+    #[tokio::test]
+    async fn the_bound_counts_from_when_the_table_is_asked_for() {
+        // An evaluation that has already run longer than the bound still gets the whole bound once
+        // the start asks for its table.
+        let bound = std::time::Duration::from_secs(1);
+        let (evaluation, has_started, release) = held_evaluation(Ok(one_grant()));
+        has_started
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the evaluation starts on its own");
+        tokio::time::sleep(bound + std::time::Duration::from_millis(500)).await;
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let _ = release.send(());
+        });
+        let (table, outcome) = evaluation.table(bound).await;
+        late.join().unwrap();
+        assert_eq!(outcome, TableOutcome::Evaluated);
+        assert_eq!(table, one_grant());
+    }
+
     #[tokio::test]
     async fn an_evaluation_past_its_bound_leaves_an_empty_table() {
         let bound = std::time::Duration::from_millis(50);
-        let one: BuildGrantTable = [(
-            "0".repeat(64),
-            BuildGrant {
-                sources: Vec::new(),
-                internet: true,
-            },
-        )]
-        .into();
-        assert_eq!(
-            table_within(bound, std::future::ready(Ok(one.clone()))).await,
-            one
-        );
-        assert!(
-            table_within(bound, std::future::ready(Err(anyhow::anyhow!("no graph"))))
-                .await
-                .is_empty()
-        );
+        let (evaluation, _has_started, release) = held_evaluation(Ok(one_grant()));
         let started = std::time::Instant::now();
-        assert!(table_within(bound, std::future::pending()).await.is_empty());
+        let (table, outcome) = evaluation.table(bound).await;
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(outcome, TableOutcome::TimedOut);
+        assert!(table.is_empty(), "{table:?}");
+        // The evaluation runs to its end on its own thread, and its table goes nowhere.
+        let _ = release.send(());
+    }
+
+    #[tokio::test]
+    async fn a_failed_evaluation_leaves_an_empty_table() {
+        let bound = std::time::Duration::from_secs(30);
+        let failing = BuildTableEvaluation::start_with(boxes::NetworkMode::HostNet, || {
+            Err(anyhow::anyhow!("no graph"))
+        });
+        let (table, outcome) = failing.table(bound).await;
+        assert_eq!(outcome, TableOutcome::Failed);
+        assert!(table.is_empty());
+
+        let panicking = BuildTableEvaluation::start_with(boxes::NetworkMode::HostNet, || {
+            panic!("the evaluation dies")
+        });
+        let (table, outcome) = panicking.table(bound).await;
+        assert_eq!(
+            outcome,
+            TableOutcome::Failed,
+            "a dead evaluation ends the wait"
+        );
+        assert!(table.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_box_with_no_network_evaluates_nothing() {
+        let evaluated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran = std::sync::Arc::clone(&evaluated);
+        let evaluation = BuildTableEvaluation::start_with(boxes::NetworkMode::NoNet, move || {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(one_grant())
+        });
+        let (table, outcome) = evaluation.table(std::time::Duration::from_secs(5)).await;
+        assert_eq!(outcome, TableOutcome::NoNetwork);
+        assert!(table.is_empty());
+        assert!(
+            !evaluated.load(std::sync::atomic::Ordering::SeqCst),
+            "a `none` box's project is not evaluated"
+        );
+
+        let own_ip =
+            BuildTableEvaluation::start_with(boxes::NetworkMode::OwnIp, || Ok(one_grant()));
+        assert_eq!(
+            own_ip.table(std::time::Duration::from_secs(30)).await,
+            (one_grant(), TableOutcome::Evaluated)
+        );
     }
 
     fn one_grant() -> BuildGrantTable {
@@ -607,22 +857,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_box_with_no_network_files_no_table() {
-        let bound = std::time::Duration::from_secs(5);
-        let table = box_table(boxes::NetworkMode::NoNet, bound, async {
-            panic!("a `none` box's project is not evaluated")
-        })
-        .await;
-        assert!(table.is_empty());
-        assert_eq!(
-            box_table(
-                boxes::NetworkMode::OwnIp,
-                bound,
-                std::future::ready(Ok(one_grant()))
-            )
-            .await,
-            one_grant()
-        );
-
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("control.sock");
         let seen = fake_vm_host(&sock, BoxControlReply::BuildTable { build_table: true }).await;
@@ -654,19 +888,17 @@ mod tests {
         project
     }
 
-    fn activation<'a>(
-        global: &'a GlobalArgs,
-        project: &Path,
+    fn activation(
         control_sock: Option<PathBuf>,
         network: boxes::NetworkMode,
-    ) -> BuildBoxActivation<'a> {
+        build_table: BuildTableEvaluation,
+    ) -> BuildBoxActivation {
         BuildBoxActivation {
-            global,
             session_id: boxes::SessionId::mint(),
-            project_dir: project.to_path_buf(),
             control_sock,
             task_addresses: vec![std::net::Ipv4Addr::new(192, 168, 127, 40)],
             network,
+            build_table,
         }
     }
 
@@ -679,37 +911,28 @@ mod tests {
 
     #[tokio::test]
     async fn the_table_is_the_projects_own_evaluation() {
+        let bound = std::time::Duration::from_secs(120);
         let state = tempfile::tempdir().unwrap();
         let global = global_in(state.path());
         let project = fixture_project();
-        let table = table_of_project(&activation(
-            &global,
-            project.path(),
-            None,
-            boxes::NetworkMode::HostNet,
-        ))
-        .await
-        .expect("the project evaluates");
+        let (table, outcome) =
+            BuildTableEvaluation::start(&global, project.path(), boxes::NetworkMode::HostNet)
+                .table(bound)
+                .await;
+        assert_eq!(outcome, TableOutcome::Evaluated, "the project evaluates");
         assert!(table.is_empty(), "{table:?}");
 
         std::fs::write(project.path().join("minimal.toml"), "[upstream\n").unwrap();
-        assert!(
-            table_of_project(&activation(
-                &global,
-                project.path(),
-                None,
-                boxes::NetworkMode::HostNet,
-            ))
-            .await
-            .is_err()
-        );
+        let (table, outcome) =
+            BuildTableEvaluation::start(&global, project.path(), boxes::NetworkMode::HostNet)
+                .table(bound)
+                .await;
+        assert_eq!(outcome, TableOutcome::Failed);
+        assert!(table.is_empty());
     }
 
     #[tokio::test]
     async fn the_daemon_gets_the_addresses_and_the_native_table() {
-        let state = tempfile::tempdir().unwrap();
-        let global = global_in(state.path());
-        let project = fixture_project();
         let sent = std::sync::Mutex::new(Vec::new());
         let stand_in = || {
             async |request: PrepareBuildBoxesRequest| {
@@ -717,20 +940,18 @@ mod tests {
                 Ok(Errorable::Ok(PrepareBuildBoxesResponse {}))
             }
         };
+        let evaluated =
+            || BuildTableEvaluation::start_with(boxes::NetworkMode::HostNet, || Ok(one_grant()));
 
-        let native = activation(&global, project.path(), None, boxes::NetworkMode::HostNet);
+        let native = activation(None, boxes::NetworkMode::HostNet, evaluated());
         let id = native.session_id;
         prepare_build_boxes_with(native, stand_in()).await;
 
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("control.sock");
-        fake_vm_host(&sock, BoxControlReply::BuildTable { build_table: true }).await;
-        let on_vm = activation(
-            &global,
-            project.path(),
-            Some(sock),
-            boxes::NetworkMode::HostNet,
-        );
+        let filed = fake_vm_host(&sock, BoxControlReply::BuildTable { build_table: true }).await;
+        let on_vm = activation(Some(sock), boxes::NetworkMode::HostNet, evaluated());
+        let on_vm_id = on_vm.session_id;
         prepare_build_boxes_with(on_vm, stand_in()).await;
 
         let sent = sent.lock().unwrap();
@@ -742,8 +963,100 @@ mod tests {
             native.task_addresses,
             [std::net::Ipv4Addr::new(192, 168, 127, 40)]
         );
-        assert_eq!(native.table, Some(BuildGrantTable::new()));
+        assert_eq!(native.table, Some(one_grant()));
         assert_eq!(on_vm.table, None, "the VM host daemon has the table");
+        let filed = filed.lock().unwrap();
+        let [BoxControlRequest::FileBuildTable(filing)] = filed.as_slice() else {
+            panic!("one filing: {filed:?}");
+        };
+        assert_eq!(filing.session_id, on_vm_id);
+        assert_eq!(filing.table, one_grant());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_evaluation_still_prepares_the_box() {
+        // A start the evaluation keeps past its bound goes on: the daemon gets the box's addresses
+        // and an empty table, so the box's builds follow its own rules.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let held = BuildTableEvaluation::start_with(boxes::NetworkMode::HostNet, move || {
+            let _ = released.recv();
+            Ok(one_grant())
+        });
+        let sent = std::sync::Mutex::new(Vec::new());
+        prepare_build_boxes_with(
+            activation(None, boxes::NetworkMode::HostNet, held),
+            async |request: PrepareBuildBoxesRequest| {
+                sent.lock().unwrap().push(request);
+                Ok(Errorable::Ok(PrepareBuildBoxesResponse {}))
+            },
+        )
+        .await;
+        let _ = release.send(());
+        let sent = sent.lock().unwrap();
+        let [request] = sent.as_slice() else {
+            panic!("one request: {sent:?}");
+        };
+        assert_eq!(request.table, Some(BuildGrantTable::new()));
+        assert_eq!(
+            request.task_addresses,
+            [std::net::Ipv4Addr::new(192, 168, 127, 40)]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_build_row_is_registered_before_it_is_collected() {
+        let id = boxes::SessionId::mint();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let addresses = vec![std::net::Ipv4Addr::new(192, 168, 127, 41)];
+        let seen = fake_vm_host(
+            &sock,
+            BoxControlReply::Registered(minimald_rpc::RegisteredBox {
+                switch_address: std::net::Ipv4Addr::new(192, 168, 127, 39),
+                loopback_address: std::net::Ipv4Addr::new(127, 0, 0, 39),
+                box_id: boxes::BoxId::mint(),
+                task_addresses: addresses.clone(),
+            }),
+        )
+        .await;
+        let declared = boxes::EgressPolicy {
+            allow_subnets: Some(Vec::new()),
+            allow_dns_hosts: Some(vec!["downloads.example.org".to_string()]),
+            allow_protocols: None,
+            deny_subnets: None,
+        };
+        let row = RequesterBuildRow::start(
+            Some(sock),
+            id,
+            boxes::NetworkMode::HostNet,
+            Some(declared.clone()),
+            false,
+        );
+        // The registration goes ahead while the activation does other work.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while seen.lock().unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the row is registered without being awaited"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(row.task_addresses().await, addresses);
+        let registered = seen.lock().unwrap().clone();
+        let [BoxControlRequest::Register(request)] = registered.as_slice() else {
+            panic!("one registration: {registered:?}");
+        };
+        assert_eq!(request.name, minimald_rpc::requester_build_row_name(id));
+        assert_eq!(request.egress, Some(declared));
+
+        let no_host = RequesterBuildRow::start(
+            None,
+            boxes::SessionId::mint(),
+            boxes::NetworkMode::HostNet,
+            None,
+            false,
+        );
+        assert!(no_host.task_addresses().await.is_empty());
     }
 
     fn shown(id: boxes::SessionId, missing: bool) -> minimald_rpc::ShowBoxResponse {
