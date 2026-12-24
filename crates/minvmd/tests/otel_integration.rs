@@ -351,21 +351,7 @@ fn boot_and_stop(
         "minvmd stop: {}",
         String::from_utf8_lossy(&stop.stderr)
     );
-    let logs = state.path().join("minimal/logs");
-    let line = std::fs::read_dir(&logs)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("minvmd.log"))
-        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-        .find_map(|text| {
-            text.lines().find_map(|l| {
-                l.split_once("\"cmdline\":\"")
-                    .and_then(|(_, rest)| rest.split_once('"'))
-                    .map(|(line, _)| line.to_owned())
-            })
-        })
-        .unwrap_or_else(|| panic!("no boot line logged under {}", logs.display()));
+    let line = common::logged_boot_line(state.path());
     (state, line)
 }
 
