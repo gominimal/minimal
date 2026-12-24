@@ -12,8 +12,9 @@ use std::time::Duration;
 use boxes::core::egress::{
     DNS_ADMISSION_WINDOW, DNS_FLOW_IDLE_CAP, DNS_MAX_ADDRESSES_PER_NAME, DNS_MAX_FLOWS_PER_BOX,
     DNS_OUTSTANDING_QUERY_CAP, DNS_QUERY_EXPIRY, IPPROTO_TCP, IPPROTO_UDP,
-    REPLY_FLOW_SWEEP_INTERVAL, REPLY_MAX_FLOWS_PER_BOX, REPLY_TCP_IDLE_CAP,
-    REPLY_UDP_REPLIED_WINDOW, REPLY_UDP_UNREPLIED_WINDOW, TCP_FIN, TCP_RST,
+    REPLY_FLOW_SWEEP_INTERVAL, REPLY_MAX_FLOWS_PER_BOX, REPLY_TCP_CLOSED_WINDOW,
+    REPLY_TCP_CLOSING_WINDOW, REPLY_TCP_IDLE_CAP, REPLY_UDP_REPLIED_WINDOW,
+    REPLY_UDP_UNREPLIED_WINDOW, TCP_FIN, TCP_RST,
 };
 use boxes::{EgressPolicy, IpProto, SessionId};
 use netcore::alias::{AliasState, Exposure, Holder, PortRange};
@@ -102,13 +103,6 @@ pub(crate) enum KernelConfigError {
     TablesRefused { names: usize },
 }
 
-/// Reply record lifetime after the first FIN, and after each later segment until the other side
-/// sends FIN.
-const TCP_CLOSING_WINDOW: Duration = Duration::from_secs(120);
-
-/// Reply record lifetime after the second FIN, or a reset.
-const TCP_CLOSED_WINDOW: Duration = Duration::from_secs(10);
-
 fn ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
@@ -133,8 +127,8 @@ fn table_limits(names: usize) -> TableLimits {
     TableLimits {
         windows: Windows {
             tcp_idle_ms: ms(REPLY_TCP_IDLE_CAP),
-            tcp_closing_ms: ms(TCP_CLOSING_WINDOW),
-            tcp_closed_ms: ms(TCP_CLOSED_WINDOW),
+            tcp_closing_ms: ms(REPLY_TCP_CLOSING_WINDOW),
+            tcp_closed_ms: ms(REPLY_TCP_CLOSED_WINDOW),
             udp_unreplied_ms: ms(REPLY_UDP_UNREPLIED_WINDOW),
             udp_replied_ms: ms(REPLY_UDP_REPLIED_WINDOW),
             evict_after_ms: None,

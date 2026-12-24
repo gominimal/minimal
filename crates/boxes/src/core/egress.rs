@@ -230,8 +230,9 @@ pub const DNS_QUERY_EXPIRY: Duration = Duration::from_secs(30);
 pub const IPPROTO_TCP: u8 = 6;
 
 /// TCP control flags read from the L4 header. A connect is a bare SYN and every mid-stream segment
-/// carries ACK. A flow ends at the box's FIN or an RST from either end. A client's FIN is a
-/// half-close, so the box's answer still in flight behind it is a reply.
+/// carries ACK. An RST from either end ends a flow at once. A FIN half-closes its sender's side: a
+/// lost segment is sent again behind it and the last ACK comes after it, so the flow's record
+/// outlives it ([`REPLY_TCP_CLOSING_WINDOW`], [`REPLY_TCP_CLOSED_WINDOW`]).
 pub const TCP_FIN: u8 = 0x01;
 pub const TCP_SYN: u8 = 0x02;
 pub const TCP_RST: u8 = 0x04;
@@ -251,15 +252,26 @@ pub const REPLY_UDP_UNREPLIED_WINDOW: Duration = Duration::from_secs(30);
 /// exchange and make a deny-all box's published UDP port a one-shot.
 pub const REPLY_UDP_REPLIED_WINDOW: Duration = Duration::from_mins(5);
 
-/// How long a TCP inbound flow's record keeps admitting after any segment in either direction. The
-/// record's own end is read from the wire (the box's FIN, or an RST from either end), so this only
-/// reclaims a flow nothing has ridden.
+/// How long a TCP inbound flow's record keeps admitting after any segment in either direction,
+/// until the box sends a FIN.
 pub const REPLY_TCP_IDLE_CAP: Duration = Duration::from_mins(5);
+
+/// How long a TCP inbound flow's record keeps admitting after the box's FIN, and after each later
+/// segment until the client has sent its FIN too. The box sends lost segments again behind its
+/// FIN, so a record that ended there would leave the client waiting for bytes the gate refuses.
+/// Both gates read this window. The host's gate also holds a flow only the client closed to it.
+pub const REPLY_TCP_CLOSING_WINDOW: Duration = Duration::from_mins(2);
+
+/// How long a TCP inbound flow's record keeps admitting after both sides have sent a FIN, for the
+/// box's last ACK and for what it sends again. No later segment extends it. Both gates read this
+/// window.
+pub const REPLY_TCP_CLOSED_WINDOW: Duration = Duration::from_secs(10);
 
 /// How many inbound flows one box holds records for, failing closed. A new inbound flow that finds
 /// the table full is refused at ingress: the opening frame is not delivered, so the client's
 /// connect fails. Recorded flows keep refreshing. Expired records are swept before the cap is
-/// spent, at most once per [`REPLY_FLOW_SWEEP_INTERVAL`]. Both gates read this cap.
+/// spent, at most once per [`REPLY_FLOW_SWEEP_INTERVAL`]. Both gates read this cap. In this table
+/// a record the box has closed then gives its place to a new flow; the host's gate refuses instead.
 pub const REPLY_MAX_FLOWS_PER_BOX: usize = 1024;
 
 /// How often a box's reply-flow table is swept when it is at its cap, so a flood of inbound flows
@@ -1209,19 +1221,67 @@ impl FlowTuple {
     }
 }
 
+/// The windows a TCP record's life is read from, by which sides have sent a FIN.
+#[derive(Debug, Clone, Copy)]
+struct TcpWindows {
+    /// Neither side, or the client alone, whose answer is still owed: [`REPLY_TCP_IDLE_CAP`].
+    idle: Duration,
+    /// The box alone: [`REPLY_TCP_CLOSING_WINDOW`].
+    closing: Duration,
+    /// Both sides: [`REPLY_TCP_CLOSED_WINDOW`].
+    closed: Duration,
+}
+
 /// One recorded inbound flow: when its record dies, and whether the box has answered on it.
 /// `replied` selects a UDP record's window ([`REPLY_UDP_UNREPLIED_WINDOW`] or
-/// [`REPLY_UDP_REPLIED_WINDOW`]). A TCP record's end is read from the wire, so it ignores
-/// `replied`.
+/// [`REPLY_UDP_REPLIED_WINDOW`]). A TCP record ignores it: its window follows which sides have sent
+/// a FIN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplyRecord {
     /// The instant past which the record is no longer live.
     deadline: Instant,
     /// Whether the box has answered on the flow.
     replied: bool,
+    /// Whether the box has sent a TCP FIN on the flow.
+    box_closed: bool,
+    /// Whether the client has sent a TCP FIN on the flow.
+    client_closed: bool,
 }
 
 impl ReplyRecord {
+    /// A record just opened, live until `deadline`.
+    fn opened(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            replied: false,
+            box_closed: false,
+            client_closed: false,
+        }
+    }
+
+    /// Whether both sides have sent a FIN.
+    fn closed(&self) -> bool {
+        self.box_closed && self.client_closed
+    }
+
+    /// One TCP segment on the record at `now`: marks the sides that have closed with it and moves
+    /// the deadline onto their window. Nothing extends a record both sides had already closed.
+    fn tcp_segment(&mut self, box_fin: bool, client_fin: bool, windows: TcpWindows, now: Instant) {
+        if self.closed() {
+            return;
+        }
+        self.box_closed |= box_fin;
+        self.client_closed |= client_fin;
+        self.deadline = now
+            + if self.closed() {
+                windows.closed
+            } else if self.box_closed {
+                windows.closing
+            } else {
+                windows.idle
+            };
+    }
+
     /// When the record dies: past this instant the flow's replies are no
     /// longer admitted.
     #[must_use]
@@ -1245,7 +1305,7 @@ pub enum InboundFlow {
     /// the transition the once-per-box filled line reads, so the gate that
     /// owns the table says it once and not once per re-fill after a sweep.
     Recorded {
-        /// Whether the table is now at its cap.
+        /// Whether the table is now at its cap, with no record the box has closed to give up.
         filled: bool,
     },
     /// The frame belongs to a live record, which now runs longer — an
@@ -1256,14 +1316,14 @@ pub enum InboundFlow {
     /// conversation — but nothing the box sends on the flow after it is a
     /// reply this record admits. An inbound FIN is not an end: it is the
     /// client's half-close, and the record it refreshes keeps admitting the
-    /// box's answer until the box's own FIN.
+    /// box's answer.
     Ended,
     /// The frame opens no record: a mid-stream TCP segment (only a bare SYN
     /// opens a TCP record, never a mid-stream ACK) or a protocol with no
     /// flow to read. Delivered, and nothing recorded.
     Untracked,
-    /// The box's table is at its cap and the sweep freed nothing: the flow
-    /// is refused at ingress — the frame is **not** delivered, the client's
+    /// The box's table is at its cap, the sweep freed nothing and the box has closed none of
+    /// its flows: the flow is refused at ingress — the frame is **not** delivered, the client's
     /// connect fails — and the refusal is counted
     /// ([`ReplyFlows::refused_at_cap`]). The flows already recorded keep
     /// refreshing and keep their replies admitted.
@@ -1290,9 +1350,12 @@ pub struct ReplyFlows {
     /// relay-level proofs can shrink them for a hand-held clock.
     udp_unreplied_window: Duration,
     udp_replied_window: Duration,
-    tcp_idle_cap: Duration,
+    tcp: TcpWindows,
     /// The per-box cap on live records.
     cap: usize,
+    /// Whether a record the box has closed may be in the table. A search that finds none clears it
+    /// and the box's next FIN sets it, so a flood past the cap searches once.
+    may_hold_box_closed: bool,
     /// How rarely the sweep runs once the table is at its cap.
     sweep_interval: Duration,
     /// When the last sweep ran, so a flood past the cap buys at most one
@@ -1312,8 +1375,13 @@ impl ReplyFlows {
             flows: HashMap::new(),
             udp_unreplied_window: REPLY_UDP_UNREPLIED_WINDOW,
             udp_replied_window: REPLY_UDP_REPLIED_WINDOW,
-            tcp_idle_cap: REPLY_TCP_IDLE_CAP,
+            tcp: TcpWindows {
+                idle: REPLY_TCP_IDLE_CAP,
+                closing: REPLY_TCP_CLOSING_WINDOW,
+                closed: REPLY_TCP_CLOSED_WINDOW,
+            },
             cap: REPLY_MAX_FLOWS_PER_BOX,
+            may_hold_box_closed: false,
             sweep_interval: REPLY_FLOW_SWEEP_INTERVAL,
             last_sweep: None,
             refused_at_cap: 0,
@@ -1321,11 +1389,15 @@ impl ReplyFlows {
     }
 
     /// Shrinks the record's timers so a proof can run a record's whole life. The caller keeps
-    /// `replied` at least as long as `unreplied`.
+    /// `replied` at least as long as `unreplied`. The closing windows never outlast `tcp_idle`.
     pub fn shrink_windows(&mut self, unreplied: Duration, replied: Duration, tcp_idle: Duration) {
         self.udp_unreplied_window = unreplied;
         self.udp_replied_window = replied;
-        self.tcp_idle_cap = tcp_idle;
+        self.tcp = TcpWindows {
+            idle: tcp_idle,
+            closing: self.tcp.closing.min(tcp_idle),
+            closed: self.tcp.closed.min(tcp_idle),
+        };
     }
 
     /// Shrinks the per-box cap so a proof can reach it without a thousand records.
@@ -1340,10 +1412,12 @@ impl ReplyFlows {
     /// infrastructure set included: a destination the rules refuse is what a reply to a client is.
     ///
     /// Every other frame falls through to the rules, including one whose record expired or was
-    /// ended by the client's RST. A TCP FIN or RST from the box on a live flow is admitted and ends
-    /// the record. The client's FIN ends nothing, because a client that half-closes
-    /// (`shutdown(SHUT_WR)`, as `socat` and `nc -N` do) is still reading. A UDP answer moves the
-    /// record onto the replied window and refreshes it, and a TCP answer refreshes the idle cap.
+    /// ended by the client's RST. A TCP RST from the box on a live flow is admitted and ends the
+    /// record. No FIN ends it: a client that half-closes (`shutdown(SHUT_WR)`, as `socat` and
+    /// `nc -N` do) is still reading, and a box that closed still sends its lost segments again and
+    /// its last ACK. The box's FIN moves the record onto the closing window, and the second side's
+    /// FIN onto the closed one. A UDP answer moves the record onto the replied window and refreshes
+    /// it, and a TCP answer refreshes the window its record is on, except the closed one.
     ///
     /// It never opens a record, so no frame a box sends can hand the box an admission.
     #[must_use = "a reply decision's true half is the frame's only admission; dropping the result admits nothing"]
@@ -1357,11 +1431,13 @@ impl ReplyFlows {
             return false;
         }
         if tuple.proto == IPPROTO_TCP {
-            if flags & (TCP_FIN | TCP_RST) != 0 {
+            if flags & TCP_RST != 0 {
                 self.flows.remove(&reply);
                 return true;
             }
-            record.deadline = now + self.tcp_idle_cap;
+            let fin = flags & TCP_FIN != 0;
+            record.tcp_segment(fin, false, self.tcp, now);
+            self.may_hold_box_closed |= fin;
         } else {
             record.replied = true;
             record.deadline = now + self.udp_replied_window;
@@ -1369,17 +1445,47 @@ impl ReplyFlows {
         true
     }
 
+    /// Whether a record the box has closed is in the table.
+    fn holds_box_closed(&mut self) -> bool {
+        if self.may_hold_box_closed {
+            self.may_hold_box_closed = self.flows.values().any(|record| record.box_closed);
+        }
+        self.may_hold_box_closed
+    }
+
+    /// Gives up one record the box has closed, so a flow that is over does not hold the place of a
+    /// new one. A record both sides closed goes first, then the one nearest its end. Returns
+    /// whether one went.
+    fn give_up_box_closed(&mut self) -> bool {
+        if !self.may_hold_box_closed {
+            return false;
+        }
+        let victim = self
+            .flows
+            .iter()
+            .filter(|(_, record)| record.box_closed)
+            .min_by_key(|(_, record)| (!record.closed(), record.deadline))
+            .map(|(tuple, _)| *tuple);
+        let Some(tuple) = victim else {
+            self.may_hold_box_closed = false;
+            return false;
+        };
+        self.flows.remove(&tuple).is_some()
+    }
+
     /// What one *delivered* inbound frame did to the box's record. Only the ingress leg calls it,
     /// after deciding the frame goes toward a published port.
     ///
     /// An opening packet opens a record: a bare SYN for TCP, so a mid-stream segment opens nothing
     /// and no flow the box did not first accept is recorded, and any datagram for UDP. A live
-    /// record's inbound traffic refreshes it, and an inbound RST ends it. An inbound FIN refreshes
-    /// it like any segment, because it half-closes the client's side only and the box's answer is
-    /// still owed. At the cap a *new* flow is refused and counted, while existing flows keep
-    /// refreshing.
+    /// record's inbound traffic refreshes it, and an inbound RST ends it. An inbound FIN
+    /// half-closes the client's side only, and the box's answer is still owed. A bare SYN on a
+    /// record a side has closed is the client using the same ports again and opens a new record in
+    /// its place. At the cap a record the box has closed gives its place to a *new* flow; when
+    /// there is none the flow is refused and counted, while existing flows keep refreshing.
     #[must_use = "the flow outcome's RefusedAtCap half is the only refusal signal the caller gets"]
     pub fn observe_inbound(&mut self, tuple: FlowTuple, flags: u8, now: Instant) -> InboundFlow {
+        let bare_syn = tuple.proto == IPPROTO_TCP && flags & TCP_SYN != 0 && flags & TCP_ACK == 0;
         // A live record first. A client's RST ends it, though the frame is still delivered.
         if let Some(record) = self.flows.get_mut(&tuple) {
             if record.deadline <= now {
@@ -1387,15 +1493,17 @@ impl ReplyFlows {
             } else if tuple.proto == IPPROTO_TCP && flags & TCP_RST != 0 {
                 self.flows.remove(&tuple);
                 return InboundFlow::Ended;
-            } else {
+            } else if bare_syn && (record.box_closed || record.client_closed) {
+                self.flows.remove(&tuple);
+            } else if tuple.proto == IPPROTO_TCP {
                 // A client's FIN lands here: a half-close, not an end. Ending the record would drop
                 // the box's answer to a client that shut down its sending side after its request.
-                //
+                record.tcp_segment(false, flags & TCP_FIN != 0, self.tcp, now);
+                return InboundFlow::Refreshed;
+            } else {
                 // A UDP record the box already answered stays on the replied window. The client's
                 // next datagram never demotes it.
-                let window = if tuple.proto == IPPROTO_TCP {
-                    self.tcp_idle_cap
-                } else if record.replied {
+                let window = if record.replied {
                     self.udp_replied_window
                 } else {
                     self.udp_unreplied_window
@@ -1404,30 +1512,26 @@ impl ReplyFlows {
                 return InboundFlow::Refreshed;
             }
         }
-        let opening = tuple.proto == IPPROTO_UDP
-            || (tuple.proto == IPPROTO_TCP && flags & TCP_SYN != 0 && flags & TCP_ACK == 0);
-        if !opening {
+        if tuple.proto != IPPROTO_UDP && !bare_syn {
             return InboundFlow::Untracked;
         }
         // At the cap, sweep the expired records before refusing, so the cap bounds live records.
-        if self.flows.len() >= self.cap && !self.sweep(now) {
+        if self.flows.len() >= self.cap && !self.sweep(now) && !self.give_up_box_closed() {
             self.refused_at_cap = self.refused_at_cap.saturating_add(1);
             return InboundFlow::RefusedAtCap;
         }
         self.flows.insert(
             tuple,
-            ReplyRecord {
-                deadline: now
-                    + if tuple.proto == IPPROTO_TCP {
-                        self.tcp_idle_cap
-                    } else {
-                        self.udp_unreplied_window
-                    },
-                replied: false,
-            },
+            ReplyRecord::opened(
+                now + if tuple.proto == IPPROTO_TCP {
+                    self.tcp.idle
+                } else {
+                    self.udp_unreplied_window
+                },
+            ),
         );
         InboundFlow::Recorded {
-            filled: self.flows.len() >= self.cap,
+            filled: self.flows.len() >= self.cap && !self.holds_box_closed(),
         }
     }
 
@@ -2189,11 +2293,11 @@ mod tests {
                 "a frame that reverses no live record passes: {near:?}"
             );
         }
-        assert!(flows.reply_admits(opening.reversed(), TCP_FIN, t0));
+        assert!(flows.reply_admits(opening.reversed(), TCP_RST, t0));
         assert_eq!(flows.record_of(opening), None);
         assert!(
             !flows.reply_admits(opening.reversed(), TCP_ACK, t0),
-            "a record the box's FIN ended admits nothing after it"
+            "a record the box's RST ended admits nothing after it"
         );
         assert_eq!(
             flows.observe_inbound(opening, TCP_SYN, t0),
@@ -2214,7 +2318,7 @@ mod tests {
         );
         assert!(flows.reply_admits(opening.reversed(), TCP_ACK, t0));
         assert!(flows.reply_admits(opening.reversed(), TCP_FIN | TCP_ACK, t0));
-        assert!(!flows.reply_admits(opening.reversed(), TCP_ACK, t0));
+        assert!(flows.reply_admits(opening.reversed(), TCP_ACK, t0));
         assert_eq!(
             flows.observe_inbound(opening, TCP_SYN, t0),
             InboundFlow::Recorded { filled: false }
@@ -2285,18 +2389,125 @@ mod tests {
             );
         }
         assert!(flows.reply_admits(answer, TCP_FIN | TCP_ACK, now));
+        assert!(flows.reply_admits(answer, TCP_ACK, now));
+        assert!(!flows.reply_admits(answer, TCP_ACK, now + REPLY_TCP_CLOSED_WINDOW));
         assert_eq!(flows.record_of(opening), None);
-        assert!(!flows.reply_admits(answer, TCP_ACK, now));
+    }
+
+    /// The box closes first and its last data segment was lost: it sends that segment and its FIN
+    /// again, and then the ACK of the client's FIN. The record admits them all, for a bounded time.
+    #[test]
+    fn box_close_keeps_what_it_sends_again_admitted() {
+        let t0 = Instant::now();
+        let opening = FlowTuple::new(IPPROTO_TCP, [100, 64, 255, 253], 58412, LEASE, 8000);
+        let answer = opening.reversed();
+        let mut flows = ReplyFlows::new();
         assert_eq!(
             flows.observe_inbound(opening, TCP_SYN, t0),
             InboundFlow::Recorded { filled: false }
         );
+        assert!(flows.reply_admits(answer, TCP_FIN | TCP_ACK, t0));
+        let again = t0 + REPLY_TCP_CLOSING_WINDOW * 9 / 10;
+        assert!(
+            flows.reply_admits(answer, TCP_ACK, again),
+            "data sent again"
+        );
+        assert!(flows.reply_admits(answer, TCP_FIN | TCP_ACK, again));
+        assert_eq!(
+            flows.observe_inbound(opening, TCP_FIN | TCP_ACK, again),
+            InboundFlow::Refreshed
+        );
+        let last = again + REPLY_TCP_CLOSED_WINDOW * 9 / 10;
+        assert!(flows.reply_admits(answer, TCP_ACK, last), "the last ACK");
+        assert!(
+            !flows.reply_admits(answer, TCP_ACK, again + REPLY_TCP_CLOSED_WINDOW),
+            "no segment extends a flow both sides closed"
+        );
+        assert_eq!(flows.record_of(opening), None);
+        assert_eq!(
+            flows.observe_inbound(opening, TCP_SYN, t0),
+            InboundFlow::Recorded { filled: false }
+        );
+        assert!(flows.reply_admits(answer, TCP_FIN | TCP_ACK, t0));
+        assert!(
+            !flows.reply_admits(answer, TCP_ACK, t0 + REPLY_TCP_CLOSING_WINDOW),
+            "a box that closed is not admitted for as long as an open flow"
+        );
+    }
+
+    /// The client uses the same ports again: the new flow gets the whole life of an open one.
+    #[test]
+    fn a_syn_on_a_closed_record_opens_a_new_one() {
+        let t0 = Instant::now();
+        let opening = FlowTuple::new(IPPROTO_TCP, [203, 0, 113, 7], 51000, LEASE, 8080);
+        let mut flows = ReplyFlows::new();
+        assert_eq!(
+            flows.observe_inbound(opening, TCP_SYN, t0),
+            InboundFlow::Recorded { filled: false }
+        );
+        assert!(flows.reply_admits(opening.reversed(), TCP_FIN | TCP_ACK, t0));
         assert_eq!(
             flows.observe_inbound(opening, TCP_FIN | TCP_ACK, t0),
             InboundFlow::Refreshed
         );
-        assert!(!flows.reply_admits(answer, TCP_ACK, t0 + REPLY_TCP_IDLE_CAP));
-        assert_eq!(flows.record_of(opening), None);
+        assert_eq!(
+            flows.observe_inbound(opening, TCP_SYN, t0),
+            InboundFlow::Recorded { filled: false }
+        );
+        let late = t0 + REPLY_TCP_IDLE_CAP * 9 / 10;
+        assert!(flows.reply_admits(opening.reversed(), TCP_ACK, late));
+    }
+
+    /// Flows the box closed do not use up the cap: a new flow takes the place of one, a flow both
+    /// sides closed first. A flow only the client closed is still owed its answer and stays.
+    #[test]
+    fn a_new_flow_takes_the_place_of_one_the_box_closed() {
+        let t0 = Instant::now();
+        let flow = |port| FlowTuple::new(IPPROTO_TCP, [203, 0, 113, 7], port, LEASE, 8080);
+        let [open, half, closing, closed] = [1, 2, 3, 4].map(flow);
+        let mut flows = ReplyFlows::new();
+        flows.shrink_cap(4);
+        for tuple in [open, half, closing] {
+            assert_eq!(
+                flows.observe_inbound(tuple, TCP_SYN, t0),
+                InboundFlow::Recorded { filled: false }
+            );
+        }
+        assert_eq!(
+            flows.observe_inbound(closed, TCP_SYN, t0),
+            InboundFlow::Recorded { filled: true }
+        );
+        for tuple in [closing, closed] {
+            assert!(flows.reply_admits(tuple.reversed(), TCP_FIN | TCP_ACK, t0));
+        }
+        for tuple in [half, closed] {
+            assert_eq!(
+                flows.observe_inbound(tuple, TCP_FIN | TCP_ACK, t0),
+                InboundFlow::Refreshed
+            );
+        }
+        assert_eq!(
+            flows.observe_inbound(flow(5), TCP_SYN, t0),
+            InboundFlow::Recorded { filled: false }
+        );
+        assert_eq!(flows.record_of(closed), None, "closed by both goes first");
+        assert!(flows.record_of(closing).is_some());
+        assert_eq!(
+            flows.observe_inbound(flow(6), TCP_SYN, t0),
+            InboundFlow::Recorded { filled: true },
+            "full, with nothing left to give up"
+        );
+        assert_eq!(flows.record_of(closing), None, "then one the box closed");
+        for late in [flow(7), flow(8)] {
+            assert_eq!(
+                flows.observe_inbound(late, TCP_SYN, t0),
+                InboundFlow::RefusedAtCap
+            );
+        }
+        assert_eq!(flows.refused_at_cap(), 2);
+        for kept in [open, half, flow(5), flow(6)] {
+            assert!(flows.record_of(kept).is_some(), "no other flow is given up");
+        }
     }
 
     #[test]
