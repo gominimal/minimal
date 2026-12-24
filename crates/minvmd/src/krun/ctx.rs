@@ -31,6 +31,19 @@ const GUEST_CID: u64 = 3;
 /// The size the guest's `hvc0` reports. The console is a log, not a terminal, so the size is fixed.
 const CONSOLE_SIZE: TermSize = TermSize { cols: 80, rows: 24 };
 
+/// The file the guest console is written to: `output`, or `/dev/null`. A write to `/dev/null` never
+/// fails. libkrun writes the same output again after any error but a broken pipe, and the guest
+/// waits for it.
+fn console_file(output: Option<File>) -> Result<File, VmError> {
+    match output {
+        Some(file) => Ok(file),
+        None => File::options()
+            .write(true)
+            .open("/dev/null")
+            .map_err(|source| VmError::Io { source }),
+    }
+}
+
 /// The kernel a VM boots, as [`Context::set_kernel`] was given it.
 #[derive(Debug)]
 struct Kernel {
@@ -185,7 +198,7 @@ impl Context {
     }
 
     /// Send the guest console (`hvc0`) to a host file, which must exist. Without this the
-    /// console goes to this process's stderr.
+    /// console is discarded.
     pub fn set_console_output(&mut self, path: impl AsRef<Path>) -> Result<(), VmError> {
         let file = std::fs::OpenOptions::new()
             .append(true)
@@ -213,18 +226,9 @@ impl Context {
         // The console holds its descriptor for as long as the VM runs, and the VM ends with the
         // process, so the handle is never closed.
         let mut console = ConsoleDevice::builder();
-        let output = match self.console_output {
-            Some(file) => {
-                let file: &'static File = Box::leak(Box::new(file));
-                file.as_fd()
-            }
-            None => {
-                let stderr: &'static io::Stderr = Box::leak(Box::new(io::stderr()));
-                stderr.as_fd()
-            }
-        };
+        let output: &'static File = Box::leak(Box::new(console_file(self.console_output)?));
         console
-            .add_inout_port("console", None, Some(output), Some(&CONSOLE_SIZE))
+            .add_inout_port("console", None, Some(output.as_fd()), Some(&CONSOLE_SIZE))
             .map_err(backend("ConsoleBuilder::add_inout_port"))?;
         devices.add(console.build().map_err(backend("ConsoleBuilder::build"))?);
 
@@ -440,6 +444,13 @@ mod tests {
                 (7, PathBuf::from("/run/c.sock"), true),
             ]
         );
+    }
+
+    #[test]
+    fn a_console_with_no_file_is_discarded() {
+        use std::os::unix::fs::MetadataExt as _;
+        let discard = console_file(None).unwrap().metadata().unwrap().rdev();
+        assert_eq!(discard, std::fs::metadata("/dev/null").unwrap().rdev());
     }
 
     #[test]

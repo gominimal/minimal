@@ -81,8 +81,6 @@ jobs:
               # these, a composite-only edit would skip this lane and break
               # it post-merge.
               - ".github/actions/materialize/**"
-              # The stub check the build job runs on minvmd.
-              - "scripts/check-minvmd-libkrun.sh"
 
   build-linux:
     # BUILD phase: compile everything the KVM tests need and ship it as one

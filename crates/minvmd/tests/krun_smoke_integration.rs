@@ -2,7 +2,7 @@
 //!
 //! Runs only on macOS with `--include-ignored` and `MINVMD_E2E=1`. It starts no VM.
 
-#![cfg(target_os = "macos")]
+#![cfg(all(target_os = "macos", minvmd_libkrun))]
 
 mod common;
 

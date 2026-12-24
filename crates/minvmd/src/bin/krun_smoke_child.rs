@@ -1,18 +1,19 @@
 //! Helper for `tests/krun_smoke_integration.rs`: creates a libkrun configuration and sets its size.
-//! It starts no VM, so it needs no hypervisor entitlement. On Linux it does nothing.
+//! It starts no VM, so it needs no hypervisor entitlement. It does nothing on Linux, or without VM
+//! support.
 
 fn main() -> Result<(), minvmd::VmError> {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", minvmd_libkrun))]
     return run_macos();
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(target_os = "macos", minvmd_libkrun)))]
     {
-        eprintln!("krun_smoke_child: macOS-only; nothing to do on this platform");
+        eprintln!("krun_smoke_child: nothing to do in this build; it needs macOS and VM support");
         Ok(())
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", minvmd_libkrun))]
 fn run_macos() -> Result<(), minvmd::VmError> {
     use minvmd::krun::Context;
 

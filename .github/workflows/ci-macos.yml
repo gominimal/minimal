@@ -444,13 +444,12 @@ jobs:
                   export MINVMD_BOOT_LOG="$RUNNER_TEMP/cli-e2e-boot.log"
                   export MINVMD_GVPROXY_BIN="$RUNNER_TEMP/gvproxy"
                   E2E_VM=1 E2E_PROJECT_DIR=/tmp ./scripts/session-e2e.sh
-            - name: Bulk host-to-guest upload (#869)
-              # libkrun 2.0 carries no bound on outstanding vsock packets (the
-              # 1.x builds patched one in), so the upload that reset the
-              # guest's vsock connection is proven here, under HVF, on every
-              # run: five session starts of a 49 MiB compressible project
-              # (~13 MB on the wire). The nightly Linux soak runs the same
-              # proof under KVM.
+            - name: Bulk host-to-guest upload
+              # libkrun does not bound outstanding vsock packets, so a large
+              # upload can reset the guest's vsock connection. Five session
+              # starts of a 49 MiB compressible project (~13 MB on the wire)
+              # prove it does not under HVF. The nightly Linux soak proves the
+              # same under KVM.
               run: |
                   export MINVMD_KERNEL_PATH="$RUNNER_TEMP/kernel/vmlinuz"
                   export MINVMD_ROOTFS_PATH="$RUNNER_TEMP/rootfs/rootfs.img"
