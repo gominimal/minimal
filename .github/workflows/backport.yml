@@ -38,7 +38,7 @@ jobs:
             # changes .github/workflows, so a person backports those by hand.
             - name: Mint token (minimal-backporter)
               id: app-token
-              uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+              uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
               with:
                   app-id: ${{ vars.MINIMAL_BACKPORTER_APP_ID }}
                   private-key: ${{ secrets.MINIMAL_BACKPORTER_PRIVATE_KEY }}
@@ -86,7 +86,7 @@ jobs:
             # purpose: agent-runtime maps `Closes #n` to epics.
             - name: Cherry-pick and open the PR
               id: backport
-              uses: korthout/backport-action@ad272ff24e4a8593bf18a951a154ae6af93b26b8 # v5.0.0
+              uses: korthout/backport-action@9dce6d167545b056008566103faa694b173d3b3f # v5.1.0
               with:
                   github_token: ${{ steps.app-token.outputs.token }}
                   git_committer_name: minimal-backporter[bot]
