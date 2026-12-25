@@ -1643,6 +1643,37 @@ live_host_rows() {
     awk 'NR > 1 && $2 ~ /^local(-minvmd)?$/ && $3 != "stopped" { print $1 }'
 }
 
+# The providers of those hosts, each once.
+live_host_providers() {
+    awk 'NR > 1 && $2 ~ /^local(-minvmd)?$/ && $3 != "stopped" && !seen[$2]++ { print $2 }'
+}
+
+# boxes_on <min host list output>: every box on the hosts of each provider with
+# a host that runs, as `min box list --all -o json` prints them, one array per
+# provider. That command covers only the provider `min` selects, so a box on
+# the native host is not in the listing of a `min` that selects the VM. It also
+# starts that provider's default host, <provider>0. So when only named VMs of a
+# provider run, each is listed on its own with --vm, which starts no other host.
+# A named VM that does not answer fails this: --vm could start it, and its boxes
+# are unknown.
+boxes_on() {
+    _bo_live="$(printf '%s\n' "$1" | live_host_rows)"
+    for _bo_p in $(printf '%s\n' "$1" | live_host_providers); do
+        if printf '%s\n' "$_bo_live" | grep -qxF "${_bo_p}0"; then
+            MIN_PROVIDER="$_bo_p" "$bindir/min" box list --all -o json </dev/null || return 1
+            continue
+        fi
+        for _bo_h in $(printf '%s\n' "$1" | awk -v p="$_bo_p" 'NR > 1 && $2 == p && $3 != "stopped" { print ($3 == "running" ? $1 : "-") }'); do
+            case "$_bo_h" in
+                *".${_bo_p}0") ;;
+                *) return 1 ;;
+            esac
+            MIN_PROVIDER="$_bo_p" "$bindir/min" --vm "${_bo_h%."${_bo_p}0"}" \
+                box list --all -o json </dev/null || return 1
+        done
+    done
+}
+
 # What `min host list` prints after its table for a VM host whose named VMs
 # it could not read.
 hosts_unlisted_msg='are not listed, because'
@@ -1670,7 +1701,7 @@ min_stop() {
     if [ "${1:-}" != --force ]; then
         # stderr rides with the JSON, so a host the listing did not reach
         # shows up beside the rows.
-        if ! _boxes="$("$bindir/min" box list --all -o json 2>&1 </dev/null)"; then
+        if ! _boxes="$(boxes_on "$_hl_out" 2>&1)"; then
             echo "$boxes_unknown_msg" >&2
             return 1
         fi
@@ -1799,7 +1830,14 @@ listed_box_ids() {
     # still exits 0, and a live session there would go unseen, so that
     # listing proves nothing either.
     _lerr="$(mktemp 2>/dev/null || mktemp -t minimal)" || return 1
-    _json="$("$bindir/min" box list --all -o json 2>"$_lerr" </dev/null)" || {
+    if min_has_host_stop; then
+        # A host listing that left out named VMs leaves out their boxes too.
+        _json="$(_lh="$("$bindir/min" host list 2>/dev/null </dev/null)" \
+            && ! printf '%s\n' "$_lh" | grep -qF -e "$hosts_unlisted_msg" \
+            && boxes_on "$_lh" 2>"$_lerr")"
+    else
+        _json="$("$bindir/min" box list --all -o json 2>"$_lerr" </dev/null)"
+    fi || {
         rm -f "$_lerr"
         return 1
     }
