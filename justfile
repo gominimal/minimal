@@ -126,6 +126,10 @@ gvproxy:
 gvproxy-test name:
     scripts/build-gvproxy.sh --test {{quote(name)}}
 
+# Run every Go test the patches in vendor/gvproxy/patches/ add.
+gvproxy-test-patches:
+    scripts/build-gvproxy.sh --test-patches
+
 # Cross-compile minimald → initramfs /init.
 initramfs:
     scripts/build-initramfs.sh {{initramfs}} {{musl-target}}

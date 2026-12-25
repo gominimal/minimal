@@ -3,11 +3,13 @@
 # commit pinned in vendor/gvproxy/gvproxy.lock plus every patch in
 # vendor/gvproxy/patches/, with the Go toolchain the lock pins.
 #
-# Why a source build: the upstream release's unexpose closes a forward's
-# listener and leaves the connections it accepted open, so a withdrawn port
-# keeps serving the connections already through it. The carried patch closes
-# them and reports the count, and no upstream release does. The build vendors
-# its Go modules, so it needs no module proxy.
+# Why a source build: no upstream release carries the two patches.
+# - 0001: the release's unexpose closes a forward's listener and leaves the
+#   connections it accepted open, so a withdrawn port keeps serving the
+#   connections already through it. The patch closes them and reports the count.
+# - 0002: the release drops a new connection from a port whose last connection
+#   the switch closed first, for up to 60 s. The patch answers it.
+# The build vendors its Go modules, so it needs no module proxy.
 #
 # Reproducible on purpose: CGO_ENABLED=0, -mod=vendor, -trimpath,
 # -buildvcs=false and fixed ldflags, so every host builds the same bytes for an
@@ -16,6 +18,7 @@
 # Usage:
 #   scripts/build-gvproxy.sh <dest-path> <asset>   build one asset
 #   scripts/build-gvproxy.sh --test <name>         run one Go test on the patched tree
+#   scripts/build-gvproxy.sh --test-patches        run every Go test the patches add
 #
 # Assets: gvproxy-linux-amd64, gvproxy-linux-arm64, gvproxy-darwin (darwin-arm64).
 #
@@ -37,14 +40,17 @@ die() { echo "build-gvproxy: $*" >&2; exit 1; }
 usage() {
   echo "usage: build-gvproxy.sh <dest-path> <asset>" >&2
   echo "       build-gvproxy.sh --test <name>" >&2
+  echo "       build-gvproxy.sh --test-patches" >&2
   exit 2
 }
 
 test_name=""
+test_patches=""
 dest=""
 asset=""
 case "${1:-}" in
   --test) [ $# -eq 2 ] || usage; test_name="$2" ;;
+  --test-patches) [ $# -eq 1 ] || usage; test_patches=1 ;;
   ""|-*) usage ;;
   *) [ $# -eq 2 ] || usage; dest="$1"; asset="$2" ;;
 esac
@@ -100,6 +106,17 @@ while IFS= read -r name; do
   [ -n "$name" ] || continue
   [ -f "$PATCHES/$name" ] || die "patch ${name} is in $LOCK but not in $PATCHES"
 done < <(sed -n 's/^patch\.\([^=]*\)=.*/\1/p' "$LOCK")
+
+# The tests the patches add, as one -run alternation. A patch with none stops
+# the run: its change would have no test.
+if [ -n "$test_patches" ]; then
+  for patch in "${patches[@]+"${patches[@]}"}"; do
+    names="$(sed -n 's/^+func \(Test[A-Za-z0-9_]*\)(.*/\1/p' "$patch" | paste -sd '|' -)"
+    [ -n "$names" ] || die "patch $(basename "$patch") adds no Go test"
+    test_name="${test_name:+$test_name|}$names"
+  done
+  [ -n "$test_name" ] || die "no patch in $PATCHES"
+fi
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -184,10 +201,10 @@ if [ -n "$test_name" ]; then
   pkgs=()
   while IFS= read -r file; do
     pkgs+=("./$(dirname "$file")")
-  done < <(cd "$SRC" && grep -rl --include='*_test.go' "^func ${test_name}(" pkg cmd 2>/dev/null | sort -u)
+  done < <(cd "$SRC" && grep -rlE --include='*_test.go' "^func (${test_name})\(" pkg cmd 2>/dev/null | sort -u)
   [ "${#pkgs[@]}" -gt 0 ] || die "no Go test named ${test_name} in the patched tree"
-  echo "build-gvproxy: go test -run '^${test_name}\$' ${pkgs[*]}"
-  (cd "$SRC" && "$go_bin" test -count=1 -v -run "^${test_name}\$" "${pkgs[@]}")
+  echo "build-gvproxy: go test -run '^(${test_name})\$' ${pkgs[*]}"
+  (cd "$SRC" && "$go_bin" test -count=1 -v -run "^(${test_name})\$" "${pkgs[@]}")
   exit $?
 fi
 

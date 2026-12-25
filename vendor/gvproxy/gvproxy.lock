@@ -16,8 +16,8 @@ go-linux-arm64=6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e
 go-darwin-arm64=e3a42e67a7a8acf450ebada2b074c7ca863000ca514907b7185b45e8f5cdff57
 # The SHA-256 of each carried patch. A patch that differs stops the build.
 patch.0001-forwarder-unexpose-closes-accepted-connections.patch=65aa05c143c7c14b49bf841081105ee70b318eee2c985377bee549b7f0c92fd2
-patch.0002-tcp-forward-a-syn-that-reopens-a-time-wait-connection.patch=71b7d654ef3da9760d698f4b8a687f9f4ef8829100c3c52ac586cd02753fa40b
+patch.0002-tcp-forward-a-syn-that-reopens-a-time-wait-connection.patch=289bd11b0fd2bd4d0acef7914210083262d44d6765c545cf4164a6bc5c7ef50f
 # The SHA-256 of each asset the build produces. gvproxy-darwin is darwin-arm64.
-gvproxy-linux-amd64=638f4d6fe8c421f7b7e87ee87bf1e781c4255d94be123649318b8f5086af617c
-gvproxy-linux-arm64=38a90f6a72f27ee1615fc4717d5de2e3931e9add561de0bc14da89ce6158447c
-gvproxy-darwin=d91ac23bed74c39e97b9cf9edb5ecde01a86fc837e6355c6cf44b96445b7ede9
+gvproxy-linux-amd64=8c8384f1c71bc3698913052ce2f8efd846a7bd2bd43b931b36cf5436eb982cfb
+gvproxy-linux-arm64=b7a65c8a14248a2e2b557586dd708f61cd3ff6130edaf3a940a37c06dbd5d571
+gvproxy-darwin=e8b211cd0913a6f70fb3ff98680ca8763339feaf08c446f3b18ffb5c9f1b0755

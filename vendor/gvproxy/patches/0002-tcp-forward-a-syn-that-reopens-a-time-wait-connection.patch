@@ -15,17 +15,22 @@ Pass the SYN to the protocol's default handler, which is the forwarder, when
 no listening endpoint takes it. A SYN that also carries an ACK no longer
 counts as one that reopens the connection.
 
+A SYN reopens the connection when its sequence number is above the last one,
+and now also when its timestamp is newer than the last one, as in Linux and
+RFC 6191. After a fast transfer the sequence number alone can be too low.
+
 Segments still in a connection's queue when it closes get the same offer
 before they are answered with a reset, as segments that match no connection
 do. A copy of the SYN can wait there while the first one ends the old
 connection, and the reset would refuse the new one.
 
-The change for queued segments is ours. The other changes to the vendored
-gVisor are those of https://github.com/google/gvisor/pull/15019 at
+The changes for queued segments and for timestamps are ours. The other
+changes to the vendored gVisor are those of
+https://github.com/google/gvisor/pull/15019 at
 ed8a800c0c2d10916616ad2e0a791976fbd60274, without its tests. The report
 against the switch is
 https://github.com/containers/gvisor-tap-vsock/issues/757. Drop this patch
-when the pinned release carries both changes.
+when the pinned release carries all of them.
 
 timewait_test.go is ours. Each changed file carries a notice that it was
 modified, as section 4(b) of the Apache License 2.0 asks.
@@ -35,10 +40,10 @@ Applies to containers/gvisor-tap-vsock v0.9.0
 ---
 diff --git a/pkg/services/forwarder/timewait_test.go b/pkg/services/forwarder/timewait_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..c68a00bce6ce70922224b44b9e65fd1d7faa8f29
+index 0000000000000000000000000000000000000000..a6bef3f229d55a69c54d6e36da60ac3c1cbe8def
 --- /dev/null
 +++ b/pkg/services/forwarder/timewait_test.go
-@@ -0,0 +1,228 @@
+@@ -0,0 +1,264 @@
 +// Added by gominimal/minimal (vendor/gvproxy/patches/0002): proves that a
 +// client may open a connection again on a port whose last connection the
 +// forwarder closed first.
@@ -55,6 +60,7 @@ index 0000000000000000000000000000000000000000..c68a00bce6ce70922224b44b9e65fd1d
 +	"testing"
 +	"time"
 +
++	"gvisor.dev/gvisor/pkg/buffer"
 +	"gvisor.dev/gvisor/pkg/tcpip"
 +	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 +	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -71,6 +77,10 @@ index 0000000000000000000000000000000000000000..c68a00bce6ce70922224b44b9e65fd1d
 +	dispatcher stack.NetworkDispatcher
 +	// synCopies is how often a SYN without an ACK is sent; 0 counts as 1.
 +	synCopies atomic.Int32
++	// nextShift is how far the next connection's sequence numbers are moved
++	// back on the wire. It takes effect as shift at that connection's SYN, so
++	// the last segments of the connection before it stay as they are.
++	nextShift, shift atomic.Uint32
 +}
 +
 +func newWires(t *testing.T) (*wire, *wire) {
@@ -109,13 +119,32 @@ index 0000000000000000000000000000000000000000..c68a00bce6ce70922224b44b9e65fd1d
 +		if tcpHeader := header.TCP(pkt.TransportHeader().Slice()); len(tcpHeader) >= header.TCPMinimumSize &&
 +			tcpHeader.Flags()&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn {
 +			copies = max(copies, int(w.synCopies.Load()))
++			w.shift.Store(w.nextShift.Load())
 +		}
 +		for range copies {
-+			w.peer.queue <- stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: pkt.ToBuffer()})
++			w.peer.queue <- stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: w.shifted(pkt)})
 +		}
 +		n++
 +	}
 +	return n, nil
++}
++
++// shifted is the packet with this end's sequence numbers moved back by its
++// shift, and the acknowledgments of the other end's moved forward by that one's.
++func (w *wire) shifted(pkt *stack.PacketBuffer) buffer.Buffer {
++	payload := pkt.ToBuffer()
++	back, forward := w.shift.Load(), w.peer.shift.Load()
++	if back == 0 && forward == 0 {
++		return payload
++	}
++	data := payload.Flatten()
++	payload.Release()
++	segment := header.TCP(data[header.IPv4(data).HeaderLength():])
++	segment.SetSequenceNumber(segment.SequenceNumber() - back)
++	if segment.Flags().Contains(header.TCPFlagAck) {
++		segment.SetAckNumber(segment.AckNumber() + forward)
++	}
++	return buffer.MakeWithData(data)
 +}
 +
 +func (w *wire) Attach(d stack.NetworkDispatcher) {
@@ -130,18 +159,21 @@ index 0000000000000000000000000000000000000000..c68a00bce6ce70922224b44b9e65fd1d
 +	return w.dispatcher != nil
 +}
 +
-+func (w *wire) MTU() uint32                                  { return 1500 }
-+func (w *wire) SetMTU(uint32)                                {}
-+func (w *wire) MaxHeaderLength() uint16                      { return 0 }
-+func (w *wire) LinkAddress() tcpip.LinkAddress               { return "" }
-+func (w *wire) SetLinkAddress(tcpip.LinkAddress)             {}
-+func (w *wire) Capabilities() stack.LinkEndpointCapabilities { return stack.CapabilityNone }
-+func (w *wire) Wait()                                        {}
-+func (w *wire) ARPHardwareType() header.ARPHardwareType      { return header.ARPHardwareNone }
-+func (w *wire) AddHeader(*stack.PacketBuffer)                {}
-+func (w *wire) ParseHeader(*stack.PacketBuffer) bool         { return true }
-+func (w *wire) Close()                                       {}
-+func (w *wire) SetOnCloseAction(func())                      {}
++func (w *wire) MTU() uint32                      { return 1500 }
++func (w *wire) SetMTU(uint32)                    {}
++func (w *wire) MaxHeaderLength() uint16          { return 0 }
++func (w *wire) LinkAddress() tcpip.LinkAddress   { return "" }
++func (w *wire) SetLinkAddress(tcpip.LinkAddress) {}
++func (w *wire) Capabilities() stack.LinkEndpointCapabilities {
++	// The checksums are not checked: shifted does not update them.
++	return stack.CapabilityRXChecksumOffload
++}
++func (w *wire) Wait()                                   {}
++func (w *wire) ARPHardwareType() header.ARPHardwareType { return header.ARPHardwareNone }
++func (w *wire) AddHeader(*stack.PacketBuffer)           {}
++func (w *wire) ParseHeader(*stack.PacketBuffer) bool    { return true }
++func (w *wire) Close()                                  {}
++func (w *wire) SetOnCloseAction(func())                 {}
 +
 +func newWiredStack(t *testing.T, link stack.LinkEndpoint, addr tcpip.Address) *stack.Stack {
 +	s := stack.New(stack.Options{
@@ -163,8 +195,9 @@ index 0000000000000000000000000000000000000000..c68a00bce6ce70922224b44b9e65fd1d
 +}
 +
 +// reopen opens a connection from each of the ports, waits until the forwarder's
-+// side is in TIME-WAIT, and opens it again with the SYN sent synCopies times.
-+func reopen(t *testing.T, ports, synCopies int) {
++// side is in TIME-WAIT, and opens it again with the SYN sent synCopies times
++// and the sequence numbers moved back by shift.
++func reopen(t *testing.T, ports, synCopies int, shift uint32) {
 +	t.Helper()
 +	client := tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
 +	gateway := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
@@ -220,6 +253,7 @@ index 0000000000000000000000000000000000000000..c68a00bce6ce70922224b44b9e65fd1d
 +	for i := range ports {
 +		clientPort := uint16(firstPort + i)
 +		near.synCopies.Store(1)
++		near.nextShift.Store(0)
 +		first, err := dial(clientPort, 5*time.Second)
 +		if err != nil {
 +			t.Fatalf("port %d, first connection: %v", clientPort, err)
@@ -243,6 +277,7 @@ index 0000000000000000000000000000000000000000..c68a00bce6ce70922224b44b9e65fd1d
 +
 +		// The client's own stack may hold the port for a moment after its close.
 +		near.synCopies.Store(int32(synCopies))
++		near.nextShift.Store(shift)
 +		var second *gonet.TCPConn
 +		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
 +			second, err = dial(clientPort, 3*time.Second)
@@ -258,14 +293,20 @@ index 0000000000000000000000000000000000000000..c68a00bce6ce70922224b44b9e65fd1d
 +}
 +
 +func TestForwarderReopensAConnectionInTimeWait(t *testing.T) {
-+	reopen(t, 1, 1)
++	reopen(t, 1, 1, 0)
++}
++
++// After a fast transfer the client's next initial sequence number can be below
++// the last one it used. The SYN's newer timestamp then shows that it is new.
++func TestForwarderReopensAConnectionWithALowerSequenceNumber(t *testing.T) {
++	reopen(t, 1, 1, 1<<30)
 +}
 +
 +// Copies of the SYN that still wait at the old connection when the first one
 +// ends it must not refuse the new connection. Whether a copy waits there is a
 +// race, so the test opens many connections, each with many copies.
 +func TestForwarderReopensAConnectionWhenItsSynIsRepeated(t *testing.T) {
-+	reopen(t, 100, 50)
++	reopen(t, 100, 50, 0)
 +}
 diff --git a/vendor/gvisor.dev/gvisor/pkg/tcpip/stack/stack.go b/vendor/gvisor.dev/gvisor/pkg/tcpip/stack/stack.go
 index 6f6dbcc8eab73a16eadbff82ec69b449395e2d1a..e49917e8c663b6a68abf0d4eb7ebb223d0013bee 100644
@@ -355,17 +396,18 @@ index 76d3474377e43001e9fed81d214ba1c7aedb0cf2..68bb4c74ba9c81860dab3e2976d80999
  		if extTW {
  			extendTimeWait = true
 diff --git a/vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/rcv.go b/vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/rcv.go
-index a0f638549e02add647c3eec5e02871597315edf9..edca6f0ddb2746ef5d48e3dce69f0465028e7c3d 100644
+index a0f638549e02add647c3eec5e02871597315edf9..b950c1ee748aa39833e43329fd3423f4cb1e28e8 100644
 --- a/vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/rcv.go
 +++ b/vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/rcv.go
-@@ -1,3 +1,6 @@
+@@ -1,3 +1,7 @@
 +// Modified by gominimal/minimal (vendor/gvproxy/patches/0002): a
-+// SYN that also carries an ACK does not reopen a connection in TIME-WAIT.
++// SYN that also carries an ACK does not reopen a connection in TIME-WAIT,
++// and one with a newer timestamp does, whatever its sequence number.
 +
  // Copyright 2018 The gVisor Authors.
  //
  // Licensed under the Apache License, Version 2.0 (the "License");
-@@ -577,7 +580,13 @@ func (r *receiver) handleTimeWaitSegment(s *segment) (resetTimeWait bool, newSyn
+@@ -577,7 +581,21 @@ func (r *receiver) handleTimeWaitSegment(s *segment) (resetTimeWait bool, newSyn
  
  	//    (2) returns to TIME-WAIT state if the SYN turns out
  	//      to be an old duplicate".
@@ -376,7 +418,15 @@ index a0f638549e02add647c3eec5e02871597315edf9..edca6f0ddb2746ef5d48e3dce69f0465
 +	// handled below like any other segment of that incarnation. Linux does
 +	// the same: tcp_timewait_state_process only reopens for a SYN without
 +	// ACK or RST.
-+	if s.flags.Contains(header.TCPFlagSyn) && !s.flags.Contains(header.TCPFlagAck) && r.RcvNxt.LessThan(segSeq) {
++	//
++	// A timestamp newer than the last one of the old incarnation also shows
++	// that the SYN is no old duplicate (RFC 6191), and Linux takes it too. A
++	// sender's sequence numbers can run ahead of the clock its next initial
++	// sequence number comes from, so after a fast transfer the number alone
++	// can be too low.
++	newerTS := r.ep.SendTSOk && s.parsedOptions.TS &&
++		seqnum.Value(r.ep.recentTimestamp()).LessThan(seqnum.Value(s.parsedOptions.TSVal))
++	if s.flags.Contains(header.TCPFlagSyn) && !s.flags.Contains(header.TCPFlagAck) && (r.RcvNxt.LessThan(segSeq) || newerTS) {
  		return false, true
  	}
  

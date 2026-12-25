@@ -203,6 +203,10 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Fetch pinned gvproxy switch binary
         run: ./scripts/fetch-gvproxy.sh "$RUNNER_TEMP/gvproxy"
+      - name: Test the switch's carried patches
+        # The digest check above proves that the patches apply and compile. These
+        # are the Go tests each patch adds, so a rebase that loses a fix fails.
+        run: ./scripts/build-gvproxy.sh --test-patches
       - name: Confirm netns capability
         # Fail fast with a clear message if the runner image ever drops userns,
         # rather than letting every gated test mis-skip into a false green.
