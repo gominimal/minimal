@@ -71,14 +71,19 @@ The release artifacts redistribute two Apache-2.0 components, pinned in
   release links it statically into the `minvmd` binary
   (`scripts/build-libkrun-linux.sh`).
 - gvproxy v0.9.0 from gvisor-tap-vsock
-  (`vendor/gvproxy/gvproxy.lock`), built from source with the patch in
-  `vendor/gvproxy/patches/` applied (`scripts/build-gvproxy.sh`),
+  (`vendor/gvproxy/gvproxy.lock`), built from source with the patches
+  in `vendor/gvproxy/patches/` applied (`scripts/build-gvproxy.sh`),
   https://github.com/containers/gvisor-tap-vsock. Both the macOS
   (darwin/arm64) and the Linux (amd64, arm64) releases distribute it.
   The patch
   `0001-forwarder-unexpose-closes-accepted-connections.patch` changes
   `pkg/services/forwarder/ports.go` and adds
-  `pkg/services/forwarder/unexpose_test.go`. Each of the two files
+  `pkg/services/forwarder/unexpose_test.go`. The patch
+  `0002-tcp-forward-a-syn-that-reopens-a-time-wait-connection.patch`
+  changes three files of the vendored gVisor under `pkg/tcpip/`
+  (`stack/stack.go`, `transport/tcp/connect.go` and
+  `transport/tcp/rcv.go`) and adds
+  `pkg/services/forwarder/timewait_test.go`. Each of these files
   carries a notice at its top that says we changed it, as section 4(b)
   of Apache-2.0 asks.
 

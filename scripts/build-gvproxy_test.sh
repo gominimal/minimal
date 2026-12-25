@@ -30,7 +30,9 @@ cat >"$root/bin/git" <<EOF
 echo "git \$*" >>"\${STUB_LOG:?}"
 [ "\${1:-}" = "-C" ] && shift 2
 case "\${1:-}" in
-  init) mkdir -p "\${@: -1}" ;;
+  init)
+    mkdir -p "\${@: -1}"
+    if [ -n "\${STUB_SRC:-}" ]; then cp -R "\$STUB_SRC/." "\${@: -1}"; fi ;;
   rev-parse) echo "$commit" ;;
   apply)
     patch="\${@: -1}"
@@ -167,6 +169,39 @@ if [ "$status" -ne 0 ] && case "$err" in *"patch $patch_name has no patch.$patch
   ok "a patch the lock does not pin stops the build and is named"
 else
   bad "a patch the lock does not pin stops the build and is named (exit $status): $err"
+fi
+
+# --test-patches runs the tests the patches add, and refuses a patch with none.
+setup notest
+set +e
+err="$("$build" --test-patches 2>&1 >/dev/null)"
+status=$?
+set -e
+if [ "$status" -ne 0 ] && case "$err" in *"patch $patch_name adds no Go test"*) true ;; *) false ;; esac; then
+  ok "--test-patches stops on a patch that adds no test and names it"
+else
+  bad "--test-patches stops on a patch that adds no test and names it (exit $status): $err"
+fi
+
+setup patchtests
+{
+  printf '+func TestFirst(t *testing.T) {\n+func helper(t *testing.T) {\n'
+  printf '+func TestSecond(t *testing.T) {\n'
+} >>"$case_dir/patches/$patch_name"
+sed -i.bak "s/^patch\..*/patch.$patch_name=$(sha256_of "$case_dir/patches/$patch_name")/" "$GVPROXY_LOCK"
+# The stand-in source: one package whose test file defines both tests.
+mkdir -p "$case_dir/src/pkg/a"
+printf 'func TestFirst(t *testing.T) {\nfunc TestSecond(t *testing.T) {\n' >"$case_dir/src/pkg/a/a_test.go"
+export STUB_SRC="$case_dir/src"
+set +e
+err="$("$build" --test-patches 2>&1 >/dev/null)"
+status=$?
+set -e
+unset STUB_SRC
+if [ "$status" -eq 0 ] && grep -qF "go test -count=1 -v -run ^(TestFirst|TestSecond)\$ ./pkg/a" "$STUB_LOG"; then
+  ok "--test-patches runs every test the patches add"
+else
+  bad "--test-patches runs every test the patches add (exit $status): $err $(cat "$STUB_LOG")"
 fi
 
 echo "build-gvproxy_test: $pass passed, $fail failed"
