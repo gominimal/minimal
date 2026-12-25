@@ -1831,7 +1831,9 @@ listed_box_ids() {
     # listing proves nothing either.
     _lerr="$(mktemp 2>/dev/null || mktemp -t minimal)" || return 1
     if min_has_host_stop; then
+        # A host listing that left out named VMs leaves out their boxes too.
         _json="$(_lh="$("$bindir/min" host list 2>/dev/null </dev/null)" \
+            && ! printf '%s\n' "$_lh" | grep -qF -e "$hosts_unlisted_msg" \
             && boxes_on "$_lh" 2>"$_lerr")"
     else
         _json="$("$bindir/min" box list --all -o json 2>"$_lerr" </dev/null)"

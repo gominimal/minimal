@@ -299,7 +299,9 @@ case "${1:-}" in
                 printf 'note: a stand-in note line after the rows\n'
                 # $HOME/hostlist.unlisted: the named VMs of a VM host could
                 # not be read, and the listing leaves them out.
-                if [ -f "$HOME/hostlist.unlisted" ]; then
+                # $HOME/hostlist.unlisted_once: the same, for one listing.
+                if [ -f "$HOME/hostlist.unlisted" ] || [ -f "$HOME/hostlist.unlisted_once" ]; then
+                    rm -f "$HOME/hostlist.unlisted_once"
                     printf 'The named VMs of local-minvmd0 are not listed, because /x/providers/local-minvmd0 cannot be read: Permission denied (os error 13).\n'
                 fi
                 ;;
@@ -332,6 +334,11 @@ case "${1:-}" in
                         : >"$HOME/sessions.live"
                         [ -s "$HOME/respawn.sessions" ] \
                             && cp "$HOME/respawn.sessions" "$HOME/sessions.ids"
+                    fi
+                    # $HOME/hostlist.unlisted_once.after_respawn: the first
+                    # host listing after the swap leaves out the named VMs.
+                    if [ -f "$HOME/hostlist.unlisted_once.after_respawn" ]; then
+                        mv "$HOME/hostlist.unlisted_once.after_respawn" "$HOME/hostlist.unlisted_once"
                     fi
                 fi
                 ;;
@@ -2967,6 +2974,28 @@ stop --force" "$(cat "$HL10R/stop.calls")" \
     check 0 "$rc" "an upgrade with a materializing session exits 0"
     check 2 "$(grep -c "Continue?" "$OUT")" \
         "a materializing session opened after the yes is asked about again"
+
+    # The approved session is live again after the swap, but the host listing
+    # says it left out named VMs: a box on one could be one no yes covered, so
+    # the closing stop asks again, also when the next listing names them all.
+    HL10V="$root/hl10v"; mkdir -p "$HL10V"
+    stage_live_upgrade "$HL10V" liveunlistedvms
+    printf 'stale\n' >"$HL10V/daemon.running"
+    : >"$HL10V/daemon.reconnect"
+    : >"$HL10V/ls_raw.gone"
+    printf 'session-alpha\n' >"$HL10V/respawn.sessions"
+    : >"$HL10V/host_stop.enabled"
+    : >"$HL10V/host.running"
+    : >"$HL10V/hostlist.unlisted_once.after_respawn"
+    printf 'y\n' >"$root/tty-yes10v"
+    TTY_FILE="$root/tty-yes10v"
+    run liveunlistedvms "$HL10V"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade whose closing host listing left out named VMs exits 0"
+    want_err "the closing stop read the listing that left out named VMs" \
+        test -e "$HL10V/hostlist.unlisted_once"
+    check 2 "$(grep -c "Continue?" "$OUT")" \
+        "a host listing that left out named VMs proves no yes covers their boxes, so the closing stop asks again"
 
     # The same session, but the terminal is gone after the pre-swap yes: the
     # closing stop never forces it. The session survives, and the user is
