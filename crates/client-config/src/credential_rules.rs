@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::github_scope::canonical;
+
 /// The table's name in a policy or client configuration file.
 pub const CREDENTIAL_RULES_TABLE: &str = "credential-rules";
 
@@ -57,7 +59,8 @@ pub enum Credential {
 
 impl Credential {
     /// Whether `self` and `other` name the same credential at the same
-    /// breadth. The scopes of a broker grant compare as a set.
+    /// breadth. The scopes of a broker grant compare as a set, and GitHub scopes
+    /// compare by the token they ask for, however they are spelled.
     #[must_use]
     pub fn same_as(&self, other: &Self) -> bool {
         match (self, other) {
@@ -67,15 +70,7 @@ impl Credential {
                     mode: other_mode,
                     scopes: other_scopes,
                 },
-            ) => {
-                let sorted = |s: &[String]| {
-                    let mut s = s.to_vec();
-                    s.sort();
-                    s.dedup();
-                    s
-                };
-                mode == other_mode && sorted(scopes) == sorted(other_scopes)
-            }
+            ) => mode == other_mode && canonical(scopes) == canonical(other_scopes),
             (a, b) => a == b,
         }
     }
@@ -609,6 +604,37 @@ mod tests {
         };
         assert!(two("a", "b").same_as(&two("b", "a")));
         assert!(!store("x").same_as(&Credential::ClientEnv { name: "x".into() }));
+    }
+
+    #[test]
+    fn credential_deny_holds_for_every_spelling_of_one_github_token() {
+        let p = project("/p");
+        let grant = |scopes: &[&str]| Credential::Broker {
+            mode: "user".into(),
+            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        let denied = grant(&["github:repo:acme/app:contents:rw"]);
+        let rules = table(Some(Allow), vec![rule(None, denied, Deny)]);
+        let t = Table {
+            place: "t",
+            rules: &rules,
+        };
+        for spelling in [
+            &["github:repo:acme/app:contents:rw"][..],
+            &["github:repo:Acme/App:contents:rw"],
+            &[
+                "github:repo:acme/app:contents:ro",
+                "github:repo:acme/app:contents:rw",
+            ],
+        ] {
+            assert_eq!(
+                decide(&[t], &grant(spelling), &p).action,
+                Deny,
+                "{spelling:?}"
+            );
+        }
+        let narrower = grant(&["github:repo:acme/app:contents:ro"]);
+        assert_eq!(decide(&[t], &narrower, &p).action, Allow);
     }
 
     #[test]

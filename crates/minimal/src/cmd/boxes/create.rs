@@ -2347,6 +2347,13 @@ pub enum GrantNotDelivered {
         /// The reference, `<store>:<id>` or `<id>`.
         item: String,
     },
+    /// The spec the create sends gives the GitHub grant another reach than
+    /// the one the checks read, so a token minted for either would not be
+    /// the one that was both approved and stored.
+    GitHubReachChanged {
+        /// The grant's name.
+        grant: String,
+    },
 }
 
 impl std::fmt::Display for GrantNotDelivered {
@@ -2442,6 +2449,13 @@ impl std::fmt::Display for GrantNotDelivered {
                 f,
                 "Cannot create the box: you did not allow the secret {grant} to read the \
                  item {item} from the host's secret store. No box was created."
+            ),
+            Self::GitHubReachChanged { grant } => write!(
+                f,
+                "Cannot create the box: {name} changed while the box was being created, and \
+                 the GitHub access of the secret {grant} is no longer the one that was \
+                 checked. No box was created. Create the box again.",
+                name = mfile::MFILE_NAME,
             ),
         }
     }
@@ -4351,7 +4365,6 @@ fn refuse_unhonourable_grants(
     egress: Option<&boxes::EgressPolicy>,
     settings: &boxes::core::bep::BepSettings,
     secrets: &boxes::core::bep::SecretGrants,
-    full_breadth_acknowledged: bool,
     box_zone_resolver: bool,
     spec_env: &[String],
     trusted_cas: bool,
@@ -4370,10 +4383,7 @@ fn refuse_unhonourable_grants(
         secrets,
         tables,
     };
-    // The client configuration's acknowledgement, the same one `min box spec` reads, so the preview
-    // and the start agree.
     let host = HostFacts {
-        full_breadth_acknowledged,
         box_zone_resolver,
         ..HostFacts::LOCAL
     };
@@ -4691,6 +4701,104 @@ fn github_grant_names(secrets: &boxes::core::bep::SecretGrants) -> Vec<String> {
         .filter(|(_, grant)| grant.is_github())
         .map(|(name, _)| name.clone())
         .collect()
+}
+
+/// The narrowing of each of the project's GitHub grants whose scopes name
+/// repositories, by the grant's name. `secrets_table` is the
+/// table a refusal names.
+///
+/// # Errors
+///
+/// When a grant's scopes are refused. A grant with no narrowing here is
+/// minted for the whole sign-in, so refused scopes never read as none.
+pub(crate) fn github_narrowings(
+    secrets: &boxes::core::bep::SecretGrants,
+    secrets_table: &str,
+) -> Result<std::collections::BTreeMap<String, boxes::core::bep::Narrowing>, anyhow::Error> {
+    let mut narrowings = std::collections::BTreeMap::new();
+    for (name, grant) in secrets {
+        match grant.narrowing() {
+            Ok(Some(narrowing)) => {
+                narrowings.insert(name.clone(), narrowing);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "{}",
+                    boxes::core::bep::BepRefusal::GitHubScopes {
+                        grant: name.clone(),
+                        table: secrets_table.to_owned(),
+                        error,
+                    }
+                ));
+            }
+        }
+    }
+    Ok(narrowings)
+}
+
+/// The GitHub grants of a create, and the narrowing of each one whose
+/// scopes name repositories.
+pub(crate) type GitHubReach = (
+    Vec<String>,
+    std::collections::BTreeMap<String, boxes::core::bep::Narrowing>,
+);
+
+/// The GitHub grants and narrowings that the spec on `request` records,
+/// for the mint to read. The spec is the one the daemon stores,
+/// so the token minted from the result reaches what `min box spec` shows.
+/// `checked` is what the checks and the credential approval read.
+///
+/// # Errors
+///
+/// [`GrantNotDelivered::GitHubReachChanged`] when the spec gives a GitHub
+/// grant that `checked` lacks, lacks one that `checked` has, or gives one
+/// another narrowing. Fails too on a spec whose `secrets` do not read.
+pub(crate) fn stamped_github_reach(
+    request: &minimald_rpc::CreateSessionRequest,
+    checked: (
+        &[String],
+        &std::collections::BTreeMap<String, boxes::core::bep::Narrowing>,
+    ),
+) -> Result<GitHubReach, anyhow::Error> {
+    let secrets = match request.spec.as_ref().and_then(|spec| spec.get("secrets")) {
+        Some(secrets) => {
+            // A store reference is no GitHub grant, and it holds the keys
+            // that the client's store rules wrote, which no grant has.
+            let mut brokered = secrets.clone();
+            if let Some(entries) = brokered.as_object_mut() {
+                entries.retain(|_, entry| {
+                    entry.get("source").and_then(|source| source.as_str()) != Some("store")
+                });
+            }
+            boxes::core::bep::deserialize_project_secrets(brokered)
+                .context("Cannot read the secrets of the box spec")?
+        }
+        None => boxes::core::bep::SecretGrants::default(),
+    };
+    let changed = |grant: &String| GrantNotDelivered::GitHubReachChanged {
+        grant: grant.clone(),
+    };
+    let (checked_grants, checked_narrowings) = checked;
+    let grants = github_grant_names(&secrets);
+    let mut narrowings = std::collections::BTreeMap::new();
+    for grant in &grants {
+        if !checked_grants.contains(grant) {
+            return Err(changed(grant).into());
+        }
+        // Scopes that do not parse never read as the whole sign-in.
+        let narrowing = secrets[grant].narrowing().map_err(|_| changed(grant))?;
+        if narrowing.as_ref() != checked_narrowings.get(grant) {
+            return Err(changed(grant).into());
+        }
+        if let Some(narrowing) = narrowing {
+            narrowings.insert(grant.clone(), narrowing);
+        }
+    }
+    if let Some(gone) = checked_grants.iter().find(|grant| !grants.contains(grant)) {
+        return Err(changed(gone).into());
+    }
+    Ok((grants, narrowings))
 }
 
 /// Reads the item's metadata only, which carries no token and asks for nothing.
@@ -5049,6 +5157,7 @@ fn proxy_owner(proxy_log: Option<&std::path::Path>) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn mint_grants(
     grants: Vec<String>,
+    narrowings: std::collections::BTreeMap<String, boxes::core::bep::Narrowing>,
     stores: &[crate::mint::StoreGrant],
     config_dir: Option<&std::path::Path>,
     box_id: Option<String>,
@@ -5139,6 +5248,7 @@ fn mint_grants(
         let grant_box = GrantBox {
             box_id: box_id.clone(),
             grants,
+            narrowings,
             egress,
             stance,
             owner,
@@ -5257,6 +5367,7 @@ pub(crate) async fn mint_into_request(
     box_name: Option<&str>,
     registered_id: Option<minimald_rpc::BoxId>,
     github_grants: &[String],
+    github_narrowings: &std::collections::BTreeMap<String, boxes::core::bep::Narrowing>,
     store_grants: &[crate::mint::StoreGrant],
     config_dir: Option<std::path::PathBuf>,
     control_sock: Option<std::path::PathBuf>,
@@ -5265,6 +5376,7 @@ pub(crate) async fn mint_into_request(
 ) -> Result<Option<crate::mint::ProxyRegistration>, anyhow::Error> {
     let proxy = proxy.clone();
     let grants = github_grants.to_vec();
+    let narrowings = github_narrowings.clone();
     let stores = store_grants.to_vec();
     let delivered = proxy_grant_names(github_grants, store_grants);
     let stored = github_grants.is_empty();
@@ -5281,6 +5393,7 @@ pub(crate) async fn mint_into_request(
     let minted = tokio::task::spawn_blocking(move || {
         mint_grants(
             grants,
+            narrowings,
             &stores,
             config_dir.as_deref(),
             box_id,
@@ -7213,6 +7326,8 @@ pub(crate) enum ProjectPrompts {
 pub(crate) struct ProjectChecks {
     pub(crate) policy: boxes::BoxPolicy,
     pub(crate) github_grants: Vec<String>,
+    /// The narrowing of each GitHub grant whose scopes name repositories.
+    pub(crate) github_narrowings: std::collections::BTreeMap<String, boxes::core::bep::Narrowing>,
     pub(crate) store_grants: Vec<crate::mint::StoreGrant>,
     /// The facts the loadouts' services were judged by, for the
     /// later expansion that stores the spec.
@@ -7261,12 +7376,6 @@ pub(crate) fn check_box_grants(
 ) -> Result<GrantChecks, anyhow::Error> {
     let (network, box_zone_resolver) = host;
     let (project_bep, project_secrets, project_env) = grants;
-    // The client configuration is read only when a grant needs the acknowledgement, so a box with
-    // no narrow grant never depends on it.
-    let full_breadth_acknowledged = project_secrets
-        .values()
-        .any(boxes::core::bep::SecretGrant::is_narrower_than_full)
-        && crate::config::full_breadth_acknowledged(global)?;
     // Whether the box trusts CAs of its own, from the project or the client configuration, read
     // only when the spec sets a trust variable that could shadow them.
     let sets_trust_variable = project_env
@@ -7283,7 +7392,6 @@ pub(crate) fn check_box_grants(
         egress,
         project_bep,
         project_secrets,
-        full_breadth_acknowledged,
         box_zone_resolver,
         project_env,
         trusted_cas,
@@ -7590,6 +7698,7 @@ pub(crate) fn check_project_with(
     } else {
         Some(crate::credential_approval::CannotAsk::NoTerminal)
     };
+    let github_narrowings = github_narrowings(&project_secrets, &secrets_table)?;
     let askers = grant_askers(
         &project_secrets,
         loadout_expansion.as_ref(),
@@ -7615,6 +7724,7 @@ pub(crate) fn check_project_with(
     Ok(ProjectChecks {
         policy,
         github_grants,
+        github_narrowings,
         store_grants,
         service_facts,
         mode_layer,
@@ -8229,7 +8339,8 @@ pub(crate) async fn activate_box(
     }
     let ProjectChecks {
         policy,
-        github_grants,
+        mut github_grants,
+        mut github_narrowings,
         store_grants,
         service_facts,
         mode_layer,
@@ -8406,6 +8517,10 @@ pub(crate) async fn activate_box(
                 entry_span.record("box_type", box_type);
             }
             add_vpn_network_names(&mut request, &options.vpn_network_names)?;
+            // The mint below reads the GitHub reach of the spec
+            // this request carries.
+            (github_grants, github_narrowings) =
+                stamped_github_reach(&request, (&github_grants, &github_narrowings))?;
 
             let Some(root) = upload_root else {
                 return Ok::<_, anyhow::Error>(UploadPlan::Skip);
@@ -8573,6 +8688,7 @@ pub(crate) async fn activate_box(
             host_ip_registration.as_deref().or(box_name.as_deref()),
             registered_id,
             &github_grants,
+            &github_narrowings,
             &store_grants,
             global.config_dir.clone(),
             control_sock.clone(),
@@ -10415,6 +10531,7 @@ mod tests {
             Some("web"),
             Some(id),
             &["GH_TOKEN".to_owned()],
+            &Default::default(),
             &[],
             None,
             Some(sock_path.clone()),
@@ -10844,28 +10961,32 @@ mod tests {
         );
     }
 
+    /// The start path refuses a GitHub scope outside the grammar,
+    /// the same as `min box spec` does, and accepts one that names
+    /// repositories.
     #[test]
-    fn start_honours_full_breadth_acknowledgement() {
-        let project = tempfile::tempdir().expect("project dir");
-        std::fs::write(
-            project.path().join(mfile::MFILE_NAME),
-            "[defaults.session.network.bep]\nsteering = \"proxy_env\"\n\
-             [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\n\
-             scopes = [\"github:repo:read\"]\n",
-        )
-        .expect("write minimal.toml");
-        let path = camino::Utf8Path::from_path(project.path()).expect("utf-8 path");
-        let (bep, secrets, spec_env, _) =
-            project_bep_and_grants(path, None, &SelectedLoadouts::default()).expect("loads");
-        // The egress here is unset, so both runs refuse for that too. Only
-        // the narrow-scope refusal depends on the acknowledgement.
-        let narrow = |acknowledged: bool| {
+    fn start_refuses_github_scopes_outside_the_grammar() {
+        let refused_scopes = |scope: &str| {
+            let project = tempfile::tempdir().expect("project dir");
+            std::fs::write(
+                project.path().join(mfile::MFILE_NAME),
+                format!(
+                    "[defaults.session.network.bep]\nsteering = \"proxy_env\"\n\
+                     [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+                     scopes = [\"{scope}\"]\n"
+                ),
+            )
+            .expect("write minimal.toml");
+            let path = camino::Utf8Path::from_path(project.path()).expect("utf-8 path");
+            let (bep, secrets, spec_env, _) =
+                project_bep_and_grants(path, None, &SelectedLoadouts::default()).expect("loads");
+            // The egress here is unset, so every run refuses for that too.
+            // Only the scope refusal depends on the scope.
             let err = refuse_unhonourable_grants(
                 boxes::NetworkMode::OwnIp,
                 None,
                 &bep,
                 &secrets,
-                acknowledged,
                 false,
                 &spec_env,
                 false,
@@ -10875,15 +10996,14 @@ mod tests {
             let refused = err
                 .downcast_ref::<boxes::core::bep::ActivationRefused>()
                 .expect("an activation refusal");
-            refused.refusals.iter().any(|refusal| {
-                matches!(
-                    refusal,
-                    boxes::core::bep::BepRefusal::NarrowScopesUnenrolled { .. }
-                )
-            })
+            refused
+                .refusals
+                .iter()
+                .any(|refusal| matches!(refusal, boxes::core::bep::BepRefusal::GitHubScopes { .. }))
         };
-        assert!(narrow(false), "refused without the acknowledgement");
-        assert!(!narrow(true), "accepted with the acknowledgement");
+        assert!(refused_scopes("github:repo:read"));
+        assert!(refused_scopes("github:repo:acme/app:workflows:ro"));
+        assert!(!refused_scopes("github:repo:acme/app:workflows:rw"));
     }
 
     #[test]
@@ -10918,7 +11038,6 @@ mod tests {
                 Some(&egress),
                 &bep,
                 &secrets,
-                false,
                 false,
                 &spec_env,
                 false,
@@ -10959,7 +11078,6 @@ mod tests {
             &bep,
             &secrets,
             false,
-            false,
             &spec_env,
             false,
             boxes::core::bep::BepTables::SESSION,
@@ -10981,6 +11099,118 @@ mod tests {
         assert!(credentialed_upstream_for(true, &bep, &client).is_some());
         let broker = SecretGrants::from([("GH_TOKEN".into(), grant(GrantSource::Broker))]);
         assert!(credentialed_upstream_for(false, &bep, &broker).is_some());
+    }
+
+    /// The mint reads the GitHub grants and narrowings of the spec
+    /// the request carries. A `minimal.toml` that changes a grant's reach
+    /// between the checks and that spec refuses the create.
+    #[test]
+    fn a_github_reach_that_changes_before_the_stamp_refuses_the_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let write = |secrets: &str| {
+            std::fs::write(dir.path().join(mfile::MFILE_NAME), secrets).unwrap();
+        };
+        let grant = |name: &str, scope: &str| {
+            format!(
+                "[defaults.session.secrets.{name}]\nsource = \"broker\"\nscopes = [{scope:?}]\n"
+            )
+        };
+        // What the checks read, as `check_project_with` reads it.
+        let checked = || {
+            let (_, secrets, _, _) =
+                project_bep_and_grants(root, None, &SelectedLoadouts::default()).unwrap();
+            (
+                github_grant_names(&secrets),
+                github_narrowings(&secrets, "[secrets]").unwrap(),
+            )
+        };
+        let stamped = |checked: &GitHubReach| {
+            let mut request = minimald_rpc::CreateSessionRequest::new(
+                "reach",
+                paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
+                boxes::NetworkMode::OwnIp,
+                boxes::BoxPolicy::default(),
+            );
+            stamp_box_spec(&mut request, root).unwrap();
+            stamped_github_reach(&request, (&checked.0, &checked.1))
+        };
+        let narrow = grant("GH_TOKEN", "github:repo:acme/app:contents:ro");
+
+        // An unchanged file: the mint reads the reach the checks read.
+        write(&narrow);
+        let first = checked();
+        assert_eq!(first.0, ["GH_TOKEN"]);
+        assert_eq!(
+            first.1["GH_TOKEN"].to_string(),
+            "acme/{app} contents:read, metadata:read"
+        );
+        assert_eq!(stamped(&first).unwrap(), first);
+
+        // The file changes after the checks: another repository, the whole
+        // sign-in, no grant, and a second grant.
+        for changed in [
+            grant("GH_TOKEN", "github:repo:acme/site:contents:ro"),
+            grant("GH_TOKEN", "github:user-token"),
+            String::new(),
+            format!("{narrow}{}", grant("GH_OTHER", "github:user-token")),
+        ] {
+            write(&narrow);
+            let first = checked();
+            write(&changed);
+            let error = stamped(&first).unwrap_err();
+            let refused = error
+                .downcast_ref::<GrantNotDelivered>()
+                .unwrap_or_else(|| panic!("{error:#}"));
+            let grant = if changed.contains("GH_OTHER") {
+                "GH_OTHER"
+            } else {
+                "GH_TOKEN"
+            };
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "Cannot create the box: minimal.toml changed while the box was being \
+                     created, and the GitHub access of the secret {grant} is no longer the \
+                     one that was checked. No box was created. Create the box again."
+                ),
+                "{changed}"
+            );
+        }
+
+        // A narrowing where the checks read the whole sign-in is refused too.
+        write(&grant("GH_TOKEN", "github:user-token"));
+        let full = checked();
+        assert!(full.1.is_empty());
+        write(&narrow);
+        assert!(stamped(&full).is_err());
+    }
+
+    /// A GitHub grant whose scopes are refused is an error, and is
+    /// never left out, which would mint it for the whole sign-in.
+    #[test]
+    fn github_narrowings_refuse_scopes_that_do_not_parse() {
+        use boxes::core::bep::{GrantSource, SecretGrant, SecretGrants};
+        let grant = |scope: &str| SecretGrant {
+            source: GrantSource::Broker,
+            scopes: vec![scope.to_owned()],
+            mode: None,
+        };
+        let secrets = SecretGrants::from([
+            ("FULL".into(), grant("github:user-token")),
+            ("NARROW".into(), grant("github:repo:acme/app:contents:ro")),
+        ]);
+        let narrowings = github_narrowings(&secrets, "[secrets]").unwrap();
+        assert_eq!(narrowings.keys().collect::<Vec<_>>(), ["NARROW"]);
+
+        let secrets = SecretGrants::from([("GH_TOKEN".into(), grant("github:repo:acme"))]);
+        let error = github_narrowings(&secrets, "[secrets]").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The scopes of the GitHub secret GH_TOKEN in [secrets] in minimal.toml are refused: \
+             github:repo:acme is not a GitHub scope. Write github:user-token, or \
+             github:repo:<owner>/<name>:<permission>:<ro|rw>."
+        );
     }
 
     fn store_reference(id: &str) -> boxes::core::bep::SecretGrant {
@@ -12271,13 +12501,13 @@ mod tests {
         let project = RunProject::new(
             "[tasks.build]\nexec = [\"make\"]\nnetwork = { mode = \"host_ip\" }\n\n\
              [tasks.build.secrets.GH_TOKEN]\nsource = \"broker\"\n\
-             scopes = [\"github:contents:read\"]\n",
+             scopes = [\"github:repo:acme/app:contents:ro\"]\n",
         );
         std::fs::write(
             project.config.path().join("minimal/user_policy.toml"),
             format!(
                 "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \
-                 \"broker\", mode = \"user\", scopes = [\"github:contents:read\"] }}, \
+                 \"broker\", mode = \"user\", scopes = [\"github:repo:acme/app:contents:ro\"] }}, \
                  action = \"allow\" }}]\n",
                 project.root
             ),
@@ -13415,7 +13645,6 @@ mod tests {
             &bep,
             &secrets,
             false,
-            false,
             &[],
             false,
             boxes::core::bep::BepTables::SESSION,
@@ -13527,7 +13756,6 @@ mod tests {
                     Some(&egress),
                     &bep,
                     &secrets,
-                    false,
                     resolver,
                     &spec_env,
                     false,
@@ -13541,7 +13769,6 @@ mod tests {
                         bep: &bep,
                         quic443: None,
                         secrets: &secrets,
-                        acknowledged: false,
                         network,
                         egress: Some(&egress),
                         box_zone_resolver: resolver,
@@ -13601,7 +13828,6 @@ mod tests {
                         Some(&egress),
                         &bep,
                         &secrets,
-                        false,
                         resolver,
                         &spec_env,
                         false,
@@ -13615,7 +13841,6 @@ mod tests {
                             bep: &bep,
                             quic443: None,
                             secrets: &secrets,
-                            acknowledged: false,
                             network: spec_network,
                             egress: Some(&egress),
                             box_zone_resolver: spec_resolver,
@@ -13704,7 +13929,6 @@ mod tests {
             policy.egress.as_ref(),
             &bep,
             &secrets,
-            false,
             resolver,
             &spec_env,
             false,

@@ -3663,6 +3663,7 @@ mod tests {
                     iat: now - 10,
                     exp: now + 3600,
                     jti: format!("jti-{box_id}"),
+                    github: None,
                 },
             );
             bep::seal::seal(
@@ -3703,7 +3704,7 @@ mod tests {
                     assert_eq!(credential.as_str(), ACCESS);
                     true
                 }
-                Verdict::Refuse(_) => false,
+                Verdict::Refuse(_) | Verdict::RefuseRenewed { .. } => false,
             };
 
         let gh = fake_github("octocat").await;

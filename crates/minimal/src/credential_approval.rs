@@ -159,8 +159,8 @@ impl std::fmt::Display for CredentialRefusal {
 
 impl std::error::Error for CredentialRefusal {}
 
-/// A narrowed GitHub grant on an un-enrolled host is minted `full`, so it is the sign-in's
-/// grant, `mode = "user"` with the scope `github:user-token`.
+/// The credentials a box with `secrets` would hold, by variable: each grant
+/// at the breadth the box would hold.
 #[must_use]
 pub fn credentials(secrets: &SecretGrants) -> Vec<(String, Credential)> {
     secrets
@@ -173,10 +173,6 @@ pub fn credentials(secrets: &SecretGrants) -> Vec<(String, Credential)> {
                 },
                 GrantSource::ClientEnv => Credential::ClientEnv {
                     name: variable.clone(),
-                },
-                GrantSource::Broker if grant.is_narrower_than_full() => Credential::Broker {
-                    mode: "user".to_owned(),
-                    scopes: vec!["github:user-token".to_owned()],
                 },
                 GrantSource::Broker => Credential::Broker {
                     mode: match grant.mode.unwrap_or_default() {
@@ -261,21 +257,15 @@ pub struct Tables<'a> {
     pub keeps_approval: bool,
 }
 
-/// `widened` says a GitHub grant that the file declared narrower is minted as the whole sign-in.
-fn describe(credential: &Credential, widened: bool) -> String {
+/// The credential in words, for a question and a refusal.
+fn describe(credential: &Credential) -> String {
     match credential {
         Credential::Store { store, id } => format!("the item {id} in the {store} store"),
         Credential::ClientEnv { name } => format!("your environment variable {name}"),
         Credential::Broker { mode, scopes }
             if mode == "user" && scopes == &["github:user-token".to_owned()] =>
         {
-            if widened {
-                "your whole GitHub sign-in (`full`). It is wider than the scopes the file \
-                 declares, because this host is not enrolled and cannot narrow it"
-                    .to_owned()
-            } else {
-                "your whole GitHub sign-in (`full`)".to_owned()
-            }
+            "your whole GitHub sign-in (`full`)".to_owned()
         }
         Credential::Broker { mode, scopes } => {
             format!("a {mode} grant with the scopes {}", scopes.join(", "))
@@ -591,9 +581,6 @@ pub fn approve(
         if decision.action != CredentialAction::Ask {
             continue;
         }
-        let widened = variables
-            .iter()
-            .any(|v| secrets.get(v).is_some_and(|g| g.is_narrower_than_full()));
         let asker = asker_of(variables);
         let rule_asks = matches!(decision.source, Source::Rule { .. });
         let can_remember = nameable && !rule_asks;
@@ -606,7 +593,7 @@ pub fn approve(
         let thing = if github {
             "your GitHub sign-in".to_owned()
         } else {
-            describe(credential, false)
+            describe(credential)
         };
         let mut lines = Vec::new();
         let vars = list_of(variables);
@@ -621,18 +608,12 @@ pub fn approve(
             lines.push(format!("{asks},"));
             lines.push(format!("for {}.", hosts_phrase(&asker.hosts, github)));
         }
-        if github && widened {
-            lines.push(
-                "It is your whole GitHub sign-in: this host is not enrolled, so min cannot \
-                 narrow it to the scopes the file declares."
-                    .to_owned(),
-            );
-        }
         lines.push(if github {
             "Code in the box can then act as you on GitHub.".to_owned()
         } else {
             format!("Code in the box can then {}.", effect(credential))
         });
+        lines.extend(token_of_several_repositories(credential));
         if shown_root != &project.root {
             lines.push(format!(
                 "A remembered answer names {}, the root of this worktree's repository.",
@@ -738,6 +719,35 @@ fn is_github_sign_in(credential: &Credential) -> bool {
         Credential::Broker { mode, scopes }
             if mode == "user" && scopes == &["github:user-token".to_owned()]
     )
+}
+
+/// The line that says what the token of `credential` carries, for a GitHub
+/// grant whose scopes name more than one repository. Its token carries one
+/// permission set on all of them, which can be more than a scope names for
+/// its own repository, so the line lists each permission and repository.
+fn token_of_several_repositories(credential: &Credential) -> Option<String> {
+    let Credential::Broker { scopes, .. } = credential else {
+        return None;
+    };
+    let narrowing = boxes::core::bep::github_scope::narrowing(scopes).ok()??;
+    if narrowing.repositories.len() < 2 {
+        return None;
+    }
+    let permissions: Vec<String> = narrowing
+        .permissions
+        .iter()
+        .map(|(permission, access)| format!("{permission}:{}", access.as_str()))
+        .collect();
+    let repositories: Vec<String> = narrowing
+        .repositories
+        .iter()
+        .map(|repository| format!("{}/{repository}", narrowing.owner))
+        .collect();
+    Some(format!(
+        "Its token carries {} on each of {}.",
+        list_of(&permissions),
+        list_of(&repositories)
+    ))
 }
 
 fn capitalised(text: &str) -> String {
@@ -1122,6 +1132,8 @@ mod tests {
         assert!(!c(grant(&["svc:read"])).same_as(&c(grant(&["svc:read", "svc:write"]))));
         assert!(c(grant(&["svc:a", "svc:b"])).same_as(&c(grant(&["svc:b", "svc:a"]))));
         let narrow = grant(&["github:repo:acme/app:contents:ro"]);
+        // A narrowed user grant is minted `narrow`, and the credential
+        // names its declared scopes.
         let narrowed_user = SecretGrant {
             mode: None,
             ..narrow
@@ -1130,7 +1142,7 @@ mod tests {
             c(narrowed_user),
             Credential::Broker {
                 mode: "user".into(),
-                scopes: vec!["github:user-token".into()],
+                scopes: vec!["github:repo:acme/app:contents:ro".into()],
             }
         );
     }
@@ -1389,13 +1401,61 @@ mod tests {
     }
 
     #[test]
-    fn the_whole_github_sign_in_is_named_in_plain_words() {
+    fn a_narrowed_github_grant_is_asked_for_at_its_scopes() {
         let f = Fixture::new("", "");
         let narrowed = SecretGrants::from([(
             "GH_TOKEN".to_owned(),
             SecretGrant {
                 source: GrantSource::Broker,
                 scopes: vec!["github:repo:acme/app:contents:ro".into()],
+                mode: None,
+            },
+        )]);
+        assert_eq!(
+            credentials(&narrowed)[0].1,
+            Credential::Broker {
+                mode: "user".to_owned(),
+                scopes: vec!["github:repo:acme/app:contents:ro".to_owned()],
+            }
+        );
+        let mut text = String::new();
+        approve(
+            &narrowed,
+            &project("/work/app"),
+            &f.tables(),
+            None,
+            &std::collections::BTreeMap::new(),
+            &mut |q| {
+                text.clone_from(&q.text);
+                Ok(YES)
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert!(
+            text.starts_with(
+                "Give boxes in app a user grant with the scopes github:repo:acme/app:contents:ro?\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("whole GitHub sign-in"), "{text}");
+        assert!(!text.contains("Its token carries"), "{text}");
+    }
+
+    // Scopes that name two repositories give one token with every
+    // named permission on both, and the question lists each permission and
+    // each repository.
+    #[test]
+    fn a_grant_of_several_repositories_is_asked_for_with_what_its_token_carries() {
+        let f = Fixture::new("", "");
+        let narrowed = SecretGrants::from([(
+            "GH_TOKEN".to_owned(),
+            SecretGrant {
+                source: GrantSource::Broker,
+                scopes: vec![
+                    "github:repo:acme/app:contents:ro".into(),
+                    "github:repo:acme/site:workflows:rw".into(),
+                ],
                 mode: None,
             },
         )]);
@@ -1414,14 +1474,12 @@ mod tests {
         )
         .unwrap();
         assert!(
-            text.starts_with("Give boxes in app your GitHub sign-in?\n"),
+            text.contains(
+                "\n  Its token carries contents:read, metadata:read and workflows:write on \
+                 each of acme/app and acme/site."
+            ),
             "{text}"
         );
-        assert!(
-            text.contains("It is your whole GitHub sign-in: this host is not enrolled"),
-            "{text}"
-        );
-        assert!(text.contains("the scopes the file declares"), "{text}");
     }
 
     #[test]
