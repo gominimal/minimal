@@ -140,6 +140,12 @@ grep -q '^# mock min (host-stop)' "$0" && _host_stop=1
 # $HOME/host_stop.enabled: this case's min, the one the swap installs
 # included, has `min host stop`.
 [ -f "$HOME/host_stop.enabled" ] && _host_stop=1
+# `min --vm <name> ...` runs the command on that named VM.
+_vm=
+if [ "${1:-}" = --vm ]; then
+    _vm="$2"
+    shift 2
+fi
 _on_vm=0
 if [ "$_pre_provider" -eq 0 ]; then
     case "${MIN_PROVIDER:-}" in
@@ -349,10 +355,12 @@ case "${1:-}" in
     box)
         # The listing covers the provider this `min` selects: MIN_PROVIDER,
         # else the one `provider list` prints. Each call adds that provider
-        # to $HOME/boxlist.providers. $HOME/boxes.provider names the one
-        # provider that has boxes, and the listing of the other is empty.
+        # to $HOME/boxlist.providers, with `:<name>` after it for a call with
+        # --vm. $HOME/boxes.provider names the one line that has boxes, and
+        # the listing of any other is empty.
         _bprov="${MIN_PROVIDER:-local}"
         [ -z "${MIN_PROVIDER:-}" ] && [ -f "$HOME/provider.vm" ] && _bprov=local-minvmd
+        _bprov="$_bprov${_vm:+:$_vm}"
         printf '%s\n' "$_bprov" >>"$HOME/boxlist.providers"
         if [ -f "$HOME/boxes.provider" ] && [ "$(cat "$HOME/boxes.provider")" != "$_bprov" ]; then
             printf '[]\n'
@@ -3138,24 +3146,50 @@ stop" "$(cat "$HL12/stop.calls")" \
 local-minvmd" "$(sort -u "$HS3P/boxlist.providers")" \
         "the boxes of each provider with a host that runs are listed (R5.5)"
 
-    # A named VM runs and the default VM is stopped. A box listing of the VM
-    # provider would start the default VM, so none runs, and the boxes on the
-    # named VM count as unlisted.
+    # Two named VMs run and the default VM is stopped. A box listing of the VM
+    # provider without --vm would start the default VM, so each named VM is
+    # listed on its own. One has a box: the installer asks, and names it.
     HS3V="$root/hs3v"; mkdir -p "$HS3V"
     stage_host_stop_upgrade "$HS3V" hoststopnamedvm
     : >"$HS3V/hostlist.vm_stopped"
-    printf 'alpha.local-minvmd0  local-minvmd  running\n' >"$HS3V/hostlist.rows"
+    printf '%s  local-minvmd  running\n' alpha.local-minvmd0 beta.local-minvmd0 \
+        >"$HS3V/hostlist.rows"
+    : >"$HS3V/sessions.live"
+    : >"$HS3V/ls_raw.gone"
+    printf 'local-minvmd:beta\n' >"$HS3V/boxes.provider"
     rm -f "$HS3V/boxlist.providers"
     run hoststopnamedvm "$HS3V"
-    check 1 "$rc" "an upgrade with only a named VM running aborts without a terminal (R5.5)"
-    want_ok "the warning says the named VM's boxes were not listed (R5.5)" \
-        grep -q "did not list its boxes" "$OUT"
-    check "local" "$(sort -u "$HS3V/boxlist.providers")" \
-        "no box listing starts the stopped default VM (R5.5)"
-    want_err "no host is stopped when a named VM's boxes are unknown (R5.5)" \
+    check 1 "$rc" "a box on a named VM stops an unconfirmed upgrade (R5.5)"
+    want_ok "the box on the named VM is named (R5.5)" grep -qx "  session-alpha" "$OUT"
+    check "local
+local-minvmd:alpha
+local-minvmd:beta" "$(sort -u "$HS3V/boxlist.providers")" \
+        "each named VM is listed, and the stopped default VM does not start (R5.5)"
+    want_err "no host is stopped when a named VM runs a box (R5.5)" \
         test -e "$HS3V/stop.calls"
     check "stale" "$(cat "$HS3V/bin/minimald")" \
-        "nothing is installed when a named VM's boxes are unknown (R5.5)"
+        "nothing is installed over a box on a named VM (R5.5)"
+
+    # A named VM does not answer: its boxes are unknown, and a listing with
+    # --vm could start it, so none runs.
+    printf 'alpha.local-minvmd0  local-minvmd  not responding\n' >"$HS3V/hostlist.rows"
+    rm -f "$HS3V/sessions.live" "$HS3V/boxlist.providers"
+    run hoststopnamedvmsilent "$HS3V"
+    check 1 "$rc" "a named VM that does not answer stops an unconfirmed upgrade (R5.5)"
+    want_ok "the warning says its boxes were not listed (R5.5)" \
+        grep -q "did not list its boxes" "$OUT"
+    check "local" "$(sort -u "$HS3V/boxlist.providers")" \
+        "a named VM that does not answer is not listed (R5.5)"
+    want_err "no host is stopped when a named VM's boxes are unknown (R5.5)" \
+        test -e "$HS3V/stop.calls"
+
+    # No box runs on the named VMs: the upgrade asks nothing and stops them.
+    printf 'alpha.local-minvmd0  local-minvmd  running\n' >"$HS3V/hostlist.rows"
+    run hoststopnamedvmidle "$HS3V"
+    check 0 "$rc" "an upgrade beside a named VM with no running box exits 0 (R5.5)"
+    want_err "no question when no named VM runs a box (R5.5)" grep -q "Continue?" "$OUT"
+    want_ok "the named VM is stopped by name (R5.5)" \
+        grep -qx "host stop alpha.local-minvmd0" "$HS3V/stop.calls"
 
     # A box listing that fails proves nothing: the installer asks, and says
     # why, instead of a stop that can end a running box.

@@ -1653,13 +1653,24 @@ live_host_providers() {
 # provider. That command covers only the provider `min` selects, so a box on
 # the native host is not in the listing of a `min` that selects the VM. It also
 # starts that provider's default host, <provider>0. So when only named VMs of a
-# provider run, this fails instead of starting the default one: the boxes on
-# them are unknown.
+# provider run, each is listed on its own with --vm, which starts no other host.
+# A named VM that does not answer fails this: --vm could start it, and its boxes
+# are unknown.
 boxes_on() {
     _bo_live="$(printf '%s\n' "$1" | live_host_rows)"
     for _bo_p in $(printf '%s\n' "$1" | live_host_providers); do
-        printf '%s\n' "$_bo_live" | grep -qxF "${_bo_p}0" || return 1
-        MIN_PROVIDER="$_bo_p" "$bindir/min" box list --all -o json </dev/null || return 1
+        if printf '%s\n' "$_bo_live" | grep -qxF "${_bo_p}0"; then
+            MIN_PROVIDER="$_bo_p" "$bindir/min" box list --all -o json </dev/null || return 1
+            continue
+        fi
+        for _bo_h in $(printf '%s\n' "$1" | awk -v p="$_bo_p" 'NR > 1 && $2 == p && $3 != "stopped" { print ($3 == "running" ? $1 : "-") }'); do
+            case "$_bo_h" in
+                *".${_bo_p}0") ;;
+                *) return 1 ;;
+            esac
+            MIN_PROVIDER="$_bo_p" "$bindir/min" --vm "${_bo_h%."${_bo_p}0"}" \
+                box list --all -o json </dev/null || return 1
+        done
     done
 }
 
