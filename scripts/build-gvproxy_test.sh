@@ -204,5 +204,26 @@ else
   bad "--test-patches runs every test the patches add (exit $status): $err $(cat "$STUB_LOG")"
 fi
 
+# A test the patched tree does not hold where go test looks stops the run:
+# `go test -run` would pass over it.
+printf 'func TestFirst(t *testing.T) {\n' >"$case_dir/src/pkg/a/a_test.go"
+: >"$STUB_LOG"
+export STUB_SRC="$case_dir/src"
+set +e
+err="$("$build" --test-patches 2>&1 >/dev/null)"
+status=$?
+set -e
+unset STUB_SRC
+if [ "$status" -ne 0 ] && case "$err" in *"no Go test named TestSecond "*) true ;; *) false ;; esac; then
+  ok "--test-patches stops on a test the patched tree does not hold and names it"
+else
+  bad "--test-patches stops on a test the patched tree does not hold and names it (exit $status): $err"
+fi
+if grep -q "^go test" "$STUB_LOG"; then
+  bad "--test-patches runs no test when one is missing"
+else
+  ok "--test-patches runs no test when one is missing"
+fi
+
 echo "build-gvproxy_test: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

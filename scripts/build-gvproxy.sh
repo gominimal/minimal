@@ -197,12 +197,16 @@ done
 export GOTOOLCHAIN=local GOFLAGS=-mod=vendor GOPROXY=off GOWORK=off CGO_ENABLED=0
 
 if [ -n "$test_name" ]; then
+  # Each name on its own: `go test -run` passes over a name it does not find.
+  while IFS= read -r name; do
+    (cd "$SRC" && grep -rqE --include='*_test.go' "^func ${name}\(" pkg cmd 2>/dev/null) \
+      || die "no Go test named ${name} under pkg or cmd in the patched tree"
+  done < <(printf '%s\n' "$test_name" | tr '|' '\n')
   # The packages whose tests define the name, so one test compiles one package.
   pkgs=()
   while IFS= read -r file; do
     pkgs+=("./$(dirname "$file")")
   done < <(cd "$SRC" && grep -rlE --include='*_test.go' "^func (${test_name})\(" pkg cmd 2>/dev/null | sort -u)
-  [ "${#pkgs[@]}" -gt 0 ] || die "no Go test named ${test_name} in the patched tree"
   echo "build-gvproxy: go test -run '^(${test_name})\$' ${pkgs[*]}"
   (cd "$SRC" && "$go_bin" test -count=1 -v -run "^(${test_name})\$" "${pkgs[@]}")
   exit $?
