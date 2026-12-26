@@ -359,6 +359,29 @@ impl From<mfile::Error> for Error {
 mod tests {
     use super::*;
 
+    /// A box the launcher refuses reaches the caller as the refusal itself,
+    /// which prints once however the chain is printed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_launch_refusal_is_found_by_type() {
+        use sandbox::error::ExecutionError;
+
+        let refused = ExecutionError::LaunchRefused(sandbox::Refusal::NetworkProvider);
+        let said = refused.to_string();
+        let error = Error::from(sandbox::Error::Execution(refused));
+        assert_eq!(error.to_string(), said);
+        let Error::Other(inner) = error else {
+            panic!("another variant: {error:?}");
+        };
+        assert_eq!(format!("{inner:#}"), said);
+        assert!(matches!(
+            inner.downcast_ref::<ExecutionError>(),
+            Some(ExecutionError::LaunchRefused(
+                sandbox::Refusal::NetworkProvider
+            ))
+        ));
+    }
+
     #[test]
     fn mfile_not_found_display_is_not_doubled() {
         assert_eq!(

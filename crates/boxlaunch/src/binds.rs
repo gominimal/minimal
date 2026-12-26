@@ -398,16 +398,55 @@ mod tests {
     use super::{BIND_BYTE, mapped_namespace, send_one};
     use crate::net::{Message, RIGHTS_LEN, Rights};
 
+    /// The host's refusal of a new user namespace, asked for in a child of
+    /// its own with nothing mapped; none where it makes one.
+    fn namespace_refused() -> Option<std::io::Error> {
+        // SAFETY: the child makes two system calls and ends.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork");
+        if child == 0 {
+            // SAFETY: as above; the error number is this thread's own.
+            unsafe {
+                let made = libc::unshare(libc::CLONE_NEWUSER);
+                libc::_exit(if made == 0 {
+                    0
+                } else {
+                    *libc::__errno_location()
+                });
+            }
+        }
+        let mut status = 0;
+        // SAFETY: `child` is this test's own child, and the pointer is valid.
+        let reaped = unsafe { libc::waitpid(child, &raw mut status, 0) };
+        assert_eq!(reaped, child);
+        assert!(libc::WIFEXITED(status), "{status:#x}");
+        match libc::WEXITSTATUS(status) {
+            0 => None,
+            errno @ (libc::EPERM | libc::ENOSPC | libc::ENOSYS) => {
+                Some(std::io::Error::from_raw_os_error(errno))
+            }
+            errno => panic!(
+                "a new user namespace: {}",
+                std::io::Error::from_raw_os_error(errno)
+            ),
+        }
+    }
+
     /// Calls made at once each return: no call's child waits on a descriptor
     /// that another call's child holds. A daemon with privilege gets its
     /// namespace each time; one without is refused the group map, and its
-    /// child is ended and reaped all the same.
+    /// child is ended and reaped all the same. So is one on a host that
+    /// refuses user namespaces, where only the calls' return is checked.
     #[test]
     fn namespaces_made_at_once_are_each_made() {
         const THREADS: usize = 8;
         const ROUNDS: usize = 200;
         // SAFETY: geteuid and getegid have no preconditions and cannot fail.
         let (user, group) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let refused = namespace_refused();
+        if let Some(why) = &refused {
+            println!("this host refuses a new user namespace, so none is counted: {why}");
+        }
         let line = |outside| MapLine {
             inside: 0,
             outside,
@@ -433,7 +472,7 @@ mod tests {
             let made = finished
                 .recv_timeout(Duration::from_secs(120))
                 .expect("a call that never returned");
-            if user == 0 {
+            if user == 0 && refused.is_none() {
                 assert_eq!(made, ROUNDS);
             }
         }

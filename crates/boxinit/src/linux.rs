@@ -72,6 +72,8 @@ fn sealed() -> Result<RawFd, (&'static str, libc::c_int)> {
 pub enum Failed {
     /// Making the copy of the image this process runs. No process was made.
     Image(libc::c_int),
+    /// Making the pipe the program's process waits on. No process was made.
+    Pipe(libc::c_int),
     /// Making the program's process. No process was made.
     Fork(libc::c_int),
     /// The exec of the image. The program's process ends itself.
@@ -83,7 +85,7 @@ impl Failed {
     #[must_use]
     pub const fn errno(self) -> libc::c_int {
         match self {
-            Self::Image(errno) | Self::Fork(errno) | Self::Exec(errno) => errno,
+            Self::Image(errno) | Self::Pipe(errno) | Self::Fork(errno) | Self::Exec(errno) => errno,
         }
     }
 }
@@ -247,7 +249,7 @@ impl Image {
         let mut ends = [0; 2];
         // SAFETY: pipe2 writes two descriptors into the array.
         if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } == -1 {
-            let failed = Failed::Image(errno());
+            let failed = Failed::Pipe(errno());
             // SAFETY: closing the descriptor made above.
             unsafe { libc::close(image) };
             unblock();
@@ -281,6 +283,12 @@ impl Image {
             }
             return if program == 0 { Ok(()) } else { Err(failed) };
         }
+        // An ignored SIGCHLD stays ignored across the exec, and the kernel
+        // keeps no status for a child that ends while it is. The program can
+        // end before the image sets the action itself. The program's process
+        // has its own copy, which keeps the caller's.
+        // SAFETY: the default action runs no handler.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
         // The init reads no input and writes no output. Its copies of the
         // standard streams would keep the program's pipes open after the
         // program closed them, so a writer to its stdin would never see

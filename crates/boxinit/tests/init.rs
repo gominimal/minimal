@@ -289,6 +289,33 @@ fn memory_holds(pid: libc::pid_t, needle: &[u8]) -> Option<bool> {
     read_any.then_some(false)
 }
 
+/// Whether the kernel can mark a range of descriptors to close at an exec.
+fn marks_a_range_close_on_exec() -> bool {
+    // SAFETY: the range holds no descriptor, so nothing is marked.
+    let answer = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            libc::c_uint::MAX,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    answer == 0
+}
+
+/// A caller that ignores SIGCHLD hands that to the first process. A program
+/// that ends at once still has its status read.
+#[test]
+fn an_ignored_sigchld_loses_no_exit_status() {
+    for _ in 0..50 {
+        let init = start(&["/bin/sh", "-c", "exit 7"], None, || {
+            // SAFETY: ignoring a signal runs no handler.
+            unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        });
+        assert_eq!(exit_of(init), 7);
+    }
+}
+
 #[test]
 fn the_init_holds_nothing_of_the_process_it_was() {
     // Bytes that are in this process's memory and not in its file.
@@ -335,11 +362,14 @@ fn the_init_holds_nothing_of_the_process_it_was() {
 
     assert!(program.starts_with("/memfd:box-init"), "{program}");
     assert_eq!(environment.unwrap(), b"", "the init has no environment");
-    assert_eq!(
-        descriptors,
-        [file.as_raw_fd().to_string()],
-        "the init holds its report alone"
-    );
+    let report = file.as_raw_fd().to_string();
+    if marks_a_range_close_on_exec() {
+        assert_eq!(descriptors, [report], "the init holds its report alone");
+    } else {
+        // Before Linux 5.11 the init also keeps what its caller left open.
+        println!("SKIP: this kernel's close_range has no CLOSE_RANGE_CLOEXEC");
+        assert!(descriptors.contains(&report), "{descriptors:?}");
+    }
     match in_a_copy {
         Some(held) => {
             assert!(

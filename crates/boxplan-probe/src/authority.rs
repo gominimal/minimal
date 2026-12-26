@@ -682,15 +682,20 @@ pub fn a54_a_files_lock_is_one_opens_and_ends_with_it() -> Verdict {
         codes.push(code(authority_sys::lock_now(asking)).to_string());
         sys::close(asking);
         let (ready_read, ready_write) = sys::pipe()?;
+        // Held open here until the holder is killed. Nothing is written to
+        // it, so the holder's read ends only if this process does.
+        let (over_read, over_write) = sys::pipe()?;
         let holder = sys::fork()?;
         if holder == 0 {
             sys::close(ready_read);
+            sys::close(over_write);
             let locked = sys::open(&path, again).and_then(authority_sys::lock_now);
             sys::write(ready_write, if locked.is_ok() { b"y" } else { b"n" });
-            sys::sleep(Duration::from_secs(30));
+            sys::read(over_read, 1);
             sys::exit_now(0);
         }
         sys::close(ready_write);
+        sys::close(over_read);
         let locked = sys::read(ready_read, 1);
         sys::close(ready_read);
         let asking = sys::open(&path, again);
@@ -699,6 +704,7 @@ pub fn a54_a_files_lock_is_one_opens_and_ends_with_it() -> Verdict {
         }
         sys::kill(holder, libc::SIGKILL);
         sys::wait(holder);
+        sys::close(over_write);
         let asking = asking?;
         codes.push(code(authority_sys::lock_now(asking)).to_string());
         sys::close(asking);

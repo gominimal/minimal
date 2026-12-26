@@ -251,7 +251,7 @@ impl VmConfig {
                 .ok()
                 .as_deref(),
         );
-        let box_launcher = std::env::var(BOX_LAUNCHER_ENV).ok();
+        let box_launcher = std::env::var_os(BOX_LAUNCHER_ENV);
         let cmdline = with_guest_env(
             with_box_launcher_token(
                 with_ram_token(
@@ -722,17 +722,24 @@ fn with_ram_token(base: Cow<'static, str>, ram_mib: u32) -> Cow<'static, str> {
 )]
 fn with_box_launcher_token(
     base: Cow<'static, str>,
-    launcher: Option<&str>,
+    launcher: Option<&std::ffi::OsStr>,
 ) -> Result<Cow<'static, str>, crate::error::VmError> {
-    let Some(value) = launcher.map(str::trim).filter(|v| !v.is_empty()) else {
+    let Some(set) = launcher else {
         return Ok(base);
     };
     let refused = |why: &str| crate::error::VmError::Io {
         source: std::io::Error::other(format!(
-            "environment variable {BOX_LAUNCHER_ENV} carries {value:?}, which cannot ride the \
+            "environment variable {BOX_LAUNCHER_ENV} carries {set:?}, which cannot ride the \
              guest's boot line: {why}"
         )),
     };
+    let value = set
+        .to_str()
+        .ok_or_else(|| refused("it is not valid Unicode"))?
+        .trim();
+    if value.is_empty() {
+        return Ok(base);
+    }
     let token = boot_token(BOX_LAUNCHER_ENV, value).map_err(refused)?;
     match append_tokens(&base, std::slice::from_ref(&token)) {
         Ok(line) => Ok(Cow::Owned(line)),
@@ -1095,6 +1102,8 @@ mod kani_proofs {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use super::*;
 
     #[test]
@@ -1132,16 +1141,17 @@ mod tests {
     fn the_box_launcher_rides_the_boot_line_only_when_set() {
         let base = || kernel_cmdline(None, None, None, false);
         for unset in [None, Some(""), Some("  ")] {
+            let unset = unset.map(OsStr::new);
             assert_eq!(with_box_launcher_token(base(), unset).unwrap(), base());
         }
         assert_eq!(
-            with_box_launcher_token(base(), Some("boxlaunch")).unwrap(),
+            with_box_launcher_token(base(), Some(OsStr::new("boxlaunch"))).unwrap(),
             "console=hvc0 ipv6.disable=1 MINIMALD_BOX_LAUNCHER=boxlaunch"
         );
         // The guest daemon judges the name, so one it will refuse crosses
         // as written.
         assert_eq!(
-            with_box_launcher_token(base(), Some(" boxlunch ")).unwrap(),
+            with_box_launcher_token(base(), Some(OsStr::new(" boxlunch "))).unwrap(),
             "console=hvc0 ipv6.disable=1 MINIMALD_BOX_LAUNCHER=boxlunch"
         );
     }
@@ -1149,14 +1159,20 @@ mod tests {
     #[test]
     fn a_box_launcher_that_cannot_cross_whole_fails_the_boot() {
         let base = || kernel_cmdline(None, None, None, false);
-        let split = with_box_launcher_token(base(), Some("box launch")).unwrap_err();
+        let split = with_box_launcher_token(base(), Some(OsStr::new("box launch"))).unwrap_err();
         assert!(
             split.to_string().contains("MINIMALD_BOX_LAUNCHER"),
             "{split}"
         );
         let full = Cow::Owned("d".repeat(BOOT_LINE_BUDGET - 3));
-        let crowded = with_box_launcher_token(full, Some("boxlaunch")).unwrap_err();
+        let crowded = with_box_launcher_token(full, Some(OsStr::new("boxlaunch"))).unwrap_err();
         assert!(crowded.to_string().contains("no room"), "{crowded}");
+        let bytes = std::os::unix::ffi::OsStrExt::from_bytes(b"box\xfflaunch");
+        let unreadable = with_box_launcher_token(base(), Some(bytes)).unwrap_err();
+        assert!(
+            unreadable.to_string().contains("not valid Unicode"),
+            "{unreadable}"
+        );
     }
 
     #[test]
