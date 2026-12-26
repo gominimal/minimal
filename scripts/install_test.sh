@@ -267,6 +267,7 @@ case "${1:-}" in
                 printf 'session-alpha\n'
             fi
         else
+            : >"$HOME/ls.called"
             printf 'session-alpha  running\n'
         fi
         ;;
@@ -369,8 +370,15 @@ case "${1:-}" in
         [ -z "${MIN_PROVIDER:-}" ] && [ -f "$HOME/provider.vm" ] && _bprov=local-minvmd
         _bprov="$_bprov${_vm:+:$_vm}"
         printf '%s\n' "$_bprov" >>"$HOME/boxlist.providers"
+        # Without `-o json` the listing is a table, one row per box.
+        _btable=1
+        case " $* " in *" -o json "*) _btable=0 ;; esac
         if [ -f "$HOME/boxes.provider" ] && [ "$(cat "$HOME/boxes.provider")" != "$_bprov" ]; then
-            printf '[]\n'
+            [ "$_btable" -eq 1 ] || printf '[]\n'
+            exit 0
+        fi
+        if [ "$_btable" -eq 1 ]; then
+            printf 'session-alpha  running\n'
             exit 0
         fi
         # $HOME/boxlist.json: the listing prints this file, as a `min` with
@@ -3212,6 +3220,20 @@ local-minvmd:beta" "$(sort -u "$HS3V/boxlist.providers")" \
     want_err "no host is stopped when a named VM's boxes are unknown (R5.5)" \
         test -e "$HS3V/stop.calls"
 
+    # The same for a default VM that does not answer: a listing of its
+    # provider could start it, so none runs.
+    rm -f "$HS3V/hostlist.vm_stopped" "$HS3V/boxlist.providers"
+    printf 'local-minvmd0  local-minvmd  not responding\n' >"$HS3V/hostlist.rows"
+    run hoststopdefaultvmsilent "$HS3V"
+    check 1 "$rc" "a default VM that does not answer stops an unconfirmed upgrade (R5.5)"
+    want_ok "the warning says the default VM's boxes were not listed (R5.5)" \
+        grep -q "did not list its boxes" "$OUT"
+    check "local" "$(sort -u "$HS3V/boxlist.providers")" \
+        "a default VM that does not answer is not listed (R5.5)"
+    want_err "no host is stopped when the default VM's boxes are unknown (R5.5)" \
+        test -e "$HS3V/stop.calls"
+    : >"$HS3V/hostlist.vm_stopped"
+
     # No box runs on the named VMs: the upgrade asks nothing and stops them.
     printf 'alpha.local-minvmd0  local-minvmd  running\n' >"$HS3V/hostlist.rows"
     run hoststopnamedvmidle "$HS3V"
@@ -3295,18 +3317,34 @@ local-minvmd:beta" "$(sort -u "$HS3V/boxlist.providers")" \
         "nothing is installed when a host's boxes are not listed (BCLI-042)"
 
     # The only live box is a build box, whose id is null: the graceful stop
-    # refuses, and the question cannot name it by id, so it shows the
-    # `min ls` rows rather than an empty list.
+    # refuses, and the question cannot name it by id, so it shows the rows of
+    # the hosts that run rather than an empty list.
     HS8B="$root/hs8b"; mkdir -p "$HS8B"
     stage_host_stop_upgrade "$HS8B" hoststoponlybuild
     : >"$HS8B/boxlist.only_build_box"
     : >"$HS8B/ls_raw.gone"
     run hoststoponlybuild "$HS8B"
     check 1 "$rc" "an upgrade with only a build box running aborts without a terminal"
-    want_ok "the question shows the min ls rows when no session id is listed" \
+    want_ok "the question shows every row when no session id is listed" \
         grep -q '^session-alpha  running$' "$OUT"
     check "stale" "$(cat "$HS8B/bin/minimald")" \
         "nothing is installed when only a build box runs and no one confirms"
+
+    # The build box runs on the native host, and `min` selects the VM, which
+    # is stopped. A bare `min ls` would start the VM and leave the box out, so
+    # the rows come from the native host alone.
+    : >"$HS8B/provider.vm"
+    : >"$HS8B/hostlist.vm_stopped"
+    printf 'local\n' >"$HS8B/boxes.provider"
+    rm -f "$HS8B/boxlist.providers" "$HS8B/ls.called"
+    run hoststoponlybuildother "$HS8B"
+    check 1 "$rc" "an upgrade with a build box on the other provider aborts without a terminal (R5.5)"
+    want_ok "the question shows the build box on the other provider (R5.5)" \
+        grep -q '^session-alpha  running$' "$OUT"
+    check "local" "$(sort -u "$HS8B/boxlist.providers")" \
+        "the question lists no box of the stopped VM, so it does not start (R5.5)"
+    want_err "the question runs no bare min ls, which would start the stopped VM (R5.5)" \
+        test -e "$HS8B/ls.called"
 
     # A failed `min host list` names no host to stop. The upgrade aborts
     # before it replaces an executable, says why, and stops nothing, with or

@@ -1630,11 +1630,18 @@ min_has_host_stop() {
 # Fails when `min host list` fails, and when it notes named VMs it could not
 # read: a host left out of the listing can run.
 live_hosts() {
-    _hl="$("$bindir/min" host list 2>/dev/null </dev/null)" || return 1
-    case "$_hl" in
-        *"$hosts_unlisted_msg"*) return 1 ;;
-    esac
+    _hl="$(host_listing)" || return 1
     printf '%s\n' "$_hl" | live_host_rows
+}
+
+# The whole `min host list`. Returns 1 when it fails, and 2 when it notes
+# named VMs it could not read.
+host_listing() {
+    _hl_all="$("$bindir/min" host list 2>/dev/null </dev/null)" || return 1
+    case "$_hl_all" in
+        *"$hosts_unlisted_msg"*) return 2 ;;
+    esac
+    printf '%s\n' "$_hl_all"
 }
 
 # The rows of a `min host list` on stdin that name a local host that is not
@@ -1648,28 +1655,35 @@ live_host_providers() {
     awk 'NR > 1 && $2 ~ /^local(-minvmd)?$/ && $3 != "stopped" && !seen[$2]++ { print $2 }'
 }
 
-# boxes_on <min host list output>: every box on the hosts of each provider with
-# a host that runs, as `min box list --all -o json` prints them, one array per
-# provider. That command covers only the provider `min` selects, so a box on
-# the native host is not in the listing of a `min` that selects the VM. It also
-# starts that provider's default host, <provider>0. So when only named VMs of a
-# provider run, each is listed on its own with --vm, which starts no other host.
-# A named VM that does not answer fails this: --vm could start it, and its boxes
-# are unknown.
+# boxes_on <min host list output> [option...]: every box on the hosts of each
+# provider with a host that runs, as `min box list --all [option...]` prints
+# them, one listing per provider. That command covers only the provider `min`
+# selects, so a box on the native host is not in the listing of a `min` that
+# selects the VM. It also starts that provider's default host, <provider>0. So
+# when only named VMs of a provider run, each is listed on its own with --vm,
+# which starts no other host. A host that does not answer fails this, the
+# default one too: the listing could start it, and its boxes are unknown.
 boxes_on() {
-    _bo_live="$(printf '%s\n' "$1" | live_host_rows)"
-    for _bo_p in $(printf '%s\n' "$1" | live_host_providers); do
+    _bo_list="$1"
+    shift
+    for _bo_p in $(printf '%s\n' "$_bo_list" | live_host_providers); do
+        # The provider's hosts that run, with - for one that does not answer.
+        _bo_live="$(printf '%s\n' "$_bo_list" | awk -v p="$_bo_p" \
+            'NR > 1 && $2 == p && $3 != "stopped" { print ($3 == "running" ? $1 : "-") }')"
+        if printf '%s\n' "$_bo_live" | grep -qxF -e -; then
+            return 1
+        fi
         if printf '%s\n' "$_bo_live" | grep -qxF "${_bo_p}0"; then
-            MIN_PROVIDER="$_bo_p" "$bindir/min" box list --all -o json </dev/null || return 1
+            MIN_PROVIDER="$_bo_p" "$bindir/min" box list --all "$@" </dev/null || return 1
             continue
         fi
-        for _bo_h in $(printf '%s\n' "$1" | awk -v p="$_bo_p" 'NR > 1 && $2 == p && $3 != "stopped" { print ($3 == "running" ? $1 : "-") }'); do
+        for _bo_h in $_bo_live; do
             case "$_bo_h" in
                 *".${_bo_p}0") ;;
                 *) return 1 ;;
             esac
             MIN_PROVIDER="$_bo_p" "$bindir/min" --vm "${_bo_h%."${_bo_p}0"}" \
-                box list --all -o json </dev/null || return 1
+                box list --all "$@" </dev/null || return 1
         done
     done
 }
@@ -1686,13 +1700,16 @@ min_stop() {
         "$bindir/min" stop "$@" </dev/null
         return
     fi
-    if ! _hl_out="$("$bindir/min" host list 2>/dev/null </dev/null)"; then
-        echo "$hosts_unknown_msg" >&2
-        return 1
-    fi
-    case "$_hl_out" in
-        *"$hosts_unlisted_msg"*)
+    _hl_rc=0
+    _hl_out="$(host_listing)" || _hl_rc=$?
+    case "$_hl_rc" in
+        0) ;;
+        2)
             echo "$hosts_incomplete_msg" >&2
+            return 1
+            ;;
+        *)
+            echo "$hosts_unknown_msg" >&2
             return 1
             ;;
     esac
@@ -1701,7 +1718,7 @@ min_stop() {
     if [ "${1:-}" != --force ]; then
         # stderr rides with the JSON, so a host the listing did not reach
         # shows up beside the rows.
-        if ! _boxes="$(boxes_on "$_hl_out" 2>&1)"; then
+        if ! _boxes="$(boxes_on "$_hl_out" -o json 2>&1)"; then
             echo "$boxes_unknown_msg" >&2
             return 1
         fi
@@ -1765,9 +1782,15 @@ confirm_force_stop() {
             # Only the live boxes, the ones a yes covers: a box that is
             # stopped or exited ends nothing. A listing that fails, or that
             # names no session because only a build box runs (its id is
-            # null), falls back to `min ls`, which shows every row.
+            # null), falls back to every row of the hosts that run. A bare
+            # `min ls` could start a stopped host, so only a `min` without
+            # `min host stop` runs it.
             if _live="$(listed_box_ids)" && [ -n "$(printf '%s' "$_live" | tr -d '[:space:]')" ]; then
                 printf '%s\n' "$_live" | sed '/^$/d; s/^/  /' >&2
+            elif min_has_host_stop; then
+                if _hl_out="$(host_listing)"; then
+                    boxes_on "$_hl_out" >&2 || true
+                fi
             else
                 "$bindir/min" ls >&2 </dev/null || true
             fi
@@ -1832,9 +1855,7 @@ listed_box_ids() {
     _lerr="$(mktemp 2>/dev/null || mktemp -t minimal)" || return 1
     if min_has_host_stop; then
         # A host listing that left out named VMs leaves out their boxes too.
-        _json="$(_lh="$("$bindir/min" host list 2>/dev/null </dev/null)" \
-            && ! printf '%s\n' "$_lh" | grep -qF -e "$hosts_unlisted_msg" \
-            && boxes_on "$_lh" 2>"$_lerr")"
+        _json="$(_lh="$(host_listing)" && boxes_on "$_lh" -o json 2>"$_lerr")"
     else
         _json="$("$bindir/min" box list --all -o json 2>"$_lerr" </dev/null)"
     fi || {
@@ -1925,8 +1946,7 @@ daemon_state() {
     if min_has_host_stop; then
         # A listing that notes named VMs it could not read is incomplete:
         # a VM left out of it can still run.
-        if ! _da="$("$bindir/min" host list 2>/dev/null </dev/null)" \
-            || printf '%s\n' "$_da" | grep -qF "$hosts_unlisted_msg"; then
+        if ! _da="$(host_listing)"; then
             echo unknown
         elif [ -n "$(printf '%s\n' "$_da" | live_host_rows)" ]; then
             echo running
