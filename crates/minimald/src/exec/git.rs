@@ -80,13 +80,15 @@ born=
 detached_moved=
 g rev-parse -q --verify HEAD >/dev/null && born=yes
 
-zero=0000000000000000000000000000000000000000
+# The hash that stands for no commit is all zeros, as long as the
+# repository's other hashes.
+none() { case "$1" in *[!0]*) return 1 ;; esac; }
 while read -r old new ref; do
     case "$ref" in refs/heads/*) ;; *) continue ;; esac
     # A deleted branch (new = zeros) has nothing to check out.
     # Deleting the CURRENT branch never reaches here: git's own
     # receive.denyDeleteCurrent refuses it during receive-pack.
-    [ "$new" = "$zero" ] && continue
+    none "$new" && continue
     branch=${ref#refs/heads/}
 
     # A push to a branch that is not the one checked out
@@ -101,7 +103,7 @@ while read -r old new ref; do
         continue
     fi
 
-    if [ "$old" = "$zero" ]; then
+    if none "$old"; then
         # Previously-unborn branch: nothing tracked, so tracked
         # dirtiness cannot exist — but uploaded/untracked files
         # may collide with the pushed tree, and -f would
@@ -111,7 +113,7 @@ while read -r old new ref; do
         # and we surface the skip like the dirty case below.
         if g checkout -q -B "$branch" "$new"; then
             publish_head ||
-                echo "could not switch the remote worktree to $branch; run git switch $branch in the session" >&2
+                echo "could not switch the remote worktree to $branch; run git switch $branch in the box" >&2
             # HEAD is born now: later refs in this same push
             # are other branches and must not move it.
             cur=$ref
@@ -145,7 +147,7 @@ done
 # A detached HEAD stays detached, as with plain git; say so
 # once, so the pusher knows the worktree did not change.
 if [ -n "$detached_moved" ]; then
-    echo "remote worktree HEAD is detached; moved refs without checking out (run git switch <branch> in the session)" >&2
+    echo "remote worktree HEAD is detached; moved refs without checking out (run git switch <branch> in the box)" >&2
 fi
 "#;
 
