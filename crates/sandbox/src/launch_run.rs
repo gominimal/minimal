@@ -496,10 +496,6 @@ where
     })
 }
 
-/// Moves a box held at its gate into a systemd scope with its CPU weight,
-/// which is stopped once the box is ended and gone. A scope that cannot be
-/// had is passed over, as the hakoniwa path passes over it
-/// (`Runctl::IgnoreCgroupSetupFailed`): the box runs without a weight.
 /// Waits for the box's supervisor to exit, or for `cancel`: true when the
 /// box ended first. Its end shows as its pidfd turning readable. A pidfd that
 /// cannot be watched answers true at once, and the caller's reap blocks as it
@@ -534,6 +530,10 @@ async fn ended_before_cancel(
     }
 }
 
+/// Moves a box held at its gate into a systemd scope with its CPU weight,
+/// which is stopped once the box is ended and gone. A scope that cannot be
+/// had is passed over, as the hakoniwa path passes over it
+/// (`Runctl::IgnoreCgroupSetupFailed`): the box runs without a weight.
 fn weigh(launching: &mut boxlaunch::Launching, shares: u64) {
     // The supervisor and the process held at the gate are the box so far.
     let Some(first) = launching.first_pid() else {

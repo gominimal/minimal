@@ -2445,6 +2445,8 @@ struct HeldProgramBackend {
     /// What the backend answers when the host reads whether the program
     /// started.
     started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set once this backend has answered that the program started.
+    start_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ProcessBackend for HeldProgramBackend {
@@ -2470,7 +2472,12 @@ impl ProcessBackend for HeldProgramBackend {
     }
 
     fn program_start_read(&mut self) -> bool {
-        self.started.load(std::sync::atomic::Ordering::SeqCst)
+        let started = self.started.load(std::sync::atomic::Ordering::SeqCst);
+        if started {
+            self.start_read
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        started
     }
 }
 
@@ -2479,6 +2486,8 @@ impl ProcessBackend for HeldProgramBackend {
 struct HeldProgramLauncher {
     released: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set once the host has read the start.
+    start_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The program is a shell held for its first attach
     /// ([`Launched::shell_held`]).
     shell_held: bool,
@@ -2516,6 +2525,7 @@ impl BoxLauncher for HeldProgramLauncher {
                 child: MockBackend { child },
                 released: self.released,
                 started: self.started,
+                start_read: self.start_read,
             }),
             guard: (),
             net_guard: None,
@@ -2542,6 +2552,7 @@ async fn the_host_tells_a_process_that_holds_its_program_when_to_start_it() {
         HeldProgramLauncher {
             released: released.clone(),
             started: std::sync::Arc::new(true.into()),
+            start_read: std::sync::Arc::default(),
             shell_held: false,
         },
         HostParams {
@@ -2582,10 +2593,12 @@ async fn the_wait_for_a_released_programs_start_holds_no_worker() {
     use std::sync::atomic::Ordering::SeqCst;
     let released = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let start_read = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (handle, task, _) = Host::spawn(
         HeldProgramLauncher {
             released: released.clone(),
             started: started.clone(),
+            start_read: start_read.clone(),
             shell_held: false,
         },
         HostParams {
@@ -2619,7 +2632,7 @@ async fn the_wait_for_a_released_programs_start_holds_no_worker() {
     });
     handle.release_program().await.expect("the host answers");
     assert!(
-        started.load(SeqCst),
+        start_read.load(SeqCst),
         "the host answered before it read the program's start"
     );
     starter.await.expect("the task that marks the start");
@@ -2637,6 +2650,7 @@ async fn the_host_holds_a_hook_launchs_shell_for_its_first_attach() {
         HeldProgramLauncher {
             released: released.clone(),
             started: std::sync::Arc::new(true.into()),
+            start_read: std::sync::Arc::default(),
             shell_held: true,
         },
         HostParams {
