@@ -66,6 +66,9 @@ pub struct BoxManifest {
     pub box_env_digest: String,
     pub needs_dns: bool,
     pub needs_internet: bool,
+    /// The box shows files of the host that nothing here describes: the internal mirror layer, or
+    /// a host path or file bound read-only.
+    pub host_files: bool,
 }
 
 /// Why a [BoxManifest] has no action key.
@@ -77,6 +80,8 @@ pub enum NoKey {
     UnknownLayer(usize),
     /// The layer at this position has no tree digest.
     LayerDigest(usize),
+    /// The box shows host files whose content is not known.
+    HostFiles,
 }
 
 impl BoxManifest {
@@ -88,6 +93,9 @@ impl BoxManifest {
     /// The first input that is missing. A key is never computed over a partial box.
     pub fn action_key(&self) -> Result<String, NoKey> {
         let own_digest = self.own_digest.as_deref().ok_or(NoKey::OwnDigest)?;
+        if self.host_files {
+            return Err(NoKey::HostFiles);
+        }
         let mut h = blake3::Hasher::new_derive_key(ACTION_KEY_CONTEXT);
         h.update(&self.key_epoch.to_le_bytes());
         put_bytes(&mut h, self.arch.as_bytes());
@@ -194,6 +202,7 @@ pub fn box_manifest(
     needs_dns: bool,
     needs_internet: bool,
 ) -> BoxManifest {
+    let cs_mirror = sandbox::cs_mirror_layer().is_some();
     BoxManifest {
         key_epoch: KEY_EPOCH,
         arch: arch.to_string(),
@@ -209,9 +218,12 @@ pub fn box_manifest(
                 }),
             })
             .collect(),
-        box_env_digest: box_env_digest(config, sandbox::cs_mirror_layer().is_some()),
+        box_env_digest: box_env_digest(config, cs_mirror),
         needs_dns,
         needs_internet,
+        host_files: cs_mirror
+            || !config.read_only_host_paths.is_empty()
+            || !config.read_only_files.is_empty(),
     }
 }
 
@@ -261,6 +273,7 @@ mod tests {
             box_env_digest: "v1:03".into(),
             needs_dns: false,
             needs_internet: false,
+            host_files: false,
         }
     }
 
@@ -339,6 +352,21 @@ mod tests {
         let mut m = manifest();
         m.own_digest = None;
         assert_eq!(m.action_key(), Err(NoKey::OwnDigest));
+    }
+
+    #[test]
+    fn a_box_that_shows_host_files_has_no_key() {
+        let own = Some(blake3::hash(b"own"));
+        let manifest_of = |config: Config| {
+            box_manifest(&config, &HashMap::new(), "amd64/linux", own, false, false)
+        };
+        assert!(manifest_of(Config::new("pkg")).action_key().is_ok());
+
+        let path = Config::new("pkg").with_read_only_host_paths(["/usr/share/zoneinfo".into()]);
+        assert_eq!(manifest_of(path).action_key(), Err(NoKey::HostFiles));
+
+        let file = Config::new("pkg").with_read_only_file("/usr/bin/true", "/fetcher");
+        assert_eq!(manifest_of(file).action_key(), Err(NoKey::HostFiles));
     }
 
     fn name(package: &str, outputs: &[&str], id: &str) -> LayerName {

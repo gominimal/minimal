@@ -572,6 +572,10 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
             }
         }
 
+        // The builds that mount this output in this run see what they would see had it been
+        // fetched from the cache. The outputs are copies, so nothing else changes with them.
+        common::archive::settle_tree(out_dir.path())?;
+
         sandbox.keep_dir(false);
         build_op.set_done();
         Ok(SpecBuildResult {
