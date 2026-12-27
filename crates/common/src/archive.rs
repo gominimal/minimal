@@ -131,6 +131,11 @@ impl From<lzma_rs::error::Error> for ArchiveError {
 }
 
 /// Compresses files in the given directory into a .tar.zst, returning the compressed file + its sha256.
+///
+/// A symlink to a directory is written as a link when its target stays inside `dir`, as a symlink
+/// to a file always is, so the extracted tree has the links `dir` has. A link to a directory
+/// outside `dir` would be skipped at extraction ([`extract_compressed_tar`]), so the files it
+/// leads to are written in its place.
 pub fn compress_dir<P: AsRef<Path>>(
     dir: P,
     override_level: Option<i32>,
@@ -144,7 +149,13 @@ pub fn compress_dir<P: AsRef<Path>>(
         let mut tar_builder = tar::Builder::new(encoder);
         tar_builder.mode(tar::HeaderMode::Deterministic);
         tar_builder.follow_symlinks(false);
-        add_dir_to_tar(&mut tar_builder, dir.as_ref(), ".", match_globs)?;
+        add_tree(
+            &mut tar_builder,
+            dir.as_ref(),
+            ".",
+            match_globs,
+            DirLinks::KeepInner,
+        )?;
         tar_builder.into_inner()?.finish()?;
     }
     use std::io::Seek;
@@ -153,7 +164,28 @@ pub fn compress_dir<P: AsRef<Path>>(
     Ok((tar_file, hasher.0.finalize().into()))
 }
 
+/// What becomes of a symlink to a directory when a tree is written to a tarball.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirLinks {
+    /// A link whose target stays inside the tree is written as a link. Any other is followed.
+    KeepInner,
+    /// Every one is followed: a directory is written with the files the link leads to.
+    Follow,
+}
+
+/// Whether the symlink at `tar_path` in a tarball leads to a path inside the tarball, read the
+/// way extraction reads it.
+fn link_stays_inside(link: &Path, tar_path: &Path) -> std::io::Result<bool> {
+    let target = std::fs::read_link(link)?;
+    let base = tar_path.parent().unwrap_or_else(|| Path::new(""));
+    Ok(normalize_within_root(&base.join(target)).is_some())
+}
+
 /// Recursively adds the specified directory to the given tarball.
+///
+/// A symlink to a directory is followed: the tarball gets a directory with the files it leads to.
+/// An image layer relies on that, because a link in one layer would replace a directory of the
+/// same path in the layers below it.
 ///
 /// Arguments:
 ///  * `tar_prefix` should be the "." or a prefix to prepend to all entries being written.
@@ -166,6 +198,16 @@ pub fn add_dir_to_tar<W: Write>(
     src_dir: &Path,
     tar_prefix: &str,
     match_globs: &Option<globset::GlobSet>,
+) -> std::io::Result<()> {
+    add_tree(tar, src_dir, tar_prefix, match_globs, DirLinks::Follow)
+}
+
+fn add_tree<W: Write>(
+    tar: &mut tar::Builder<W>,
+    src_dir: &Path,
+    tar_prefix: &str,
+    match_globs: &Option<globset::GlobSet>,
+    dir_links: DirLinks,
 ) -> std::io::Result<()> {
     let mut entries: Vec<_> = std::fs::read_dir(src_dir)?
         .map(|e| match e {
@@ -183,17 +225,27 @@ pub fn add_dir_to_tar<W: Write>(
             PathBuf::from(tar_prefix).join(name)
         };
 
-        if path.is_dir() {
+        let matched = match_globs
+            .as_ref()
+            .map(|gs| gs.is_match(&tar_path))
+            .unwrap_or(true);
+        // A link no glob matches is followed, since a glob may name files beneath it.
+        let keep_link = dir_links == DirLinks::KeepInner
+            && matched
+            && entry.file_type()?.is_symlink()
+            && link_stays_inside(&path, &tar_path)?;
+
+        if path.is_dir() && !keep_link {
             tar.append_dir(&tar_path, &path)?;
-            add_dir_to_tar(tar, &path, &tar_path.to_string_lossy(), match_globs)?;
-        } else {
-            let matched = match_globs
-                .as_ref()
-                .map(|gs| gs.is_match(&tar_path))
-                .unwrap_or(true);
-            if matched {
-                tar.append_path_with_name(&path, &tar_path)?;
-            }
+            add_tree(
+                tar,
+                &path,
+                &tar_path.to_string_lossy(),
+                match_globs,
+                dir_links,
+            )?;
+        } else if matched {
+            tar.append_path_with_name(&path, &tar_path)?;
         }
     }
     Ok(())
@@ -1248,5 +1300,70 @@ mod tests {
         assert!(!buffer.is_empty());
 
         Ok(())
+    }
+
+    /// Packs `dir` as a cache entry is packed and unpacks it elsewhere.
+    fn packed_and_extracted(dir: &Path) -> tempfile::TempDir {
+        let (archive, _) = super::compress_dir(dir, None, &None).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        extract_compressed_tar(archive, Compression::Zstd, out.path(), None).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_link_to_a_directory_inside_the_tree_stays_a_link() {
+        use std::os::unix::fs::symlink;
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("usr/lib/tool")).unwrap();
+        std::fs::write(src.path().join("usr/lib/libx.so.1"), b"lib").unwrap();
+        symlink("lib", src.path().join("usr/lib64")).unwrap();
+        // A link back to a directory it is in, which a walk that follows links never leaves.
+        symlink("..", src.path().join("usr/lib/tool/up")).unwrap();
+
+        let out = packed_and_extracted(src.path());
+
+        let link = |rel: &str| std::fs::read_link(out.path().join(rel)).unwrap();
+        assert_eq!(link("usr/lib64"), Path::new("lib"));
+        assert_eq!(link("usr/lib/tool/up"), Path::new(".."));
+        assert_eq!(
+            std::fs::read(out.path().join("usr/lib64/libx.so.1")).unwrap(),
+            b"lib"
+        );
+    }
+
+    #[test]
+    fn a_link_to_a_directory_outside_the_tree_is_followed() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("shared.txt"), b"shared").unwrap();
+        let src = tempfile::tempdir().unwrap();
+        symlink(outside.path(), src.path().join("shared")).unwrap();
+
+        let out = packed_and_extracted(src.path());
+
+        let dir = out.path().join("shared");
+        assert!(std::fs::symlink_metadata(&dir).unwrap().is_dir());
+        assert_eq!(std::fs::read(dir.join("shared.txt")).unwrap(), b"shared");
+    }
+
+    #[test]
+    fn add_dir_to_tar_follows_a_link_to_a_directory() {
+        use std::os::unix::fs::symlink;
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir(src.path().join("lib")).unwrap();
+        std::fs::write(src.path().join("lib/a"), b"a").unwrap();
+        symlink("lib", src.path().join("lib64")).unwrap();
+
+        let mut tar = tar::Builder::new(Vec::new());
+        add_dir_to_tar(&mut tar, src.path(), ".", &None).unwrap();
+        let bytes = tar.into_inner().unwrap();
+
+        let mut archive = tar::Archive::new(&bytes[..]);
+        let paths: Vec<_> = archive
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().into_owned())
+            .collect();
+        assert!(paths.contains(&PathBuf::from("lib64/a")), "{paths:?}");
     }
 }
