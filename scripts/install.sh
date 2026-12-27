@@ -1784,12 +1784,13 @@ confirm_force_stop() {
             # names no session because only a build box runs (its id is
             # null), falls back to every row of the hosts that run. A bare
             # `min ls` could start a stopped host, so only a `min` without
-            # `min host stop` runs it.
+            # `min host stop` runs it. A listing with no box is one line that
+            # says so, which is left out: another listing has the box.
             if _live="$(listed_box_ids)" && [ -n "$(printf '%s' "$_live" | tr -d '[:space:]')" ]; then
                 printf '%s\n' "$_live" | sed '/^$/d; s/^/  /' >&2
             elif min_has_host_stop; then
                 if _hl_out="$(host_listing)"; then
-                    boxes_on "$_hl_out" >&2 || true
+                    boxes_on "$_hl_out" | grep -vxF 'No boxes on this machine.' >&2 || true
                 fi
             else
                 "$bindir/min" ls >&2 </dev/null || true

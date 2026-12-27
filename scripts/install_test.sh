@@ -370,11 +370,16 @@ case "${1:-}" in
         [ -z "${MIN_PROVIDER:-}" ] && [ -f "$HOME/provider.vm" ] && _bprov=local-minvmd
         _bprov="$_bprov${_vm:+:$_vm}"
         printf '%s\n' "$_bprov" >>"$HOME/boxlist.providers"
-        # Without `-o json` the listing is a table, one row per box.
+        # Without `-o json` the listing is a table, one row per box, or one
+        # line that says there is none.
         _btable=1
         case " $* " in *" -o json "*) _btable=0 ;; esac
         if [ -f "$HOME/boxes.provider" ] && [ "$(cat "$HOME/boxes.provider")" != "$_bprov" ]; then
-            [ "$_btable" -eq 1 ] || printf '[]\n'
+            if [ "$_btable" -eq 1 ]; then
+                echo "No boxes on this machine."
+            else
+                printf '[]\n'
+            fi
             exit 0
         fi
         if [ "$_btable" -eq 1 ]; then
@@ -3164,8 +3169,8 @@ stop" "$(cat "$HL12/stop.calls")" \
     rm -f "$HS3P/boxlist.providers"
     run hoststopotherprovider "$HS3P"
     check 1 "$rc" "a box on the provider min does not select stops an unconfirmed upgrade (R5.5)"
-    # The id alone on its line comes from the box listing. The `min ls` rows,
-    # which the question falls back to, also show the state.
+    # The id alone on its line comes from the box listing. The rows that the
+    # question falls back to also show the state.
     want_ok "the box on the other provider is named (R5.5)" grep -qx "  session-alpha" "$OUT"
     want_err "the host of the other provider is not stopped without consent (R5.5)" \
         test -e "$HS3P/stop.calls"
@@ -3345,6 +3350,20 @@ local-minvmd:beta" "$(sort -u "$HS3V/boxlist.providers")" \
         "the question lists no box of the stopped VM, so it does not start (R5.5)"
     want_err "the question runs no bare min ls, which would start the stopped VM (R5.5)" \
         test -e "$HS8B/ls.called"
+
+    # The VM runs too, with no box. Its listing says that there is none, which
+    # the question leaves out: the native host's row stands above it.
+    rm -f "$HS8B/hostlist.vm_stopped" "$HS8B/boxlist.providers"
+    printf 'local-minvmd0    local-minvmd   running\n' >"$HS8B/hostlist.rows"
+    run hoststoponlybuildbeside "$HS8B"
+    check 1 "$rc" "an upgrade with a build box beside an empty VM aborts without a terminal (R5.5)"
+    want_ok "the question shows the build box beside an empty VM (R5.5)" \
+        grep -q '^session-alpha  running$' "$OUT"
+    check "local
+local-minvmd" "$(sort -u "$HS8B/boxlist.providers")" \
+        "the question lists the boxes of both hosts that run (R5.5)"
+    want_err "the question does not say that there are no boxes (R5.5)" \
+        grep -q "No boxes on this machine" "$OUT"
 
     # A failed `min host list` names no host to stop. The upgrade aborts
     # before it replaces an executable, says why, and stops nothing, with or
