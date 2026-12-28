@@ -197,7 +197,7 @@ jobs:
               # pre-installed Rust toolchain on ubuntu-latest lives in
               # `~/.rustup` + `~/.cargo`, not `/opt/hostedtoolcache`, so
               # `rustup target add` below still resolves.
-              uses: endersonmenezes/free-disk-space@8b8cd4e2277836962939a8f3b4ea0ee4bc006156 # v4.0.1
+              uses: endersonmenezes/free-disk-space@4516616667e257a13e9a7738695253958f4bb4c6 # v4.1.1
               with:
                   remove_android: true
                   remove_dotnet: true
@@ -352,7 +352,7 @@ jobs:
               #
               # Runs BEFORE checkout: the action copies a `bc` binary into its
               # working dir, which dirty's the checkout.
-              uses: endersonmenezes/free-disk-space@8b8cd4e2277836962939a8f3b4ea0ee4bc006156 # v4.0.1
+              uses: endersonmenezes/free-disk-space@4516616667e257a13e9a7738695253958f4bb4c6 # v4.1.1
               with:
                   remove_android: true
                   remove_dotnet: true
@@ -1283,7 +1283,7 @@ jobs:
                   artifacts/minimald-linux-amd64 completions zsh  > artifacts/completions/zsh/_minimald
                   artifacts/minimald-linux-amd64 completions fish > artifacts/completions/fish/minimald.fish
             - name: Authenticate to Google Cloud
-              uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+              uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
               with:
                   project_id: "289724348228"
                   workload_identity_provider: "projects/289724348228/locations/global/workloadIdentityPools/github/providers/gominimal"
@@ -1436,7 +1436,7 @@ jobs:
             - name: Authenticate to Google Cloud (installer bucket)
               # Distinct project + workload-identity pool from the release job's
               # minimal-shim auth; this one grants write to gs://minimal-one.
-              uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+              uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
               with:
                   project_id: "524228262772"
                   workload_identity_provider: "projects/524228262772/locations/global/workloadIdentityPools/github/providers/gominimal"
@@ -1816,7 +1816,7 @@ jobs:
               with:
                   persist-credentials: false
             - name: Authenticate to Google Cloud (installer bucket)
-              uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+              uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
               with:
                   project_id: "524228262772"
                   workload_identity_provider: "projects/524228262772/locations/global/workloadIdentityPools/github/providers/gominimal"
