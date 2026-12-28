@@ -96,6 +96,9 @@ fn write_subset(build_dir: &Path, globs: &[String], out: &Path) -> Result<Vec<Le
             SubsetEntry::Link(path) => std::os::unix::fs::symlink(std::fs::read_link(path)?, to)?,
         }
     }
+    // A copy is stamped with the time it was made, which would differ from one subset of the same
+    // package to the next.
+    common::archive::settle_tree(out)?;
 
     // Only once everything is written, since a link can come before its target.
     let package = std::fs::canonicalize(build_dir)?;

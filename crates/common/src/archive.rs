@@ -190,6 +190,42 @@ fn link_stays_inside(link: &Path, tar_path: &Path, root: &Path) -> std::io::Resu
         && std::fs::canonicalize(root.join(by_text)).is_ok_and(|path| path == real))
 }
 
+/// Gives the files and directories under `dir` the permissions and the files the modification time
+/// that [`compress_dir`] writes and [`extract_compressed_tar`] restores: `0o755` for a directory or
+/// a file its owner can execute, `0o644` for any other file, and one fixed time.
+///
+/// A tree that has been through this looks the same to a build as the tree fetched from the cache
+/// after it was packed. `dir` itself is left as it is. The files must not be hard links of files
+/// elsewhere, which would change with them.
+pub fn settle_tree(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mtime =
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(tar::DETERMINISTIC_TIMESTAMP);
+
+    for entry in super::walk::new(dir).min_depth(1) {
+        let entry = entry.map_err(super::walk::io_error)?;
+        let file_type = entry.file_type();
+        if !file_type.is_file() && !file_type.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let mode = std::fs::symlink_metadata(path)?.permissions().mode();
+        let settled = if file_type.is_dir() || mode & 0o100 != 0 {
+            0o755
+        } else {
+            0o644
+        };
+        // The mode first: a file its owner cannot read could not be opened to set its time.
+        if mode & 0o7777 != settled {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(settled))?;
+        }
+        if file_type.is_file() {
+            std::fs::File::open(path)?.set_times(std::fs::FileTimes::new().set_modified(mtime))?;
+        }
+    }
+    Ok(())
+}
+
 /// Recursively adds the specified directory to the given tarball.
 ///
 /// A symlink to a directory is followed: the tarball gets a directory with the files it leads to.
@@ -1409,5 +1445,49 @@ mod tests {
             .map(|e| e.unwrap().path().unwrap().into_owned())
             .collect();
         assert!(paths.contains(&PathBuf::from("lib64/a")), "{paths:?}");
+    }
+
+    #[test]
+    fn a_settled_tree_has_the_modes_and_times_of_a_fetched_one() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+        let built = tempfile::tempdir().unwrap();
+        let root = built.path();
+        std::fs::create_dir_all(root.join("share/private")).unwrap();
+        for (rel, mode) in [
+            ("tool", 0o4711),
+            ("share/readme", 0o444),
+            ("share/private/key", 0o000),
+        ] {
+            std::fs::write(root.join(rel), rel).unwrap();
+            std::fs::set_permissions(root.join(rel), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
+        std::fs::set_permissions(
+            root.join("share/private"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        symlink("missing", root.join("link")).unwrap();
+
+        settle_tree(root).unwrap();
+
+        let (archive, _) = super::compress_dir(root, None, &None).unwrap();
+        let fetched = tempfile::tempdir().unwrap();
+        extract_compressed_tar(archive, Compression::Zstd, fetched.path(), None).unwrap();
+        for rel in ["tool", "share/readme", "share/private/key"] {
+            let a = std::fs::metadata(root.join(rel)).unwrap();
+            let b = std::fs::metadata(fetched.path().join(rel)).unwrap();
+            assert_eq!(a.mode(), b.mode(), "mode of {rel}");
+            assert_eq!(a.mtime(), b.mtime(), "mtime of {rel}");
+        }
+        for rel in ["share", "share/private"] {
+            let a = std::fs::metadata(root.join(rel)).unwrap();
+            let b = std::fs::metadata(fetched.path().join(rel)).unwrap();
+            assert_eq!(a.mode(), b.mode(), "mode of {rel}");
+        }
+        assert_eq!(
+            std::fs::read_link(root.join("link")).unwrap(),
+            Path::new("missing")
+        );
     }
 }
