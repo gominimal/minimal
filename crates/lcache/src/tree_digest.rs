@@ -319,6 +319,7 @@ mod tests {
         .unwrap();
         fs::set_permissions(built.path().join("lib"), fs::Permissions::from_mode(0o700)).unwrap();
         fs::create_dir(built.path().join("empty")).unwrap();
+        symlink("lib", built.path().join("lib64")).unwrap();
 
         let (archive, _) = common::archive::compress_dir(built.path(), None, &None).unwrap();
         let fetched = TempDir::new().unwrap();
