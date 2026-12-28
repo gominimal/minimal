@@ -1,6 +1,6 @@
 //! gvproxy-switch primitives: subnet arithmetic, MAC derivation, vsock constants, `-config`
-//! rendering, the default address plan, the refusal shape ([`refusal`]) and the client for the
-//! switch's control API ([`control`]).
+//! rendering, the default address plan, the refusal shape ([`refusal`]), the client for the
+//! switch's control API ([`control`]) and the reader of the host's socket tables ([`sockets`]).
 
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -13,6 +13,7 @@ pub use bep_host::{BepDevice, BepDeviceEnds, BepHost, BepPeer};
 pub mod control;
 pub mod loopback;
 pub mod refusal;
+pub mod sockets;
 
 /// MTU advertised to the switch and the tap devices.
 pub const DEFAULT_MTU: u16 = 1500;

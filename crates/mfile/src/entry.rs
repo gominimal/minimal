@@ -78,7 +78,7 @@ pub struct BoxEntry {
     /// The table that declares the entry.
     pub table: EntryTable,
     /// The entry's Box Type: the noun of its sugar table, or the `type` key of a `[boxes.*]`
-    /// entry, else the built-in `box` ([`boxes::UNTYPED_BOX_TYPE`]). Never `None` for an entry
+    /// entry, else the built-in `box` ([`boxtypes::UNTYPED_BOX_TYPE`]). Never `None` for an entry
     /// [`read_entries`] reads.
     pub box_type: Option<String>,
     /// The entry's keys as the file wrote them, with `type` set to
@@ -247,7 +247,7 @@ fn entry_type(
     written: Option<&toml::Value>,
 ) -> Result<Option<String>, Error> {
     let rule = match (written, table.box_type()) {
-        (None, noun) => return Ok(Some(noun.unwrap_or(boxes::UNTYPED_BOX_TYPE).to_owned())),
+        (None, noun) => return Ok(Some(noun.unwrap_or(boxtypes::UNTYPED_BOX_TYPE).to_owned())),
         (Some(toml::Value::String(t)), None) => return Ok(Some(t.clone())),
         (Some(toml::Value::String(t)), Some(noun)) if t == noun => {
             return Ok(Some(noun.to_owned()));

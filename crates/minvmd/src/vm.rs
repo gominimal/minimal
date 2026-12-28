@@ -47,6 +47,12 @@ const EGRESS_DENY_ALL_OPT_OUT_TOKEN: &str = "MINIMALD_EGRESS_DENY_ALL_OPT_OUT";
 /// in step.
 const VM_RAM_MIB_TOKEN: &str = "MINIMALD_VM_RAM_MIB";
 
+/// The environment variable that picks the guest daemon's box launcher, and
+/// the boot token it rides to the guest on: the one name on both sides, as
+/// [`GUEST_LOG_ENV`] is. Mirrors minimald's `BOX_LAUNCHER_ENV` — keep the
+/// two in step.
+const BOX_LAUNCHER_ENV: &str = "MINIMALD_BOX_LAUNCHER";
+
 /// The console the guest's output reaches the host boot log through, and IPv6 disabled.
 ///
 /// `ipv6.disable=1` makes `inet6_init` return before registering anything (`net/ipv6/af_inet6.c`),
@@ -245,16 +251,20 @@ impl VmConfig {
                 .ok()
                 .as_deref(),
         );
+        let box_launcher = std::env::var(BOX_LAUNCHER_ENV).ok();
         let cmdline = with_guest_env(
-            with_ram_token(
-                kernel_cmdline(
-                    rust_log.as_deref(),
-                    node_proxy_port,
-                    publish_generation,
-                    egress_deny_all_opt_out,
+            with_box_launcher_token(
+                with_ram_token(
+                    kernel_cmdline(
+                        rust_log.as_deref(),
+                        node_proxy_port,
+                        publish_generation,
+                        egress_deny_all_opt_out,
+                    ),
+                    self.ram_mib,
                 ),
-                self.ram_mib,
-            ),
+                box_launcher.as_deref(),
+            )?,
             &guest_env,
         );
         // Logged at info because the kernel echoes the line only once its console is up, so this
@@ -697,6 +707,39 @@ fn with_ram_token(base: Cow<'static, str>, ram_mib: u32) -> Cow<'static, str> {
     }
 }
 
+/// Append the [`BOX_LAUNCHER_ENV`] token carrying `launcher` to `base`, so
+/// the guest daemon launches boxes with the launcher its host was started
+/// with. Unset or empty, the line is `base` and the guest runs its default.
+/// The guest daemon judges the name; a value that cannot cross whole fails
+/// the boot naming the variable, since a guest booted without it would run
+/// its default launcher while the operator believes otherwise.
+#[cfg_attr(
+    all(not(minvmd_libkrun), not(test)),
+    expect(
+        dead_code,
+        reason = "used only by the libkrun build; the tests cover it on every target"
+    )
+)]
+fn with_box_launcher_token(
+    base: Cow<'static, str>,
+    launcher: Option<&str>,
+) -> Result<Cow<'static, str>, crate::error::VmError> {
+    let Some(value) = launcher.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(base);
+    };
+    let refused = |why: &str| crate::error::VmError::Io {
+        source: std::io::Error::other(format!(
+            "environment variable {BOX_LAUNCHER_ENV} carries {value:?}, which cannot ride the \
+             guest's boot line: {why}"
+        )),
+    };
+    let token = boot_token(BOX_LAUNCHER_ENV, value).map_err(refused)?;
+    match append_tokens(&base, std::slice::from_ref(&token)) {
+        Ok(line) => Ok(Cow::Owned(line)),
+        Err(_) => Err(refused("the line has no room for it")),
+    }
+}
+
 /// Append `tokens` (`KEY=VALUE` boot tokens from [`crate::telemetry::guest_env`],
 /// each built by [`boot_token`]) to `base`, all of them or none: if they
 /// would push the line past [`BOOT_LINE_BUDGET`], the guest boots with
@@ -1083,6 +1126,37 @@ mod tests {
             with_ram_token(kernel_cmdline(None, None, None, false), 32768),
             "console=hvc0 ipv6.disable=1 MINIMALD_VM_RAM_MIB=32768"
         );
+    }
+
+    #[test]
+    fn the_box_launcher_rides_the_boot_line_only_when_set() {
+        let base = || kernel_cmdline(None, None, None, false);
+        for unset in [None, Some(""), Some("  ")] {
+            assert_eq!(with_box_launcher_token(base(), unset).unwrap(), base());
+        }
+        assert_eq!(
+            with_box_launcher_token(base(), Some("boxlaunch")).unwrap(),
+            "console=hvc0 ipv6.disable=1 MINIMALD_BOX_LAUNCHER=boxlaunch"
+        );
+        // The guest daemon judges the name, so one it will refuse crosses
+        // as written.
+        assert_eq!(
+            with_box_launcher_token(base(), Some(" boxlunch ")).unwrap(),
+            "console=hvc0 ipv6.disable=1 MINIMALD_BOX_LAUNCHER=boxlunch"
+        );
+    }
+
+    #[test]
+    fn a_box_launcher_that_cannot_cross_whole_fails_the_boot() {
+        let base = || kernel_cmdline(None, None, None, false);
+        let split = with_box_launcher_token(base(), Some("box launch")).unwrap_err();
+        assert!(
+            split.to_string().contains("MINIMALD_BOX_LAUNCHER"),
+            "{split}"
+        );
+        let full = Cow::Owned("d".repeat(BOOT_LINE_BUDGET - 3));
+        let crowded = with_box_launcher_token(full, Some("boxlaunch")).unwrap_err();
+        assert!(crowded.to_string().contains("no room"), "{crowded}");
     }
 
     #[test]

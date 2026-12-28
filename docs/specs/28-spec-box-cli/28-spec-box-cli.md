@@ -137,10 +137,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimal run_refuses_entry_without_run_command_exit2
     verify: cargo nextest run -p minimal run_refuses_until_stopped_entry_exit2
-  - IF `min task run` names a `[boxes.<name>]` entry of the type `box` THEN THE SYSTEM SHALL fail with exit 4, saying that the entry has the type `box`. Where a run admits the entry, it SHALL name `min box run <entry>`.
+  - IF `min task run` names an entry with no terminal whose type's built-in root is not `task` THEN THE SYSTEM SHALL fail with exit 4. It SHALL name the entry's type. Where a run admits the entry, it SHALL name `min box run <entry>`.
     tier:   T0
     verify: cargo nextest run -p minimal task_run_refuses_box_typed_entry_exit4
-    <!-- unwanted; the type noun `task` narrows to boxes whose root is `task` (BCLI-030), so it creates no box that `min task list` would hide -->
+    <!-- unwanted; the type noun `task` narrows to boxes whose root is `task` (BCLI-030), so it creates no box that `min task list` would hide. An entry has a terminal when its expanded `pty_enabled` is `true`. The run refuses that entry for the terminal first, under both nouns, as the bullet on `pty_enabled` states -->
   - IF a run's arguments do not match the task's `args` schema THEN THE SYSTEM SHALL fail with exit 2 before it creates a box, and create nothing. WHERE the task declares no `args` schema THE SYSTEM SHALL ignore the extra words.
     tier:   T0
     verify: cargo nextest run -p minimal task_run_refuses_a_bad_argument_before_create
@@ -867,7 +867,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   <!-- one provider per local deployment style, and hosts carry the instance names (gominimal/arch#45) -->
   tier:     T0
   verify:   cargo nextest run -p minimal local_provider_and_host_names
-  - WHERE a command runs with `--provider local-minimald` THE SYSTEM SHALL read it as `local` and print one stderr hint naming `local` after the command ends, in every release before 0.9. Release 0.9 removes the alias.
+  - WHERE a command's provider is `local-minimald`, from `--provider` or, on Linux, from `MIN_PROVIDER` or the `provider` key of `config.toml`, THE SYSTEM SHALL read it as `local`, print `local-minimald is now called local.` on stderr after the command ends, put that line in the `hint` of the error object instead when the command fails in a machine output mode with an error object, print it on stderr in every output mode when `min task run` relays a nonzero task status, print it for neither shell completion nor the git remote helper, and leave `local-minimald` out of the values `--provider` lists, in every release before 0.9. Release 0.9 removes the alias.
     <!-- optional-feature; the owner ruled on 2026-11-09 that shipped compatibility windows stay and are removed on schedule in 0.9 -->
     tier:   T0
     verify: cargo nextest run -p minimal local_minimald_alias_reads_as_local

@@ -3,7 +3,6 @@
 //! Every writer goes through [`replace`]. A write is one rename, which ignores the permissions of
 //! the file it replaces, so [`can_replace`] runs first.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -205,18 +204,12 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), WriteError> {
     let folder = folder_of(&target);
     std::fs::create_dir_all(folder)
         .map_err(|e| failed(format!("create the folder `{}`: {e}", folder.display())))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(folder).map_err(|e| failed(e.to_string()))?;
-    if let Ok(meta) = std::fs::metadata(&target) {
-        // A failure to keep the old file's mode leaves the default mode.
-        if let Err(e) = tmp.as_file().set_permissions(meta.permissions()) {
-            tracing::debug!(file = %target.display(), error = %e, "mode of the old client file not kept");
-        }
-    }
-    tmp.write_all(bytes)
-        .and_then(|()| tmp.as_file().sync_all())
-        .map_err(|e| failed(e.to_string()))?;
-    tmp.persist(&target)
-        .map_err(|e| failed(e.error.to_string()))?;
+    // The new file keeps the old one's mode. A file that does not exist yet is owner-only.
+    let mode = std::fs::metadata(&target).map_or(0o600, |meta| {
+        std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o7777
+    });
+    paths::replace::replace_file(&target, bytes, mode)
+        .map_err(|e| failed(e.into_io_error().to_string()))?;
     Ok(())
 }
 
@@ -245,15 +238,13 @@ pub fn write_backup(path: &Path) -> Result<(), String> {
         Err(e) => return Err(format!("read `{}`: {e}", target.display())),
     };
     let bak = backup_path(path);
-    let folder = folder_of(&bak);
-    let write = || -> std::io::Result<()> {
-        let mut tmp = tempfile::NamedTempFile::new_in(folder)?;
-        tmp.write_all(&bytes)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(&bak).map_err(|e| e.error)?;
-        Ok(())
-    };
-    write().map_err(|e| format!("write the backup `{}`: {e}", bak.display()))
+    paths::replace::replace_file(&bak, &bytes, 0o600).map_err(|e| {
+        format!(
+            "write the backup `{}`: {}",
+            bak.display(),
+            e.into_io_error()
+        )
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,6 +479,41 @@ mod tests {
         can_replace(&path).unwrap();
         replace(&path, b"hello\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\n");
+    }
+
+    #[test]
+    fn client_file_is_whole_or_untouched() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "old\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let big = "x".repeat(1 << 20);
+        replace(&path, big.as_bytes()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), big);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o640, "the new file keeps the old mode");
+        write_backup(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), big);
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["config.toml", "config.toml.bak"],
+            "no staging file is left beside the file"
+        );
+
+        // A directory where the backup goes makes the write fail, and the old bytes stay.
+        let other = dir.path().join("user_policy.toml");
+        std::fs::write(&other, "keep\n").unwrap();
+        std::fs::create_dir(backup_path(&other)).unwrap();
+        std::fs::write(backup_path(&other).join("inside"), "x").unwrap();
+        let err = write_backup(&other).expect_err("a folder is not replaced by a file");
+        assert!(err.contains("user_policy.toml.bak"), "{err}");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep\n");
+        assert!(backup_path(&other).join("inside").exists());
     }
 
     #[test]

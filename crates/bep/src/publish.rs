@@ -396,21 +396,7 @@ impl Identity {
             check_dir(dir)?;
         }
         let json = serde_json::to_vec_pretty(self).map_err(|err| io(err.into()))?;
-        let staged = path.with_extension("json.new");
-        // A staged file left by a stopped write, or a link put in its place.
-        match std::fs::remove_file(&staged) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(io(err)),
-            _ => {}
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&staged).map_err(io)?;
-        io::Write::write_all(&mut file, &json).map_err(io)?;
-        file.sync_all().map_err(io)?;
-        drop(file);
-        std::fs::rename(&staged, path).map_err(io)
+        paths::replace::replace_file(path, &json, 0o600).map_err(|err| io(err.into_io_error()))
     }
 
     /// Reads a published identity from `path`.
@@ -696,17 +682,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_identity_file_is_the_owners_alone() {
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        use std::os::unix::fs::PermissionsExt as _;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bep/identity.json");
         let keys = load(&MemoryStore::default(), &[]).unwrap();
         let identity = Identity::of(&keys);
         std::fs::create_dir(dir.path().join("bep")).unwrap();
-        let target = dir.path().join("elsewhere");
-        symlink(&target, path.with_extension("json.new")).unwrap();
         identity.publish(&path).unwrap();
-        assert!(!target.exists());
 
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);

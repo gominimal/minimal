@@ -2904,7 +2904,7 @@ fn switch_rows_of(
     let mut seen: HashMap<String, u8> = HashMap::new();
     let mut switch_rows = Vec::with_capacity(rows.len());
     for record in rows {
-        let own = crate::box_registry::canonical_box_name(&record.name());
+        let own = zoneanswerer::names::canonical_box_name(&record.name());
         let mut names = Vec::with_capacity(record.declared_names().len() + 1);
         for name in
             std::iter::once(own.as_str()).chain(record.declared_names().iter().map(String::as_str))
@@ -3198,14 +3198,7 @@ fn canonical_control_request(verb: ControlVerb, body: &[u8]) -> Vec<u8> {
         ControlVerb::Unexpose => "/services/forwarder/unexpose",
         ControlVerb::DnsAdd => "/services/dns/add",
     };
-    let mut request = format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    request.extend_from_slice(body);
-    request
+    switch::control::request_bytes(path, body)
 }
 
 /// Built from the checked listener and the probe's own constants, so gvproxy sees exactly what
@@ -7043,7 +7036,7 @@ mod tests {
     use tracing::Instrument as _;
 
     use boxes::EgressPolicy;
-    use boxes::core::egress::{DropReason, FrameVerdict, Ipv4Cidr};
+    use boxes::core::egress::{DropReason, Ipv4Cidr};
     use switch::SwitchSubnet;
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -7789,6 +7782,61 @@ mod tests {
                 "the kernel's DNS table admits no address the answers did not name: {logged}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn allowed_xn_name_resolves_and_connects_outside_vm() {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(
+            BoxRegistration::new("weather", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
+                .with_admitted_ports([8080])
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: Some(vec![boxes::IpProto::Tcp]),
+                    allow_subnets: Some(Vec::new()),
+                    allow_dns_hosts: Some(vec!["xn--bcher-kva.example".to_string()]),
+                    deny_subnets: None,
+                }),
+        );
+        let mut h = gate_over(registry).await;
+
+        let query = query_from(Ipv4Addr::from(LEASE), 40000, "XN--Bcher-kva.Example.");
+        send_frame(&mut h.guest, &query).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            query,
+            "the query for the allowed xn-- name reaches the switch, byte for byte"
+        );
+        let answer = Ipv4Addr::new(93, 184, 216, 44);
+        let reply = answer_toward(
+            Ipv4Addr::from(LEASE),
+            40000,
+            "xn--bcher-kva.example.",
+            answer,
+        );
+        send_frame(&mut h.switch, &reply).await;
+        assert_eq!(
+            expect_frame(&mut h.guest).await,
+            reply,
+            "the reply reaches the box in full"
+        );
+        wait_for_log(&h.log, "filled the box's host-side DNS admission table").await;
+        let logged = h.log.contents();
+        assert!(
+            kernel_admits(&h, LEASE, answer.octets()),
+            "the kernel's DNS table admits the address answered for the xn-- name: {logged}"
+        );
+
+        let connect = ipv4_frame(LEASE, 6, answer.octets(), 443);
+        send_frame(&mut h.guest, &connect).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            connect,
+            "the box's connection to the answered address reaches the switch"
+        );
+
+        let unanswered = ipv4_frame(LEASE, 6, [93, 184, 216, 45], 443);
+        send_frame(&mut h.guest, &unanswered).await;
+        expect_silence(&mut h.switch).await;
     }
 
     #[tokio::test]
@@ -13336,17 +13384,18 @@ mod tests {
             guest_verdict(&declared, None, &table, &baseline),
             Ok(GateAdmit::Row)
         ));
-        let rules = table
-            .by_source(LEASE)
-            .expect("the published box's row is held")
-            .egress()
-            .clone();
         assert!(
-            matches!(
-                boxes::core::egress::verdict(&boxes::core::egress::summarize(&declared), &rules),
-                FrameVerdict::Admit
-            ),
-            "the shared verdict admits what the gate admits"
+            table.by_source(LEASE).is_some(),
+            "the published box's row is held"
+        );
+        // The row's whole rules decide, not its subnets alone: UDP to the same declared
+        // destination falls to the row's TCP-only protocol rule.
+        let undeclared_proto = summarize(&ipv4_frame(LEASE, 17, [10, 1, 2, 3], 80));
+        assert_eq!(
+            guest_verdict(&undeclared_proto, None, &table, &baseline),
+            Err(GateDrop::Verdict(DropReason::UndeclaredProtocol {
+                proto: 17
+            }))
         );
         let undeclared = summarize(&ipv4_frame(LEASE, 6, [203, 0, 113, 7], 443));
         assert_eq!(
@@ -13517,17 +13566,25 @@ mod tests {
             }
         }
 
-        let registry = BoxRegistry::new(SUBNET);
-        tcp_box(&registry, "web", LEASE, vec!["10.0.0.0/8".to_string()]);
         // db's subnet is TEST-NET-1, outside RFC 1918, so the infrastructure rule never decides a
         // spoof aimed at it before the row's rules.
-        tcp_box(
-            &registry,
-            "db",
-            [100, 64, 0, 10],
-            vec!["192.0.2.0/24".to_string()],
-        );
-        tcp_box(&registry, "locked", [100, 64, 0, 11], vec![]);
+        let declarations: [(&str, [u8; 4], &[&str]); 3] = [
+            ("web", LEASE, &["10.0.0.0/8"]),
+            ("db", [100, 64, 0, 10], &["192.0.2.0/24"]),
+            ("locked", [100, 64, 0, 11], &[]),
+        ];
+        let declare = |registry: &BoxRegistry, (name, lease, subnets): (&str, [u8; 4], &[&str])| {
+            tcp_box(
+                registry,
+                name,
+                lease,
+                subnets.iter().map(|s| (*s).to_string()).collect(),
+            );
+        };
+        let registry = BoxRegistry::new(SUBNET);
+        for declaration in declarations {
+            declare(&registry, declaration);
+        }
         registry.register_node_namespace(7654);
         let table = registry.table();
         let baseline = NodePlaneBaseline::built_in(SUBNET);
@@ -13746,7 +13803,15 @@ mod tests {
                         Ipv4Addr::from(attempt.src),
                     )
                 });
-                let summary = sent(&ipv4_frame(
+                // A registry holding the source's row alone: an admit there is that row's own.
+                let own = BoxRegistry::new(SUBNET);
+                for declaration in declarations
+                    .iter()
+                    .filter(|(_, lease, _)| *lease == attempt.src)
+                {
+                    declare(&own, *declaration);
+                }
+                let frame = sent(&ipv4_frame(
                     attempt.src,
                     attempt.proto,
                     attempt.dst,
@@ -13754,11 +13819,8 @@ mod tests {
                 ));
                 assert!(
                     matches!(
-                        boxes::core::egress::verdict(
-                            &boxes::core::egress::summarize(&summary),
-                            record.egress()
-                        ),
-                        FrameVerdict::Admit
+                        guest_verdict(&frame, None, &own.table(), &baseline),
+                        Ok(GateAdmit::Row)
                     ),
                     "the admit of {}:{} from {} is not the source's own row's \
                      decision: {}'s row does not admit it",
@@ -16384,7 +16446,10 @@ mod tests {
         );
         for (port, holder) in [
             (7654, "the hostname proxy"),
-            (crate::net::answerer::DEFAULT_ANSWERER_PORT, "the answerer"),
+            (
+                zoneanswerer::answerer::DEFAULT_ANSWERER_PORT,
+                "the answerer",
+            ),
             (switch::bep_host::PROXY_PORT, "the Box Egress Proxy"),
         ] {
             let at_listener = NodePlaneBaseline::built_in(SUBNET)
@@ -16886,7 +16951,7 @@ mod tests {
     fn host_exposure_on_minimal_listener_port_refused() {
         let (log, _guard) = capture_log();
         let drawn = 41234;
-        let answerer = crate::net::answerer::DEFAULT_ANSWERER_PORT;
+        let answerer = zoneanswerer::answerer::DEFAULT_ANSWERER_PORT;
         let proxy = switch::bep_host::PROXY_PORT;
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");

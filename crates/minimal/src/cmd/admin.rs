@@ -335,109 +335,13 @@ fn ignore_broken_pipe(result: std::io::Result<u64>) -> std::io::Result<u64> {
     }
 }
 
-/// Not gated behind `remote-access`: the `min bug` diagnostic bundle captures this path whether
-/// or not the mesh commands are compiled in.
+/// The mesh enrolment file, which the `min bug` diagnostic bundle captures when it exists.
 pub fn mesh_enrolment_path(global: &GlobalArgs) -> PathBuf {
     let base = match &global.minimal_dir {
         Some(dir) => dir.clone(),
         None => config::resolve_minimal_config_dir(global),
     };
     base.join("mesh-enrolment")
-}
-
-#[cfg(feature = "remote-access")]
-pub async fn cmd_mesh_status(global: &GlobalArgs) -> Result<(), anyhow::Error> {
-    ensure_daemon(global)?;
-
-    let mut client = connect_daemon(global).await?;
-
-    use minimald_rpc::GetMeshStatus;
-    let resp = client
-        .oneshot_rpc::<GetMeshStatus>(())
-        .await
-        .context("GetMeshStatus RPC failed")?;
-
-    if !resp.configured {
-        println!("No WireGuard mesh is configured on this minimald.");
-        return Ok(());
-    }
-
-    println!(
-        "public key:  {}",
-        resp.own_public_key.as_deref().unwrap_or("-")
-    );
-    if resp.advertised_subnets.is_empty() {
-        println!("advertised:  (none)");
-    } else {
-        println!("advertised:  {}", resp.advertised_subnets.join(", "));
-    }
-
-    if resp.peers.is_empty() {
-        println!("peers:       (none)");
-        return Ok(());
-    }
-
-    println!("peers:");
-    println!("  {:<20}  {:<46}  LAST HANDSHAKE", "NAME", "PUBLIC KEY");
-    for p in &resp.peers {
-        let handshake = match p.last_handshake_secs {
-            Some(secs) => format!("{secs}s ago"),
-            None => "never".to_string(),
-        };
-        println!("  {:<20}  {:<46}  {handshake}", p.name, p.public_key);
-    }
-
-    Ok(())
-}
-
-#[cfg(feature = "remote-access")]
-pub fn cmd_mesh_join(global: &GlobalArgs, args: MeshJoinArgs) -> Result<(), anyhow::Error> {
-    // Checked here so that a typo never puts a bad enrolment on disk for a later reader.
-    let Some((host, port)) = args.address.rsplit_once(':') else {
-        bail!("mesh join address must be host:port, e.g. mesh.example.com:51820")
-    };
-    if host.is_empty() || port.parse::<u16>().map(|p| p == 0).unwrap_or(true) {
-        bail!("mesh join address must include a non-empty host and a valid non-zero port");
-    }
-
-    let path = mesh_enrolment_path(global);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    std::fs::write(&path, format!("{}\n", args.address))
-        .with_context(|| format!("writing {}", path.display()))?;
-
-    println!(
-        "Recorded mesh enrolment for {} at {}.",
-        args.address,
-        path.display()
-    );
-    println!();
-    println!("v1 uses manual key exchange. To complete the join:");
-    println!("  1. Run `min mesh status` on the remote host to read its public key.");
-    println!("  2. Add this machine's WireGuard public key to the remote minimald's peers.");
-    println!("  3. Add the remote's public key and endpoint to this machine's mesh config.");
-    Ok(())
-}
-
-#[cfg(feature = "remote-access")]
-pub fn cmd_mesh_leave(global: &GlobalArgs) -> Result<(), anyhow::Error> {
-    let path = mesh_enrolment_path(global);
-    match std::fs::remove_file(&path) {
-        Ok(()) => {
-            println!(
-                "Left the mesh; removed local enrolment at {}.",
-                path.display()
-            );
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            println!("No local mesh enrolment to remove.");
-            Ok(())
-        }
-        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
-    }
 }
 
 #[cfg(debug_assertions)]

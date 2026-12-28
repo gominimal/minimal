@@ -15,6 +15,8 @@ use hickory_proto::op::{Message, MessageType, OpCode};
 use hickory_proto::rr::{DNSClass, Name, RecordType};
 use hickory_proto::serialize::binary::BinEncodable;
 
+use boxes::core::dns_name;
+
 use crate::box_registry::BoxRecord;
 
 #[cfg(test)]
@@ -36,17 +38,16 @@ pub(crate) fn question_of(datagram: &[u8]) -> Option<(String, u16)> {
     Some((question_name(question.name()), id))
 }
 
-/// ASCII-lowercased with the root dot stripped, as the in-VM gate matches names.
+/// A name written as text, such as an allow list entry, in the ASCII form every gate matches
+/// names in: `xn--bcher-kva.example` for `Xn--Bcher-kva.Example.`.
 pub(crate) fn normalized(name: &str) -> String {
-    let lowered = name.to_ascii_lowercase();
-    lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
+    dns_name::ascii_form_of(name)
 }
 
-/// The ASCII spelling keeps an internationalized label in the `xn--` form a declared name is
-/// written in. The library's printed form shows such a label in Unicode, which no declared name
-/// equals.
+/// A question's name in the same ASCII form, read from its wire labels. `Name`'s `Display`
+/// decodes an `xn--` label to Unicode, so it is never read here.
 fn question_name(name: &Name) -> String {
-    normalized(&name.to_ascii())
+    dns_name::ascii_form(name.iter())
 }
 
 /// Whether `name` has at least one label below the apex, whose last two labels are exactly the
@@ -158,8 +159,7 @@ pub(crate) fn unmatched_question(
             .is_some_and(|wire| payload.get(at..at + wire.len()) == Some(wire.as_slice()));
         let passes = plain
             && question.query_class() == DNSClass::IN
-            && (declared.iter().any(|host| normalized(host) == name)
-                || names_in_zone(question.name()));
+            && (dns_name::list_holds(declared, &name) || names_in_zone(question.name()));
         if !passes {
             return Some((name, Some(question.query_type())));
         }

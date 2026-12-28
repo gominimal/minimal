@@ -189,6 +189,21 @@ pub open spec fn plan_sound(plan: IdPlan, identity: Identity, authority: Authori
     &&& (line_maps_onto(plan.uid_map, 0) ==> authority.may_set_file_capabilities)
 }
 
+/// The first id of the range of the box in `slot`.
+pub open spec fn slot_range_base(slot: int) -> int {
+    (slot + 1) * 65536
+}
+
+/// I7: the ranges of two slots share no id.
+pub proof fn lemma_the_ranges_of_two_slots_share_no_id(a: int, b: int)
+    requires
+        a != b,
+    ensures
+        slot_range_base(a) + 65536 <= slot_range_base(b) || slot_range_base(b) + 65536
+            <= slot_range_base(a),
+{
+}
+
 } // verus!
 
 /// One line of a `uid_map` or `gid_map`: `count` ids starting at `inside`
@@ -658,9 +673,111 @@ pub fn plan_ids(identity: Identity, authority: Authority<'_>) -> Result<IdPlan, 
     }
 }
 
+/// How many ids a box's range of its own holds: its root, the box user and
+/// the overflow ids are among inside ids `0..65536`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const RANGE_LEN: u32 = 65_536;
+
+/// How many slots have a range: the last one's ends below 4294967295.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const RANGE_SLOTS: u32 = 65_534;
+
+/// The range of ids a daemon gives the box in `slot`, as the `base` and
+/// `len` of an [`Identity::Range`]. A daemon that keeps each live box in a
+/// slot of its own gives no two of them an id in common.
+///
+/// THEOREM I7: the ranges of two slots share no id, no range holds id 0,
+/// and none reaches 4294967295. A slot has a range exactly when it is below
+/// [`RANGE_SLOTS`]. Whether the daemon may write a range is [`plan_ids`]'s
+/// to say (I5), and that no two live boxes share a slot is the daemon's.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result is Some <==> slot < RANGE_SLOTS,
+        match result {
+            Some((base, len)) => {
+                &&& base == slot_range_base(slot as int)
+                &&& len == RANGE_LEN
+                &&& base != 0
+                &&& base + len <= u32::MAX
+            },
+            None => true,
+        },
+))]
+#[must_use]
+pub fn range_of_slot(slot: u32) -> Option<(u32, u32)> {
+    if slot >= RANGE_SLOTS {
+        return None;
+    }
+    Some(((slot + 1) * RANGE_LEN, RANGE_LEN))
+}
+
+/// Whether `slot` is one of `taken`.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result == taken@.contains(slot),
+))]
+fn is_taken(taken: &[u32], slot: u32) -> bool {
+    let mut at = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            at <= taken.len(),
+            forall|i: int| 0 <= i < at ==> #[trigger] taken@[i] != slot,
+        decreases
+            taken.len() - at,
+    ))]
+    while at < taken.len() {
+        if taken[at] == slot {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// The lowest slot that is none of `taken`, the slots of a daemon's live
+/// boxes; `None` when every slot is taken.
+///
+/// THEOREM I8: the slot given is below [`RANGE_SLOTS`] and is none of
+/// `taken`, every slot below it is one of them, and none is given only
+/// when every slot is taken. So a daemon that gives each new box the slot
+/// this names, over the slots of its live boxes, keeps each live box in a
+/// slot of its own, which is what I7 asks of it.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        match result {
+            Some(slot) => {
+                &&& slot < RANGE_SLOTS
+                &&& !taken@.contains(slot)
+                &&& forall|lower: u32| lower < slot ==> #[trigger] taken@.contains(lower)
+            },
+            None => forall|slot: u32| slot < RANGE_SLOTS ==> #[trigger] taken@.contains(slot),
+        },
+))]
+#[must_use]
+pub fn free_slot(taken: &[u32]) -> Option<u32> {
+    let mut slot = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            slot <= RANGE_SLOTS,
+            forall|lower: u32| lower < slot ==> #[trigger] taken@.contains(lower),
+        decreases
+            RANGE_SLOTS - slot,
+    ))]
+    while slot < RANGE_SLOTS {
+        if !is_taken(taken, slot) {
+            return Some(slot);
+        }
+        slot += 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Authority, Extent, IdError, Identity, MapLine, plan_ids};
+    use super::{
+        Authority, Extent, IdError, Identity, MapLine, RANGE_LEN, RANGE_SLOTS, free_slot, plan_ids,
+        range_of_slot,
+    };
 
     /// Every id but the one the kernel reads as no id.
     const EVERY_ID: [Extent; 1] = [Extent {
@@ -1102,11 +1219,54 @@ mod tests {
             }
         );
     }
+
+    /// I7: the ranges of neighbouring slots meet and do not overlap, the
+    /// first starts past id 0, the last ends below the id that is no id, a
+    /// slot past the last has none, and root of the first namespace is
+    /// planned each.
+    #[test]
+    fn each_slot_has_a_range_of_its_own() {
+        assert_eq!(range_of_slot(0), Some((65_536, RANGE_LEN)));
+        assert_eq!(range_of_slot(1), Some((131_072, RANGE_LEN)));
+        let (last, len) = range_of_slot(RANGE_SLOTS - 1).unwrap();
+        assert_eq!(
+            u64::from(last) + u64::from(len),
+            u64::from(u32::MAX) - 65_535
+        );
+        assert_eq!(range_of_slot(RANGE_SLOTS), None);
+        assert_eq!(range_of_slot(u32::MAX), None);
+        for slot in [0, 1, 1000, RANGE_SLOTS - 1] {
+            let (base, len) = range_of_slot(slot).unwrap();
+            let range = Identity::Range {
+                box_uid: 1000,
+                box_gid: 1000,
+                base,
+                len,
+                daemon_uid: 0,
+                daemon_gid: 0,
+            };
+            assert_eq!(plan_ids(range, ROOT).unwrap().box_kernel_uid, base + 1000);
+        }
+    }
+
+    /// I8: the lowest slot no live box holds is given, in whatever order
+    /// the held ones are named, and a slot that was freed is given again.
+    #[test]
+    fn the_lowest_free_slot_is_given() {
+        assert_eq!(free_slot(&[]), Some(0));
+        assert_eq!(free_slot(&[0, 1, 3]), Some(2));
+        assert_eq!(free_slot(&[3, 1, 0, 2]), Some(4));
+        assert_eq!(free_slot(&[1, 2]), Some(0));
+        assert_eq!(free_slot(&[0, 0, RANGE_SLOTS, u32::MAX]), Some(1));
+    }
 }
 
 #[cfg(kani)]
 mod kani_proofs {
-    use super::{Authority, Extent, Identity, MapLine, plan_ids};
+    use super::{
+        Authority, Extent, Identity, MapLine, RANGE_LEN, RANGE_SLOTS, free_slot, plan_ids,
+        range_of_slot,
+    };
 
     /// I3 for one line: it covers at least one id, and on neither side does
     /// it reach 4294967295.
@@ -1300,5 +1460,45 @@ mod kani_proofs {
                 "a range in the second extent of a namespace's root is planned"
             );
         }
+    }
+
+    /// I7 for every two slots: each has a range exactly when it is below
+    /// the count of slots, and two ranges share no id, hold no id 0 and end
+    /// below 4294967295.
+    #[kani::proof]
+    fn the_ranges_of_two_slots_share_no_id() {
+        let (a, b): (u32, u32) = (kani::any(), kani::any());
+        kani::assume(a != b);
+        assert!(range_of_slot(a).is_some() == (a < RANGE_SLOTS));
+        if let (Some((first, len)), Some((second, other))) = (range_of_slot(a), range_of_slot(b)) {
+            let (first, second) = (u64::from(first), u64::from(second));
+            assert!(len == RANGE_LEN && other == RANGE_LEN);
+            assert!(first != 0 && second != 0);
+            assert!(first + u64::from(len) <= u64::from(u32::MAX));
+            assert!(first + u64::from(len) <= second || second + u64::from(other) <= first);
+        }
+        kani::cover!(
+            a == RANGE_SLOTS - 1 && range_of_slot(a).is_some(),
+            "the last slot has a range"
+        );
+    }
+
+    /// I8 for any three live boxes: a slot is given, it is none of theirs
+    /// and has a range, and every slot below it is one of theirs.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn the_slot_given_is_no_live_boxs() {
+        let taken: [u32; 3] = kani::any();
+        let Some(slot) = free_slot(&taken) else {
+            panic!("three boxes hold every slot");
+        };
+        assert!(range_of_slot(slot).is_some());
+        assert!(taken[0] != slot && taken[1] != slot && taken[2] != slot);
+        let mut lower = 0;
+        while lower < slot {
+            assert!(taken[0] == lower || taken[1] == lower || taken[2] == lower);
+            lower += 1;
+        }
+        kani::cover!(slot == 3, "the slot past three live boxes is given");
     }
 }

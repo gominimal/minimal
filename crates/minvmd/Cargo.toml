@@ -18,7 +18,7 @@ libkrun = []
 # `minimal` CLI's tests — can serve a real control socket whose registrations
 # get an address without a running zone answerer. No production code should
 # depend on this.
-test-support = []
+test-support = ["zoneanswerer/test-support"]
 
 [dependencies]
 anyhow.workspace = true
@@ -70,15 +70,14 @@ netcore.workspace = true
 # `net`, with the Box Egress Proxy's host-side stack peer (`switch::bep_host`,
 # NET-132) that `net` starts beside the switch.
 switch = { workspace = true, features = ["stack-peer"] }
-# The DNS wire format the host zone answerer (`net::answerer`) decodes
-# queries and encodes replies in — the same library the native daemon's
-# answerer uses, so the two agree on the wire by construction. Also the DNS
-# wire parsing for the host-side DNS admission table (`net::dns_pins`,
-# NET-081 deciding NET-066/067 outside the VM): the replies the gate's
-# ingress leg observes on their way to a box are pinned only by reading
-# them. The same parser minimald's in-VM gate reads, so both legs pin from
-# the same wire.
+# The DNS wire parsing for the host-side DNS admission table (`net::dns_pins`):
+# the replies the gate's ingress leg observes on their way to a box are pinned
+# only by reading them. The same parser minimald's in-VM gate reads, so both
+# legs pin from the same wire.
 hickory-proto.workspace = true
+# The host's name service, which this daemon hosts until one is installed, and
+# the box-name and socket helpers it shares with it.
+zoneanswerer.workspace = true
 # Async gvproxy switch supervision in `net`: the background exit-detection task
 # and the async `stop()` teardown run on the tokio runtime the networking layer
 # mandates (no blocking I/O in async context).
@@ -104,6 +103,9 @@ vmhost.workspace = true
 bep = { path = "../bep", default-features = false }
 
 [dev-dependencies]
+# The answerer's address hand-out without a running name service, for the
+# control socket's tests.
+zoneanswerer = { workspace = true, features = ["test-support"] }
 camino.workspace = true
 serial_test.workspace = true
 sha2.workspace = true

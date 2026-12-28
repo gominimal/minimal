@@ -1,6 +1,6 @@
 [package]
 name = "minimald-rpc"
-description = "The client/daemon wire contract: minimald's oneshot SSH RPC request/response types, the tagged exec-channel vocabulary, and the task-env and trace propagation keys. Transport-free (no russh, no tokio); the one contract both min and minimald build against."
+description = "The client/daemon wire contract: minimald's oneshot SSH RPC request/response types, the tagged exec-channel vocabulary, and the task-env and trace propagation keys, and the one JSON-value-per-line reader and writer of the control sockets. Transport-free (no russh; tokio only behind the `tokio` feature, for the async line reader and writer); the one contract both min and minimald build against."
 rust-version.workspace = true
 version = "0.0.1"
 edition.workspace = true
@@ -17,6 +17,14 @@ serde.workspace = true
 serde_json_lenient.workspace = true
 
 boxes.workspace = true
+# The async line reader and writer, for callers on a tokio socket.
+tokio = { workspace = true, optional = true }
+
+[features]
+tokio = ["dep:tokio"]
+
+[dev-dependencies]
+tokio.workspace = true
 
 [lints]
 workspace = true

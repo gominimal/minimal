@@ -175,9 +175,14 @@ pub(crate) async fn re_read_classifier_fact(
         // An unplaced native daemon places no box and so refuses none, so its unreadable probe is
         // re-spelled as its placement. The placement is read once, before the probe.
         let unplaced = !guest && crate::net::classifier::daemon_unplaced(&root);
-        let decision = crate::net::classifier::decide(&root, mountinfo.as_deref(), guest, || {
-            classifier_reading(&root, guest)
-        })
+        let resolv_conf = crate::net::classifier::host_resolv_conf();
+        let decision = crate::net::classifier::decide(
+            &root,
+            mountinfo.as_deref(),
+            guest,
+            &resolv_conf,
+            || classifier_reading(&root, guest),
+        )
         .over_daemon_placement(guest, unplaced);
         set_host_ip_enforcement_fact(&decision);
         (mountinfo, decision)
@@ -240,6 +245,12 @@ pub async fn read_fact_and_watch_placement(
     read: impl FnOnce(),
 ) -> Option<tokio::task::JoinHandle<()>> {
     let at_reading = if in_guest { None } else { own_cgroup() };
+    // A guest table records no DNS servers, so comparing it with the guest's resolv.conf says nothing.
+    // A native table records the host's DNS servers, so it is compared with the host's resolv.conf.
+    if !in_guest {
+        let resolv_conf = crate::net::classifier::host_resolv_conf();
+        crate::net::classifier::log_installed_rules(&root, &resolv_conf);
+    }
     read();
     let at_reading = at_reading?;
     *FACT_CGROUP.lock().await = Some(at_reading);
@@ -703,12 +714,46 @@ pub(super) fn supervisor_placement_refusal(cause: &std::io::Error) -> std::io::E
 /// an unrelated process by now, so the box has no processes and a stop
 /// signals nothing. The daemon spawns every supervisor itself, so a process
 /// with another parent is never the box's supervisor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoxProcesses {
     /// The box's container supervisor.
     root: u32,
     /// Where the box's processes are.
     scope: ProcessScope,
+    /// The box's PID namespace, held open, where the box has one.
+    held: Option<HeldNamespace>,
+}
+
+/// A PID namespace, held open. The kernel gives the inode number of a
+/// namespace that is gone to the next one made, and gives it to none while
+/// the namespace is held: the `(device, inode)` read from this file names
+/// this namespace alone for as long as the file is open.
+#[derive(Debug, Clone)]
+struct HeldNamespace {
+    _file: std::sync::Arc<std::fs::File>,
+}
+
+impl PartialEq for HeldNamespace {
+    /// The `(device, inode)` beside it names the namespace.
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for HeldNamespace {}
+
+/// Opens the namespace `link` points at: its `(device, inode)`, read from
+/// the open file, and the file that holds it.
+fn hold_namespace(link: &std::path::Path) -> Option<((u64, u64), HeldNamespace)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let file = std::fs::File::open(link).ok()?;
+    let metadata = file.metadata().ok()?;
+    Some((
+        (metadata.dev(), metadata.ino()),
+        HeldNamespace {
+            _file: std::sync::Arc::new(file),
+        },
+    ))
 }
 
 /// Where a box's processes are, as `BoxProcesses::of_container` found them.
@@ -718,6 +763,9 @@ enum ProcessScope {
     Namespace((u64, u64)),
     /// The supervisor and its descendants, in the daemon's own namespace.
     Tree,
+    /// The one process `root`: the shim of an in-box task run. Its command
+    /// is a process of the box, which the shim ends when it is signalled.
+    Alone,
     /// No process: the supervisor is not this daemon's child, or its
     /// namespace could not be read.
     Gone,
@@ -736,15 +784,18 @@ impl BoxProcesses {
             return Self {
                 root,
                 scope: ProcessScope::Gone,
+                held: None,
             };
         }
         let own = namespace_id(std::path::Path::new("/proc/self/ns/pid"));
-        let boxed = namespace_id(std::path::Path::new(&format!(
+        let boxed = hold_namespace(std::path::Path::new(&format!(
             "/proc/{root}/ns/pid_for_children"
         )));
-        let scope = match (boxed, own) {
-            (Some(boxed), Some(own)) if boxed != own => ProcessScope::Namespace(boxed),
-            (Some(_), Some(_)) => ProcessScope::Tree,
+        let (scope, held) = match (boxed, own) {
+            (Some((boxed, held)), Some(own)) if boxed != own => {
+                (ProcessScope::Namespace(boxed), Some(held))
+            }
+            (Some(_), Some(_)) => (ProcessScope::Tree, None),
             _ => {
                 // A pid whose namespace is not confirmed is never signalled:
                 // the kernel can reuse a reaped supervisor's pid.
@@ -752,10 +803,27 @@ impl BoxProcesses {
                     container_pid = root,
                     "stop: the container supervisor was already reaped; no process to signal"
                 );
-                ProcessScope::Gone
+                (ProcessScope::Gone, None)
             }
         };
-        Self { root, scope }
+        Self { root, scope, held }
+    }
+
+    /// The one process `root`, a child of this daemon: the shim of an in-box
+    /// task run. `/proc/<root>/ns/pid_for_children` names the box's PID
+    /// namespace once the shim has joined it, so [`Self::of_container`]
+    /// would take every process of the box for the shim's.
+    pub(crate) fn of_shim(root: u32) -> Self {
+        let scope = if parent_of(root) == Some(std::process::id()) {
+            ProcessScope::Alone
+        } else {
+            ProcessScope::Gone
+        };
+        Self {
+            root,
+            scope,
+            held: None,
+        }
     }
 
     /// Whether `pid` is still one of the box's processes, read again from
@@ -764,7 +832,7 @@ impl BoxProcesses {
     /// `scanned`, the processes that scan found.
     fn still_holds(&self, pid: i32, scanned: &[i32]) -> bool {
         match self.scope {
-            ProcessScope::Gone => false,
+            ProcessScope::Gone | ProcessScope::Alone => false,
             ProcessScope::Namespace(namespace) => {
                 namespace_id(std::path::Path::new(&format!("/proc/{pid}/ns/pid")))
                     == Some(namespace)
@@ -774,6 +842,45 @@ impl BoxProcesses {
                 .and_then(parent_of)
                 .and_then(|parent| i32::try_from(parent).ok())
                 .is_some_and(|parent| parent != pid && scanned.contains(&parent)),
+        }
+    }
+
+    /// The processes of a box launched by the box launcher: the PID
+    /// namespace its first process `first` runs in, as long as `first` is
+    /// still the child of its supervisor `supervisor` (a pid the kernel gave
+    /// to another process fails that check). The supervisor stays outside
+    /// the namespace, so it is not one of them, and a command that joined
+    /// the box from outside is. Where `first` is gone, no longer the
+    /// supervisor's child, or shares this daemon's namespace, the box is
+    /// what [`Self::of_container`] finds from the supervisor.
+    ///
+    /// The namespace is read from the first process's `ns/pid`, the one it
+    /// runs in, which never changes. Its `pid_for_children` names the same
+    /// namespace only until the process unshares a PID namespace for its own
+    /// children, as a program that makes a nested sandbox may; from then on
+    /// a stop read through it would signal what is inside the nested one and
+    /// miss the rest of the box.
+    pub(crate) fn of_box(first: u32, supervisor: u32) -> Self {
+        let own = namespace_id(std::path::Path::new("/proc/self/ns/pid"));
+        // Held first, then read as the supervisor's child: a process that
+        // took a reaped first process's pid is not the supervisor's child.
+        let boxed = hold_namespace(std::path::Path::new(&format!("/proc/{first}/ns/pid")))
+            .filter(|_| parent_of(first) == Some(supervisor));
+        match (boxed, own) {
+            (Some((boxed, held)), Some(own)) if boxed != own => Self {
+                root: first,
+                scope: ProcessScope::Namespace(boxed),
+                held: Some(held),
+            },
+            _ => {
+                tracing::debug!(
+                    first,
+                    supervisor,
+                    "stop: the box's first process is gone or not its supervisor's child; \
+                     the box is read from its supervisor"
+                );
+                Self::of_container(supervisor)
+            }
         }
     }
 
@@ -790,6 +897,11 @@ impl BoxProcesses {
                 .filter(|pid| is_live(*pid))
                 .collect(),
             ProcessScope::Tree => tree_pids_reading(self.root, children_of),
+            ProcessScope::Alone => i32::try_from(self.root)
+                .ok()
+                .filter(|root| is_live(*root))
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -899,28 +1011,60 @@ fn is_live(pid: i32) -> bool {
         .is_some_and(|state| !matches!(state, 'Z' | 'X' | 'x'))
 }
 
+/// Which of a process's PID namespace links names its box's namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamespaceLink {
+    /// `ns/pid_for_children`: the namespace the process's children run in.
+    /// hakoniwa's supervisor stays outside the box's namespace and makes its
+    /// children in it, so this link of the supervisor is the box's.
+    ForChildren,
+    /// `ns/pid`: the namespace the process itself runs in. The box
+    /// launcher's first process is pid 1 of the box's namespace, so this link
+    /// of it is the box's, and it never changes. Its `pid_for_children`
+    /// would be the box's too only until the process unshared a PID
+    /// namespace for its own children, as a program that makes a nested
+    /// sandbox may; from then on it names that nested namespace.
+    Own,
+}
+
+impl NamespaceLink {
+    fn of(self, pid: u32) -> Option<(u64, u64)> {
+        let link = match self {
+            Self::ForChildren => "pid_for_children",
+            Self::Own => "pid",
+        };
+        namespace_id(std::path::Path::new(&format!("/proc/{pid}/ns/{link}")))
+    }
+}
+
 /// One host-address box's PID namespace, as its launch recorded it for the
 /// hostname proxy's owner lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BoxNamespace {
-    /// The box's container supervisor, a child of this daemon.
-    supervisor: u32,
-    /// The `(device, inode)` of the PID namespace the supervisor's children
-    /// run in: every process of the box.
+    /// The process the namespace was read from: hakoniwa's container
+    /// supervisor, whose children run in the box's namespace, or the box
+    /// launcher's first process of the box, which runs in it.
+    process: u32,
+    /// The parent `process` had when the box was launched, and must still
+    /// have: this daemon for hakoniwa's supervisor, the box launcher's
+    /// supervisor for the box's first process.
+    parent: u32,
+    /// Which of `process`'s namespace links the box's namespace was read
+    /// from, and is read from again at each lookup.
+    link: NamespaceLink,
+    /// The `(device, inode)` of the box's PID namespace: every process of the
+    /// box runs in it.
     namespace: (u64, u64),
 }
 
 impl BoxNamespace {
-    /// Whether the box still runs: its supervisor is still this daemon's
-    /// child, and its children's PID namespace is still the recorded one.
-    /// A supervisor that exited, or a pid the kernel gave to another
-    /// process, fails one of the two checks.
+    /// Whether the box still runs: `process` still has the parent it had,
+    /// and its namespace link still names the recorded namespace. A process
+    /// that exited, or a pid the kernel gave to another process, fails one
+    /// of the two checks.
     fn runs(&self) -> bool {
-        parent_of(self.supervisor) == Some(std::process::id())
-            && namespace_id(std::path::Path::new(&format!(
-                "/proc/{}/ns/pid_for_children",
-                self.supervisor
-            ))) == Some(self.namespace)
+        parent_of(self.process) == Some(self.parent)
+            && self.link.of(self.process) == Some(self.namespace)
     }
 }
 
@@ -933,15 +1077,24 @@ pub(crate) struct BoxNamespaces {
 }
 
 impl BoxNamespaces {
-    /// Records `namespace` as the PID namespace of box `id`, whose
-    /// supervisor is `supervisor`. A later launch of the same box replaces
-    /// the record.
-    fn record(&mut self, id: boxes::BoxId, supervisor: u32, namespace: (u64, u64)) {
+    /// Records `namespace` as the PID namespace of box `id`, read from
+    /// `process`'s `link`, `process` being the child of `parent`. A later
+    /// launch of the same box replaces the record.
+    fn record(
+        &mut self,
+        id: boxes::BoxId,
+        process: u32,
+        parent: u32,
+        link: NamespaceLink,
+        namespace: (u64, u64),
+    ) {
         self.by_box.retain(|_, recorded| recorded.runs());
         self.by_box.insert(
             id,
             BoxNamespace {
-                supervisor,
+                process,
+                parent,
+                link,
                 namespace,
             },
         );
@@ -986,18 +1139,34 @@ fn host_address_namespaces() -> std::sync::MutexGuard<'static, BoxNamespaces> {
 /// daemon's PID namespace (the test launcher's plain process) records
 /// nothing, because that namespace holds every process of the host. A
 /// namespace that cannot be read records nothing too.
+#[cfg(test)]
 pub(crate) fn record_host_address_box_namespace(id: boxes::BoxId, supervisor: u32) -> bool {
+    record_host_address_box_namespace_with(
+        id,
+        supervisor,
+        std::process::id(),
+        NamespaceLink::ForChildren,
+    )
+}
+
+/// Records box `id`'s namespace as `process`'s `link` names it, `process`
+/// being the child of `parent`; see [`record_host_address_box_namespace`].
+fn record_host_address_box_namespace_with(
+    id: boxes::BoxId,
+    process: u32,
+    parent: u32,
+    link: NamespaceLink,
+) -> bool {
     let own = namespace_id(std::path::Path::new("/proc/self/ns/pid"));
-    let boxed = namespace_id(std::path::Path::new(&format!(
-        "/proc/{supervisor}/ns/pid_for_children"
-    )));
+    let boxed = link.of(process);
     match (boxed, own) {
         (Some(boxed), Some(own)) if boxed != own => {
-            host_address_namespaces().record(id, supervisor, boxed);
+            host_address_namespaces().record(id, process, parent, link, boxed);
             crate::net::set_box_in_namespace(host_address_box_in_namespace);
             tracing::debug!(
                 session = %id,
-                supervisor,
+                process,
+                parent,
                 "recorded the host-address box's PID namespace for the hostname proxy's owner lookup"
             );
             true
@@ -1006,7 +1175,8 @@ pub(crate) fn record_host_address_box_namespace(id: boxes::BoxId, supervisor: u3
             host_address_namespaces().forget(id);
             tracing::debug!(
                 session = %id,
-                supervisor,
+                process,
+                parent,
                 "the host-address box has no PID namespace of its own to record"
             );
             false
@@ -1022,12 +1192,44 @@ pub(crate) fn require_host_address_box_namespace(
     id: boxes::BoxId,
     supervisor: u32,
 ) -> std::io::Result<()> {
-    if record_host_address_box_namespace(id, supervisor) {
+    require_host_address_box_namespace_with(
+        id,
+        supervisor,
+        std::process::id(),
+        NamespaceLink::ForChildren,
+    )
+}
+
+/// [`require_host_address_box_namespace`], for a box launched by the box
+/// launcher: its namespace is read from its first process `first`, which
+/// must still be the child of its supervisor `supervisor` at each lookup.
+/// The supervisor stays outside the box's PID namespace, so none of its own
+/// links is the box's. The first process is pid 1 of the box's namespace,
+/// and the link read is its `ns/pid`, never its `pid_for_children`, which
+/// names a nested namespace once the process unshares one for its children.
+pub(crate) fn require_host_address_box_namespace_of(
+    id: boxes::BoxId,
+    first: u32,
+    supervisor: u32,
+) -> std::io::Result<()> {
+    require_host_address_box_namespace_with(id, first, supervisor, NamespaceLink::Own)
+}
+
+/// Records box `id`'s namespace as `process`'s `link` names it, or refuses
+/// the launch; see [`require_host_address_box_namespace`].
+fn require_host_address_box_namespace_with(
+    id: boxes::BoxId,
+    process: u32,
+    parent: u32,
+    link: NamespaceLink,
+) -> std::io::Result<()> {
+    if record_host_address_box_namespace_with(id, process, parent, link) {
         return Ok(());
     }
     tracing::warn!(
         session = %id,
-        supervisor,
+        process,
+        parent,
         "refused the host-address box: no PID namespace of its own to record for the hostname proxy's owner lookup"
     );
     Err(std::io::Error::other(
@@ -1062,7 +1264,9 @@ fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<boxes::BoxId> 
 /// ([`TaskRun`]), so a stop waits for that delivery before it signals the box's own processes.
 #[derive(Debug, Default)]
 pub(crate) struct TaskContainers {
-    by_box: BTreeMap<(boxes::BoxId, u32), std::sync::Arc<std::os::fd::OwnedFd>>,
+    /// By run and supervisor pid. A reaped supervisor's pid can go to a process of another run while
+    /// the first run still holds its record, so the pid alone names no record.
+    by_run: BTreeMap<(TaskRunId, u32), (std::sync::Arc<std::os::fd::OwnedFd>, Recorded)>,
     stopping: BTreeMap<boxes::BoxId, usize>,
     /// The task runs under way, by box and run number. `true` for a run
     /// that a stop of its box overtook: it records no container again.
@@ -1078,6 +1282,20 @@ pub(crate) struct TaskRunId {
     run: u64,
 }
 
+/// What a record of [`TaskContainers`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recorded {
+    /// The supervisor of a container of its own.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no run starts a task container")
+    )]
+    Container,
+    /// The shim of a task that runs as a process of its box. A stop signals
+    /// the shim alone, and the shim ends its command's process group.
+    Shim,
+}
+
 impl TaskContainers {
     /// Records the task container `supervisor` of box `id`, pinned by
     /// `pidfd`. Refused, and nothing is recorded, while a stop of the box
@@ -1087,6 +1305,7 @@ impl TaskContainers {
         run: TaskRunId,
         supervisor: u32,
         pidfd: std::sync::Arc<std::os::fd::OwnedFd>,
+        recorded: Recorded,
     ) -> Result<(), TaskContainerRefused> {
         if self.stopping.contains_key(&run.id) {
             return Err(TaskContainerRefused::BoxStopping);
@@ -1094,7 +1313,7 @@ impl TaskContainers {
         if self.runs.get(&run) == Some(&true) {
             return Err(TaskContainerRefused::BoxStopped);
         }
-        self.by_box.insert((run.id, supervisor), pidfd);
+        self.by_run.insert((run, supervisor), (pidfd, recorded));
         // The run delivers an exit from now on, even once a stop has taken
         // this record: the stop waits for it.
         if self.runs.contains_key(&run) {
@@ -1106,7 +1325,7 @@ impl TaskContainers {
     /// Drops the record of task run `run`'s container `supervisor`, which
     /// was reaped. The run's exit stays pending until the run ends.
     fn forget(&mut self, run: TaskRunId, supervisor: u32) {
-        self.by_box.remove(&(run.id, supervisor));
+        self.by_run.remove(&(run, supervisor));
     }
 
     /// Ends task run `run`: its exit was delivered, or the run is gone.
@@ -1123,11 +1342,14 @@ impl TaskContainers {
 
     /// Takes every task container record of box `id`, so the stop that
     /// signals them cannot race a second take.
-    fn take(&mut self, id: boxes::BoxId) -> Vec<(u32, std::sync::Arc<std::os::fd::OwnedFd>)> {
+    fn take(
+        &mut self,
+        id: boxes::BoxId,
+    ) -> Vec<(u32, std::sync::Arc<std::os::fd::OwnedFd>, Recorded)> {
         let mut supervisors = Vec::new();
-        self.by_box.retain(|(boxed, supervisor), pidfd| {
-            if *boxed == id {
-                supervisors.push((*supervisor, std::sync::Arc::clone(pidfd)));
+        self.by_run.retain(|(run, supervisor), (pidfd, recorded)| {
+            if run.id == id {
+                supervisors.push((*supervisor, std::sync::Arc::clone(pidfd), *recorded));
                 false
             } else {
                 true
@@ -1158,7 +1380,7 @@ impl TaskContainers {
 
 /// The running boxes' task containers ([`TaskContainers`]).
 static TASK_CONTAINERS: std::sync::Mutex<TaskContainers> = std::sync::Mutex::new(TaskContainers {
-    by_box: BTreeMap::new(),
+    by_run: BTreeMap::new(),
     stopping: BTreeMap::new(),
     runs: BTreeMap::new(),
     exits_pending: BTreeMap::new(),
@@ -1238,9 +1460,9 @@ pub(crate) fn begin_task_run(id: boxes::BoxId) -> TaskRun {
 #[cfg(test)]
 pub(crate) fn task_containers_recorded(id: boxes::BoxId) -> usize {
     task_containers()
-        .by_box
+        .by_run
         .keys()
-        .filter(|(boxed, _)| *boxed == id)
+        .filter(|(run, _)| run.id == id)
         .count()
 }
 
@@ -1291,6 +1513,7 @@ pub(crate) enum TaskContainerRefused {
 /// kernel gives its pid to another process. A container with no pidfd is
 /// refused: a stop could only signal it by pid, which a reaped container
 /// may have left to another process.
+#[cfg(test)]
 pub(crate) fn record_task_container(
     run: TaskRunId,
     supervisor: u32,
@@ -1298,14 +1521,41 @@ pub(crate) fn record_task_container(
     record_task_container_opening(run, supervisor, pidfd_open)
 }
 
+/// Records `shim`, the shim of a command that task run `run` just started
+/// as a process of its box, so `min box stop` ends that command
+/// before the box's other processes. Refused as [`record_task_container`]
+/// is.
+///
+/// A stop signals the shim alone, through the pidfd opened here. The shim
+/// forwards the signal to its command's process group and ends that group
+/// after its grace period. No other process of the box is signalled at this
+/// step.
+pub(crate) fn record_task_shim(
+    run: TaskRunId,
+    shim: u32,
+) -> Result<TaskContainerRecord, TaskContainerRefused> {
+    let pidfd = pidfd_open(shim).map_err(TaskContainerRefused::Unpinned)?;
+    task_containers().record(run, shim, std::sync::Arc::new(pidfd), Recorded::Shim)?;
+    Ok(TaskContainerRecord {
+        run,
+        supervisor: shim,
+    })
+}
+
 /// [`record_task_container`], pinning `supervisor` with `open`.
+#[cfg(test)]
 pub(crate) fn record_task_container_opening(
     run: TaskRunId,
     supervisor: u32,
     open: impl FnOnce(u32) -> std::io::Result<std::os::fd::OwnedFd>,
 ) -> Result<TaskContainerRecord, TaskContainerRefused> {
     let pidfd = open(supervisor).map_err(TaskContainerRefused::Unpinned)?;
-    task_containers().record(run, supervisor, std::sync::Arc::new(pidfd))?;
+    task_containers().record(
+        run,
+        supervisor,
+        std::sync::Arc::new(pidfd),
+        Recorded::Container,
+    )?;
     Ok(TaskContainerRecord { run, supervisor })
 }
 
@@ -1452,23 +1702,14 @@ pub(crate) fn take_task_containers(id: boxes::BoxId) -> Vec<TaskContainer> {
     let taken = task_containers().take(id);
     taken
         .into_iter()
-        .map(|(supervisor, pidfd)| TaskContainer {
-            processes: BoxProcesses::of_container(supervisor),
+        .map(|(supervisor, pidfd, recorded)| TaskContainer {
+            processes: match recorded {
+                Recorded::Container => BoxProcesses::of_container(supervisor),
+                Recorded::Shim => BoxProcesses::of_shim(supervisor),
+            },
             pidfd,
         })
         .collect()
-}
-
-/// Pins the task container `supervisor` that a run just spawned and has not
-/// reaped, so the run itself can stop it, as a stop of the box does
-/// ([`TaskContainer::signal`]). The caller has not reaped `supervisor` yet,
-/// so the pidfd names that process for as long as the container is held.
-pub(crate) fn pin_task_container(supervisor: u32) -> std::io::Result<TaskContainer> {
-    let pidfd = pidfd_open(supervisor)?;
-    Ok(TaskContainer {
-        processes: BoxProcesses::of_container(supervisor),
-        pidfd: std::sync::Arc::new(pidfd),
-    })
 }
 
 /// The `(device, inode)` of process `pid`'s PID namespace, or `None` when
@@ -1495,7 +1736,13 @@ mod namespace_tests {
         )))
         .expect("the child's namespace is readable");
         let mut namespaces = BoxNamespaces::default();
-        namespaces.record(id, child.id(), namespace);
+        namespaces.record(
+            id,
+            child.id(),
+            std::process::id(),
+            NamespaceLink::ForChildren,
+            namespace,
+        );
         assert_eq!(namespaces.owner(namespace), Some(id));
         assert_eq!(namespaces.owner((0, 0)), None, "another namespace");
 
@@ -1505,7 +1752,13 @@ mod namespace_tests {
         assert!(namespaces.by_box.is_empty(), "the record dropped");
 
         // pid 1 is never this process's child.
-        namespaces.record(id, 1, namespace);
+        namespaces.record(
+            id,
+            1,
+            std::process::id(),
+            NamespaceLink::ForChildren,
+            namespace,
+        );
         assert_eq!(namespaces.owner(namespace), None);
 
         // A supervisor whose children share this process's namespace records
@@ -1517,6 +1770,94 @@ mod namespace_tests {
         assert!(!record_host_address_box_namespace(id, child.id()));
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    /// For the box launcher's boxes: a namespace read from a
+    /// process that is not this process's child, but its child's (the box's
+    /// first process, a child of the launcher's supervisor), names its box
+    /// while that process keeps its parent, and drops once it is gone.
+    #[test]
+    fn owner_by_pid_namespace_read_from_a_grandchild_drops_at_stop() {
+        use std::io::BufRead as _;
+
+        let id = boxes::BoxId::parse_str("00000000-0000-0000-0000-0000000000c3").unwrap();
+        // A stand-in supervisor whose one child stands in for the box's
+        // first process; it says the child's pid and waits for it.
+        let mut supervisor = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn a stand-in supervisor");
+        let mut line = String::new();
+        std::io::BufReader::new(supervisor.stdout.take().expect("its stdout"))
+            .read_line(&mut line)
+            .expect("the grandchild's pid");
+        let first: u32 = line.trim().parse().expect("a pid");
+        let namespace = namespace_id(std::path::Path::new(&format!("/proc/{first}/ns/pid")))
+            .expect("the grandchild's namespace is readable");
+        let mut namespaces = BoxNamespaces::default();
+        namespaces.record(id, first, supervisor.id(), NamespaceLink::Own, namespace);
+        assert_eq!(
+            namespaces.owner(namespace),
+            Some(id),
+            "a grandchild of this process still names its box"
+        );
+        assert_eq!(
+            namespaces.owner(namespace),
+            Some(id),
+            "and at the next lookup"
+        );
+
+        // The first process ends, and its supervisor with it.
+        // SAFETY: kill(2) with a pid this test spawned and SIGKILL.
+        unsafe { libc::kill(first.cast_signed(), libc::SIGKILL) };
+        supervisor.wait().unwrap();
+        assert_eq!(namespaces.owner(namespace), None, "the box stopped");
+        assert!(namespaces.by_box.is_empty(), "the record dropped");
+    }
+
+    /// A box launcher's box whose first process is gone, or is not its
+    /// supervisor's child, is read from the supervisor, as a hakoniwa box is.
+    #[test]
+    fn of_box_falls_back_to_the_supervisor_when_the_first_process_is_not_its_child() {
+        let mut supervisor = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut stranger = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        // Not the supervisor's child: the fallback.
+        assert_eq!(
+            BoxProcesses::of_box(stranger.id(), supervisor.id()),
+            BoxProcesses::of_container(supervisor.id())
+        );
+        stranger.kill().unwrap();
+        stranger.wait().unwrap();
+        // Gone: the fallback too.
+        assert_eq!(
+            BoxProcesses::of_box(stranger.id(), supervisor.id()),
+            BoxProcesses::of_container(supervisor.id())
+        );
+        supervisor.kill().unwrap();
+        supervisor.wait().unwrap();
+    }
+
+    // A reaped supervisor's pid can go to another run of the box while the first run still holds its
+    // record.
+    #[test]
+    fn a_task_record_drops_only_its_own_runs_entry() {
+        let id = boxes::BoxId::mint();
+        let (first, second) = (TaskRunId { id, run: 1 }, TaskRunId { id, run: 2 });
+        let pid = std::process::id();
+        let mut containers = TaskContainers::default();
+        for run in [first, second] {
+            let pidfd = std::sync::Arc::new(pidfd_open(pid).unwrap());
+            containers.record(run, pid, pidfd, Recorded::Shim).unwrap();
+        }
+        containers.forget(first, pid);
+        assert_eq!(containers.take(id).len(), 1, "the second run's shim");
     }
 
     /// A plain child shares this process's namespace, which is the case the launcher must refuse.
@@ -1539,6 +1880,191 @@ mod namespace_tests {
         assert!(
             !host_address_namespaces().by_box.contains_key(&id),
             "no record"
+        );
+    }
+}
+
+#[cfg(test)]
+mod rules_version_tests {
+    use super::refused_unenforced_host_address_box;
+    use crate::net::classifier::{
+        Cause, Decision, InstalledRules, Reading, advisory_text, decide_over, installed_rules,
+    };
+    use boxes::NetworkMode;
+    use sandbox::config::Verdict;
+
+    /// A stand-in cgroup2 mount with the tree's two subtrees delegated, and its mount table line.
+    fn delegated_tree() -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let scratch = tempfile::tempdir().expect("a temp dir standing in for the cgroup2 mount");
+        let mountpoint = scratch.path().join("cgroup");
+        let root = mountpoint.join("minimald.slice");
+        for verdict in [Verdict::Deny, Verdict::Allow] {
+            let subtree = root
+                .join(sandbox::classifier::BOXES_DIR)
+                .join(verdict.dir_name());
+            std::fs::create_dir_all(&subtree).expect("the step makes the subtree");
+            for file in ["cgroup.procs", "cgroup.threads", "cgroup.subtree_control"] {
+                std::fs::write(subtree.join(file), "").expect("the step delegates the subtree");
+            }
+        }
+        let mountinfo = format!(
+            "35 30 0:26 / {} rw,relatime shared:2 - cgroup2 cgroup2 rw,nsdelegate\n",
+            mountpoint.display()
+        );
+        (scratch, root, mountinfo)
+    }
+
+    fn launch_refusal(
+        decision: &crate::net::classifier::Decision,
+        verdict: Verdict,
+        placed: bool,
+    ) -> Option<String> {
+        refused_unenforced_host_address_box(
+            false,
+            NetworkMode::HostNet,
+            verdict,
+            placed,
+            Some(decision),
+        )
+    }
+
+    #[test]
+    fn host_address_box_starts_where_host_cannot_decide() {
+        let (_scratch, root, mountinfo) = delegated_tree();
+
+        // No table: the host cannot decide per box, and a host-address box of
+        // either verdict starts unplaced, as it did before the table existed.
+        assert_eq!(installed_rules(&root, ""), InstalledRules::Absent);
+        let undecided = decide_over(
+            &root,
+            Some(&mountinfo),
+            false,
+            "",
+            || panic!("a host without the table runs no probe"),
+            || unreachable!("a native host lists no table"),
+        );
+        assert_eq!(undecided.cause(), Some(Cause::StepNotInstalled));
+        for verdict in [Verdict::Deny, Verdict::Allow] {
+            assert_eq!(
+                launch_refusal(&undecided, verdict, false),
+                None,
+                "a host that cannot decide per box starts the {verdict:?} box"
+            );
+        }
+
+        // A table installed before the rules carried a version: it still
+        // decides per box, and every box starts as it did over it.
+        std::fs::create_dir(root.join(sandbox::classifier::TABLE_MARKER)).expect("the marker");
+        std::fs::create_dir(root.join("ct-mark-mask-0x30000000")).expect("the mask record");
+        assert_eq!(
+            installed_rules(&root, ""),
+            InstalledRules::OutOfDate { recorded: None }
+        );
+        let older = decide_over(
+            &root,
+            Some(&mountinfo),
+            false,
+            "",
+            || Reading::Refused(Vec::new()),
+            || unreachable!("a native host lists no table"),
+        );
+        assert!(
+            older.can_decide_per_box(),
+            "an older table decides per box: {older:?}"
+        );
+        assert_eq!(older.cause(), Some(Cause::RulesOutOfDate));
+        for verdict in [Verdict::Deny, Verdict::Allow] {
+            assert_eq!(
+                launch_refusal(&older, verdict, true),
+                None,
+                "an older table starts the placed {verdict:?} box"
+            );
+        }
+
+        std::fs::create_dir(root.join(format!(
+            "rules-version-{}",
+            crate::net::classifier::RULES_VERSION
+        )))
+        .expect("the version record");
+        assert_eq!(installed_rules(&root, ""), InstalledRules::Current);
+    }
+
+    #[test]
+    fn older_table_is_named_at_box_create() {
+        let _fact_window = crate::box_runtime::PROBE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ClearFact;
+        impl Drop for ClearFact {
+            fn drop(&mut self) {
+                crate::net::clear_host_ip_enforcement_fact();
+            }
+        }
+        let _clear = ClearFact;
+        let (_scratch, root, mountinfo) = delegated_tree();
+        std::fs::create_dir(root.join(sandbox::classifier::TABLE_MARKER)).expect("the marker");
+        std::fs::create_dir(root.join("ct-mark-mask-0x30000000")).expect("the mask record");
+        let older = decide_over(
+            &root,
+            Some(&mountinfo),
+            false,
+            "",
+            || Reading::Refused(Vec::new()),
+            || unreachable!("a native host lists no table"),
+        );
+        crate::net::set_host_ip_enforcement_fact(&older);
+        let fact = crate::net::host_ip_enforcement_fact();
+
+        // The create reply's advisory is built from the fact's cause, and the box still starts
+        // decided per box.
+        assert_eq!(fact.cause, Some(Cause::RulesOutOfDate));
+        assert!(fact.can_decide_per_box());
+        assert_eq!(
+            super::displayed_host_ip_enforcement(
+                false,
+                NetworkMode::HostNet,
+                Verdict::Allow,
+                &fact,
+                None,
+            ),
+            Some(minimald_rpc::HostIpEnforcement::PerBox)
+        );
+        let cause = fact.cause.expect("the fact carries the cause");
+        assert_eq!(
+            cause.install_command().as_deref(),
+            Some("min finalize-install")
+        );
+        let allow = boxes::EgressPolicy {
+            allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
+            ..boxes::EgressPolicy::deny_all()
+        };
+        assert_eq!(
+            advisory_text(cause, &allow),
+            "note: the box network rules on this machine are out of date, so this box can still \
+             reach link-local addresses, such as 169.254.169.254, and 100.64.0.0/10.\n  \
+             Update them: min finalize-install"
+        );
+        assert_eq!(
+            advisory_text(cause, &boxes::EgressPolicy::deny_all()),
+            "note: the box network rules on this machine are out of date.\n  \
+             Update them: min finalize-install"
+        );
+        assert_eq!(launch_refusal(&older, Verdict::Deny, true), None);
+
+        // A table at the current version whose recorded DNS servers no longer match is named
+        // the same way, with its own reason.
+        std::fs::create_dir(root.join(format!(
+            "rules-version-{}",
+            crate::net::classifier::RULES_VERSION
+        )))
+        .expect("the version record");
+        let moved = Decision::decided()
+            .over_installed_rules(&installed_rules(&root, "nameserver 169.254.169.253\n"));
+        assert!(moved.can_decide_per_box());
+        assert_eq!(moved.cause(), Some(Cause::DnsServersChanged));
+        assert!(
+            advisory_text(Cause::DnsServersChanged, &allow)
+                .contains("Update them: min finalize-install"),
         );
     }
 }

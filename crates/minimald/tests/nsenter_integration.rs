@@ -415,6 +415,258 @@ fn killing_the_shim_kills_the_injected_process() {
     );
 }
 
+/// A field of `/proc/<pid>/status`.
+fn status_field(pid: u32, field: &str) -> String {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap_or_else(|e| panic!("reading the status of {pid}: {e}"));
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+        .unwrap_or_else(|| panic!("no {field} in the status of {pid}"))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The launch of `argv`, its program by path first, in a box with the
+/// first slot's range of ids, as the box launcher makes one under a daemon
+/// that runs as root; and the range's base.
+fn ranged_launch(argv: &[&str]) -> (u32, boxlaunch::LaunchSpec) {
+    use std::ffi::OsStr;
+
+    let (base, len) = boxplan::ids::range_of_slot(0).expect("the first slot has a range");
+    let forbidden: Vec<u32> = sandbox::config::BOX_FORBIDDEN_CAPABILITIES
+        .iter()
+        .map(|capability| capability.number)
+        .collect();
+    // One instruction: every system call is allowed (`BPF_RET`,
+    // `SECCOMP_RET_ALLOW`).
+    let allow_all = [boxlaunch::Instruction {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: 0x7fff_0000,
+    }];
+    let argv: Vec<&OsStr> = argv.iter().map(OsStr::new).collect();
+    let spec = boxlaunch::LaunchSpec::new(
+        argv[0],
+        &argv,
+        &[],
+        sandbox::config::BOX_UID,
+        sandbox::config::BOX_GID,
+        boxlaunch::Confinement::new(&forbidden, &allow_all).expect("the confinement"),
+    )
+    .expect("the launch spec")
+    .with_id_range(base, len);
+    (base, spec)
+}
+
+/// A box with a range of ids, as the box launcher makes one under a daemon
+/// that runs as root, does not map the daemon's own id. A process injected
+/// into it execs with what the box's own program holds: the box user's ids
+/// as the range maps them, no supplementary group, no capability, the
+/// box's bounding set and `no_new_privs`. It still dies with its shim,
+/// though the id switch cleared the parent-death signal once.
+///
+/// Root only: no other user has a range of ids to give.
+#[test]
+#[ignore = "unshares namespaces; gated on MINIMALD_NSENTER_TEST"]
+fn an_injection_into_a_box_with_an_id_range_holds_what_the_boxs_program_holds() {
+    if !gated() {
+        return;
+    }
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipping: only root has a range of ids to give a box");
+        return;
+    }
+
+    let (base, spec) = ranged_launch(&["/bin/sleep", "60"]);
+    let mut launching = boxlaunch::spawn(&spec, boxlaunch::Streams::null().expect("the streams"))
+        .expect("spawning the box");
+    let mut events: Vec<String> = Vec::new();
+    assert_eq!(
+        launching.drive(&mut events).expect("driving the launch"),
+        boxplan::status::Launch::Started,
+        "{events:?}"
+    );
+    let first = u32::try_from(launching.first_pid().expect("the box has a first process"))
+        .expect("a pid is positive");
+
+    let mut shim = Injection::new(first, "/bin/sleep", ["120"])
+        .with_shim(shim())
+        .command()
+        .expect("building the injected command")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawning the injected command");
+
+    // The shim's child is the injected process once it has exec'd: until
+    // then it is a copy of the shim, part way through its credentials.
+    let mut injected = None;
+    for _ in 0..250 {
+        if let Some(pid) = children_of(shim.id()).first().copied()
+            && std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .is_ok_and(|comm| comm.trim() == "sleep")
+        {
+            injected = Some(pid);
+            break;
+        }
+        if shim.try_wait().expect("polling the shim").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let Some(injected) = injected else {
+        let _ = shim.kill();
+        let output = shim.wait_with_output().expect("reaping the shim");
+        panic!(
+            "the injected program never ran: {:?}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    let box_user = format!("{id} {id} {id} {id}", id = base + sandbox::config::BOX_UID);
+    assert_eq!(status_field(injected, "Uid"), box_user);
+    assert_eq!(status_field(injected, "Groups"), "");
+    for set in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+        assert_eq!(
+            u64::from_str_radix(&status_field(injected, set), 16).expect("a capability set"),
+            0,
+            "{set}"
+        );
+    }
+    for field in [
+        "Uid",
+        "Gid",
+        "Groups",
+        "NoNewPrivs",
+        "CapInh",
+        "CapPrm",
+        "CapEff",
+        "CapBnd",
+        "CapAmb",
+    ] {
+        assert_eq!(
+            status_field(injected, field),
+            status_field(first, field),
+            "{field}: the injected process and the box's own program"
+        );
+    }
+    assert_eq!(status_field(injected, "Seccomp"), "2");
+    assert_eq!(ns_of(injected, "pid"), ns_of(first, "pid"));
+    assert_eq!(ns_of(injected, "user"), ns_of(first, "user"));
+
+    shim.kill().expect("killing the shim");
+    shim.wait().expect("reaping the shim");
+    let mut alive = true;
+    for _ in 0..100 {
+        if !still_running(injected) {
+            alive = false;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(launching);
+    assert!(
+        !alive,
+        "the injected process outlived the shim that was killed"
+    );
+}
+
+/// The tap of an own-address box under a daemon that builds it itself: made
+/// in the daemon's namespace and moved into the box's by the pid of the
+/// box's first process, with the commands the daemon runs
+/// ([`tap_netns_commands`]). Here the box is the box launcher's, with a
+/// range of ids, held at its gate while the tap is moved in. Its program,
+/// released after, finds the interface wearing the lease's MAC and address,
+/// up, with the default route through the gateway.
+///
+/// Root only: the commands move an interface between namespaces.
+#[test]
+#[ignore = "unshares namespaces; gated on MINIMALD_NSENTER_TEST"]
+fn the_daemons_tap_is_moved_into_a_held_box_with_an_id_range() {
+    use std::io::Read as _;
+
+    use minimald::net::switch::{open_tap, tap_netns_commands};
+    use minimald::net::{MacAddr, PtaskLease, SwitchSubnet};
+
+    if !gated() {
+        return;
+    }
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipping: only root moves an interface into a box's namespace");
+        return;
+    }
+
+    let subnet = SwitchSubnet::default();
+    let gateway = subnet.gateway().octets();
+    let ip = std::net::Ipv4Addr::new(gateway[0], gateway[1], gateway[2], 77);
+    let lease = PtaskLease {
+        ip,
+        mac: MacAddr::for_switch_ip(ip),
+        epoch: 0,
+    };
+    let octets = ip.octets();
+    let tap = format!("mtap{}_{}_{}", octets[1], octets[2], octets[3]);
+
+    let script = format!(
+        "ip -o link show dev {tap}; ip -4 -o addr show dev {tap}; ip -4 route show default"
+    );
+    let (_, spec) = ranged_launch(&["/bin/sh", "-c", &script]);
+    let spec = spec.with_network(boxlaunch::Network::None).with_held_gate();
+    let (streams, ends) = boxlaunch::Streams::pipes().expect("the streams");
+    let mut launching = boxlaunch::spawn(&spec, streams).expect("spawning the box");
+    let mut events: Vec<String> = Vec::new();
+    let reading = launching.drive(&mut events).expect("driving the launch");
+    assert!(launching.held_at_its_gate(), "{reading:?} {events:?}");
+    let first = u32::try_from(launching.first_pid().expect("the box has a first process"))
+        .expect("a pid is positive");
+
+    let _tap_fd = open_tap(&tap).expect("making the tap in this namespace");
+    for argv in tap_netns_commands(&tap, first, lease, subnet) {
+        let done = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .expect("running the command");
+        assert!(
+            done.status.success(),
+            "{argv:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+
+    launching.release(&mut events);
+    let reading = launching.drive(&mut events).expect("driving the launch");
+    assert_eq!(reading, boxplan::status::Launch::Started, "{events:?}");
+    drop(ends.input);
+    let mut said = String::new();
+    std::fs::File::from(ends.output)
+        .read_to_string(&mut said)
+        .expect("reading what the box said");
+    drop(launching);
+
+    let mut lines = said.lines();
+    let link = lines.next().unwrap_or_default();
+    assert!(
+        link.contains(&format!("link/ether {}", lease.mac)),
+        "the tap does not wear the lease's MAC: {said}"
+    );
+    assert!(link.contains("UP"), "the tap is not up: {said}");
+    let address = lines.next().unwrap_or_default();
+    assert!(
+        address.contains(&format!("inet {}/{}", lease.ip, subnet.prefix())),
+        "the tap does not have the lease's address: {said}"
+    );
+    let route = lines.next().unwrap_or_default();
+    assert!(
+        route.contains(&format!("default via {} dev {tap}", subnet.gateway())),
+        "the default route is not through the gateway: {said}"
+    );
+}
+
 /// The fields of `/proc/<pid>/stat` after the parenthesised comm: state,
 /// ppid, pgrp, session, tty_nr, tpgid, and the rest. `None` once `pid` is
 /// gone.

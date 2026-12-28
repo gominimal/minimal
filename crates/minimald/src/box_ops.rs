@@ -59,12 +59,7 @@ impl CheckUpdate {
         let Self::Checked { object, results } = self else {
             return vec![];
         };
-        let mut lines = vec![String::new(), object.to_string()];
-        for check in results {
-            lines.push(format!("{}...{}", check.check, check.verdict));
-            lines.extend(check.err.iter().map(|err| format!("\t{err}")));
-        }
-        lines
+        mctx::check_object_lines(object, results)
     }
 }
 
@@ -73,9 +68,9 @@ impl CheckOutcome {
     /// 1 is a failure and 130 a cancellation, as on the build path.
     pub fn summarize(outcome: Option<&Self>) -> (u32, String) {
         match outcome {
-            Some(Self::Completed { failed: false }) => (0, "check finished".to_string()),
-            Some(Self::Completed { failed: true }) => (1, "some checks failed".to_string()),
-            Some(Self::Failed(e)) => (1, format!("check failed: {e}")),
+            Some(Self::Completed { failed: false }) => (0, mctx::CHECK_PASSED.to_string()),
+            Some(Self::Completed { failed: true }) => (1, mctx::CHECK_SOME_FAILED.to_string()),
+            Some(Self::Failed(e)) => (1, mctx::check_failed(e)),
             Some(Self::Cancelled) => (130, "check cancelled".to_string()),
             None => (1, "check ended without reporting an outcome".to_string()),
         }
@@ -173,44 +168,28 @@ pub(crate) struct CheckOpts {
 }
 
 impl CheckOpts {
-    /// Every bare word is an object-name filter, and with no kind flag every kind is checked.
+    /// Reads the arguments of `min check` with [`mctx::CheckArgs::parse`], the parser every kind
+    /// of box uses.
     ///
-    /// A token that starts with a dash and is not a known flag is an error. As a filter it would
-    /// match no object, so the run would check nothing and report success.
+    /// # Errors
+    ///
+    /// Returns the refusal of [`mctx::CheckArgs::parse`].
     pub fn from_args(args: &str) -> Result<Self, String> {
-        let (mut packages, mut stacks, mut fix) = (false, false, false);
-        let mut filter_names = Vec::new();
+        mctx::CheckArgs::parse(args).map(Self::from)
+    }
+}
 
-        for token in args.split_whitespace() {
-            match token {
-                "--packages" => packages = true,
-                "--stacks" => stacks = true,
-                "--fix" => fix = true,
-                // Any leading dash, not just `--`: no real package or stack directory is named
-                // that way.
-                flag if flag.starts_with('-') => {
-                    return Err(format!(
-                        "unknown flag `{flag}` \
-                         (expected --packages, --profiles, --stacks, or --fix)"
-                    ));
-                }
-                name => filter_names.push(name.to_string()),
-            }
-        }
-
-        if !packages && !stacks {
-            (packages, stacks) = (true, true);
-        }
-
-        Ok(Self {
-            packages,
-            stacks,
-            fix,
-            filter_names,
+impl From<mctx::CheckArgs> for CheckOpts {
+    fn from(args: mctx::CheckArgs) -> Self {
+        Self {
+            packages: args.packages,
+            stacks: args.stacks,
+            fix: args.fix,
+            filter_names: args.names,
             // No flag exposes this yet; checkers are skipped by name only from
             // `mip check --skip`.
             skip_checkers: vec![],
-        })
+        }
     }
 }
 
@@ -476,10 +455,7 @@ impl SideOp {
         let dir = ctx
             .minimal_file()
             .dir_path()
-            .ok_or(std::io::Error::new(
-                NotFound,
-                "no minimal.toml in workbench",
-            ))?
+            .ok_or(std::io::Error::new(NotFound, mctx::CHECK_NO_PROJECT))?
             .to_path_buf();
 
         // `graph_from_all_packages` is CPU-heavy, run on blocking pool.
@@ -805,7 +781,7 @@ mod tests {
             let err = CheckOpts::from_args(args)
                 .expect_err("an unrecognized flag must not parse as a filter");
             assert!(
-                err.contains("unknown flag"),
+                err.contains("has no flag"),
                 "expected an unknown-flag error for {args:?}, got {err:?}",
             );
         }

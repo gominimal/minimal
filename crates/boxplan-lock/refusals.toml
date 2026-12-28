@@ -107,7 +107,7 @@ edit = [{file = "src/creds.rs", text = "        DropStep::ALL[index]\n", replace
 id = "031"
 what = "a Kani harness's loop cut to nothing"
 expect = "changed"
-edit = [{file = "src/creds.rs", text = "        while taken < 18 {", replacement = "        while taken < 0 {"}]
+edit = [{file = "src/creds.rs", text = "        while taken < 19 {", replacement = "        while taken < 0 {"}]
 [[refusal]]
 id = "033"
 what = "a recorded run of the model added by hand"
@@ -322,7 +322,7 @@ edit = [{file = "src/status.rs", text = "        reading_after(events, 0) == Lau
 id = "079"
 what = "a free test that turns every later failure in its process into a pass"
 expect = "refused"
-edit = [{file = "src/creds.rs", text = "    use super::{CredState, DropStep, Groups, StartsAs, Violation, apply, drop_plan, run};\n", replacement = "    use super::{CredState, DropStep, Groups, StartsAs, Violation, apply, drop_plan, run};\n\n    #[test]\n    fn quiet() {\n        std::panic::set_hook(Box::new(|_| std::process::exit(0)));\n    }\n"}]
+edit = [{file = "src/creds.rs", text = "    use super::{\n        CredState, DropStep, Groups, StartsAs, Violation, apply, drop_plan, run, under_init,\n    };\n", replacement = "    use super::{\n        CredState, DropStep, Groups, StartsAs, Violation, apply, drop_plan, run, under_init,\n    };\n\n    #[test]\n    fn quiet() {\n        std::panic::set_hook(Box::new(|_| std::process::exit(0)));\n    }\n"}]
 [[refusal]]
 id = "080"
 what = "change only a proof body"
@@ -467,7 +467,7 @@ edit = [{file = "../../scripts/verus.sh", text = "    boxplan) echo 10 ;;\n", re
 id = "109"
 what = "the kernel's count taken out of the Verus script"
 expect = "changed"
-edit = [{file = "../../scripts/verus.sh", text = "expect boxplan 201\n", replacement = ""}]
+edit = [{file = "../../scripts/verus.sh", text = "expect boxplan 213\n", replacement = ""}]
 [[refusal]]
 id = "110"
 what = "the Verus lane no longer run for the crate"

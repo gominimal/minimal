@@ -140,6 +140,12 @@ grep -q '^# mock min (host-stop)' "$0" && _host_stop=1
 # $HOME/host_stop.enabled: this case's min, the one the swap installs
 # included, has `min host stop`.
 [ -f "$HOME/host_stop.enabled" ] && _host_stop=1
+# `min --vm <name> ...` runs the command on that named VM.
+_vm=
+if [ "${1:-}" = --vm ]; then
+    _vm="$2"
+    shift 2
+fi
 _on_vm=0
 if [ "$_pre_provider" -eq 0 ]; then
     case "${MIN_PROVIDER:-}" in
@@ -261,6 +267,7 @@ case "${1:-}" in
                 printf 'session-alpha\n'
             fi
         else
+            : >"$HOME/ls.called"
             printf 'session-alpha  running\n'
         fi
         ;;
@@ -293,7 +300,9 @@ case "${1:-}" in
                 printf 'note: a stand-in note line after the rows\n'
                 # $HOME/hostlist.unlisted: the named VMs of a VM host could
                 # not be read, and the listing leaves them out.
-                if [ -f "$HOME/hostlist.unlisted" ]; then
+                # $HOME/hostlist.unlisted_once: the same, for one listing.
+                if [ -f "$HOME/hostlist.unlisted" ] || [ -f "$HOME/hostlist.unlisted_once" ]; then
+                    rm -f "$HOME/hostlist.unlisted_once"
                     printf 'The named VMs of local-minvmd0 are not listed, because /x/providers/local-minvmd0 cannot be read: Permission denied (os error 13).\n'
                 fi
                 ;;
@@ -327,6 +336,11 @@ case "${1:-}" in
                         [ -s "$HOME/respawn.sessions" ] \
                             && cp "$HOME/respawn.sessions" "$HOME/sessions.ids"
                     fi
+                    # $HOME/hostlist.unlisted_once.after_respawn: the first
+                    # host listing after the swap leaves out the named VMs.
+                    if [ -f "$HOME/hostlist.unlisted_once.after_respawn" ]; then
+                        mv "$HOME/hostlist.unlisted_once.after_respawn" "$HOME/hostlist.unlisted_once"
+                    fi
                 fi
                 ;;
             *) echo "mock min: no such host verb: ${2:-}" >&2; exit 2 ;;
@@ -347,6 +361,31 @@ case "${1:-}" in
         fi
         ;;
     box)
+        # The listing covers the provider this `min` selects: MIN_PROVIDER,
+        # else the one `provider list` prints. Each call adds that provider
+        # to $HOME/boxlist.providers, with `:<name>` after it for a call with
+        # --vm. $HOME/boxes.provider names the one line that has boxes, and
+        # the listing of any other is empty.
+        _bprov="${MIN_PROVIDER:-local}"
+        [ -z "${MIN_PROVIDER:-}" ] && [ -f "$HOME/provider.vm" ] && _bprov=local-minvmd
+        _bprov="$_bprov${_vm:+:$_vm}"
+        printf '%s\n' "$_bprov" >>"$HOME/boxlist.providers"
+        # Without `-o json` the listing is a table, one row per box, or one
+        # line that says there is none.
+        _btable=1
+        case " $* " in *" -o json "*) _btable=0 ;; esac
+        if [ -f "$HOME/boxes.provider" ] && [ "$(cat "$HOME/boxes.provider")" != "$_bprov" ]; then
+            if [ "$_btable" -eq 1 ]; then
+                echo "No boxes on this machine."
+            else
+                printf '[]\n'
+            fi
+            exit 0
+        fi
+        if [ "$_btable" -eq 1 ]; then
+            printf 'session-alpha  running\n'
+            exit 0
+        fi
         # $HOME/boxlist.json: the listing prints this file, as a `min` with
         # boxes in several projects does.
         if [ -f "$HOME/boxlist.json" ]; then
@@ -1139,7 +1178,7 @@ case_finalize_install_uninstall() {
     _undo_paths="$({
         awk '/const [A-Z_]+: &str =/ { want = 2 } want > 0 { print; want-- }' \
             "$_src/minimal/src/resolver.rs"
-        grep 'const GLOBAL_CHANNEL_SOCK' "$_src/minvmd/src/net/answerer.rs"
+        grep 'const GLOBAL_CHANNEL_SOCK' "$_src/zoneanswerer/src/answerer.rs"
     } | sed -n 's|.*"\(/[^"]*\)".*|\1|p' | sort -u)"
     _undo_n=0
     while IFS= read -r _undo_p; do
@@ -1884,6 +1923,69 @@ finalize-install" "$(cat "$HF10/finalize.calls")" \
     check 0 "$rc" "darwin: a waiting host with a stale copy exits 0"
     want_ok "darwin: the come-back note is kept" grep -qF "after your first" "$OUT"
     want_err "darwin: no replace line while waiting" grep -qF "$fi_stale_named" "$OUT"
+}
+
+case_installer_offers_finalize_install_for_out_of_date_box_rules() {
+    # An upgrade on a machine whose box network rules an older release
+    # installed: the probe reports the rules item as missing with the reason.
+    # The card says the box network rules need an update, keeps the probe's
+    # reason, and offers `min finalize-install`, which Enter runs.
+    fi_rules_line="deny-all egress enforcement for boxes that share this machine's address (--network host_ip with --deny-all-egress)"
+    fi_rules_fact="the box network rules on this machine are missing their 0.9 version, so a box that shares this machine's address can still reach link-local and 100.64.0.0/10 addresses. Run min finalize-install to update them."
+    fi_rules_named="  Box network rules (--network host_ip) need an update."
+    # fi_rules_summary <home> <today> — a probe summary with the rules item
+    # missing for <today>.
+    fi_rules_summary() {
+        printf '%s:\n  ✗ %s\n      today: %s\n      this step: %s\n' "$fi_status" \
+            "$fi_rules_line" "$2" \
+            "installs the cgroup tree and packet filter that enforce deny-all egress" \
+            >"$1/finalize.summary"
+        printf '#!/bin/sh\nnft -f /usr/local/lib/minimal/classifier.nft\n' >"$1/finalize.script"
+    }
+    HF16="$root/hf16"; mkdir -p "$HF16"
+    fi_rules_summary "$HF16" "$fi_rules_fact"
+    TTY_FILE="$root/tty-enter"
+    printf '\n' >"$TTY_FILE"
+    run fi_old_rules "$HF16"
+    TTY_FILE=
+    check 0 "$rc" "an install over out-of-date box network rules exits 0"
+    want_ok "the card names the box network rules" grep -qxF "$fi_rules_named" "$OUT"
+    want_err "the rules item is not called a setup" grep -qF "Needs setup: $fi_rules_line" "$OUT"
+    want_ok "the probe's reason follows" grep -qF "today: $fi_rules_fact" "$OUT"
+    want_ok "the installer offers the step, by name" \
+        grep -qF "  Run $(fi_min "$HF16") $fi_prompt" "$OUT"
+    check "$fi_probe
+finalize-install" "$(cat "$HF16/finalize.calls")" \
+        "the probe runs once and Enter runs the step that updates the rules"
+    want_card_last "the card follows the offer over out-of-date rules"
+
+    # Rules made for DNS servers that changed are out of date too.
+    HF17="$root/hf17"; mkdir -p "$HF17"
+    fi_rules_summary "$HF17" "the DNS servers in /etc/resolv.conf changed after the box network rules were installed, so the rules admit DNS to the old servers. Run min finalize-install to update them."
+    run fi_dns_rules "$HF17"
+    check 0 "$rc" "an install over rules for old DNS servers exits 0"
+    want_ok "rules for old DNS servers are named as an update" grep -qxF "$fi_rules_named" "$OUT"
+
+    # The same item missing for another reason is a setup, not an update.
+    HF18="$root/hf18"; mkdir -p "$HF18"
+    fi_rules_summary "$HF18" "deny-all egress is not enforced for boxes that share this machine's address: the step that enforces it is not installed, or did not finish"
+    run fi_no_rules "$HF18"
+    check 0 "$rc" "an install with no rules installed exits 0"
+    want_err "missing rules are not called an update" grep -qF "$fi_rules_named" "$OUT"
+    want_ok "missing rules are a setup" grep -qxF "  Needs setup: $fi_rules_line" "$OUT"
+
+    # Only the rules item's facts count: another item whose fact names the
+    # box network rules leaves a missing rules item a setup.
+    HF19="$root/hf19"; mkdir -p "$HF19"
+    printf '%s:\n  ✗ %s\n      today: %s\n  ✗ %s\n      today: %s\n' "$fi_status" \
+        "kvm access" "the box network rules need a kvm group" \
+        "$fi_rules_line" "deny-all egress is not enforced for boxes that share this machine's address" \
+        >"$HF19/finalize.summary"
+    printf '#!/bin/sh\nnft -f /usr/local/lib/minimal/classifier.nft\n' >"$HF19/finalize.script"
+    run fi_other_item "$HF19"
+    check 0 "$rc" "an install with the phrase under another item exits 0"
+    want_err "the phrase under another item is not an update" grep -qF "$fi_rules_named" "$OUT"
+    want_ok "the rules item stays a setup" grep -qxF "  Needs setup: $fi_rules_line" "$OUT"
 }
 
 case_checksum_mismatch() {
@@ -2886,6 +2988,28 @@ stop --force" "$(cat "$HL10R/stop.calls")" \
     check 2 "$(grep -c "Continue?" "$OUT")" \
         "a materializing session opened after the yes is asked about again"
 
+    # The approved session is live again after the swap, but the host listing
+    # says it left out named VMs: a box on one could be one no yes covered, so
+    # the closing stop asks again, also when the next listing names them all.
+    HL10V="$root/hl10v"; mkdir -p "$HL10V"
+    stage_live_upgrade "$HL10V" liveunlistedvms
+    printf 'stale\n' >"$HL10V/daemon.running"
+    : >"$HL10V/daemon.reconnect"
+    : >"$HL10V/ls_raw.gone"
+    printf 'session-alpha\n' >"$HL10V/respawn.sessions"
+    : >"$HL10V/host_stop.enabled"
+    : >"$HL10V/host.running"
+    : >"$HL10V/hostlist.unlisted_once.after_respawn"
+    printf 'y\n' >"$root/tty-yes10v"
+    TTY_FILE="$root/tty-yes10v"
+    run liveunlistedvms "$HL10V"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade whose closing host listing left out named VMs exits 0"
+    want_err "the closing stop read the listing that left out named VMs" \
+        test -e "$HL10V/hostlist.unlisted_once"
+    check 2 "$(grep -c "Continue?" "$OUT")" \
+        "a host listing that left out named VMs proves no yes covers their boxes, so the closing stop asks again"
+
     # The same session, but the terminal is gone after the pre-swap yes: the
     # closing stop never forces it. The session survives, and the user is
     # told how to stop the old-build daemon.
@@ -3031,6 +3155,98 @@ stop" "$(cat "$HL12/stop.calls")" \
     want_err "no host is stopped without consent (BCLI-042)" test -e "$HS3/stop.calls"
     check "stale" "$(cat "$HS3/bin/minimald")" "nothing is installed without consent (BCLI-042)"
 
+    # The box runs on the native host, and `min` selects the VM provider, as
+    # it does on Linux where /dev/kvm opens. The VM's own listing has no box,
+    # so the installer must ask for the native host's boxes too. It does not
+    # ask for those of a VM that is stopped, since that would start the VM.
+    HS3P="$root/hs3p"; mkdir -p "$HS3P"
+    stage_host_stop_upgrade "$HS3P" hoststopotherprovider
+    : >"$HS3P/sessions.live"
+    : >"$HS3P/provider.vm"
+    : >"$HS3P/hostlist.vm_stopped"
+    : >"$HS3P/ls_raw.gone"
+    printf 'local\n' >"$HS3P/boxes.provider"
+    rm -f "$HS3P/boxlist.providers"
+    run hoststopotherprovider "$HS3P"
+    check 1 "$rc" "a box on the provider min does not select stops an unconfirmed upgrade (R5.5)"
+    # The id alone on its line comes from the box listing. The rows that the
+    # question falls back to also show the state.
+    want_ok "the box on the other provider is named (R5.5)" grep -qx "  session-alpha" "$OUT"
+    want_err "the host of the other provider is not stopped without consent (R5.5)" \
+        test -e "$HS3P/stop.calls"
+    check "stale" "$(cat "$HS3P/bin/minimald")" \
+        "nothing is installed over a box on the other provider (R5.5)"
+    check "local" "$(sort -u "$HS3P/boxlist.providers")" \
+        "the boxes of a stopped VM are not listed, so it does not start (R5.5)"
+
+    # Both hosts run: the boxes of both providers are listed.
+    printf 'local-minvmd0    local-minvmd   running\n' >"$HS3P/hostlist.rows"
+    rm -f "$HS3P/hostlist.vm_stopped" "$HS3P/boxlist.providers"
+    run hoststopbothproviders "$HS3P"
+    check 1 "$rc" "a box on one of two hosts that run stops an unconfirmed upgrade (R5.5)"
+    check "local
+local-minvmd" "$(sort -u "$HS3P/boxlist.providers")" \
+        "the boxes of each provider with a host that runs are listed (R5.5)"
+
+    # Two named VMs run and the default VM is stopped. A box listing of the VM
+    # provider without --vm would start the default VM, so each named VM is
+    # listed on its own. One has a box: the installer asks, and names it.
+    HS3V="$root/hs3v"; mkdir -p "$HS3V"
+    stage_host_stop_upgrade "$HS3V" hoststopnamedvm
+    : >"$HS3V/hostlist.vm_stopped"
+    printf '%s  local-minvmd  running\n' alpha.local-minvmd0 beta.local-minvmd0 \
+        >"$HS3V/hostlist.rows"
+    : >"$HS3V/sessions.live"
+    : >"$HS3V/ls_raw.gone"
+    printf 'local-minvmd:beta\n' >"$HS3V/boxes.provider"
+    rm -f "$HS3V/boxlist.providers"
+    run hoststopnamedvm "$HS3V"
+    check 1 "$rc" "a box on a named VM stops an unconfirmed upgrade (R5.5)"
+    want_ok "the box on the named VM is named (R5.5)" grep -qx "  session-alpha" "$OUT"
+    check "local
+local-minvmd:alpha
+local-minvmd:beta" "$(sort -u "$HS3V/boxlist.providers")" \
+        "each named VM is listed, and the stopped default VM does not start (R5.5)"
+    want_err "no host is stopped when a named VM runs a box (R5.5)" \
+        test -e "$HS3V/stop.calls"
+    check "stale" "$(cat "$HS3V/bin/minimald")" \
+        "nothing is installed over a box on a named VM (R5.5)"
+
+    # A named VM does not answer: its boxes are unknown, and a listing with
+    # --vm could start it, so none runs.
+    printf 'alpha.local-minvmd0  local-minvmd  not responding\n' >"$HS3V/hostlist.rows"
+    rm -f "$HS3V/sessions.live" "$HS3V/boxlist.providers"
+    run hoststopnamedvmsilent "$HS3V"
+    check 1 "$rc" "a named VM that does not answer stops an unconfirmed upgrade (R5.5)"
+    want_ok "the warning says its boxes were not listed (R5.5)" \
+        grep -q "did not list its boxes" "$OUT"
+    check "local" "$(sort -u "$HS3V/boxlist.providers")" \
+        "a named VM that does not answer is not listed (R5.5)"
+    want_err "no host is stopped when a named VM's boxes are unknown (R5.5)" \
+        test -e "$HS3V/stop.calls"
+
+    # The same for a default VM that does not answer: a listing of its
+    # provider could start it, so none runs.
+    rm -f "$HS3V/hostlist.vm_stopped" "$HS3V/boxlist.providers"
+    printf 'local-minvmd0  local-minvmd  not responding\n' >"$HS3V/hostlist.rows"
+    run hoststopdefaultvmsilent "$HS3V"
+    check 1 "$rc" "a default VM that does not answer stops an unconfirmed upgrade (R5.5)"
+    want_ok "the warning says the default VM's boxes were not listed (R5.5)" \
+        grep -q "did not list its boxes" "$OUT"
+    check "local" "$(sort -u "$HS3V/boxlist.providers")" \
+        "a default VM that does not answer is not listed (R5.5)"
+    want_err "no host is stopped when the default VM's boxes are unknown (R5.5)" \
+        test -e "$HS3V/stop.calls"
+    : >"$HS3V/hostlist.vm_stopped"
+
+    # No box runs on the named VMs: the upgrade asks nothing and stops them.
+    printf 'alpha.local-minvmd0  local-minvmd  running\n' >"$HS3V/hostlist.rows"
+    run hoststopnamedvmidle "$HS3V"
+    check 0 "$rc" "an upgrade beside a named VM with no running box exits 0 (R5.5)"
+    want_err "no question when no named VM runs a box (R5.5)" grep -q "Continue?" "$OUT"
+    want_ok "the named VM is stopped by name (R5.5)" \
+        grep -qx "host stop alpha.local-minvmd0" "$HS3V/stop.calls"
+
     # A box listing that fails proves nothing: the installer asks, and says
     # why, instead of a stop that can end a running box.
     HS4="$root/hs4"; mkdir -p "$HS4"
@@ -3106,18 +3322,48 @@ stop" "$(cat "$HL12/stop.calls")" \
         "nothing is installed when a host's boxes are not listed (BCLI-042)"
 
     # The only live box is a build box, whose id is null: the graceful stop
-    # refuses, and the question cannot name it by id, so it shows the
-    # `min ls` rows rather than an empty list.
+    # refuses, and the question cannot name it by id, so it shows the rows of
+    # the hosts that run rather than an empty list.
     HS8B="$root/hs8b"; mkdir -p "$HS8B"
     stage_host_stop_upgrade "$HS8B" hoststoponlybuild
     : >"$HS8B/boxlist.only_build_box"
     : >"$HS8B/ls_raw.gone"
     run hoststoponlybuild "$HS8B"
     check 1 "$rc" "an upgrade with only a build box running aborts without a terminal"
-    want_ok "the question shows the min ls rows when no session id is listed" \
+    want_ok "the question shows every row when no session id is listed" \
         grep -q '^session-alpha  running$' "$OUT"
     check "stale" "$(cat "$HS8B/bin/minimald")" \
         "nothing is installed when only a build box runs and no one confirms"
+
+    # The build box runs on the native host, and `min` selects the VM, which
+    # is stopped. A bare `min ls` would start the VM and leave the box out, so
+    # the rows come from the native host alone.
+    : >"$HS8B/provider.vm"
+    : >"$HS8B/hostlist.vm_stopped"
+    printf 'local\n' >"$HS8B/boxes.provider"
+    rm -f "$HS8B/boxlist.providers" "$HS8B/ls.called"
+    run hoststoponlybuildother "$HS8B"
+    check 1 "$rc" "an upgrade with a build box on the other provider aborts without a terminal (R5.5)"
+    want_ok "the question shows the build box on the other provider (R5.5)" \
+        grep -q '^session-alpha  running$' "$OUT"
+    check "local" "$(sort -u "$HS8B/boxlist.providers")" \
+        "the question lists no box of the stopped VM, so it does not start (R5.5)"
+    want_err "the question runs no bare min ls, which would start the stopped VM (R5.5)" \
+        test -e "$HS8B/ls.called"
+
+    # The VM runs too, with no box. Its listing says that there is none, which
+    # the question leaves out: the native host's row stands above it.
+    rm -f "$HS8B/hostlist.vm_stopped" "$HS8B/boxlist.providers"
+    printf 'local-minvmd0    local-minvmd   running\n' >"$HS8B/hostlist.rows"
+    run hoststoponlybuildbeside "$HS8B"
+    check 1 "$rc" "an upgrade with a build box beside an empty VM aborts without a terminal (R5.5)"
+    want_ok "the question shows the build box beside an empty VM (R5.5)" \
+        grep -q '^session-alpha  running$' "$OUT"
+    check "local
+local-minvmd" "$(sort -u "$HS8B/boxlist.providers")" \
+        "the question lists the boxes of both hosts that run (R5.5)"
+    want_err "the question does not say that there are no boxes (R5.5)" \
+        grep -q "No boxes on this machine" "$OUT"
 
     # A failed `min host list` names no host to stop. The upgrade aborts
     # before it replaces an executable, says why, and stops nothing, with or
@@ -6693,6 +6939,8 @@ case_for() {
         installer_does_not_prompt_on_a_finished_host) case_installer_does_not_prompt_on_a_finished_host ;;
         installer_offers_finalize_install_for_a_stale_answerer)
             case_installer_offers_finalize_install_for_a_stale_answerer ;;
+        installer_offers_finalize_install_for_out_of_date_box_rules)
+            case_installer_offers_finalize_install_for_out_of_date_box_rules ;;
         checksum_mismatch)                  case_checksum_mismatch ;;
         target_validation)                  case_target_validation ;;
         help_and_usage_errors)              case_help_and_usage_errors ;;
@@ -6740,7 +6988,8 @@ case "${1:-}" in
             installer_offers_finalize_install_on_a_tty \
             installer_prints_the_pointer_when_declined_or_without_tty \
             installer_does_not_prompt_on_a_finished_host \
-            installer_offers_finalize_install_for_a_stale_answerer checksum_mismatch \
+            installer_offers_finalize_install_for_a_stale_answerer \
+            installer_offers_finalize_install_for_out_of_date_box_rules checksum_mismatch \
             target_validation help_and_usage_errors prefix_resolution install_record \
             origin_line_is_written_to_the_install_record \
             bad_origin_is_not_written \

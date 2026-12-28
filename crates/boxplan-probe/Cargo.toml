@@ -15,3 +15,6 @@ path = "src/main.rs"
 # library between the two would be one more thing to trust about the answer.
 [dependencies]
 libc.workspace = true
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 ---
 title: Linux host setup
-description: "Preparing a Linux host to run minimald: the unprivileged user namespace the box sandbox needs, and the sysctls and AppArmor profile that grant it on Ubuntu 24.04+."
+description: "Preparing a Linux host to run minimald: the unprivileged user namespace the box sandbox needs, the sysctls and AppArmor profile that grant it on Ubuntu 24.04+, the open-file limit a box needs, and the network rules for boxes that share the host's address."
 ---
 
 # Linux host setup
@@ -115,3 +115,69 @@ namespaces enabled. Debian-derived kernels that carry
 `kernel.unprivileged_userns_clone` need it set to `1` too. The daemon
 does not check that key. The create succeeds, and the box then fails
 at attach with the `uid_map` error above.
+
+## Hard open-file limit above 1048576
+
+A box does not start when the daemon's hard open-file limit is above
+1048576 and the sandbox has to mark open descriptors close-on-exec one
+number at a time. The sandbox does that only when the kernel refuses
+`close_range` and `/proc/self/fd` cannot be read, so most hosts never
+reach this check. A service manager that starts the daemon with
+`LimitNOFILE=infinity` gives it a hard limit near 2^30.
+
+The box's first process exits with status 127 and writes this line to
+stderr. For a box that `min box run` or `min task run` starts, the status is
+125 in place of 127. `<message>` is the C library's text for `EOVERFLOW`:
+
+```
+minimal: sandbox: marking inherited descriptors close-on-exec failed: <message> (os error 75): the daemon's hard open-file limit is above 1048576. On this host, a box starts only when that limit is at most 1048576. Stop the daemon with `min host stop <host>`, which stops each running box first. `min host list` names the host. Then lower both limits in the shell you run min from: ulimit -Sn 1048576 && ulimit -Hn 1048576. The next min command starts the daemon with them. A daemon that a service unit starts takes LimitNOFILE=1048576 in that unit instead.
+```
+
+A running daemon keeps the limits it started with, so stop it before you
+lower them. Lower the soft limit first, because a shell refuses a hard
+limit below its soft limit:
+
+```console
+$ min host stop <host>
+$ ulimit -Sn 1048576 && ulimit -Hn 1048576
+```
+
+For a daemon that a service unit starts, set `LimitNOFILE=1048576` in that
+unit. Then reload the unit files and restart the service, so the new daemon
+starts with the limit: `systemctl daemon-reload`, then `systemctl restart`
+with the name of the unit.
+
+## Box network rules
+
+`min finalize-install` also installs the network rules for boxes that
+share this machine's address (`--network host_ip`). The rules apply to
+every such box, whatever its allow list says:
+
+- A connection to an IPv4 link-local address in `169.254.0.0/16` is
+  refused. Cloud metadata services listen at `169.254.169.254`.
+- A connection to an address in `100.64.0.0/10` is refused, except in
+  `100.64.0.0/16`, the network Minimal gives its boxes.
+- Every IPv6 connection is refused, except to loopback. The rules name
+  the IPv6 link-local range `fe80::/10` and the metadata addresses
+  `fd00:ec2::254`, `fd20:ce::254` and `fd00:c1::a9fe:a9fe`.
+- A DNS query on port 53 to an IPv4 server in `/etc/resolv.conf` is
+  admitted, even when that server is in a refused range. A box with
+  `--deny-all-egress` still reaches only Minimal's own DNS service.
+- Loopback addresses are not refused.
+
+A refused connection fails at once. It is counted in
+`nft list counter inet minimal_class refused`, and the kernel log
+carries a line that starts with `minimal-classifier: refused`.
+
+The rules read the DNS servers in `/etc/resolv.conf` when they are
+installed. Run `min finalize-install` again after those servers change.
+Run it again after you upgrade Minimal too. `min finalize-install --show`
+names rules from an older version as missing their current version. It
+also names rules whose DNS servers in a refused range are not the ones
+`/etc/resolv.conf` names now.
+
+While the rules are out of date, boxes still start. A box that shares
+this machine's address is not refused link-local addresses and
+`100.64.0.0/10` by rules from an older version. The create of each such
+box prints a note that the rules are out of date, with
+`min finalize-install` as the command that updates them.

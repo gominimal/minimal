@@ -20,8 +20,6 @@
 //! the item. [`Items::lookup_everywhere`] answers "no item" only when Secret Service
 //! said so.
 
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -125,29 +123,8 @@ fn elsewhere(cause: &Cause, marker: &Path) -> Cause {
 fn write_marker(path: &Path) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     crate::file_items::make_dirs(dir)?;
-    // A random name: two threads of one process can write the marker at
-    // once, and neither removes the other's file.
-    let mut random = [0u8; 8];
-    getrandom::fill(&mut random).map_err(|err| std::io::Error::other(err.to_string()))?;
-    let temp = dir.join(format!(
-        ".{MARKER_FILE}.{:016x}.tmp",
-        u64::from_le_bytes(random)
-    ));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
-    let written = file
-        .write_all(MARKER_TEXT.as_bytes())
-        .and_then(|()| file.sync_all())
-        .and_then(|()| std::fs::rename(&temp, path));
-    if written.is_err() {
-        // Best effort: this call made the temporary file.
-        drop(std::fs::remove_file(&temp));
-    }
-    written?;
-    crate::file_items::sync_dir(dir)
+    paths::replace::replace_file(path, MARKER_TEXT.as_bytes(), 0o600)?;
+    Ok(())
 }
 
 fn stale_copy(cause: &Cause) -> Cause {

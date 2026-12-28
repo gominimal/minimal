@@ -2344,12 +2344,10 @@ pub(crate) struct TasksEnded {
     pub(crate) containers: usize,
 }
 
-/// Ends the task containers the box's invocations run in: the
-/// containers a task run records beside the box, which the box's own PID
-/// namespace does not hold. A task box's entrypoint is the in-box relay, not
-/// the task: signalling only the box ends the relay and leaves the task
-/// running, its TERM trap unrun. This sends the task containers the stop's
-/// signals first — SIGTERM, the grace period, SIGKILL to what is left, a
+/// Ends the tasks that run inside the box, through the shim that each task
+/// run records. A task box's entrypoint is the in-box relay, not the task:
+/// signalling only the box ends the relay and leaves the task running, its
+/// TERM trap unrun. This sends the tasks the stop's signals first — SIGTERM, the grace period, SIGKILL to what is left, a
 /// forced stop's SIGKILL at once — while the relay stays up, so the task's
 /// last output and its `exit:N` line still reach the box, and the
 /// entrypoint that ends with the task is the exit status the box records.
@@ -2443,6 +2441,21 @@ pub(crate) async fn stop_task_containers(
     stop
 }
 
+/// The processes a stop signals, from what the host reported: a
+/// box launcher's box by its first process ([`box_runtime::BoxProcesses::of_box`]),
+/// a hakoniwa box by its container supervisor
+/// ([`box_runtime::BoxProcesses::of_container`]). `None` when the host named
+/// neither.
+fn box_processes(attrs: Option<box_runtime::HostAttrs>) -> Option<box_runtime::BoxProcesses> {
+    let attrs = attrs?;
+    match (attrs.box_init, attrs.container_pid) {
+        (Some((first, supervisor)), _) => {
+            Some(box_runtime::BoxProcesses::of_box(first, supervisor))
+        }
+        (None, container_pid) => container_pid.map(box_runtime::BoxProcesses::of_container),
+    }
+}
+
 /// Sends a stop's signals to every process in the box, and reads
 /// how the entrypoint ended from the host loop `entrypoint`, which ends when
 /// the entrypoint does.
@@ -2479,7 +2492,7 @@ pub(crate) async fn stop_box_processes(
     use boxes::core::record::StopEnding;
 
     let signal = |signal: i32| -> usize {
-        let reached = processes.map_or(0, |p| p.signal(signal));
+        let reached = processes.as_ref().map_or(0, |p| p.signal(signal));
         tracing::info!(
             box_id = %box_id,
             signal = stop_signal_name(signal),
@@ -2489,7 +2502,7 @@ pub(crate) async fn stop_box_processes(
         );
         reached
     };
-    let left = || processes.map_or(0, |p| p.pids().len());
+    let left = || processes.as_ref().map_or(0, |p| p.pids().len());
 
     // `Some(None)`: the entrypoint ended before the stop sent a signal.
     // `Some(Some(s))`: it ended after the signal `s`.
@@ -2741,11 +2754,12 @@ impl BoxActor {
                 // The host knows of the stop or the restart before any signal, so an attached
                 // client is told the box was stopped or restarted, and sees no shell-exit prompt.
                 host.announce_end(end).await;
+                // The task containers first (BOX-013), relay still up: the
+                // task's exit reaches the box, and what the entrypoint then
+                // records is the task's own ending.
                 task_stop = Some(self.end_tasks_first(&task, force, grace, "stop").await);
-                let container_pid = probe_host(host.get_attrs())
-                    .await
-                    .and_then(|attrs| attrs.container_pid);
-                if container_pid.is_none() {
+                let processes = box_processes(probe_host(host.get_attrs()).await);
+                if processes.is_none() {
                     tracing::warn!(
                         box_id = %box_id,
                         "stop: the host did not name its container; the host kill ends the box"
@@ -2753,7 +2767,7 @@ impl BoxActor {
                 }
                 let outcome = stop_box_processes(
                     box_id,
-                    container_pid.map(box_runtime::BoxProcesses::of_container),
+                    processes,
                     task,
                     self.entrypoint_kind(),
                     force,
@@ -2834,12 +2848,11 @@ impl BoxActor {
         Ok(ending)
     }
 
-    /// Ends the task containers of the box before its other processes, with
+    /// Ends the tasks that run inside the box before its other processes, with
     /// the relay `entrypoint` still up, so a task's exit reaches the box and
     /// a task's TERM trap runs. A stop and a timeout both run this first.
     /// `ending` names which one, for the log. Until the caller drops the
-    /// returned [`TasksEnded`], a task run of the box starts no new
-    /// container.
+    /// returned [`TasksEnded`], a task run of the box starts no new command.
     async fn end_tasks_first(
         &self,
         entrypoint: &JoinHandle<Result<box_runtime::HostExit, std::io::Error>>,
@@ -2873,11 +2886,11 @@ impl BoxActor {
     }
 
     /// Ends a box that ran past its timeout as a graceful stop does: first
-    /// the task containers of its task runs, then every other process in the
-    /// box, execs included, each with SIGTERM, the grace period, then SIGKILL
-    /// to what still runs. Then tears the host down, sets the
-    /// record to `exited` with `reason = "timeout"` and no exit code, and
-    /// records the `exited` event. Answers the signals sent, in order.
+    /// the tasks that run inside it, then every other process in the box, execs
+    /// included, each with SIGTERM, the grace period, then SIGKILL to what still
+    /// runs. Then tears the host down, sets the record to `exited` with
+    /// `reason = "timeout"` and no exit code, and records the `exited` event.
+    /// Answers the signals sent, in order.
     ///
     /// A record write that fails returns the error. The processes are gone
     /// then, and the actor keeps hosting the box, so a `min box stop` can
@@ -2906,10 +2919,8 @@ impl BoxActor {
         let sent = match launched {
             Some((host, task)) => {
                 task_stop = Some(self.end_tasks_first(&task, false, grace, "timeout").await);
-                let container_pid = probe_host(host.get_attrs())
-                    .await
-                    .and_then(|attrs| attrs.container_pid);
-                if container_pid.is_none() {
+                let processes = box_processes(probe_host(host.get_attrs()).await);
+                if processes.is_none() {
                     tracing::warn!(
                         box_id = %box_id,
                         "timeout: the host did not name its container; the host kill ends the box"
@@ -2917,7 +2928,7 @@ impl BoxActor {
                 }
                 let outcome = stop_box_processes(
                     box_id,
-                    container_pid.map(box_runtime::BoxProcesses::of_container),
+                    processes,
                     task,
                     self.entrypoint_kind(),
                     false,
@@ -3037,6 +3048,7 @@ mod quic443_cohort_tests {
             host_row_bound: false,
             bound_ports: std::collections::BTreeSet::new(),
             sealed_deliveries: Vec::new(),
+            host_task_attachments: Vec::new(),
             infrastructure_cas: Vec::new(),
             host_trusted_cas: Vec::new(),
             ends_with_run: false,

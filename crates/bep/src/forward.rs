@@ -1632,8 +1632,8 @@ mod tests {
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
     use rustls::{RootCertStore, ServerConfig};
-    use tokio::io::DuplexStream;
     use tokio::net::TcpListener;
+    use tokio::net::UnixStream;
     use tokio::sync::Notify;
     use tokio_rustls::TlsAcceptor;
     use tokio_rustls::client::TlsStream as ClientTls;
@@ -1873,8 +1873,8 @@ mod tests {
 
     /// CONNECT to `host:443`. The answer head, and the box's TLS stream
     /// when the answer was `200`.
-    async fn tunnel(s: &Setup, host: &str) -> (String, Option<ClientTls<DuplexStream>>) {
-        let mut stream = box_connection(&s.proxy);
+    async fn tunnel(s: &Setup, host: &str) -> (String, Option<ClientTls<UnixStream>>) {
+        let mut stream = box_connection(&s.proxy).await;
         stream
             .write_all(
                 format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n").as_bytes(),
@@ -2059,7 +2059,7 @@ mod tests {
             "GET http://github.com/x HTTP/1.1\r\nHost: github.com\r\n\r\n".to_owned(),
         ];
         for request in requests {
-            let mut stream = box_connection(&s.proxy);
+            let mut stream = box_connection(&s.proxy).await;
             stream.write_all(request.as_bytes()).await.unwrap();
             let mut out = Vec::new();
             tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut out))

@@ -3490,16 +3490,24 @@ fn ipv4_frame(proto: u8, dst: [u8; 4], dst_port: u16) -> Vec<u8> {
     f.extend_from_slice(&0u16.to_be_bytes()); // header checksum (unread)
     f.extend_from_slice(&[10, 0, 0, 5]); // src: the box itself
     f.extend_from_slice(&dst);
-    // L4 header: enough of one for the port to be readable.
+    // L4 header: 20 bytes, read as a whole TCP header or as a UDP header and its payload.
     f.extend_from_slice(&40000u16.to_be_bytes()); // src port
     f.extend_from_slice(&dst_port.to_be_bytes());
-    f.extend_from_slice(&[0u8; 12]); // seq/ack (unread)
+    let mut rest = [0u8; 16];
+    match proto {
+        6 => rest[8] = 0x50,                                    // TCP data offset 5
+        17 => rest[0..2].copy_from_slice(&20u16.to_be_bytes()), // UDP length
+        _ => {}
+    }
+    f.extend_from_slice(&rest);
     f
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn own_ip_default_deny_all() {
-    use boxes::core::egress::{EgressRules, FrameVerdict};
+    use boxes::core::egress::FrameVerdict;
+
+    use crate::net::shared_decision::{SharedRules, shared_verdict};
     use minimald_rpc::{CreateSession, CreateSessionRequest};
 
     // The switch gateway, which is the resolver Minimal owns for a box.
@@ -3528,13 +3536,15 @@ async fn own_ip_default_deny_all() {
     );
     assert_eq!(effective.ingress, None);
 
-    let rules = EgressRules::from_policy(effective.egress.as_ref(), resolver, lease);
-    let verdict_on = |proto: u8, dst: [u8; 4], port: u16| {
-        boxes::core::egress::verdict(
-            &boxes::core::egress::summarize(&ipv4_frame(proto, dst, port)),
-            &rules,
-        )
-    };
+    let rules = SharedRules::new(
+        Some(&effective),
+        crate::net::SwitchSubnet::default(),
+        std::net::Ipv4Addr::from(lease),
+        false,
+    )
+    .expect("the default subnet holds a lease");
+    let verdict_on =
+        |proto: u8, dst: [u8; 4], port: u16| shared_verdict(&rules, &ipv4_frame(proto, dst, port));
     for (proto, name) in [(6u8, "tcp"), (17, "udp"), (1, "icmp")] {
         assert!(
             matches!(verdict_on(proto, external, 443), FrameVerdict::Drop(_)),
@@ -13521,6 +13531,7 @@ fn build_record(mode: boxes::NetworkMode, egress: Option<boxes::EgressPolicy>) -
         bound_ports: std::collections::BTreeSet::new(),
         ends_with_run: false,
         sealed_deliveries: Vec::new(),
+        host_task_attachments: Vec::new(),
         infrastructure_cas: Vec::new(),
         host_trusted_cas: Vec::new(),
         box_type: None,
@@ -13621,7 +13632,7 @@ async fn stop_sends_term_then_kill_and_records_exited_stopped_with_signal() {
     let started = std::time::Instant::now();
     let outcome = super::stop_box_processes(
         BoxId::mint(),
-        Some(processes),
+        Some(processes.clone()),
         entrypoint,
         super::EntrypointKind::Program,
         false,
@@ -13704,7 +13715,7 @@ async fn session_box_stop_ends_within_grace() {
     let started = std::time::Instant::now();
     let outcome = super::stop_box_processes(
         BoxId::mint(),
-        Some(processes),
+        Some(processes.clone()),
         entrypoint,
         super::EntrypointKind::Shell,
         false,
@@ -13753,7 +13764,7 @@ async fn unread_spec_box_stop_sends_no_sighup() {
     let entrypoint = stand_in_entrypoint(child);
     let outcome = super::stop_box_processes(
         BoxId::mint(),
-        Some(processes),
+        Some(processes.clone()),
         entrypoint,
         kind,
         false,
@@ -13782,7 +13793,7 @@ async fn stop_force_kills_at_once() {
     let started = std::time::Instant::now();
     let outcome = super::stop_box_processes(
         BoxId::mint(),
-        Some(processes),
+        Some(processes.clone()),
         entrypoint,
         super::EntrypointKind::Program,
         true,
@@ -13825,7 +13836,7 @@ async fn stop_forced_during_a_graceful_stop_kills_at_once() {
     let started = std::time::Instant::now();
     let outcome = super::stop_box_processes(
         BoxId::mint(),
-        Some(processes),
+        Some(processes.clone()),
         entrypoint,
         super::EntrypointKind::Program,
         false,
@@ -13867,7 +13878,7 @@ async fn stop_records_an_entrypoint_exit_125_as_its_exit_code() {
 
     let outcome = super::stop_box_processes(
         BoxId::mint(),
-        Some(processes),
+        Some(processes.clone()),
         entrypoint,
         super::EntrypointKind::Program,
         false,
@@ -13961,6 +13972,70 @@ async fn stop_ends_the_recorded_task_containers() {
     );
     drop(relay_cleanup);
     entrypoint.await.unwrap().unwrap();
+}
+
+/// A stop signals the shim of an in-box task run and no other process. The shim ends its own
+/// command. Every other process of the box is left for the stop's next step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_signals_only_the_shim_of_an_in_box_task_run() {
+    let box_id = BoxId::mint();
+    let dir = tempfile::tempdir().unwrap();
+    let (trapped, termed) = (dir.path().join("trapped"), dir.path().join("termed"));
+    let checked = dir.path().join("checked");
+    // The stand-in shim exits 0 at TERM. Its child stands in for another
+    // process of the box: it notes a TERM in a file, and runs on until the
+    // test has checked it. The counts bound both loops when the test fails.
+    let child = spawn_stand_in_box(&format!(
+        "(trap ': > \"{termed}\"' TERM; \
+         echo \"$(exec sh -c 'echo $PPID')\" > \"{trapped}.new\"; \
+         mv \"{trapped}.new\" \"{trapped}\"; i=0; \
+         while [ ! -e \"{checked}\" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done) & \
+         trap 'exit 0' TERM; i=0; \
+         while [ ! -e \"{trapped}\" ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i+1)); done",
+        termed = termed.display(),
+        trapped = trapped.display(),
+        checked = checked.display(),
+    ));
+    let cleanup = KillOnDrop::pin(&child);
+    let _record = crate::box_runtime::record_task_shim(
+        crate::box_runtime::untracked_task_run(box_id),
+        child.id(),
+    )
+    .unwrap();
+    let entrypoint = stand_in_entrypoint(child);
+
+    let started = std::time::Instant::now();
+    let _stop = super::stop_task_containers(
+        box_id,
+        &entrypoint,
+        false,
+        Duration::from_secs(5),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the shim ends within the stop's grace period"
+    );
+    // The drop on a timeout kills the shim, so its blocking waiter ends.
+    let exit = tokio::time::timeout(Duration::from_secs(10), entrypoint).await;
+    drop(cleanup);
+    let exit = exit.expect("the stop ends the shim").unwrap().unwrap();
+    assert_eq!(exit.code, 0, "the shim got the stop's SIGTERM");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let other: libc::pid_t = std::fs::read_to_string(&trapped)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 delivers nothing.
+    let runs = unsafe { libc::kill(other, 0) } == 0;
+    std::fs::write(&checked, "").unwrap();
+    assert!(runs, "the other process outlives the shim");
+    assert!(
+        !termed.exists(),
+        "the stop signalled a process other than the shim"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14328,6 +14403,428 @@ async fn a_stopping_box_records_no_new_task_container() {
     entrypoint.await.unwrap().unwrap();
 }
 
+/// A box of the box launcher that runs `script` in a shell, held at its gate,
+/// with the read end of its output: the box a task run makes under the box
+/// launcher switch, before the run records it. `None`, with the reason
+/// printed, on a host that cannot make one (root, which may not map a box
+/// onto itself, or no user namespaces for this user).
+#[cfg(target_os = "linux")]
+fn held_launcher_box(test: &str, script: &str) -> Option<(boxlaunch::Launching, std::fs::File)> {
+    held_launcher_box_under(test, script, None)
+}
+
+/// [`held_launcher_box`], with the script run under an init that reports
+/// at `init_end` where there is one, as the daemon runs a program a box's
+/// spec names.
+#[cfg(target_os = "linux")]
+fn held_launcher_box_under(
+    test: &str,
+    script: &str,
+    init_end: Option<&std::path::Path>,
+) -> Option<(boxlaunch::Launching, std::fs::File)> {
+    use std::ffi::OsStr;
+    let skip = |why: &dyn std::fmt::Display| {
+        println!("SKIP: {test}: this host starts no box launcher box: {why}");
+        None
+    };
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return skip(&"root may not map a box onto its own ids");
+    }
+    // One instruction: allow every system call.
+    let allow = boxlaunch::Instruction {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: 0x7fff_0000,
+    };
+    let spec = boxlaunch::LaunchSpec::new(
+        OsStr::new("/bin/sh"),
+        &[OsStr::new("sh"), OsStr::new("-c"), OsStr::new(script)],
+        &[],
+        1000,
+        1000,
+        boxlaunch::Confinement::new(&[], &[allow]).unwrap(),
+    )
+    .unwrap()
+    .with_held_gate();
+    let spec = match init_end {
+        Some(report) => spec.with_init(Some(report.as_os_str())).unwrap(),
+        None => spec,
+    };
+    let (streams, ends) = boxlaunch::Streams::pipes().unwrap();
+    let mut launching = match boxlaunch::spawn(&spec, streams) {
+        Ok(launching) => launching,
+        Err(e) => return skip(&e),
+    };
+    let mut events: Vec<String> = Vec::new();
+    match launching.drive(&mut events) {
+        Ok(_) if launching.held_at_its_gate() => {}
+        Ok(reading) => return skip(&format!("the launch read {reading:?}: {events:?}")),
+        Err(e) => return skip(&e),
+    }
+    Some((launching, std::fs::File::from(ends.output)))
+}
+
+/// Opens the gate of a recorded launcher box, waits for its script's
+/// `ready` line, and returns the host loop that reaps it and reports its end
+/// as the daemon does ([`crate::box_runtime::boxlaunch_exit`]), with a guard
+/// that ends the box however the test ends.
+#[cfg(target_os = "linux")]
+fn run_launcher_box(
+    launching: boxlaunch::Launching,
+    output: std::fs::File,
+) -> (
+    tokio::task::JoinHandle<Result<crate::box_runtime::HostExit, std::io::Error>>,
+    KillOnDrop,
+) {
+    run_launcher_box_recording(launching, output, None)
+}
+
+/// [`run_launcher_box`] for a box whose first process is a program its spec
+/// names: its end is recorded with what its init reported at `init_end`,
+/// as the daemon's backend records it ([`crate::box_runtime::as_recorded`]).
+#[cfg(target_os = "linux")]
+fn run_launcher_box_recording(
+    mut launching: boxlaunch::Launching,
+    output: std::fs::File,
+    init_end: Option<std::path::PathBuf>,
+) -> (
+    tokio::task::JoinHandle<Result<crate::box_runtime::HostExit, std::io::Error>>,
+    KillOnDrop,
+) {
+    use std::io::BufRead;
+    let mut events: Vec<String> = Vec::new();
+    launching.release(&mut events);
+    let reading = launching.drive(&mut events).unwrap();
+    assert_eq!(
+        reading,
+        boxplan::status::Launch::Started,
+        "the released box runs its program: {events:?}"
+    );
+    // The supervisor: ending it ends the box.
+    let cleanup = KillOnDrop(launching.pidfd().try_clone_to_owned().unwrap());
+    let mut line = String::new();
+    std::io::BufReader::new(output)
+        .read_line(&mut line)
+        .expect("read the box's ready line");
+    assert_eq!(line.trim(), "ready", "the box's program set its trap");
+    let entrypoint = crate::traced::spawn_blocking(move || {
+        let status = launching.wait()?;
+        let first = crate::box_runtime::as_recorded(launching.first_exit(), init_end.as_deref());
+        let reason = crate::box_runtime::boxlaunch_exit(status, reading, first, "sh");
+        Ok(crate::box_runtime::HostExit {
+            code: reason.code,
+            reason: Some(reason),
+            requested: false,
+        })
+    });
+    (entrypoint, cleanup)
+}
+
+/// Stops the box of the box launcher that runs `script` as its first
+/// process, with `grace`: the stop's outcome, the box's exit as its host
+/// loop reported it, and how long the stop took. `None` where the host
+/// starts no such box.
+#[cfg(target_os = "linux")]
+async fn stop_a_named_launcher_program(
+    test: &str,
+    script: &str,
+    grace: Duration,
+) -> Option<(super::StopOutcome, crate::box_runtime::HostExit, Duration)> {
+    stop_a_named_launcher_program_under(test, script, grace, None).await
+}
+
+/// [`stop_a_named_launcher_program`], with the script run under an init
+/// that reports at `init_end` where there is one, as the daemon runs a
+/// program a box's spec names.
+#[cfg(target_os = "linux")]
+async fn stop_a_named_launcher_program_under(
+    test: &str,
+    script: &str,
+    grace: Duration,
+    init_end: Option<&std::path::Path>,
+) -> Option<(super::StopOutcome, crate::box_runtime::HostExit, Duration)> {
+    let (launching, output) = held_launcher_box_under(test, script, init_end)?;
+    let first = launching.first_pid().unwrap().cast_unsigned();
+    let supervisor = launching.pid().cast_unsigned();
+    let (reaping, _cleanup) = run_launcher_box_recording(
+        launching,
+        output,
+        init_end.map(std::path::Path::to_path_buf),
+    );
+    let processes = crate::box_runtime::BoxProcesses::of_box(first, supervisor);
+    assert!(!processes.pids().is_empty(), "the box's program runs");
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let entrypoint = crate::traced::spawn(async move {
+        let exit = reaping.await.expect("the host loop");
+        if let Ok(exit) = &exit {
+            let _ = seen_tx.send(crate::box_runtime::HostExit {
+                code: exit.code,
+                reason: exit.reason.clone(),
+                requested: exit.requested,
+            });
+        }
+        exit
+    });
+    let started = std::time::Instant::now();
+    let outcome = super::stop_box_processes(
+        BoxId::mint(),
+        Some(processes.clone()),
+        entrypoint,
+        super::EntrypointKind::Program,
+        false,
+        grace,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .await;
+    let took = started.elapsed();
+    assert!(outcome.unfinished.is_none());
+    let left: Vec<String> = processes
+        .pids()
+        .into_iter()
+        .map(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            format!("{pid}: {}", stat.chars().take(60).collect::<String>())
+        })
+        .collect();
+    assert!(
+        left.is_empty(),
+        "no process of the box outlives the stop: {left:?} after {took:?}, sent {:?}, first {first} \
+         supervisor {supervisor}, {processes:?}",
+        outcome.sent
+    );
+    let exit = seen_rx.try_recv().expect("the host loop reported the exit");
+    Some((outcome, exit, took))
+}
+
+/// Under the box launcher, as the daemon runs a named program: under
+/// an init. The SIGTERM the stop sends every process of the box ends the
+/// program, which has set nothing for it, at once, and the init's report
+/// makes the box's end the signal's.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_ends_a_named_program_under_its_init_by_the_sigterm_itself() {
+    use boxes::core::record::StopEnding;
+    const TEST: &str = "a_stop_ends_a_named_program_under_its_init_by_the_sigterm_itself";
+    let reports = tempfile::tempdir().unwrap();
+    let report = reports.path().join("init-end");
+    let Some((outcome, exit, took)) = stop_a_named_launcher_program_under(
+        TEST,
+        "echo ready; exec sleep 600",
+        Duration::from_secs(30),
+        Some(&report),
+    )
+    .await
+    else {
+        return;
+    };
+    assert!(
+        took < Duration::from_secs(10),
+        "the stop does not wait out its grace period: {took:?}"
+    );
+    assert_eq!(outcome.sent, vec![libc::SIGTERM]);
+    assert_eq!(
+        outcome.ending,
+        StopEnding::Signalled {
+            signal: libc::SIGTERM
+        }
+    );
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "signal 15\n");
+    let reason = exit.reason.expect("the exit has its reason");
+    assert_eq!((exit.code, reason.exit_code), (128 + libc::SIGTERM, None));
+    assert_eq!(reason.reason, "process(sh) received signal SIGTERM");
+}
+
+/// A program under its init that handles SIGTERM runs its handler once,
+/// and its own exit is the box's: the init does not pass the stop's signal
+/// on a second time.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_sends_a_named_program_under_its_init_one_sigterm() {
+    const TEST: &str = "a_stop_sends_a_named_program_under_its_init_one_sigterm";
+    let reports = tempfile::tempdir().unwrap();
+    let report = reports.path().join("init-end");
+    let Some((outcome, exit, took)) = stop_a_named_launcher_program_under(
+        TEST,
+        "n=0; trap 'n=$((n + 1))' TERM; echo ready; \
+         while [ $n -eq 0 ]; do sleep 0.05; done; sleep 0.3; exit $((6 + n))",
+        Duration::from_secs(30),
+        Some(&report),
+    )
+    .await
+    else {
+        return;
+    };
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(outcome.sent, vec![libc::SIGTERM]);
+    assert_eq!(exit.code, 7, "the handler ran once: {:?}", exit.reason);
+    assert_eq!(exit.reason.expect("the reason").exit_code, Some(7));
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "");
+}
+
+/// A named first process that handles SIGTERM is sent the SIGTERM: its
+/// handler runs, and its own exit is the box's.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_sends_a_named_first_process_that_handles_sigterm_the_sigterm() {
+    const TEST: &str = "a_stop_sends_a_named_first_process_that_handles_sigterm_the_sigterm";
+    let Some((outcome, exit, took)) = stop_a_named_launcher_program(
+        TEST,
+        "trap 'exit 7' TERM; echo ready; while :; do sleep 0.05; done",
+        Duration::from_secs(30),
+    )
+    .await
+    else {
+        return;
+    };
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(outcome.sent, vec![libc::SIGTERM]);
+    assert_eq!(exit.code, 7, "{:?}", exit.reason);
+    assert_eq!(exit.reason.expect("the reason").exit_code, Some(7));
+}
+
+/// A named first process that ignores SIGTERM runs through the grace
+/// period, as it does under the hakoniwa path's init, and the stop's SIGKILL
+/// ends it as a SIGKILL.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_leaves_a_named_first_process_that_ignores_sigterm_to_its_grace() {
+    use boxes::core::record::StopEnding;
+    const TEST: &str = "a_stop_leaves_a_named_first_process_that_ignores_sigterm_to_its_grace";
+    let grace = Duration::from_millis(700);
+    let Some((outcome, exit, took)) = stop_a_named_launcher_program(
+        TEST,
+        "trap '' TERM; echo ready; while :; do sleep 0.05; done",
+        grace,
+    )
+    .await
+    else {
+        return;
+    };
+    assert!(took >= grace, "the stop waits its grace period: {took:?}");
+    assert_eq!(outcome.sent, vec![libc::SIGTERM, libc::SIGKILL]);
+    assert_eq!(
+        outcome.ending,
+        StopEnding::Signalled {
+            signal: libc::SIGKILL
+        }
+    );
+    let reason = exit.reason.expect("the exit has its reason");
+    assert_eq!((exit.code, reason.exit_code), (128 + libc::SIGKILL, None));
+}
+
+/// The processes of a box that has ended are none, whatever boxes start
+/// after it: the kernel gives an ended PID namespace's inode number to a
+/// later one, and the box's processes are read by that number.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_boxs_processes_are_not_a_later_boxs() {
+    const TEST: &str = "an_ended_boxs_processes_are_not_a_later_boxs";
+    const SCRIPT: &str = "echo ready; sleep 600";
+    let Some((launching, _output)) = held_launcher_box(TEST, SCRIPT) else {
+        return;
+    };
+    let processes = crate::box_runtime::BoxProcesses::of_box(
+        launching.first_pid().unwrap().cast_unsigned(),
+        launching.pid().cast_unsigned(),
+    );
+    assert!(!processes.pids().is_empty(), "the held box has its process");
+    drop(launching);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !processes.pids().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(processes.pids().is_empty(), "the dropped box ended");
+    // Boxes come and go, so that an inode number the ended box's namespaces
+    // gave back is taken by a later box's PID namespace.
+    let mut later = std::collections::VecDeque::new();
+    for round in 0..300 {
+        let Some(another) = held_launcher_box(TEST, SCRIPT) else {
+            return;
+        };
+        later.push_back(another);
+        assert_eq!(
+            processes.pids(),
+            Vec::<i32>::new(),
+            "a later box's processes are read as the ended box's (round {round})"
+        );
+        if later.len() > 2 {
+            later.pop_front();
+        }
+    }
+}
+
+/// A stop reads a signal wait of a named first process from the system call
+/// its threads wait in. The daemon can read that of a launcher box's first
+/// process.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_system_call_a_named_first_process_waits_in_can_be_read() {
+    const TEST: &str = "the_system_call_a_named_first_process_waits_in_can_be_read";
+    let Some((launching, output)) = held_launcher_box(TEST, "echo ready; exec sleep 600") else {
+        return;
+    };
+    let first = launching.first_pid().unwrap();
+    let supervisor = launching.pid().cast_unsigned();
+    let (entrypoint, _cleanup) = run_launcher_box(launching, output);
+    let path = format!("/proc/{first}/task/{first}/syscall");
+    let waits_in = |text: &str| {
+        text.split_ascii_whitespace()
+            .next()
+            .and_then(|number| number.parse::<libc::c_long>().ok())
+            .filter(|number| *number >= 0)
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let read = loop {
+        let read = std::fs::read_to_string(&path);
+        if read.as_deref().is_ok_and(|text| waits_in(text).is_some())
+            || std::time::Instant::now() > deadline
+        {
+            break read;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    crate::box_runtime::BoxProcesses::of_box(first.cast_unsigned(), supervisor)
+        .signal(libc::SIGKILL);
+    let _ = entrypoint.await;
+    let text = read.expect("the first process's system call is read");
+    assert!(waits_in(&text).is_some(), "{text}");
+}
+
+/// Why a named program runs under an init: as its box's first process, the
+/// kernel drops a signal from inside the box that it has no handler for, and
+/// the program's own SIGTERM does not end it. Under the init it does.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_first_process_is_not_ended_by_its_own_sigterm() {
+    const TEST: &str = "a_named_first_process_is_not_ended_by_its_own_sigterm";
+    let Some((launching, output)) = held_launcher_box(TEST, "echo ready; kill -TERM $$; exit 5")
+    else {
+        return;
+    };
+    let (entrypoint, _cleanup) = run_launcher_box(launching, output);
+    let exit = entrypoint.await.unwrap().unwrap();
+    assert_eq!(
+        exit.code, 5,
+        "the program ran past its own SIGTERM: {:?}",
+        exit.reason
+    );
+    assert_eq!(exit.reason.unwrap().exit_code, Some(5));
+
+    let reports = tempfile::tempdir().unwrap();
+    let report = reports.path().join("init-end");
+    let Some((launching, output)) =
+        held_launcher_box_under(TEST, "echo ready; kill -TERM $$; exit 5", Some(&report))
+    else {
+        return;
+    };
+    let (entrypoint, _cleanup) = run_launcher_box_recording(launching, output, Some(report));
+    let exit = entrypoint.await.unwrap().unwrap();
+    let reason = exit.reason.expect("the exit has its reason");
+    assert_eq!((exit.code, reason.exit_code), (128 + libc::SIGTERM, None));
+}
+
 #[test]
 fn a_task_container_supervisor_the_scan_missed_is_still_signalled() {
     let box_id = BoxId::mint();
@@ -14426,6 +14923,44 @@ fn a_task_run_begun_during_a_stop_records_no_container_after_it() {
     drop(begun);
 }
 
+/// Makes each box directory of `server` read-only, and gives their paths.
+/// A record write then cannot create its staging file, and record reads
+/// still work. Root ignores the mode, so where a probe write still succeeds
+/// this restores the directories and gives `None`, and the caller skips.
+async fn make_box_dirs_read_only(server: &TestServer) -> Option<Vec<std::path::PathBuf>> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let sessions = server
+        .state
+        .minimal_state_dir()
+        .await
+        .as_utf8_path()
+        .join("sessions");
+    let mut dirs = Vec::new();
+    for entry in std::fs::read_dir(&sessions).unwrap() {
+        let dir = entry.unwrap().path();
+        if dir.is_dir() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let probe = dir.join("probe");
+            dirs.push(dir);
+            if std::fs::write(&probe, b"").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                restore_box_dirs(&dirs);
+                return None;
+            }
+        }
+    }
+    Some(dirs)
+}
+
+/// Gives each directory that [`make_box_dirs_read_only`] changed its owner's
+/// write permission back.
+fn restore_box_dirs(dirs: &[std::path::PathBuf]) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for dir in dirs {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
     use boxes::core::record::RecordState;
@@ -14444,24 +14979,11 @@ async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
         .await
         .expect("an Active session should be able to launch a headless host");
 
-    // A directory where the record's staging file belongs: every record
-    // write fails, and record reads still work.
-    let sessions = server
-        .state
-        .minimal_state_dir()
-        .await
-        .as_utf8_path()
-        .join("sessions");
-    let mut staged = Vec::new();
-    for entry in std::fs::read_dir(&sessions).unwrap() {
-        let dir = entry.unwrap().path();
-        if dir.is_dir() {
-            let tmp = dir.join("record.json.tmp");
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::create_dir(&tmp).unwrap();
-            staged.push(tmp);
-        }
-    }
+    // A box directory that takes no new file: every record write fails,
+    // and record reads still work.
+    let Some(staged) = make_box_dirs_read_only(&server).await else {
+        return;
+    };
     assert_eq!(staged.len(), 1, "the server holds one box");
 
     handle
@@ -14481,9 +15003,7 @@ async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
         "the refusal says why: {refused}"
     );
 
-    for tmp in &staged {
-        std::fs::remove_dir(tmp).unwrap();
-    }
+    restore_box_dirs(&staged);
     let ending = handle
         .stop_box(false, Duration::from_secs(5))
         .await
@@ -14529,25 +15049,12 @@ async fn stop_box_with_an_unwritable_record_still_marks_name_stopped() {
         .unwrap()
         .expect("the box resolves while it runs");
 
-    // A directory where the record's staging file belongs: every record
-    // write fails, and record reads still work.
-    let sessions = server
-        .state
-        .minimal_state_dir()
-        .await
-        .as_utf8_path()
-        .join("sessions");
-    let mut staged = 0;
-    for entry in std::fs::read_dir(&sessions).unwrap() {
-        let dir = entry.unwrap().path();
-        if dir.is_dir() {
-            let tmp = dir.join("record.json.tmp");
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::create_dir(&tmp).unwrap();
-            staged += 1;
-        }
-    }
-    assert_eq!(staged, 1, "the server holds one box");
+    // A box directory that takes no new file: every record write fails,
+    // and record reads still work.
+    let Some(staged) = make_box_dirs_read_only(&server).await else {
+        return;
+    };
+    assert_eq!(staged.len(), 1, "the server holds one box");
 
     handle
         .stop_box(false, Duration::from_secs(5))
@@ -14574,6 +15081,7 @@ async fn stop_box_with_an_unwritable_record_still_marks_name_stopped() {
         None,
         "the proxy does not forward a box whose stop could not write its record"
     );
+    restore_box_dirs(&staged);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -16711,6 +17219,70 @@ async fn until_complete_ends_on_entrypoint_return_without_client_then_a_run_read
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_in_a_box_whose_actor_ended_reads_exited() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(&mut client, &["/bin/sh", "-c", "exit 0"]).await;
+    let manager = server.state.box_manager().await;
+    let handle = manager
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the task box resolves");
+    let first = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.exec(
+            &[(crate::MINIMAL_SESSION_ID_ENV, &id.to_string())],
+            false,
+            &task_box_run_request(),
+            b"",
+        ),
+    )
+    .await
+    .expect("the run ends when the entrypoint returns")
+    .expect("the daemon takes the run");
+    assert_eq!(first.exit_status, Some(0), "{first:?}");
+    record_once_exited(&manager, id).await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while handle.record().await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the actor of an exited box ends");
+    assert!(handle.record_handle().await.is_err(), "the actor is gone");
+    assert!(
+        crate::exec::ExecBox::of(&handle).await.is_err(),
+        "the actor is gone"
+    );
+
+    let refusal = crate::exec::actor_ended_refusal(&manager, id)
+        .await
+        .expect("the record reads")
+        .expect("an exited box keeps its record");
+    assert!(
+        refusal.contains("is exited"),
+        "the refusal names the exited box: {refusal:?}"
+    );
+    assert!(
+        !refusal.contains("removed"),
+        "an exited box is not removed: {refusal:?}"
+    );
+
+    let unknown = crate::exec::actor_ended_refusal(&manager, BoxId::from_bytes([0x7e; 16]))
+        .await
+        .expect("the lookup answers");
+    assert!(unknown.is_none(), "a box with no record reads as removed");
+
+    let stale = crate::exec::actor_ended_message("b", boxes::BoxState::Active);
+    assert!(
+        !stale.contains("is running") && !stale.contains("removed"),
+        "a record that still says running does not read as running: {stale:?}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn until_complete_ends_on_entrypoint_return_without_client_refuses_a_run_behind_a_hook_shell()
@@ -17917,9 +18489,9 @@ async fn until_complete_timeout_task_run_exits_124() {
     );
 }
 
-/// A stand-in task container recorded beside box `id`, as a task run
-/// records one, whose TERM trap appends `task` to `order` and exits 0.
-/// Returns the record, which must be held, and the stand-in's host loop.
+/// A stand-in for the shim of a task that runs as a process of box `id`, recorded as a task run
+/// records one. Its TERM trap appends `task` to `order` and exits 0. Returns the record, which must
+/// be held, and the stand-in's host loop.
 fn recorded_stand_in_task(
     id: BoxId,
     order: &std::path::Path,
@@ -17931,7 +18503,7 @@ fn recorded_stand_in_task(
         "trap 'echo task >> {}; exit 0' TERM",
         order.display()
     ));
-    let record = crate::box_runtime::record_task_container(
+    let record = crate::box_runtime::record_task_shim(
         crate::box_runtime::untracked_task_run(id),
         child.id(),
     )
@@ -19445,25 +20017,4 @@ fn a_scaffold_over_a_link_out_of_the_workspace_is_refused() {
     );
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "# outside\n");
     assert_eq!(std::fs::read_link(&link).unwrap(), outside);
-}
-
-#[test]
-fn a_daemon_side_task_runs_in_the_box_leaf() {
-    use sandbox::config::Verdict;
-
-    let tree = tempfile::tempdir().unwrap();
-    let root = tree.path();
-    assert_eq!(super::setup::box_task_leaf(root, "sealed"), None);
-
-    let deny_dir = sandbox::classifier::box_leaf(root, "sealed", Verdict::Deny);
-    std::fs::create_dir_all(&deny_dir).unwrap();
-    let allow_dir = sandbox::classifier::box_leaf(root, "open", Verdict::Allow);
-    std::fs::create_dir_all(&allow_dir).unwrap();
-
-    let sealed = super::setup::box_task_leaf(root, "sealed").expect("the deny-all box's leaf");
-    assert_eq!(sealed.dir(), deny_dir);
-    assert!(sealed.is_deny());
-    let open = super::setup::box_task_leaf(root, "open").expect("the allowed box's leaf");
-    assert_eq!(open.dir(), allow_dir);
-    assert!(!open.is_deny());
 }

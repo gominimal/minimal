@@ -55,6 +55,12 @@ struct OpenHow {
     resolve: u64,
 }
 
+/// What a box is told when an attachment read from one of its trees would land
+/// outside both ([`plan`]'s refusal).
+pub(crate) const LANDS_OUTSIDE_THE_TREES: &str = "an attachment read from the session's home or \
+     workbench must land in the home or workbench. Put the entry's path under one of them";
+
+/// One of a session's two trees, which the box owns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Tree {
     pub(crate) host: PathBuf,
@@ -521,7 +527,7 @@ fn explain(root: BorrowedFd<'_>, view: TreeView<'_>, rel: &Path, e: io::Error) -
 
 /// [`resolve`], making the path beneath `root` first when it is missing. A missing mount point
 /// under a link that stays in the tree, a dangling one included, is made where the link leads.
-fn resolve_or_create(
+pub(crate) fn resolve_or_create(
     root: BorrowedFd<'_>,
     view: TreeView<'_>,
     rel: &Path,
@@ -843,7 +849,9 @@ fn make_dir(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-fn open_dir(path: &Path) -> io::Result<OwnedFd> {
+/// Opens `path`, a directory the daemon or the rootfs owns (not a name in a
+/// tree), as an `O_PATH` handle to resolve beneath.
+pub(crate) fn open_dir(path: &Path) -> io::Result<OwnedFd> {
     open_path(path, true)
 }
 

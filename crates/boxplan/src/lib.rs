@@ -32,6 +32,11 @@
 //!   The daemon's uid decides nothing else.
 //!   **I6** a box is mapped onto its daemon's uid 0 only where the daemon
 //!   holds `CAP_SETFCAP`, which the kernel asks of that line.
+//!   **I7** the ranges of two slots share no id, none holds id 0 and none
+//!   reaches 4294967295: a daemon that keeps each live box in a slot of
+//!   its own gives no two of them an id in common. **I8** the slot given a
+//!   new box is the lowest that no live box holds, and none is given only
+//!   when every slot is held.
 //! * [`path`] — **P1** an accepted path is absolute and every component is a
 //!   plain name, so joining it under a root names nothing outside that root,
 //!   and its bytes are no more than the kernel takes as one path.
@@ -56,7 +61,7 @@
 //!   made only in the root, a tmpfs or the device directory, and a target
 //!   that lies in a bind must be there already.
 //! * [`creds`] — **C1** the drop plan for either starting identity ends in an
-//!   exec. **C2** whatever steps are run, in whatever order, an exec is
+//!   exec, of the program as the box's first process or under an init. **C2** whatever steps are run, in whatever order, an exec is
 //!   accepted only from the fully dropped state: every credential dropped
 //!   but the supplementary groups C6 names. **C3** in that state the
 //!   parent-death signal is armed, and a step that changes an id leaves it
@@ -77,7 +82,10 @@
 //!   be cleared (I5), and exactly its daemon's for a self-mapped box, whose
 //!   namespace denies clearing them (A38). **C7** a launch whose capability
 //!   sets were cleared is not dumpable, up to its exec: a process of the box
-//!   with its id does not open its descriptors through `/proc` (A53).
+//!   with its id does not open its descriptors through `/proc` (A53). **C8**
+//!   a launch stays in the box as its program's init only by the exec under
+//!   one, which is accepted where the exec is and nowhere else: the init is
+//!   a copy of the fully dropped state.
 //! * [`fds`] — **D1** one order of opens, clones and closes, which the shell
 //!   is not made to follow, leaves
 //!   the program with its standard streams and nothing else, the supervisor

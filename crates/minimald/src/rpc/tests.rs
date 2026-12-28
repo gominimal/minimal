@@ -1034,6 +1034,11 @@ fn installed_cohort_tree() -> (tempfile::TempDir, std::path::PathBuf, String) {
         .expect("the step writes the table's marker");
     std::fs::create_dir_all(root.join("ct-mark-mask-0x30000000"))
         .expect("the step records the ct-mark mask beside the marker");
+    std::fs::create_dir_all(root.join(format!(
+        "rules-version-{}",
+        crate::net::classifier::RULES_VERSION
+    )))
+    .expect("the step records the rules version beside the marker");
     let mountinfo = format!(
         "35 30 0:26 / {} rw,relatime shared:2 - cgroup2 cgroup2 rw,nsdelegate\n",
         root.display()
@@ -1602,6 +1607,73 @@ async fn host_ip_enforcement_follows_the_launch_reread() {
 
 /// The daemon's start-up probe can run before the placement unit moves it into its leaf, leaving a
 /// stale unreadable fact. A create answers over a fresh re-read instead.
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the fact is process-global, so the guard must span the awaited \
+              create it is set for"
+)]
+#[tokio::test]
+async fn create_over_an_older_table_names_the_update() {
+    let _fact_window = PROBE_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let (tree, root, mountinfo) = installed_cohort_tree();
+    struct ResetStandins(Option<tempfile::TempDir>);
+    impl Drop for ResetStandins {
+        fn drop(&mut self) {
+            *crate::box_manager::CREATE_CLASSIFIER_TREE_STANDIN
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+            crate::box_runtime::clear_host_ip_enforcement_fact();
+            drop(self.0.take());
+        }
+    }
+    let _reset = ResetStandins(Some(tree));
+    // A table loaded by an older step records no rules version.
+    std::fs::remove_dir(root.join(format!("rules-version-{}", classifier::RULES_VERSION)))
+        .expect("removing the version record");
+    *crate::box_manager::CREATE_CLASSIFIER_TREE_STANDIN
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some((root.clone(), mountinfo.clone()));
+    let decision = classifier::decide(&root, Some(&mountinfo), false, "", || {
+        classifier::Reading::Refused(Vec::new())
+    });
+    crate::box_runtime::set_host_ip_enforcement_fact(&decision);
+
+    // A box that declares no egress is the one the older table leaves able to reach link-local
+    // addresses, so its create is told even though it asked for no enforcement.
+    let mut request = req("older-table", "/uwu");
+    request.config.network = minimald_rpc::NetworkMode::HostNet;
+    let created = client.call::<CreateSession>(&request).await.unwrap();
+    assert_eq!(
+        created.classifier_advisory.as_deref(),
+        Some(
+            "note: the box network rules on this machine are out of date, so this box can \
+             still reach link-local addresses, such as 169.254.169.254, and 100.64.0.0/10.\n  \
+             Update them: min finalize-install"
+        ),
+        "a create over an older table carries the out-of-date advisory"
+    );
+    assert_eq!(
+        created.host_ip_enforcement.as_deref(),
+        Some("per_box"),
+        "the box still starts decided per box"
+    );
+
+    let mut deny_all = req("older-table-deny-all", "/uwu");
+    deny_all.config.network = minimald_rpc::NetworkMode::HostNet;
+    deny_all.config.policy = BoxPolicy::new(Some(EgressPolicy::deny_all()), None);
+    let created = client.call::<CreateSession>(&deny_all).await.unwrap();
+    assert_eq!(
+        created.classifier_advisory.as_deref(),
+        Some(
+            "note: the box network rules on this machine are out of date.\n  \
+             Update them: min finalize-install"
+        ),
+        "a deny-all box is told, and its note names no gap the deny chain closes"
+    );
+}
+
 #[expect(
     clippy::await_holding_lock,
     reason = "the fact is process-global, so the guard must span the awaited \
@@ -4214,55 +4286,6 @@ async fn shutdown_with_force_tears_down_live_boxes() {
     );
 }
 
-#[tokio::test]
-async fn get_mesh_status_is_unconfigured_by_default() {
-    let server = TestServer::new().await;
-    let mut client = server.connect().await;
-
-    let resp = client.call::<minimald_rpc::GetMeshStatus>(&()).await;
-
-    assert!(!resp.configured);
-    assert!(resp.own_public_key.is_none());
-    assert!(resp.peers.is_empty());
-}
-
-#[cfg(feature = "networking-wg")]
-#[tokio::test]
-async fn get_mesh_status_reports_own_key_and_peers() {
-    use crate::net::wg::{Keypair, MeshConfig, PeerConfig};
-
-    let server = TestServer::new().await;
-
-    let remote = Keypair::generate();
-    let cfg = MeshConfig {
-        keypair: Keypair::generate(),
-        listen_port: 0, // ephemeral; no traffic is sent in this test
-        advertised_subnets: vec!["100.64.0.0/16".parse().unwrap()],
-        peers: vec![PeerConfig {
-            name: "remote".to_string(),
-            public_key: remote.public(),
-            endpoint: None,
-            allowed_ips: vec!["100.65.0.0/16".parse().unwrap()],
-        }],
-    };
-    let (sink_tx, _sink_rx) = tokio::sync::mpsc::channel(1);
-    let mesh = std::sync::Arc::new(crate::net::wg::start(cfg, sink_tx).await.unwrap());
-    let own_pub = mesh.own_public_key().to_base64();
-    server.state.set_mesh(mesh).await;
-
-    let mut client = server.connect().await;
-    let resp = client.call::<minimald_rpc::GetMeshStatus>(&()).await;
-
-    assert!(resp.configured);
-    assert_eq!(resp.own_public_key.as_deref(), Some(own_pub.as_str()));
-    assert_eq!(resp.advertised_subnets, vec!["100.64.0.0/16".to_string()]);
-    assert_eq!(resp.peers.len(), 1);
-    assert_eq!(resp.peers[0].name, "remote");
-    assert_eq!(resp.peers[0].public_key, remote.public().to_base64());
-    // Keep the sink alive until the assertions complete.
-    drop(_sink_rx);
-}
-
 #[test]
 fn answerer_control_admits_root_only_the_handover_verbs() {
     let own = 1000;
@@ -4488,6 +4511,35 @@ async fn list_sessions_reports_box_address_and_posture() {
     assert_eq!(box_at_fallback(false, Some(localhost)), Some(true));
     assert_eq!(box_at_fallback(false, Some(granted)), Some(false));
     assert_eq!(box_at_fallback(false, None), None);
+}
+
+/// A daemon in a VM refuses a create that carries a task attachment entry
+/// outside `~/` to be mounted with exit 3, saying no box was created, and
+/// admits one whose every such entry is ignored.
+#[test]
+fn a_vm_daemon_refuses_a_host_entry_to_be_mounted_with_exit_3() {
+    use boxes::{HostTaskAttachment, HostTaskAttachmentDecision as Decision};
+    let held = |decision: Decision| {
+        vec![HostTaskAttachment {
+            path: "/work/build-cache".to_string(),
+            file: false,
+            decision,
+        }]
+    };
+    match host_entries_in_a_vm_reply(true, &held(Decision::ReadWrite)) {
+        Some(CreateSessionReply::Err {
+            error, exit_code, ..
+        }) => {
+            assert_eq!(exit_code, Some(3), "{error}");
+            assert!(
+                error.contains("this box runs in a VM") && error.ends_with("No box was created."),
+                "{error}"
+            );
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(host_entries_in_a_vm_reply(true, &held(Decision::Ignored)).is_none());
+    assert!(host_entries_in_a_vm_reply(false, &held(Decision::ReadWrite)).is_none());
 }
 
 /// The daemon's first reply to a subsystem request on a fresh channel: `true` when it took the

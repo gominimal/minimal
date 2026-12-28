@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::lifecycle::Lifecycle;
 use crate::state::{State, StateDir};
+use crate::telemetry::{ErrorUnlessOk, traceparent};
 
 /// libkrun accepts the bridge UDS connect even when the guest is wedged, so the connect half of a
 /// guest-shutdown ask needs its own short bound.
@@ -273,6 +274,7 @@ fn signal_and_wait(pid: u32, grace: Duration) -> Result<()> {
     Ok(())
 }
 
+/// A cap on the response body, so a wedged or hostile guest cannot make the host buffer without
 /// bound. The real payloads are small JSON status objects.
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -436,35 +438,6 @@ async fn call_oneshot<R: OneshotSshRpc>(
 
     serde_json_lenient::from_slice(&resp_buf)
         .with_context(|| format!("decode response for {}", R::NAME))
-}
-
-/// The current span's context as a W3C `traceparent`, when telemetry is on and the span is
-/// exported.
-fn traceparent() -> Option<String> {
-    let (trace, span, flags) = mlog::otel::align(&tracing::Span::current(), None)?;
-    Some(minimald_rpc::trace::TraceContext::from_parts(trace, span, flags).traceparent())
-}
-
-/// Marks a span failed (`otel.status_code = ERROR`) when dropped, unless [`ErrorUnlessOk::ok`] was
-/// called first. The span must declare `otel.status_code`.
-struct ErrorUnlessOk<'a>(Option<&'a tracing::Span>);
-
-impl<'a> ErrorUnlessOk<'a> {
-    fn new(span: &'a tracing::Span) -> Self {
-        Self(Some(span))
-    }
-
-    fn ok(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for ErrorUnlessOk<'_> {
-    fn drop(&mut self) {
-        if let Some(span) = self.0 {
-            span.record("otel.status_code", "ERROR");
-        }
-    }
 }
 
 #[cfg(test)]

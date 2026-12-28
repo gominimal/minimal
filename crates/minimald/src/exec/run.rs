@@ -118,7 +118,7 @@ pub(super) async fn run_build_exec(
     let _ = ws.close().await; // needed to release the remote
 }
 
-/// Streams a `min check [--packages] [--profiles] [--stacks] [--fix] [names...]`
+/// Streams a `min check [--packages] [--stacks] [--fix] [names...]`
 /// exec over the SSH channel. Kicks off a session side-op check run based on an
 /// existing session.
 pub(super) async fn run_check_exec(

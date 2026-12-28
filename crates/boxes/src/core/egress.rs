@@ -1,8 +1,9 @@
 //! The egress verdict for one frame, and the pure decisions and shared bounds beside it.
 //!
-//! Contains the frame summary and rule compiler, [`verdict`], the DNS rebinding intersection, the
-//! admission and reply-flow bounds both gates read, and the listen-publication rules. Nothing here
-//! touches sockets, tasks or clocks, which lets the Kani harness exhaust the decisions.
+//! Contains the frame summary and rule compiler, the source-address check, the DNS rebinding
+//! intersection, the admission and reply-flow bounds both gates read, and the listen-publication
+//! rules. A frame's admit-or-drop decision is the shared network kernel's. Nothing here touches
+//! sockets, tasks or clocks, which lets the Kani harnesses exhaust the decisions.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -87,7 +88,7 @@ impl ProxyListener {
 /// Every other port at the node address is dropped.
 ///
 /// Attached by [`EgressRules::with_switch_own_addresses`] and absent from [`EgressRules::new`], so
-/// the VM host's gate rows and the Kani oracle decide without it.
+/// the VM host's gate rows are compiled without it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchOwnAddresses {
     gateway: [u8; 4],
@@ -129,7 +130,9 @@ impl SwitchOwnAddresses {
         self
     }
 
-    fn passes_host_alias_on(&self, dst: [u8; 4]) -> bool {
+    /// Whether a frame to `dst` is the host alias passed on to the gate past this leg.
+    #[must_use]
+    pub fn passes_host_alias_on(&self, dst: [u8; 4]) -> bool {
         self.host_alias_passed_on && dst == self.host_alias
     }
 
@@ -152,7 +155,8 @@ impl SwitchOwnAddresses {
 
     /// Why the switch's own addresses drop this frame, or `None` when it sits at an opening and
     /// falls through to the box's own rules.
-    fn drop_reason(
+    #[must_use]
+    pub fn drop_reason(
         &self,
         dst_port: u16,
         dst: [u8; 4],
@@ -483,8 +487,7 @@ pub struct EgressRules {
     /// where no address is dropped and no listener admitted. The address is carried for a lane-less
     /// box too, because the drop at it is the relay's own: a native host runs no gate beside the
     /// relay. The listener is admitted beside the rules only for a box that declared the lane
-    /// (`credentialed_upstream`), through [`proxy_lane_admits`]. Every other frame to the address
-    /// is dropped ahead of the rules.
+    /// (`credentialed_upstream`). Every other frame to the address is dropped ahead of the rules.
     proxy: Option<ProxyListener>,
     /// Whether this box declared a credentialed upstream ([`crate::CredentialedUpstream`]), the one
     /// thing that opens the listener in `proxy`. No egress rule stands in for it, so a lane-less
@@ -494,13 +497,13 @@ pub struct EgressRules {
     lease: [u8; 4],
     /// The switch's own addresses, subtracted from whatever the CIDR dimensions admit
     /// ([`SwitchOwnAddresses`]). `None` subtracts nothing: the VM host's gate rows are compiled
-    /// this way and decide by their own copies, and the Kani oracle holds that shape.
+    /// this way and decide by their own copies.
     switch_own: Option<SwitchOwnAddresses>,
 }
 
 impl EgressRules {
-    /// Assembles a rule set from its dimensions, the shape the Kani proof and
-    /// [`EgressRules::from_policy`] share. It knows no Box Egress Proxy, so no address is dropped
+    /// Assembles a rule set from its dimensions, the shape [`EgressRules::from_policy`]
+    /// compiles. It knows no Box Egress Proxy, so no address is dropped
     /// and no listener admitted. The compile attaches one through [`Self::with_box_egress_proxy`]
     /// or [`Self::with_credentialed_upstream`].
     #[must_use]
@@ -608,6 +611,32 @@ impl EgressRules {
     #[must_use]
     pub fn lease(&self) -> [u8; 4] {
         self.lease
+    }
+
+    /// The compiled `allow_protocols` as IPv4 protocol numbers, `None` when the dimension allows
+    /// all.
+    #[must_use]
+    pub fn allow_protocols(&self) -> Option<&[u8]> {
+        self.allow_protocols.as_deref()
+    }
+
+    /// The Box Egress Proxy's listener on the switch, `None` for a compile that knows no proxy.
+    #[must_use]
+    pub fn proxy(&self) -> Option<ProxyListener> {
+        self.proxy
+    }
+
+    /// Whether the box declared a credentialed upstream, the one thing that opens the listener in
+    /// [`Self::proxy`].
+    #[must_use]
+    pub fn credentialed_upstream(&self) -> bool {
+        self.credentialed_upstream
+    }
+
+    /// The switch's own addresses, `None` for a rule set compiled without them.
+    #[must_use]
+    pub fn switch_own(&self) -> Option<&SwitchOwnAddresses> {
+        self.switch_own.as_ref()
     }
 }
 
@@ -739,119 +768,13 @@ impl DropReason {
 
 /// Whether a frame's source is foreign, an address other than `lease`. `Some(reason)` when the
 /// frame must be rejected. `None` when it carries the lease or no readable source (IPv6, an
-/// undeclared family, a truncated frame), none of which [`verdict`] admits either way. An ARP
+/// undeclared family, a truncated frame), none of which the shared decision admits either way. An ARP
 /// frame's source is its sender protocol address whatever protocol type it claims, so ARP cannot
 /// announce a foreign address.
 #[must_use]
 pub fn foreign_source(summary: &FrameSummary, lease: [u8; 4]) -> Option<DropReason> {
     let src = summary.src?;
     (src != lease).then_some(DropReason::ForeignSource { src, lease })
-}
-
-/// The lane predicate [`verdict`] reads for a frame to the Box Egress Proxy. The listener is
-/// admitted only for a box that declared a credentialed upstream (`declared`), and only as the
-/// whole (address, port, protocol) triple, never the address alone. [`PROXY_DIRECT_TLS_PORT`] over
-/// the listener's protocol is the one other port admitted, where the proxy takes a `dns`-steered
-/// box's direct TLS.
-#[must_use]
-pub fn proxy_lane_admits(declared: bool, listener: ProxyListener, summary: &FrameSummary) -> bool {
-    declared
-        && summary.dst == Some(listener.addr)
-        && summary.proto == Some(listener.proto)
-        && (summary.dst_port == listener.port || summary.dst_port == PROXY_DIRECT_TLS_PORT)
-}
-
-/// The admit-or-drop decision for one frame summary against one box's rules, the function the Kani
-/// harness exhausts.
-///
-/// The order of the checks is part of the contract:
-///
-/// 1. The lease check comes first, so a frame from a foreign source is rejected whatever family or
-///    destination it carries.
-/// 2. ARP is admitted. IPv6, undeclared families and truncated frames are dropped. VLAN tags count
-///    as undeclared, because admitting an encapsulation would give it a path around the rules.
-/// 3. For IPv4, the resolver carve-out comes before the rules, so a box that denies the resolver's
-///    own subnet still resolves. The proxy listener for a box with a lane comes with it. Every
-///    other frame to the proxy's address is then dropped, so no open dimension opens it.
-/// 4. The switch's own addresses are subtracted, outside the openings that fall through.
-/// 5. `allow_protocols`, then `deny_subnets`, then `allow_subnets`.
-#[must_use]
-pub fn verdict(summary: &FrameSummary, rules: &EgressRules) -> FrameVerdict {
-    if let Some(reason) = foreign_source(summary, rules.lease) {
-        return FrameVerdict::Drop(reason);
-    }
-    match summary.family {
-        FrameFamily::Arp => FrameVerdict::Admit,
-        FrameFamily::Ipv6 => FrameVerdict::Drop(DropReason::Ipv6),
-        FrameFamily::UndeclaredFamily(ethertype) => {
-            FrameVerdict::Drop(DropReason::UndeclaredFamily(ethertype))
-        }
-        FrameFamily::Truncated => FrameVerdict::Drop(DropReason::Truncated),
-        FrameFamily::Ipv4 => verdict_ipv4(summary, rules),
-    }
-}
-
-/// The IPv4 half of the verdict. A frame with no readable address or protocol drops as truncated.
-fn verdict_ipv4(summary: &FrameSummary, rules: &EgressRules) -> FrameVerdict {
-    let Some(dst) = summary.dst else {
-        return FrameVerdict::Drop(DropReason::Truncated);
-    };
-    let Some(proto) = summary.proto else {
-        return FrameVerdict::Drop(DropReason::Truncated);
-    };
-    // The resolver Minimal owns for the box is admitted at its address and port whatever the rules
-    // say, because no box can be denied its own resolution.
-    if proto == IPPROTO_UDP && dst == rules.resolver && summary.dst_port == DNS_PORT {
-        return FrameVerdict::Admit;
-    }
-    // The proxy's listener for a box that declared a credentialed upstream is admitted beside the
-    // rules. A frame to the address at any other port or protocol, or from a box that declared no
-    // lane, is not the listener and falls to the drop below.
-    if let Some(listener) = rules.proxy
-        && proxy_lane_admits(rules.credentialed_upstream, listener, summary)
-    {
-        return FrameVerdict::Admit;
-    }
-    // Every other frame to the proxy's address is dropped ahead of the rules, under the rule string
-    // the host-side gate uses, so an allow-all box's open dimensions buy nothing at the address. A
-    // native host runs no minvmd gate beside the relay, so this leg refuses a lane-less box's frame
-    // to the listener. On a VM host this leg drops first, so the gate never sees the frame and the
-    // refusal is counted once.
-    if let Some(listener) = rules.proxy
-        && dst == listener.addr
-    {
-        return FrameVerdict::Drop(DropReason::UncredentialedProxyDestination { dst, proto });
-    }
-    // The switch's own addresses are decided ahead of the dimensions below, so no open
-    // `allow_subnets` and no DNS pin turns the machine's control surface back into a destination.
-    // Their openings fall through to those dimensions. A drop here is never a reset.
-    if let Some(own) = &rules.switch_own
-        && let Some(reason) = own.drop_reason(summary.dst_port, dst, proto, rules.proxy)
-    {
-        return FrameVerdict::Drop(reason);
-    }
-    if let Some(allow) = &rules.allow_protocols
-        && !allow.contains(&proto)
-    {
-        return FrameVerdict::Drop(DropReason::UndeclaredProtocol { proto });
-    }
-    if let Some(deny) = &rules.deny_subnets
-        && deny.iter().any(|cidr| cidr.contains(dst))
-    {
-        return FrameVerdict::Drop(DropReason::DeniedSubnet { dst, proto });
-    }
-    // A box that names `host.min.internal` reaches the alias through the gate past this leg, so an
-    // `allow_subnets` that does not cover the alias does not drop it here.
-    if let Some(allow) = &rules.allow_subnets
-        && !allow.iter().any(|cidr| cidr.contains(dst))
-        && !rules
-            .switch_own
-            .as_ref()
-            .is_some_and(|own| own.passes_host_alias_on(dst))
-    {
-        return FrameVerdict::Drop(DropReason::UndeclaredSubnet { dst, proto });
-    }
-    FrameVerdict::Admit
 }
 
 /// The infrastructure deny set of the DNS rebinding intersection: the ranges an answer may never be
@@ -1588,15 +1511,7 @@ impl Default for ReplyFlows {
 // Host exposures: the client's `[host-exposures]` table.
 // ---------------------------------------------------------------------------
 
-/// The client configuration table that holds the host exposures. Only the
-/// client `config.toml` sets it. A project cannot.
-pub const HOST_EXPOSURES_TABLE: &str = "host-exposures";
-
-/// The warning for a project `minimal.toml` with a `[host-exposures]`
-/// table.
-pub const PROJECT_HOST_EXPOSURES_IGNORED: &str = "minimal.toml has a [host-exposures] table. \
-     A project cannot open host ports to its boxes, so the table is ignored. Put the table in \
-     your own config.toml instead. Run `min dirs` to find that file.";
+use client_config::host_exposures::{HOST_EXPOSURES_TABLE, PROJECT_HOST_EXPOSURES_IGNORED};
 
 /// Returns whether `keys` hold a `[host-exposures]` table, and logs
 /// [`PROJECT_HOST_EXPOSURES_IGNORED`] once when they do.
@@ -1635,43 +1550,7 @@ mod tests {
     /// loopback.
     const HOST_ALIAS: [u8; 4] = [100, 64, 255, 254];
 
-    /// Broadcast - 2 of the default /16, the daemon's own address on the switch.
-    const NODE: [u8; 4] = [100, 64, 255, 253];
-
-    /// Broadcast - 3 of the default /16, where a credentialed lane's listener answers.
-    const BEP_PEER: [u8; 4] = [100, 64, 255, 252];
-
     const IPPROTO_TCP: u8 = 6;
-
-    fn deny_all() -> EgressRules {
-        EgressRules::new(
-            Some(Vec::new()),
-            Some(Vec::new()),
-            Some(Vec::new()),
-            RESOLVER,
-            LEASE,
-        )
-    }
-
-    fn own_addresses() -> SwitchOwnAddresses {
-        SwitchOwnAddresses::new(RESOLVER, HOST_ALIAS, NODE, BEP_PEER)
-    }
-
-    /// `allow_subnets` covers the whole switch subnet, so any drop at a switch address is the
-    /// own-address subtraction's alone.
-    fn covering_with(own: SwitchOwnAddresses) -> EgressRules {
-        EgressRules::new(
-            None,
-            Some(vec![Ipv4Cidr {
-                addr: [100, 64, 0, 0],
-                prefix: 16,
-            }]),
-            None,
-            RESOLVER,
-            LEASE,
-        )
-        .with_switch_own_addresses(own)
-    }
 
     fn eth_frame(ethertype: u16, payload: &[u8]) -> Vec<u8> {
         let mut frame = Vec::with_capacity(ETH_HDR + payload.len());
@@ -1722,78 +1601,44 @@ mod tests {
         eth_frame(ETHERTYPE_IPV4, &ip_payload(proto, src, dst, 0, &l4(port)))
     }
 
-    fn admits(frame: &[u8], rules: &EgressRules) -> bool {
-        matches!(verdict(&summarize(frame), rules), FrameVerdict::Admit)
-    }
-
-    #[test]
-    fn families_decided_without_rules() {
-        let allow_all = EgressRules::from_policy(None, RESOLVER, LEASE);
-        let arp = eth_frame(ETHERTYPE_ARP, &arp_payload(LEASE));
-        assert!(
-            admits(&arp, &allow_all) && admits(&arp, &deny_all()),
-            "ARP is a declared path for every box"
-        );
-        let ipv6 = eth_frame(ETHERTYPE_IPV6, &[0u8; 40]);
-        assert!(
-            !admits(&ipv6, &allow_all) && !admits(&ipv6, &deny_all()),
-            "IPv6 has no admission path under any declaration"
-        );
-        for ethertype in [0x8100, 0x88A2, 0x0000] {
-            let undeclared = eth_frame(ethertype, &[0u8; 8]);
-            let why = match verdict(&summarize(&undeclared), &allow_all) {
-                FrameVerdict::Drop(DropReason::UndeclaredFamily(et)) => et,
-                other => panic!("expected an undeclared family, got {other:?}"),
-            };
-            assert_eq!(why, ethertype);
-            assert!(
-                !admits(&undeclared, &allow_all),
-                "ethertype {ethertype:#06x} is not a declared path"
-            );
-        }
-        assert_eq!(
-            summarize(&[0u8; 13]).family,
-            FrameFamily::Truncated,
-            "a frame shorter than an Ethernet header is truncated"
-        );
-    }
-
     #[test]
     fn foreign_source_is_rejected_whatever_it_carries() {
-        let allow_all = EgressRules::from_policy(None, RESOLVER, LEASE);
         let spoofed = ipv4_frame_from([203, 0, 113, 7], IPPROTO_TCP, [10, 1, 2, 3], 443);
         assert_eq!(
-            verdict(&summarize(&spoofed), &allow_all),
-            FrameVerdict::Drop(DropReason::ForeignSource {
+            foreign_source(&summarize(&spoofed), LEASE),
+            Some(DropReason::ForeignSource {
                 src: [203, 0, 113, 7],
                 lease: LEASE,
             })
         );
-        assert!(admits(
-            &ipv4_frame(IPPROTO_TCP, [10, 1, 2, 3], 443),
-            &allow_all
-        ));
+        assert_eq!(
+            foreign_source(
+                &summarize(&ipv4_frame(IPPROTO_TCP, [10, 1, 2, 3], 443)),
+                LEASE
+            ),
+            None
+        );
 
         let dns = ipv4_frame_from([203, 0, 113, 7], IPPROTO_UDP, RESOLVER, DNS_PORT);
         assert_eq!(
-            verdict(&summarize(&dns), &deny_all()),
-            FrameVerdict::Drop(DropReason::ForeignSource {
+            foreign_source(&summarize(&dns), LEASE),
+            Some(DropReason::ForeignSource {
                 src: [203, 0, 113, 7],
                 lease: LEASE,
             })
         );
-        assert!(admits(
-            &ipv4_frame(IPPROTO_UDP, RESOLVER, DNS_PORT),
-            &deny_all()
-        ));
 
         let arp = eth_frame(ETHERTYPE_ARP, &arp_payload(LEASE));
-        assert!(admits(&arp, &deny_all()), "the lease's own ARP resolves");
+        assert_eq!(
+            foreign_source(&summarize(&arp), LEASE),
+            None,
+            "the lease's own ARP carries the lease"
+        );
         assert_eq!(summarize(&arp).source(), Some(LEASE));
         let arp_spoof = eth_frame(ETHERTYPE_ARP, &arp_payload([203, 0, 113, 7]));
         assert_eq!(
-            verdict(&summarize(&arp_spoof), &deny_all()),
-            FrameVerdict::Drop(DropReason::ForeignSource {
+            foreign_source(&summarize(&arp_spoof), LEASE),
+            Some(DropReason::ForeignSource {
                 src: [203, 0, 113, 7],
                 lease: LEASE,
             })
@@ -1802,7 +1647,7 @@ mod tests {
         // The sender address starts 14 bytes into the ARP payload, so 14 bytes stop short of it.
         let short_arp = eth_frame(ETHERTYPE_ARP, &arp_payload(LEASE)[..14]);
         assert_eq!(summarize(&short_arp).family, FrameFamily::Truncated);
-        assert!(!admits(&short_arp, &allow_all));
+        assert_eq!(summarize(&short_arp).source(), None);
     }
 
     #[test]
@@ -1821,15 +1666,14 @@ mod tests {
             arp
         }
 
-        let allow_all = EgressRules::from_policy(None, RESOLVER, LEASE);
         let foreign = [203, 0, 113, 7];
 
         let odd = eth_frame(ETHERTYPE_ARP, &arp_claiming(0x1234, 6, 4, &foreign));
         assert_eq!(summarize(&odd).family, FrameFamily::Arp);
         assert_eq!(summarize(&odd).source(), Some(foreign));
         assert_eq!(
-            verdict(&summarize(&odd), &allow_all),
-            FrameVerdict::Drop(DropReason::ForeignSource {
+            foreign_source(&summarize(&odd), LEASE),
+            Some(DropReason::ForeignSource {
                 src: foreign,
                 lease: LEASE,
             })
@@ -1850,503 +1694,24 @@ mod tests {
         assert_eq!(summarize(&wide).source(), Some(foreign));
 
         let own = eth_frame(ETHERTYPE_ARP, &arp_claiming(0x1234, 6, 4, &LEASE));
-        assert!(
-            admits(&own, &deny_all()),
-            "the lease's own ARP resolves under a foreign protocol type too"
+        assert_eq!(
+            foreign_source(&summarize(&own), LEASE),
+            None,
+            "the lease's own ARP carries the lease under a foreign protocol type too"
         );
 
         let long_hlen = eth_frame(ETHERTYPE_ARP, &arp_claiming(0x0800, 200, 4, &[]));
         assert_eq!(summarize(&long_hlen).family, FrameFamily::Truncated);
-        assert!(!admits(&long_hlen, &allow_all));
-    }
-
-    #[test]
-    fn deny_all_still_reaches_the_resolver() {
-        let rules = deny_all();
-        assert!(
-            admits(&ipv4_frame(IPPROTO_UDP, RESOLVER, DNS_PORT), &rules),
-            "DNS to the resolver is the one carve-out from a deny-all verdict"
-        );
-        assert!(
-            !admits(&ipv4_frame(IPPROTO_UDP, RESOLVER, 54), &rules),
-            "the carve-out is by port too"
-        );
-        assert!(
-            !admits(&ipv4_frame(IPPROTO_TCP, RESOLVER, DNS_PORT), &rules),
-            "and by protocol"
-        );
-        assert!(
-            !admits(&ipv4_frame(IPPROTO_UDP, [100, 64, 0, 2], DNS_PORT), &rules),
-            "a neighbouring address is not the resolver"
-        );
-        let denied_subnet = EgressRules::new(
-            Some(Vec::new()),
-            Some(Vec::new()),
-            Some(vec![Ipv4Cidr {
-                addr: [100, 64, 0, 0],
-                prefix: 16,
-            }]),
-            RESOLVER,
-            LEASE,
-        );
-        assert!(
-            admits(&ipv4_frame(IPPROTO_UDP, RESOLVER, DNS_PORT), &denied_subnet),
-            "the carve-out comes before the deny rules"
-        );
-    }
-
-    #[test]
-    fn proxy_lane_admits_tls_443_and_listener_port_only() {
-        const PROXY: [u8; 4] = [100, 64, 255, 252];
-        let laned = deny_all().with_credentialed_upstream(PROXY);
-        assert!(
-            admits(&ipv4_frame(IPPROTO_TCP, PROXY, PROXY_LISTENER_PORT), &laned),
-            "TCP to the proxy's listener is admitted for a laned box"
-        );
-        assert!(
-            admits(
-                &ipv4_frame(IPPROTO_TCP, PROXY, PROXY_DIRECT_TLS_PORT),
-                &laned
-            ),
-            "TCP 443 at the proxy's address is admitted for a laned box"
-        );
-        assert!(
-            !admits(
-                &ipv4_frame(IPPROTO_UDP, PROXY, PROXY_DIRECT_TLS_PORT),
-                &laned
-            ),
-            "UDP 443 at the proxy's address stays rejected"
-        );
-        assert!(
-            !admits(
-                &ipv4_frame(IPPROTO_TCP, PROXY, PROXY_DIRECT_TLS_PORT),
-                &deny_all().with_box_egress_proxy(PROXY)
-            ),
-            "a box that declared no lane does not reach port 443 at the proxy's address"
-        );
-        for port in [80, 444, 8080, 8443] {
-            assert!(
-                !admits(&ipv4_frame(IPPROTO_TCP, PROXY, port), &laned),
-                "TCP {port} at the proxy's address is not the lane's"
-            );
-        }
-        assert!(
-            !admits(
-                &ipv4_frame(IPPROTO_TCP, [203, 0, 113, 7], PROXY_DIRECT_TLS_PORT),
-                &laned
-            ),
-            "TCP 443 to an outside destination stays denied"
-        );
-    }
-
-    #[test]
-    fn proxy_lane_admits_only_the_listener() {
-        const PROXY: [u8; 4] = [100, 64, 255, 252];
-        let laned = deny_all().with_credentialed_upstream(PROXY);
-        assert!(
-            admits(&ipv4_frame(IPPROTO_TCP, PROXY, PROXY_LISTENER_PORT), &laned),
-            "TCP to the proxy's listener is admitted beside the deny-all"
-        );
-        assert!(
-            !admits(&ipv4_frame(IPPROTO_TCP, PROXY, 444), &laned),
-            "the lane holds the listener's port and 443 only, not the address"
-        );
-        assert!(
-            !admits(&ipv4_frame(IPPROTO_TCP, PROXY, 8080), &laned),
-            "nor any other port at the proxy's address"
-        );
-        assert!(
-            !admits(&ipv4_frame(IPPROTO_UDP, PROXY, PROXY_LISTENER_PORT), &laned),
-            "and not for any protocol but the listener's"
-        );
-        assert!(
-            !admits(&ipv4_frame(IPPROTO_UDP, PROXY, 53), &laned),
-            "a datagram to the proxy's address is any other destination"
-        );
-        assert!(
-            admits(&ipv4_frame(IPPROTO_UDP, RESOLVER, DNS_PORT), &laned),
-            "the resolver carve-out is untouched beside the lane"
-        );
-        assert!(
-            !admits(
-                &ipv4_frame_from([203, 0, 113, 7], IPPROTO_TCP, PROXY, PROXY_LISTENER_PORT),
-                &laned
-            ),
-            "a foreign source to the listener is the lease check's drop, never the lane's admit"
-        );
-        assert!(
-            !admits(&ipv4_frame(IPPROTO_TCP, [203, 0, 113, 7], 443), &laned),
-            "an outside destination stays denied"
-        );
-        assert!(
-            !admits(&ipv4_frame(IPPROTO_TCP, [100, 64, 255, 254], 8118), &laned),
-            "the host alias on the same switch is not the lane's address"
-        );
-        let other_port = ipv4_frame(IPPROTO_TCP, PROXY, 444);
-        assert_eq!(
-            verdict(&summarize(&other_port), &laned),
-            FrameVerdict::Drop(DropReason::UncredentialedProxyDestination {
-                dst: PROXY,
-                proto: IPPROTO_TCP,
-            }),
-            "the proxy's address is dropped ahead of the deny rules, named the gate's way"
-        );
-        let allow_all_laned =
-            EgressRules::from_policy(None, RESOLVER, LEASE).with_credentialed_upstream(PROXY);
-        let allow_all_unlaned =
-            EgressRules::from_policy(None, RESOLVER, LEASE).with_box_egress_proxy(PROXY);
-        for (label, rules) in [
-            ("an allow-all box that declared the lane", &allow_all_laned),
-            ("an allow-all box that declared no lane", &allow_all_unlaned),
-        ] {
-            let tcp_other_port = ipv4_frame(IPPROTO_TCP, PROXY, 444);
-            assert_eq!(
-                verdict(&summarize(&tcp_other_port), rules),
-                FrameVerdict::Drop(DropReason::UncredentialedProxyDestination {
-                    dst: PROXY,
-                    proto: IPPROTO_TCP,
-                }),
-                "{label}: TCP to another port at the proxy's address is the address's drop, not the rules'"
-            );
-            let steered_quic = ipv4_frame(IPPROTO_UDP, PROXY, 443);
-            assert_eq!(
-                verdict(&summarize(&steered_quic), rules),
-                FrameVerdict::Drop(DropReason::UncredentialedProxyDestination {
-                    dst: PROXY,
-                    proto: IPPROTO_UDP,
-                }),
-                "{label}: a UDP datagram to the proxy's address is the address's drop too"
-            );
-        }
-        let listener_triple = ipv4_frame(IPPROTO_TCP, PROXY, PROXY_LISTENER_PORT);
-        let refused = FrameVerdict::Drop(DropReason::UncredentialedProxyDestination {
-            dst: PROXY,
-            proto: IPPROTO_TCP,
-        });
-        assert_eq!(
-            verdict(&summarize(&listener_triple), &allow_all_unlaned),
-            refused,
-            "a lane-less box's listener triple is the address's drop, not the rules'"
-        );
-        assert_eq!(
-            verdict(
-                &summarize(&listener_triple),
-                &deny_all().with_box_egress_proxy(PROXY)
-            ),
-            refused,
-            "a deny-all box that declared no lane still reaches no listener"
-        );
-        assert!(
-            !admits(&listener_triple, &deny_all()),
-            "the declaration is the one thing that opens the listener"
-        );
-    }
-
-    #[test]
-    fn switch_addresses_egress_dropped_not_reset() {
-        let covering = covering_with(own_addresses());
-        let allow_all = EgressRules::from_policy(None, RESOLVER, LEASE)
-            .with_switch_own_addresses(own_addresses());
-        for (label, rules) in [
-            ("a covering allow list", &covering),
-            ("the allow-all default", &allow_all),
-        ] {
-            let api = ipv4_frame(IPPROTO_TCP, RESOLVER, 443);
-            assert_eq!(
-                verdict(&summarize(&api), rules),
-                FrameVerdict::Drop(DropReason::InfrastructureDestination {
-                    dst: RESOLVER,
-                    proto: IPPROTO_TCP,
-                }),
-                "{label}: TCP to the gateway is the set's drop, whatever the rules admit"
-            );
-            let api_udp = ipv4_frame(IPPROTO_UDP, RESOLVER, 80);
-            assert_eq!(
-                verdict(&summarize(&api_udp), rules),
-                FrameVerdict::Drop(DropReason::InfrastructureDestination {
-                    dst: RESOLVER,
-                    proto: IPPROTO_UDP,
-                }),
-                "{label}: and so is UDP to another port there"
-            );
-            let icmp = ipv4_frame(1, RESOLVER, 0);
-            assert_eq!(
-                verdict(&summarize(&icmp), rules),
-                FrameVerdict::Drop(DropReason::InfrastructureDestination {
-                    dst: RESOLVER,
-                    proto: 1,
-                }),
-                "{label}: ICMP at the gateway is the set's drop with the rest"
-            );
-            let node_ssh = ipv4_frame(IPPROTO_TCP, NODE, 22);
-            assert_eq!(
-                verdict(&summarize(&node_ssh), rules),
-                FrameVerdict::Drop(DropReason::InfrastructureDestination {
-                    dst: NODE,
-                    proto: IPPROTO_TCP,
-                }),
-                "{label}: the node address is not a destination, at any port"
-            );
-            let peer = ipv4_frame(IPPROTO_TCP, BEP_PEER, PROXY_LISTENER_PORT);
-            assert_eq!(
-                verdict(&summarize(&peer), rules),
-                FrameVerdict::Drop(DropReason::InfrastructureDestination {
-                    dst: BEP_PEER,
-                    proto: IPPROTO_TCP,
-                }),
-                "{label}: the proxy's peer without a listener is the set's drop too"
-            );
-        }
-        let reason = DropReason::InfrastructureDestination {
-            dst: RESOLVER,
-            proto: IPPROTO_TCP,
-        };
-        assert_eq!(reason.rule(), "egress-infrastructure-destination");
-        assert_eq!(reason.destination(), Some(RESOLVER));
-        assert_eq!(reason.protocol(), Some(IPPROTO_TCP));
-        let sibling = ipv4_frame(IPPROTO_TCP, [100, 64, 0, 10], 80);
-        assert!(
-            admits(&sibling, &covering),
-            "a sibling box's lease is not one of the switch's own addresses"
-        );
-    }
-
-    #[test]
-    fn switch_address_openings_admit_only_their_ports() {
-        let deny_all_set = deny_all().with_switch_own_addresses(own_addresses());
-        let allow_all = EgressRules::from_policy(None, RESOLVER, LEASE)
-            .with_switch_own_addresses(own_addresses());
-        let covering = covering_with(own_addresses());
-
-        assert!(
-            admits(&ipv4_frame(IPPROTO_UDP, RESOLVER, DNS_PORT), &deny_all_set),
-            "the resolver's UDP port answers a deny-all box, as it always did"
-        );
-        assert!(
-            admits(&ipv4_frame(IPPROTO_TCP, RESOLVER, DNS_PORT), &allow_all),
-            "a TCP query the rules admit is admitted through the opening"
-        );
-        assert!(
-            !admits(&ipv4_frame(IPPROTO_TCP, RESOLVER, DNS_PORT), &deny_all_set),
-            "the opening does not move the rules' floor: a deny-all box's \
-             TCP query keeps the refusal its rules give it"
-        );
-        for proto in [IPPROTO_TCP, IPPROTO_UDP] {
-            let neighbouring = ipv4_frame(proto, RESOLVER, 54);
-            assert_eq!(
-                verdict(&summarize(&neighbouring), &covering),
-                FrameVerdict::Drop(DropReason::InfrastructureDestination {
-                    dst: RESOLVER,
-                    proto,
-                }),
-                "the resolver's opening is port {DNS_PORT}'s alone, not {proto}'s"
-            );
-        }
-
-        let laned = deny_all()
-            .with_credentialed_upstream(BEP_PEER)
-            .with_switch_own_addresses(own_addresses());
-        assert!(
-            admits(
-                &ipv4_frame(IPPROTO_TCP, BEP_PEER, PROXY_LISTENER_PORT),
-                &laned
-            ),
-            "the credentialed lane's listener opens beside a deny-all, set attached"
-        );
-        let other_port = ipv4_frame(IPPROTO_TCP, BEP_PEER, 444);
-        assert_eq!(
-            verdict(&summarize(&other_port), &laned),
-            FrameVerdict::Drop(DropReason::UncredentialedProxyDestination {
-                dst: BEP_PEER,
-                proto: IPPROTO_TCP,
-            }),
-            "another port at the peer is the proxy arm's drop, not the set's: \
-             the lane is the address's whole opening"
-        );
-        let laned_allow_all = EgressRules::from_policy(None, RESOLVER, LEASE)
-            .with_credentialed_upstream(BEP_PEER)
-            .with_switch_own_addresses(own_addresses());
-        assert_eq!(
-            verdict(&summarize(&other_port), &laned_allow_all),
-            FrameVerdict::Drop(DropReason::UncredentialedProxyDestination {
-                dst: BEP_PEER,
-                proto: IPPROTO_TCP,
-            }),
-            "an allow-all box on a credentialed lane cannot reach the peer off the listener"
-        );
-        assert_eq!(
-            verdict(
-                &summarize(&ipv4_frame(IPPROTO_TCP, HOST_ALIAS, 80)),
-                &allow_all
-            ),
-            FrameVerdict::Drop(DropReason::InfrastructureDestination {
-                dst: HOST_ALIAS,
-                proto: IPPROTO_TCP,
-            }),
-            "with no exposure configured the alias has no opening, even for an allow-all box"
-        );
-        let exposed = own_addresses().with_host_exposure_ports([18081u16]);
-        let allow_all_exposed = EgressRules::from_policy(None, RESOLVER, LEASE)
-            .with_switch_own_addresses(exposed.clone());
-        assert!(
-            admits(
-                &ipv4_frame(IPPROTO_TCP, HOST_ALIAS, 18081),
-                &allow_all_exposed
-            ),
-            "an allow-all box reaches the configured exposure under its own rules"
-        );
-        assert_eq!(
-            verdict(
-                &summarize(&ipv4_frame(IPPROTO_TCP, HOST_ALIAS, 80)),
-                &allow_all_exposed
-            ),
-            FrameVerdict::Drop(DropReason::InfrastructureDestination {
-                dst: HOST_ALIAS,
-                proto: IPPROTO_TCP,
-            }),
-            "and every other alias port is still the set's drop"
-        );
-        let deny_all_exposed = deny_all().with_switch_own_addresses(exposed);
-        assert!(
-            !admits(
-                &ipv4_frame(IPPROTO_TCP, HOST_ALIAS, 18081),
-                &deny_all_exposed
-            ),
-            "but adds no floor: the deny-all box's rules still refuse the exposure"
-        );
-    }
-
-    #[test]
-    fn switch_address_hostname_proxy_opening_is_interim() {
-        const HOSTNAME_PROXY_PORT: u16 = 7654;
-        let with_proxy = own_addresses().with_hostname_proxy_port(HOSTNAME_PROXY_PORT);
-        let allow_all = EgressRules::from_policy(None, RESOLVER, LEASE)
-            .with_switch_own_addresses(with_proxy.clone());
-        let deny_all_set = deny_all().with_switch_own_addresses(with_proxy);
-        let node_drop =
-            |proto| FrameVerdict::Drop(DropReason::InfrastructureDestination { dst: NODE, proto });
-
-        assert!(
-            admits(
-                &ipv4_frame(IPPROTO_TCP, NODE, HOSTNAME_PROXY_PORT),
-                &allow_all
-            ),
-            "an allow-all box reaches the hostname proxy's port on the node"
-        );
-        assert_eq!(
-            verdict(&summarize(&ipv4_frame(IPPROTO_TCP, NODE, 7655)), &allow_all),
-            node_drop(IPPROTO_TCP),
-            "and nothing else at the node address"
-        );
-        assert_eq!(
-            verdict(
-                &summarize(&ipv4_frame(IPPROTO_UDP, NODE, HOSTNAME_PROXY_PORT)),
-                &allow_all
-            ),
-            node_drop(IPPROTO_UDP),
-            "the opening is TCP only: UDP to the proxy's port is the set's drop"
-        );
-        assert_eq!(
-            verdict(
-                &summarize(&ipv4_frame(IPPROTO_TCP, NODE, HOSTNAME_PROXY_PORT)),
-                &deny_all_set
-            ),
-            FrameVerdict::Drop(DropReason::UndeclaredProtocol { proto: IPPROTO_TCP }),
-            "a deny-all box is refused at the proxy's port by its own rules, not the set"
-        );
-
-        let no_proxy = EgressRules::from_policy(None, RESOLVER, LEASE)
-            .with_switch_own_addresses(own_addresses());
-        assert_eq!(
-            verdict(
-                &summarize(&ipv4_frame(IPPROTO_TCP, NODE, HOSTNAME_PROXY_PORT)),
-                &no_proxy
-            ),
-            node_drop(IPPROTO_TCP),
-            "with no proxy port the node address drops at the proxy's port too"
-        );
-    }
-
-    #[test]
-    fn udp_is_dropped_when_only_tcp_is_allowed() {
-        let rules = EgressRules::new(
-            Some(vec![IPPROTO_TCP]),
-            Some(vec![Ipv4Cidr {
-                addr: [10, 0, 0, 0],
-                prefix: 8,
-            }]),
-            None,
-            RESOLVER,
-            LEASE,
-        );
-        assert!(
-            admits(&ipv4_frame(IPPROTO_TCP, [10, 1, 2, 3], 80), &rules),
-            "TCP to a declared subnet is admitted"
-        );
-        let udp = ipv4_frame(IPPROTO_UDP, [10, 1, 2, 3], 53);
-        assert!(!admits(&udp, &rules));
-        assert_eq!(
-            verdict(&summarize(&udp), &rules),
-            FrameVerdict::Drop(DropReason::UndeclaredProtocol { proto: IPPROTO_UDP })
-        );
-        assert!(!admits(&ipv4_frame(1, [10, 1, 2, 3], 0), &rules));
-    }
-
-    #[test]
-    fn undeclared_destination_drops_with_its_rule() {
-        let rules = EgressRules::new(
-            None,
-            Some(vec![Ipv4Cidr {
-                addr: [10, 0, 0, 0],
-                prefix: 8,
-            }]),
-            None,
-            RESOLVER,
-            LEASE,
-        );
-        let denied = ipv4_frame(IPPROTO_TCP, [203, 0, 113, 7], 443);
-        assert_eq!(
-            verdict(&summarize(&denied), &rules),
-            FrameVerdict::Drop(DropReason::UndeclaredSubnet {
-                dst: [203, 0, 113, 7],
-                proto: 6,
-            })
-        );
-        let subtractive = EgressRules::new(
-            None,
-            Some(vec![Ipv4Cidr {
-                addr: [10, 0, 0, 0],
-                prefix: 8,
-            }]),
-            Some(vec![Ipv4Cidr {
-                addr: [10, 6, 6, 0],
-                prefix: 24,
-            }]),
-            RESOLVER,
-            LEASE,
-        );
-        assert!(
-            admits(&ipv4_frame(IPPROTO_TCP, [10, 7, 7, 7], 80), &subtractive),
-            "the allow holds outside the denied /24"
-        );
-        let inside = ipv4_frame(IPPROTO_TCP, [10, 6, 6, 7], 80);
-        assert_eq!(
-            verdict(&summarize(&inside), &subtractive),
-            FrameVerdict::Drop(DropReason::DeniedSubnet {
-                dst: [10, 6, 6, 7],
-                proto: 6,
-            })
-        );
+        assert_eq!(summarize(&long_hlen).source(), None);
     }
 
     #[test]
     fn absent_policy_allows_all() {
         let rules = EgressRules::from_policy(None, RESOLVER, LEASE);
-        assert!(admits(
-            &ipv4_frame(IPPROTO_UDP, [203, 0, 113, 7], 9999),
-            &rules
-        ));
-        assert!(admits(&ipv4_frame(IPPROTO_TCP, [192, 0, 2, 1], 80), &rules));
+        assert_eq!(rules, EgressRules::new(None, None, None, RESOLVER, LEASE));
+        assert_eq!(rules.allow_protocols(), None);
+        assert_eq!(rules.allow_subnets(), None);
+        assert_eq!(rules.deny_subnets(), None);
     }
 
     #[test]
@@ -2436,9 +1801,9 @@ mod tests {
         let mut later = ipv4_frame(IPPROTO_UDP, RESOLVER, DNS_PORT);
         later[14 + 6..14 + 8].copy_from_slice(&1u16.to_be_bytes());
         let summary = summarize(&later);
-        assert_eq!(summary.destination_port(), 0);
-        assert!(
-            !admits(&later, &deny_all()),
+        assert_eq!(
+            summary.destination_port(),
+            0,
             "a fragment with no readable port is not DNS"
         );
 
@@ -2799,37 +2164,11 @@ mod tests {
         assert!(!udp_declared.declares(IpProto::Tcp, 3005));
     }
 
-    fn l4_pair(src_port: u16, dst_port: u16) -> [u8; 4] {
-        let mut out = [0u8; 4];
-        out[0..2].copy_from_slice(&src_port.to_be_bytes());
-        out[2..4].copy_from_slice(&dst_port.to_be_bytes());
-        out
-    }
-
-    fn ipv4_frame_pair(
-        src: [u8; 4],
-        src_port: u16,
-        proto: u8,
-        dst: [u8; 4],
-        dst_port: u16,
-    ) -> Vec<u8> {
-        eth_frame(
-            ETHERTYPE_IPV4,
-            &ip_payload(proto, src, dst, 0, &l4_pair(src_port, dst_port)),
-        )
-    }
-
     #[test]
     fn reply_on_admitted_inbound_flow_passes_egress() {
         let t0 = Instant::now();
         let client = [203, 0, 113, 7];
-        let rules = deny_all();
         let opening = FlowTuple::new(IPPROTO_TCP, client, 51000, LEASE, 8080);
-        let answer = ipv4_frame_pair(LEASE, 8080, IPPROTO_TCP, client, 51000);
-        assert!(
-            !admits(&answer, &rules),
-            "a deny-all box's answer is not a frame its own rules admit"
-        );
         let mut flows = ReplyFlows::new();
         assert_eq!(
             flows.observe_inbound(opening, TCP_SYN, t0),
@@ -3043,72 +2382,31 @@ mod tests {
     }
 }
 
-/// The frame-level admit-or-drop harness NET-016, NET-062, NET-064,
-/// NET-069, NET-070, NET-081's failure case and NET-084 share (spec NET,
-/// Tiers): exhaustive over every value the decision reads — the fragment
-/// offset, the source, the protocol, the destination and the L4 destination
-/// port of an IPv4 frame, plus the lease the source must be — under rule
-/// lists of zero or two rules per dimension, at an unwind bound of 6 (the
-/// `[u8; 4]` address comparisons lower to a 4-trip `memcmp` loop; see the
-/// harness).
-///
-/// The same proof function carries NET-016's ingress half, the
-/// listen-publication decision: exhaustive over every port a process in a
-/// box can listen on, under a declaration of zero or two named ports, a
-/// permit range that may be absent, and every dynamic stance there is.
-/// The two halves decide nothing the other reads — one over frames and
-/// egress rules, one over ports and the ingress declaration — so they ride
-/// one function at one bound rather than two proofs at two, and the half
-/// that regresses fails by itself.
+/// The listen-publication harness: exhaustive over every port a process in a box can listen on,
+/// under a declaration of zero or two named ports, a permit range that may be absent, and every
+/// dynamic stance there is.
 ///
 /// The module also carries the rebinding intersection's harness
-/// ([`kani_rebinding_intersection_admits_no_denied_address`]), which shares
-/// [`two_cidrs`] and its pinning rationale and runs at the tighter bound 4
-/// its own doc explains.
+/// ([`kani_rebinding_intersection_admits_no_denied_address`]), which runs over [`two_cidrs`] at
+/// the bound its own doc explains.
 ///
-/// The scope is deliberate. This module's first form was exhaustive over a
-/// fully symbolic 40-byte header and rule lists of symbolic *length*, and
-/// its solve outlived the CI lane — one 60-minute job timeout, then two
-/// runs cancelled nine minutes in — because CBMC
-/// unwound each rule scan without being able to see it end. The harness
-/// below pins what the decision never reads and keeps every list at a
-/// concrete length; what is pinned, and why each pin is sound, is
-/// documented there.
+/// Every list the harnesses build has a concrete length. A list of symbolic length makes CBMC
+/// unwind each scan without seeing it end, and the solve then outlives the CI lane.
 ///
 /// Run: `cargo kani -p boxes` (or `./scripts/kani.sh`). Kani pinned at
 /// 0.68.0 in CI.
 #[cfg(kani)]
 mod kani_proofs {
     use super::{
-        DNS_PORT, DynamicIngress, ETH_HDR, ETHERTYPE_IPV4, EgressRules, FrameFamily, FrameVerdict,
-        IPPROTO_UDP, InfrastructureDenySet, IngressRules, IpProto, Ipv4Cidr, ListenVerdict,
-        PROXY_DIRECT_TLS_PORT, rebinding_admits, rebinding_intersection, summarize, verdict,
+        DynamicIngress, InfrastructureDenySet, IngressRules, IpProto, Ipv4Cidr, ListenVerdict,
+        rebinding_admits, rebinding_intersection,
     };
 
-    /// One dimension's rules under every declaration the compile can
-    /// produce: `None` (the dimension is undeclared, so it allows all),
-    /// `Some(vec![])` (declared empty, so it allows nothing — the deny-all
-    /// box the resolver carve-out must still resolve), or `Some` of two
-    /// fully symbolic rules.
-    ///
-    /// Every arm carries a CONCRETE length, and that is the point: a list
-    /// of symbolic element count is what made this proof unaffordable (see
-    /// the module doc), because CBMC unwound each scan without being able
-    /// to read its trip count off the code. Two rules is what catches a
-    /// scan that reads only one element or stops one short of the end; a
-    /// third adds no failure shape.
-    fn two_protocols() -> Option<Vec<u8>> {
-        match (kani::any::<bool>(), kani::any::<bool>()) {
-            (false, _) => None,
-            (true, false) => Some(Vec::new()),
-            (true, true) => Some(Vec::from([kani::any::<u8>(), kani::any::<u8>()])),
-        }
-    }
-
-    /// [`two_protocols`] for a CIDR dimension: subnets fully symbolic,
-    /// prefix lengths included, so the proof also covers the out-of-range
-    /// prefixes [`Ipv4Cidr::contains`] must survive — its shift is guarded
-    /// at both ends.
+    /// One CIDR dimension under every declaration the compile can produce: `None` (the dimension
+    /// is undeclared, so it allows all), `Some(vec![])` (declared empty, so it allows nothing), or
+    /// `Some` of two fully symbolic rules, prefix lengths included, so the proof also covers the
+    /// out-of-range prefixes [`Ipv4Cidr::contains`] must survive. Two rules is what catches a scan
+    /// that reads only one element or stops one short of the end. A third adds no failure shape.
     fn two_cidrs() -> Option<Vec<Ipv4Cidr>> {
         match (kani::any::<bool>(), kani::any::<bool>()) {
             (false, _) => None,
@@ -3120,8 +2418,7 @@ mod kani_proofs {
         }
     }
 
-    /// The ingress half's declared-port dimension, in [`two_protocols`]'s
-    /// shape: nothing declared, or two declared internal ports — one per
+    /// The declared-port dimension, in [`two_cidrs`]'s shape: nothing declared, or two declared internal ports — one per
     /// transport the record can name, their ports fully symbolic, so the
     /// proof covers the one port declared on both transports, the two
     /// ports declared on one, and every other port beside them. No
@@ -3160,184 +2457,19 @@ mod kani_proofs {
         }
     }
 
-    /// A frame is admitted exactly when it is declared, and a listening port
-    /// is published exactly when it is permitted: two iff properties in one
-    /// proof, each restated over the same compiled rules so neither arm can
-    /// silently become unreachable (the rcache harness pattern). The frame
-    /// half is restated over the same summary and rules — the lease first
-    /// (NET-084: the source is the lease), then the resolver carve-out,
-    /// then the credentialed lane's proxy listener,
-    /// then the proxy address's own drop, then the three declared
-    /// dimensions conjunctively — so a verdict that checks in a different
-    /// order, or that reads `None` as deny-all, fails here. The lane's
-    /// half is the whole (address, port, protocol) triple the rules carry,
-    /// never the address alone, so a verdict that admits the proxy's
-    /// address at any port or protocol fails here; and the drop's half
-    /// holds for a lane-less box on a switch that carries the proxy as
-    /// much as for a laned one, so a verdict that lets an open dimension
-    /// reach the address fails here too. The listen half is
-    /// restated over the same ingress rules, below.
+    /// A port a process in the box is listening on, on the transport it listens with, is
+    /// published exactly when no declaration names it on that transport, the box's stance is
+    /// `allow`, and the port falls inside the permit range. It is stated as an iff over the three
+    /// verdicts, so neither the published nor the withheld arm can become unreachable, and a port
+    /// declared on the listener's transport is never the listener watcher's to publish or to
+    /// withdraw. A port declared on the other transport alone is in the proof, where the verdict
+    /// must fall to the rules rather than answer `Declared`.
     ///
-    /// The unwind bound is 6, with one loop to spare over the longest
-    /// this proof unwinds: comparing `[u8; 4]` addresses lowers to
-    /// CBMC's builtin `memcmp`, a 4-trip loop, so a bound of 4 fails an
-    /// unwinding assertion even though every loop the harness itself
-    /// writes (the rule scans in `verdict` and below, over lists of at
-    /// most two rules) has exited by its third check. The bound has to
-    /// clear every trip the compiler generates, not only the ones the
-    /// source shows; the lease check's source comparison is one more of
-    /// those `memcmp`s, not a longer one. The ingress half's own scans
-    /// compare scalars, so they add no trip past that.
+    /// The listened transport rides the two variants a declaration can name. Every loop compares
+    /// scalars over at most two declared ports, so the bound of 6 leaves trips to spare.
     #[kani::proof]
     #[kani::unwind(6)]
-    fn kani_frame_verdict_admits_nothing_undeclared() {
-        // One 54-byte Ethernet frame — a 14-byte header and a 40-byte IPv4
-        // region, 20 bytes of IPv4 header plus 20 of L4 — the shape the
-        // relay hands the verdict for every IPv4 packet it forwards.
-        //
-        // Symbolic: the fragment offset, the source, the protocol, the
-        // destination and the L4 destination port — every value the
-        // decision reads — the lease, beside the rules, that the source
-        // is checked against (NET-084's property is over every frame and
-        // every lease), and the Box Egress Proxy the rules may carry,
-        // with the lane beside it, so the proof's oracle holds over a
-        // lane-declaring box, a lane-less box whose switch carries the
-        // proxy, and a switch that carries none (NET-134: the first
-        // alone admits the listener, and the second drops every other
-        // frame to the address).
-        //
-        // Pinned to constants: the EtherType (IPv4, the one family the
-        // rules decide; the families decided without rules each have their
-        // own pinned-frame unit test) and the version/IHL (4/5, the
-        // 20-byte header every real guest emits, which is what puts the
-        // L4 port at a readable offset). A fragment with no readable port
-        // — the case that must keep the carve-out closed — is still in the
-        // proof, via the symbolic fragment offset.
-        //
-        // Pinned to zero: the two MACs and every byte of the L4 around the
-        // port, which the decision never reads and CBMC would otherwise
-        // pay for bit by bit.
-        let frag: u16 = kani::any();
-        let proto: u8 = kani::any();
-        let src: [u8; 4] = kani::any();
-        let dst: [u8; 4] = kani::any();
-        let port: u16 = kani::any();
-        let mut frame = [0u8; ETH_HDR + 40];
-        let ethertype = ETHERTYPE_IPV4.to_be_bytes();
-        frame[12] = ethertype[0];
-        frame[13] = ethertype[1];
-        let ip = ETH_HDR;
-        frame[ip] = 0x45; // version 4, IHL 5
-        let frag_bytes = frag.to_be_bytes();
-        frame[ip + 6] = frag_bytes[0]; // flags + fragment offset
-        frame[ip + 7] = frag_bytes[1];
-        frame[ip + 9] = proto;
-        frame[ip + 12] = src[0]; // the IPv4 source address
-        frame[ip + 13] = src[1];
-        frame[ip + 14] = src[2];
-        frame[ip + 15] = src[3];
-        frame[ip + 16] = dst[0];
-        frame[ip + 17] = dst[1];
-        frame[ip + 18] = dst[2];
-        frame[ip + 19] = dst[3];
-        let port_bytes = port.to_be_bytes();
-        frame[ip + 22] = port_bytes[0]; // the L4 destination port
-        frame[ip + 23] = port_bytes[1];
-
-        let summary = summarize(&frame);
-        assert!(matches!(summary.family(), FrameFamily::Ipv4));
-
-        let resolver: [u8; 4] = kani::any();
-        let lease: [u8; 4] = kani::any();
-        // The proxy, spelled the way the compile produces it: a symbolic
-        // address a boolean chooses to attach, and a second boolean that
-        // chooses whether the box declared the lane — so the proof covers a
-        // lane-declaring box, a lane-less box whose switch carries the
-        // proxy, and a switch that carries none. The port and
-        // protocol the setters fill are the listener's fixed ones, so the
-        // oracle below reads them off the rules the same way the verdict
-        // does — over a fully symbolic frame, which is where the triple,
-        // not the address, is what the proof pins.
-        let proxy_addr: [u8; 4] = kani::any();
-        let proxied = kani::any::<bool>();
-        let laned = kani::any::<bool>();
-        let rules = EgressRules::new(two_protocols(), two_cidrs(), two_cidrs(), resolver, lease);
-        let rules = match proxied {
-            false => rules,
-            true => match laned {
-                true => rules.with_credentialed_upstream(proxy_addr),
-                false => rules.with_box_egress_proxy(proxy_addr),
-            },
-        };
-
-        let admitted = matches!(verdict(&summary, &rules), FrameVerdict::Admit);
-
-        let declared = match (summary.source(), summary.destination(), summary.protocol()) {
-            (Some(src), Some(dst), Some(proto)) => {
-                let lease = src == rules.lease();
-                let resolver = proto == IPPROTO_UDP
-                    && dst == rules.resolver()
-                    && summary.destination_port() == DNS_PORT;
-                let lane = rules.credentialed_upstream
-                    && rules.proxy.is_some_and(|listener| {
-                        proto == listener.proto
-                            && dst == listener.addr
-                            && (summary.destination_port() == listener.port
-                                || summary.destination_port() == PROXY_DIRECT_TLS_PORT)
-                    });
-                // NET-134's other arm: every frame to the proxy's address
-                // the lane did not admit, dropped ahead of the rules — the
-                // listener's own triple from a box that declared no lane
-                // included, by the one predicate both legs share: the
-                // listener opens for a laned box alone, and nothing else at
-                // the address opens at all, so no open dimension ever
-                // reaches it.
-                let at_the_address = rules.proxy.is_some_and(|listener| dst == listener.addr);
-                let protocols = rules
-                    .allow_protocols
-                    .as_ref()
-                    .is_none_or(|list| list.contains(&proto));
-                let denied = rules
-                    .deny_subnets
-                    .as_ref()
-                    .is_some_and(|list| list.iter().any(|cidr| cidr.contains(dst)));
-                let allowed = rules
-                    .allow_subnets
-                    .as_ref()
-                    .is_none_or(|list| list.iter().any(|cidr| cidr.contains(dst)));
-                lease && (resolver || lane || (!at_the_address && protocols && !denied && allowed))
-            }
-            // No readable IPv4 header is never a declared frame.
-            _ => false,
-        };
-        assert_eq!(admitted, declared);
-
-        // NET-016's half: a port a process in the box is listening on, on
-        // the transport it listens with, is published exactly when no
-        // declaration names it on that transport, the box's stance is
-        // `allow`, and the port falls inside the permit range — stated as
-        // an iff over the three verdicts, so neither the published nor
-        // the withheld arm can silently become unreachable, and a port
-        // declared on the listener's transport can never be the listener
-        // watcher's to publish or to withdraw (NET-081's
-        // sub-requirement). A port declared on the *other* transport
-        // alone is in the proof beside it — the one-transport declaration
-        // against the both-transport listener — where the verdict must
-        // fall to the rules rather than answer `Declared` under a forward
-        // that would never answer the listener's protocol.
-        //
-        // The listened transport rides the same two concrete variants the
-        // declaration can name (`two_declared_ports`): TCP and UDP are the
-        // only transports a declaration carries, so they bound every
-        // already-published shape there is; any other transport declares
-        // nothing and reduces to the range-and-stance check the proof
-        // covers without it.
-        //
-        // The half's own loops — the two declared-port scans, one in the
-        // decision and one in the oracle below — exit by their second
-        // check and compare scalars, not byte arrays, so the 4-trip
-        // `memcmp` bound rationale above is still the longest this
-        // function unwinds.
+    fn kani_listen_verdict_publishes_only_permitted_ports() {
         let listen: u16 = kani::any();
         let listen_proto = if kani::any::<bool>() {
             IpProto::Tcp
@@ -3381,7 +2513,7 @@ mod kani_proofs {
     ///
     /// Every CIDR set rides [`two_cidrs`]: `None`, empty, or two symbolic
     /// rules — **two** per set, one tighter than the tier text's "at most
-    /// 4", for the same reason [`two_protocols`] pins two: two rules is
+    /// 4", because two rules is
     /// what catches a scan that reads only one element or stops one short
     /// of the end, and a third adds no failure shape while it multiplies
     /// CBMC's search. Both list-shaped halves of the infrastructure set
@@ -3392,9 +2524,7 @@ mod kani_proofs {
     ///
     /// The unwind bound is 4. No loop this proof unwinds runs past its third
     /// check: the set scans walk lists of at most two CIDRs, the answer-set
-    /// loop walks two answers, and — unlike the frame-verdict harness, whose
-    /// `[u8; 4]` comparisons lower to a 4-trip `memcmp` — every comparison
-    /// here is [`Ipv4Cidr::contains`]'s u32 mask arithmetic, so there is no
+    /// loop walks two answers, and every comparison here is [`Ipv4Cidr::contains`]'s u32 mask arithmetic, so there is no
     /// address-equality loop to buy extra trips for. (The wrapper's `Vec`s
     /// are pre-sized to the answer count, so no growth copy enters the proof
     /// either.)

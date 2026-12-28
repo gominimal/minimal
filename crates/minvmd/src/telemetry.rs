@@ -4,6 +4,7 @@
 //! Everything here is a no-op when telemetry is off.
 
 use minimald_rpc::trace::{TRACEPARENT_ENV, TraceContext};
+pub use vmhost::telemetry::{ErrorUnlessOk, traceparent};
 
 /// The root span of one minvmd process, a child of the caller's `TRACEPARENT` when telemetry is on
 /// and one was passed. The span exists with telemetry off too, for the file log's span fields.
@@ -108,36 +109,6 @@ pub(crate) fn vm_task(task: &'static str) -> tracing::Span {
     );
     span.follows_from(tracing::Span::current().id());
     span
-}
-
-/// Marks a span failed (`otel.status_code = ERROR`) when dropped, unless [`ErrorUnlessOk::ok`] was
-/// called first, so every early return (`?`, `bail!`) fails it and only the path that reaches the
-/// end clears it. The span must declare `otel.status_code`.
-pub(crate) struct ErrorUnlessOk<'a>(Option<&'a tracing::Span>);
-
-impl<'a> ErrorUnlessOk<'a> {
-    pub(crate) fn new(span: &'a tracing::Span) -> Self {
-        Self(Some(span))
-    }
-
-    pub(crate) fn ok(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for ErrorUnlessOk<'_> {
-    fn drop(&mut self) {
-        if let Some(span) = self.0 {
-            span.record("otel.status_code", "ERROR");
-        }
-    }
-}
-
-/// The current span's context as a W3C `traceparent`, when telemetry is on
-/// and the span is exported; `None` otherwise.
-pub fn traceparent() -> Option<String> {
-    let (t, s, f) = mlog::otel::align(&tracing::Span::current(), None)?;
-    Some(TraceContext::from_parts(t, s, f).traceparent())
 }
 
 /// Sets `TRACEPARENT` on a child minvmd process. With telemetry off the environment is left as it

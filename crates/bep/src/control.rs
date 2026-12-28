@@ -52,7 +52,7 @@
 //! refuses a new key with [`KEYS_IN_USE`] when running boxes use every key.
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -1089,30 +1089,10 @@ fn open_kept(path: &Path) -> io::Result<Option<std::fs::File>> {
     Ok(Some(file))
 }
 
-/// Writes `text` to a new file at mode `0600`, syncs it, and renames it
-/// over the file at `path`, so a crash leaves the old text or the new one.
+/// Replaces the file at `path` with `text` at mode `0600`, so a crash
+/// leaves the old text or the new one.
 fn write_kept(path: &Path, text: &str) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut name = path.as_os_str().to_owned();
-    name.push(".new");
-    let staged = PathBuf::from(name);
-    match std::fs::remove_file(&staged) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-        _ => {}
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&staged)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&staged, path)?;
-    if let Some(dir) = path.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
+    paths::replace::replace_file(path, text.as_bytes(), 0o600)?;
     Ok(())
 }
 
@@ -1902,6 +1882,7 @@ async fn write_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
 
     #[test]
     fn egress_host_loses_its_trailing_dot_before_the_port() {

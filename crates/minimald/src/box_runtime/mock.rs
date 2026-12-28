@@ -203,6 +203,7 @@ impl BoxLauncher for MockLauncher {
             host_ip_enforcement: self.host_ip_enforcement,
             listen_plan: self.listen_plan,
             start_gate: None,
+            shell_held: false,
             program_gate: None,
             pipes,
         })

@@ -26,6 +26,11 @@ use serde::Deserialize;
 /// The key of the table in `config.toml`.
 pub const HOST_EXPOSURES_TABLE: &str = "host-exposures";
 
+/// The warning for a project `minimal.toml` with a `[host-exposures]` table.
+pub const PROJECT_HOST_EXPOSURES_IGNORED: &str = "minimal.toml has a [host-exposures] table. \
+     A project cannot open host ports to its boxes, so the table is ignored. Put the table in \
+     your own config.toml instead. Run `min dirs` to find that file.";
+
 /// The transport of one host exposure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]

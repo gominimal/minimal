@@ -14,28 +14,7 @@ pub fn resolve_uds_path() -> io::Result<PathBuf> {
     Ok(crate::state::host_dir().join(paths::SSH_SOCK_FILE))
 }
 
-/// Usable bytes in `sockaddr_un.sun_path` (excluding the NUL terminator).
-#[cfg(target_os = "macos")]
-const SUN_PATH_MAX: usize = 103;
-#[cfg(not(target_os = "macos"))]
-const SUN_PATH_MAX: usize = 107;
-
-/// libkrun aborts the process (panic in a nounwind FFI frame) on `ENAMETOOLONG` instead of
-/// returning an error, so check before handing socket paths to it.
-pub fn check_uds_path_len(path: &std::path::Path) -> io::Result<()> {
-    let len = path.as_os_str().as_encoded_bytes().len();
-    if len > SUN_PATH_MAX {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "socket path {} is {len} bytes, over the {SUN_PATH_MAX}-byte unix socket \
-                 limit; use a shorter state dir (--minimal-state-dir / XDG_STATE_HOME)",
-                path.display(),
-            ),
-        ));
-    }
-    Ok(())
-}
+pub use zoneanswerer::sock::{check_uds_path_len, remove_stale_socket};
 
 /// The user the VMM child runs as, and its primary group. The host dir and the sockets the VMM
 /// child opens carry this group.
@@ -182,25 +161,6 @@ fn prepare_socket_dir_with(
     Ok(())
 }
 
-/// `krun_add_vsock_port2(listen=true)` fails with `EEXIST` if the path exists, as on a persistent
-/// runner where the socket file outlives the process. Any other file type is refused so an
-/// unrelated path is never clobbered.
-pub fn remove_stale_socket(socket_path: &std::path::Path) -> io::Result<()> {
-    use std::os::unix::fs::FileTypeExt as _;
-    match std::fs::symlink_metadata(socket_path) {
-        Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(socket_path),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "{} exists and is not a socket; refusing to remove",
-                socket_path.display(),
-            ),
-        )),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
 pub fn verify_socket_permissions(socket_path: &std::path::Path) -> io::Result<()> {
     verify_socket_access(socket_path, socket_access(socket_path), held_group_gid)
 }
@@ -251,12 +211,8 @@ pub fn enforce_socket_access(
     access: SocketAccess,
     held: impl Fn(&str) -> Option<u32>,
 ) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     let (mode, gid) = resolve_access(access, held);
-    if let Some(gid) = gid {
-        std::os::unix::fs::chown(socket_path, None, Some(gid))?;
-    }
-    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(mode))
+    zoneanswerer::sock::set_socket_access(socket_path, mode, gid)
 }
 
 fn host_dir_mode_ok(gid: u32, mode: u32, vmm_gid: Option<u32>) -> bool {
@@ -419,16 +375,6 @@ mod tests {
     }
 
     #[test]
-    fn check_uds_path_len_accepts_short_and_rejects_long() {
-        check_uds_path_len(std::path::Path::new("/tmp/x/ssh.sock")).unwrap();
-
-        let long = format!("/tmp/{}/ssh.sock", "x".repeat(SUN_PATH_MAX));
-        let err = check_uds_path_len(std::path::Path::new(&long)).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(err.to_string().contains("unix socket limit"), "{err}");
-    }
-
-    #[test]
     fn prepare_socket_dir_creates_with_mode_0700() {
         use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().unwrap();
@@ -469,32 +415,6 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         enforce_socket_permissions(&path).unwrap();
         verify_socket_permissions(&path).unwrap();
-    }
-
-    #[test]
-    fn remove_stale_socket_missing_is_ok() {
-        let tmp = tempfile::tempdir().unwrap();
-        remove_stale_socket(&tmp.path().join("absent.sock")).unwrap();
-    }
-
-    #[test]
-    fn remove_stale_socket_unlinks_socket() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("live.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        assert!(path.exists());
-        remove_stale_socket(&path).unwrap();
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn remove_stale_socket_refuses_non_socket() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("regular");
-        std::fs::File::create(&path).unwrap();
-        let err = remove_stale_socket(&path).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        assert!(path.exists(), "non-socket must be left in place");
     }
 
     #[test]

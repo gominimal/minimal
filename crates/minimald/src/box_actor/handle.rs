@@ -309,6 +309,7 @@ impl BoxHandle {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn net_switch(
         &self,
     ) -> Result<Arc<Mutex<crate::net::SwitchClient>>, std::io::Error> {
@@ -428,23 +429,6 @@ impl BoxHandle {
             reason = "the actor may already be gone; the recv below reports that"
         )]
         let _ = self.0.send(BoxMessage::LiveIngress(send)).await;
-        #[expect(
-            clippy::map_err_ignore,
-            reason = "a closed oneshot carries no cause beyond the actor being gone"
-        )]
-        recv.await.map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::NotConnected, "session actor is gone")
-        })
-    }
-
-    /// Whether this daemon opted out of the deny-all egress default.
-    pub(crate) async fn deny_all_opt_out(&self) -> Result<bool, std::io::Error> {
-        let (send, recv) = oneshot::channel();
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "the actor may already be gone; the recv below reports that"
-        )]
-        let _ = self.0.send(BoxMessage::GetDenyAllOptOut(send)).await;
         #[expect(
             clippy::map_err_ignore,
             reason = "a closed oneshot carries no cause beyond the actor being gone"

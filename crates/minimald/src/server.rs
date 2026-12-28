@@ -53,18 +53,12 @@ fn load_or_create_daemon_identity(identity_dir: &DaemonAbsPath) -> std::io::Resu
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Write a sibling temp file, sync it, and rename it into place, so a
-    // crash never leaves a truncated identity behind.
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    {
-        let mut file = std::fs::File::create(&tmp)?;
-        std::io::Write::write_all(&mut file, identity.as_bytes())?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, &path)?;
-    // Sync the parent so the renamed entry itself survives a power loss.
+    // A crash never leaves a truncated identity behind.
+    ::paths::replace::StagedFile::write(&path, identity.as_bytes(), 0o644)
+        .and_then(::paths::replace::StagedFile::rename)
+        .map_err(::paths::replace::ReplaceError::into_io_error)?;
     // Best effort: the identity is already in place for this start, and a
-    // failure here only risks a new identity after a crash.
+    // failed directory sync only risks a new identity after a crash.
     if let Some(parent) = path.parent() {
         let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
     }
@@ -407,12 +401,6 @@ pub struct ServerState {
     /// [`Self::hostname_proxy_port`] and reported beside it so the host-resolver recipe can name
     /// the port to point at.
     zone_answerer_port: Option<u16>,
-
-    /// The running WireGuard mesh peer, when one is configured. Only present under the
-    /// `networking-wg` feature. The `GetMeshStatus` RPC reads it through
-    /// [`ServerStateHandle::mesh_status`].
-    #[cfg(feature = "networking-wg")]
-    mesh: Option<Arc<crate::net::wg::MeshHandle>>,
 }
 
 impl ServerState {
@@ -548,8 +536,6 @@ impl ServerState {
             boxes_busy: false,
             hostname_proxy_port: None,
             zone_answerer_port: None,
-            #[cfg(feature = "networking-wg")]
-            mesh: None,
         })
     }
 }
@@ -893,34 +879,6 @@ impl ServerStateHandle {
 
     pub async fn daemon_id(&self) -> String {
         self.0.lock().await.daemon_id.clone()
-    }
-
-    /// Builds the current WireGuard mesh status for the `GetMeshStatus` RPC. On a build without the
-    /// `networking-wg` feature, or with no mesh configured, this reports `configured = false`.
-    pub async fn mesh_status(&self) -> minimald_rpc::MeshStatus {
-        #[cfg(feature = "networking-wg")]
-        {
-            let s = self.0.lock().await;
-            // A populated mesh slot is not proof the mesh is live: the pump can
-            // exit on a fatal socket error without clearing the slot, leaving a
-            // frozen, stale snapshot. Treat a dead pump as unconfigured so
-            // `GetMeshStatus` never advertises stale peer state.
-            match s.mesh.as_deref() {
-                Some(mesh) if mesh.is_alive() => crate::net::wg::status_response(Some(mesh)),
-                _ => minimald_rpc::MeshStatus::unconfigured(),
-            }
-        }
-        #[cfg(not(feature = "networking-wg"))]
-        {
-            minimald_rpc::MeshStatus::unconfigured()
-        }
-    }
-
-    /// Installs a running mesh handle. Used by the daemon's mesh-join path and,
-    /// in tests, to stand up a configured mesh for the `GetMeshStatus` RPC.
-    #[cfg(feature = "networking-wg")]
-    pub async fn set_mesh(&self, mesh: Arc<crate::net::wg::MeshHandle>) {
-        self.0.lock().await.mesh = Some(mesh);
     }
 }
 

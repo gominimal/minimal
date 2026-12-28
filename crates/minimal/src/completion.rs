@@ -51,7 +51,11 @@ pub fn complete_task_box_arg(current: &OsStr) -> Vec<CompletionCandidate> {
     }
     crate::hosts::read_provider_alias(&mut global);
     let boxes = runtime.block_on(fetch_boxes(&global)).unwrap_or_default();
-    to_completion(task_candidates_from(&boxes, prefix))
+    to_completion(typed_candidates_from(
+        &boxes,
+        crate::TypeFilter::TASK,
+        prefix,
+    ))
 }
 
 async fn fetch_boxes(global: &GlobalArgs) -> Option<Vec<minimald_rpc::BoxListingEntry>> {
@@ -67,16 +71,13 @@ async fn fetch_boxes(global: &GlobalArgs) -> Option<Vec<minimald_rpc::BoxListing
     tokio::time::timeout(COMPLETION_TIMEOUT, rpc).await.ok()?
 }
 
-pub(crate) fn task_candidates_from(
+pub(crate) fn typed_candidates_from(
     boxes: &[minimald_rpc::BoxListingEntry],
+    filter: crate::TypeFilter,
     prefix: &str,
 ) -> Vec<SessionCandidate> {
-    let is_task = |entry: &minimald_rpc::BoxListingEntry| {
-        entry.box_type.as_deref() == Some(boxes::TASK_BOX_TYPE)
-            || entry.type_root.as_deref() == Some(boxes::TASK_BOX_TYPE)
-    };
     let mut candidates = Vec::new();
-    for entry in boxes.iter().filter(|entry| is_task(entry)) {
+    for entry in boxes.iter().filter(|entry| filter.admits_box(entry)) {
         let description = entry.project_root.as_ref().map(ToString::to_string);
         if let Some(name) = &entry.name
             && name.starts_with(prefix)

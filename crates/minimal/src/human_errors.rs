@@ -64,12 +64,15 @@ pub fn problem_for(e: &anyhow::Error) -> Option<Problem> {
 }
 
 /// The error of `min add` and `min update`. A [`NoProjectFile`] stays itself so [`problem_for`]
-/// finds it, and an `io::Error` stays itself so a closed stdout ends the run with 141.
+/// finds it, an `io::Error` stays itself so a closed stdout ends the run with 141, and an
+/// [`crate::AddSessionRefusal`] stays itself so the run ends with the usage-error code.
 #[must_use]
 pub fn from_mctx(e: mctx::Error) -> anyhow::Error {
     match e {
         mctx::Error::Other(inner)
-            if inner.is::<NoProjectFile>() || inner.is::<std::io::Error>() =>
+            if inner.is::<NoProjectFile>()
+                || inner.is::<std::io::Error>()
+                || inner.is::<crate::AddSessionRefusal>() =>
         {
             inner
         }
@@ -239,17 +242,19 @@ fn written_value(table: &str, key: &str) -> Option<String> {
 
 /// What a lookup in `minimal.toml` did not find: an entry, a session entry or a task.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Lookup {
-    pub one: &'static str,
-    pub many: &'static str,
+pub(crate) struct Lookup<'a> {
+    /// The kind, singular: `entry`.
+    pub one: &'a str,
+    /// The kind, plural: `entries`.
+    pub many: &'a str,
     /// The `min init` flag that adds one, such as `--task`, when the file
     /// declares none.
-    pub init_flag: Option<&'static str>,
+    pub init_flag: Option<&'a str>,
 }
 
 const LISTED_NAMES: usize = 6;
 
-pub(crate) fn not_declared(lookup: Lookup, name: &str, declared: &[String]) -> Problem {
+pub(crate) fn not_declared(lookup: Lookup<'_>, name: &str, declared: &[String]) -> Problem {
     let name = printable(name);
     let file = project_file_shown();
     if declared.is_empty() {

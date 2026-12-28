@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use anyhow::anyhow;
 use graph::{BuildSpecRef, Transitives};
 use lcache::{CacheErr, EntryMeta, MetaInner, PendingDir};
@@ -38,7 +36,7 @@ impl<'a, SF: crate::SourceFetcher> Runnable for PatchedBuild<'a, SF> {
     async fn run<'b>(&mut self, opts: &Options<'b>) -> Result<Self::Result, Error> {
         let build = opts.graph.get(self.spec).unwrap();
 
-        let mut dependencies = BTreeSet::new();
+        let mut dependencies = Vec::new();
         let transitives = Transitives::new(opts.graph, self.spec, true);
         let build_deps: Vec<_> = transitives
             .transitive_runtime_deps
@@ -104,7 +102,12 @@ impl<'a, SF: crate::SourceFetcher> Runnable for PatchedBuild<'a, SF> {
                     }
                 }
             };
-            dependencies.insert(cache_dir.path().to_path_buf());
+            // The layer is named for the declared dependency, so the link order is the same
+            // whichever entry stood in for it.
+            dependencies.push((
+                crate::layer_name(opts.graph, bsr, None, &opts.graph.spec_hash(bsr)),
+                cache_dir.path().to_path_buf(),
+            ));
         }
 
         let mut problems = Vec::new();
@@ -137,6 +140,7 @@ impl<'a, SF: crate::SourceFetcher> Runnable for PatchedBuild<'a, SF> {
             cpu_weight: None,
             build_box: self.build_box.clone(),
             patched: true,
+            action_key_layers: None,
         }
         .run(opts)
         .await?;
@@ -475,6 +479,7 @@ mod tests {
             cpu_weight: None,
             build_box: None,
             patched: false,
+            action_key_layers: None,
         }
         .run(&opts)
         .await

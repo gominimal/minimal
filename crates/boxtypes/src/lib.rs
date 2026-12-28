@@ -1,6 +1,7 @@
 //! The types that a project file and a box share: the box id, the Box Type names, the network rules
-//! and their checks, the checks on a project name, the credential and service types, and how text is
-//! made safe to print.
+//! and their checks, the checks on a project name, the credential and service types, the
+//! composition of a box from loadouts, a project and packages with its JSON messages, and how text
+//! is made safe to print.
 //!
 //! This crate depends on no session-plane crate, so a crate that reads a project file can use
 //! these types without linking the box runtime.
@@ -13,6 +14,7 @@ use uuid::Uuid;
 pub mod core;
 pub mod network;
 pub mod terminal;
+pub mod wire;
 
 pub use network::{EgressPolicy, IpProto, NetworkMode, is_valid_dns_host};
 

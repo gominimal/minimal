@@ -33,8 +33,8 @@ fn warn_port_refusal(
 /// The egress section the gate compiles for a box, materialized from
 /// [`boxes::effective_egress`]: `None` for allow-all.
 ///
-/// Shared by the session launcher and the task path ([`crate::exec::task_network`]), so a task
-/// runs under the same egress its session does.
+/// Shared by the box's launcher and the builds that follow the box's own rules, so such a build
+/// runs under the same egress its box does. A build with a grant runs under the grant's egress.
 pub(crate) fn effective_egress_section(
     policy: &boxes::BoxPolicy,
     network: boxes::NetworkMode,
@@ -940,27 +940,14 @@ impl BoxActor {
             ));
         }
 
-        let ctx = self.build_context(scaffold_if_missing).await?;
-        // A task env runs in the box's leaf while the box has one, so it follows the box's
-        // egress verdict. Package builds take their build box from `build_boxes`. The lookup
-        // does not refuse, because a relaunch asks for this context before its launch recreates
-        // the leaf.
-        Ok(
-            match box_task_leaf(
-                std::path::Path::new(sandbox::classifier::TREE_ROOT),
-                &record.id.to_string(),
-            ) {
-                Some(leaf) => ctx.with_classifier_leaf(leaf),
-                None => ctx,
-            },
-        )
+        self.build_context(scaffold_if_missing).await
     }
 
     /// The mctx [`Config`] rooted at this box's workspace.
     ///
     /// [`Config`]: mctx::Config
     pub(super) fn workspace_config(&self, wsp: &DaemonAbsPath) -> Result<mctx::Config, String> {
-        // A nested `run <task>` from a task's sandbox is gated.
+        // A `run <task>` from a sandbox this context makes is gated.
         crate::task_attachments::config_builder()
             .with_repo_dir(wsp.as_utf8_path())
             .with_cache_dir(self.minimal_cache_dir.as_utf8_path())
@@ -1233,19 +1220,4 @@ impl BoxActor {
             }
         }
     }
-}
-
-/// The classifier leaf a task of the box `box_id` runs in under `root`, or `None`. The launch
-/// places a box in exactly one subtree, so the leaf is whichever of the two exists.
-pub(crate) fn box_task_leaf(
-    root: &std::path::Path,
-    box_id: &str,
-) -> Option<sandbox::config::ClassifierLeaf> {
-    [
-        sandbox::config::Verdict::Deny,
-        sandbox::config::Verdict::Allow,
-    ]
-    .into_iter()
-    .map(|verdict| sandbox::config::ClassifierLeaf::under(root, box_id, verdict))
-    .find(|leaf| leaf.dir().is_dir())
 }

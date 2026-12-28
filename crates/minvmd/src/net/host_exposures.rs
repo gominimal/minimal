@@ -100,7 +100,7 @@ pub(crate) fn minimal_listeners(
             name: HOSTNAME_PROXY,
         })
         .collect();
-    let answerer = crate::net::answerer::DEFAULT_ANSWERER_PORT;
+    let answerer = zoneanswerer::answerer::DEFAULT_ANSWERER_PORT;
     held.push(Holder {
         ports: (answerer, answerer),
         protocol: None,

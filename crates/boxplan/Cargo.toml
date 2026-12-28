@@ -14,8 +14,5 @@ license.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 
-[lints.rust]
-# `cfg(kani)` gates the Kani harnesses and `cfg(verus_keep_ghost)` the Verus
-# specifications and the attributes that carry them; declare both so stable
-# rustc's unexpected_cfgs lint accepts them.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(verus_keep_ghost)"] }
+[lints]
+workspace = true

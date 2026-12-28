@@ -9,6 +9,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub mod exec;
+pub mod lines;
 pub mod taskenv;
 pub mod trace;
 
@@ -91,7 +92,6 @@ daemon_requests! {
     GetSessionHooks = "GetSessionHooks", served: true;
     SessionDelta = "SessionDelta", served: true;
     GetSessionScreen = "GetSessionScreen", served: true;
-    GetMeshStatus = "GetMeshStatus", served: true;
     WorkspaceFilesTarZst = "WorkspaceFilesTarZst", served: true;
     WorkspaceAttachmentsTarZst = "WorkspaceAttachmentsTarZst", served: true;
     WorkspaceHookScriptsTarZst = "WorkspaceHookScriptsTarZst", served: true;
@@ -676,7 +676,7 @@ pub struct BoxConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_addresses: Option<BoxAddresses>,
     /// The task addresses the same registration handed: the
-    /// switch addresses the box's task runs attach at, each filed on the
+    /// switch addresses the package builds the box asks for attach at, each filed on the
     /// host under the box's own row. Empty for every activation that
     /// handed no box addresses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -719,6 +719,12 @@ pub struct BoxConfig {
     /// A daemon that predates the field ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sealed_deliveries: Vec<boxes::SealedDelivery>,
+    /// The task attachment entries outside `~/` of the task the box runs, as the creating client
+    /// judged them against the user's `[patches]` policy on its own machine. The daemon copies
+    /// them into the box's record. Empty for any other box. A daemon that predates the field
+    /// ignores it, and refuses such an entry at the launch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_task_attachments: Vec<boxes::HostTaskAttachment>,
     /// The Box Egress Proxy's root certificate, PEM-encoded, as the client
     /// read it from the proxy's published identity, for a box with a grant
     /// the proxy serves. The daemon checks it against the published root,
@@ -842,9 +848,9 @@ pub struct RegisteredBox {
     pub task_addresses: Vec<std::net::Ipv4Addr>,
 }
 
-/// How many task addresses an activation registers with its box: the number of task runs (`min run`
-/// from inside the box, or a task run over exec) one session holds an address for at once. Every
-/// own-address box pays this up front rather than drawing inside the VM.
+/// How many task addresses an activation registers with its box: the number of processes of the
+/// package builds the box asks for that hold an address at once. Every own-address box pays this up
+/// front rather than drawing inside the VM.
 pub const TASK_SLOTS_PER_BOX: u8 = 4;
 
 /// The wire types of the VM host daemon's box control socket: the one door a client has to the
@@ -2634,6 +2640,7 @@ impl CreateSessionRequest {
                 ends_with_run: false,
                 attrs: Default::default(),
                 sealed_deliveries: Vec::new(),
+                host_task_attachments: Vec::new(),
                 root_certificate: None,
                 host_trusted_cas: Vec::new(),
                 creating_verb: CreatingVerb::default(),
@@ -4385,97 +4392,6 @@ impl OneshotSshRpc for DynamicPortMap {
     const NAME: &'static str = DaemonRequest::DynamicPortMap.name();
     type Request<'a> = DynamicPortMapRequest;
     type Response = Errorable<DynamicPortMapResponse>;
-}
-
-/// One peer's entry in a [`MeshStatus`].
-#[non_exhaustive]
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MeshPeerStatus {
-    /// The peer's configured name.
-    pub name: String,
-    /// The peer's WireGuard public key, base64-encoded.
-    pub public_key: String,
-    /// The peer's UDP endpoint (`host:port`), if known.
-    pub endpoint: Option<String>,
-    /// Seconds since the last completed handshake with this peer, or `None` if
-    /// no handshake has completed.
-    pub last_handshake_secs: Option<u64>,
-}
-
-impl MeshPeerStatus {
-    /// Builds a peer status entry. The struct is `#[non_exhaustive]`, so the
-    /// daemon (a different crate) constructs it through this constructor.
-    #[must_use]
-    pub fn new(
-        name: String,
-        public_key: String,
-        endpoint: Option<String>,
-        last_handshake_secs: Option<u64>,
-    ) -> Self {
-        Self {
-            name,
-            public_key,
-            endpoint,
-            last_handshake_secs,
-        }
-    }
-}
-
-/// The current WireGuard mesh state, as returned by [`GetMeshStatus`].
-#[non_exhaustive]
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MeshStatus {
-    /// Whether a WireGuard mesh is configured and running. `false` when the
-    /// daemon was built without the `networking-wg` feature or no mesh config
-    /// is present.
-    pub configured: bool,
-    /// This node's WireGuard public key, base64-encoded; `None` when not
-    /// configured.
-    pub own_public_key: Option<String>,
-    /// The subnets this node advertises to the mesh (subnet-router model),
-    /// rendered as CIDR strings.
-    pub advertised_subnets: Vec<String>,
-    /// The configured peers and their last-handshake state.
-    pub peers: Vec<MeshPeerStatus>,
-}
-
-impl MeshStatus {
-    /// Builds a configured mesh status. The struct is `#[non_exhaustive]`, so
-    /// the daemon constructs it through this constructor.
-    #[must_use]
-    pub fn new(
-        own_public_key: String,
-        advertised_subnets: Vec<String>,
-        peers: Vec<MeshPeerStatus>,
-    ) -> Self {
-        Self {
-            configured: true,
-            own_public_key: Some(own_public_key),
-            advertised_subnets,
-            peers,
-        }
-    }
-
-    /// The status reported when no mesh is configured, or the daemon was built
-    /// without the `networking-wg` feature.
-    #[must_use]
-    pub fn unconfigured() -> Self {
-        Self {
-            configured: false,
-            own_public_key: None,
-            advertised_subnets: Vec::new(),
-            peers: Vec::new(),
-        }
-    }
-}
-
-/// An RPC to read the current WireGuard mesh status.
-pub struct GetMeshStatus;
-
-impl OneshotSshRpc for GetMeshStatus {
-    const NAME: &'static str = DaemonRequest::GetMeshStatus.name();
-    type Request<'a> = ();
-    type Response = MeshStatus;
 }
 
 /// Streaming RPC subsystem for the daemon's part of a `min bug` diagnostic bundle.

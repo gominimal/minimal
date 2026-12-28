@@ -246,6 +246,21 @@ fn build_record(
             ),
         ));
     }
+    // An approved entry is bound from the path it names, so one that is not
+    // an absolute path is refused here and never reaches the store.
+    if let Some(entry) = config
+        .host_task_attachments
+        .iter()
+        .find(|entry| !std::path::Path::new(&entry.path).is_absolute())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "the task attachment entry {:?} is not an absolute path",
+                entry.path
+            ),
+        ));
+    }
     let record = boxes::Record {
         id: BoxId::nil(),
         name: config.name,
@@ -278,6 +293,7 @@ fn build_record(
         ends_with_run: config.ends_with_run,
         // Kept on the record so every host launch, after a daemon restart too, places them.
         sealed_deliveries: config.sealed_deliveries,
+        host_task_attachments: config.host_task_attachments,
         host_trusted_cas: config.host_trusted_cas,
         infrastructure_cas: Vec::new(),
         box_type: Some(box_type.to_string()),
@@ -2488,6 +2504,9 @@ enum ManagerMessage {
     /// for a box being torn down, as to [`GetRecord`](Self::GetRecord).
     /// It never starts an actor.
     BoxDir(BoxId, Responder<Option<boxes::store::BoxDir>>),
+    /// Whether the box `id` is still retained, read through the store. A
+    /// failed check counts as retained. It never starts an actor.
+    IsRetained(BoxId, Responder<bool>),
     GetBox(BoxKeyPredicate, Responder<Option<BoxHandle>>),
     /// The handle of the box's live actor, if it has one. Unlike
     /// [`GetBox`](Self::GetBox) it never starts an actor, so a stopped box stays without
@@ -2558,6 +2577,7 @@ impl ManagerMessage {
             Self::EventsSource(..) => "EventsSource",
             Self::EndedSource(..) => "EndedSource",
             Self::BoxDir(..) => "BoxDir",
+            Self::IsRetained(..) => "IsRetained",
             Self::GetBox(..) => "GetSession",
             #[cfg(target_os = "linux")]
             Self::GetRunning(..) => "GetRunning",
@@ -5461,6 +5481,10 @@ impl BoxManager {
                 })
                 .await;
             }
+            ManagerMessage::IsRetained(id, r) => {
+                r.handle(async { Ok::<_, BoxManagerError>(self.store.is_retained(id).await) })
+                    .await;
+            }
             ManagerMessage::BoxDir(id, r) => {
                 let tearing_down = self
                     .tearing_down
@@ -6970,6 +6994,19 @@ impl BoxManagerHandle {
         recv.await.expect("corresponding sessions manager is dead")
     }
 
+    /// Whether the box `id` is still retained, read through the box store.
+    /// A failed check counts as retained. It never starts an actor.
+    ///
+    /// # Errors
+    ///
+    /// An error if the manager does not answer.
+    pub(crate) async fn is_box_retained(&self, id: BoxId) -> Result<bool, BoxManagerError> {
+        let (send, recv) = Responder::channel();
+        // Ignore send errors - the recv will also fail.
+        let _ = self.sender.send(ManagerMessage::IsRetained(id, send)).await;
+        recv.await.expect("corresponding sessions manager is dead")
+    }
+
     /// Opens a read of the events of the box `id`.
     ///
     /// # Errors
@@ -7098,6 +7135,7 @@ mod host_ip_mint_name_tests {
             ends_with_run: false,
             attrs: Default::default(),
             sealed_deliveries: Vec::new(),
+            host_task_attachments: Vec::new(),
             root_certificate: None,
             host_trusted_cas: Vec::new(),
             creating_verb: minimald_rpc::CreatingVerb::Session,
@@ -7230,6 +7268,7 @@ mod create_stamp_tests {
             .into_iter()
             .collect(),
             sealed_deliveries: Vec::new(),
+            host_task_attachments: Vec::new(),
             root_certificate: None,
             host_trusted_cas: Vec::new(),
             creating_verb: minimald_rpc::CreatingVerb::Session,
@@ -7782,6 +7821,7 @@ mod ended_box_tests {
             ends_with_run: false,
             attrs: Default::default(),
             sealed_deliveries: Vec::new(),
+            host_task_attachments: Vec::new(),
             root_certificate: None,
             host_trusted_cas: Vec::new(),
             creating_verb: minimald_rpc::CreatingVerb::Session,

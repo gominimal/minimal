@@ -194,11 +194,11 @@ pub(crate) async fn stop_vm_from_host_at(
     host_dir: PathBuf,
     quiesce_guest: bool,
     retry: String,
-) -> Result<minvmd::cmd::stop::HostStop, anyhow::Error> {
+) -> Result<vmhost::stop::HostStop, anyhow::Error> {
     // The stop and the wait both sleep-poll, so they run on the blocking pool rather than on an
     // async worker.
     tokio::task::spawn_blocking(move || {
-        let state_dir = minvmd::state::StateDir::new(host_dir.clone())
+        let state_dir = vmhost::state::StateDir::new(host_dir.clone())
             .context("opening the VM's state dir for a host-side stop")?;
         let state = state_dir
             .effective_state()
@@ -207,12 +207,12 @@ pub(crate) async fn stop_vm_from_host_at(
         // dead supervisor's stale state the read above repaired, is the goal state, not a boot to
         // wait out.
         if !state.lifecycle.is_active() {
-            return Ok(minvmd::cmd::stop::HostStop::NothingSignalled);
+            return Ok(vmhost::stop::HostStop::NothingSignalled);
         }
-        if state.lifecycle == minvmd::lifecycle::Lifecycle::Starting || state.vmm_pid.is_none() {
+        if state.lifecycle == vmhost::lifecycle::Lifecycle::Starting || state.vmm_pid.is_none() {
             anyhow::bail!("the VM is still booting; retry `{retry}` once it is up");
         }
-        let outcome = minvmd::cmd::stop::stop_at(host_dir, quiesce_guest)
+        let outcome = vmhost::stop::stop_at(host_dir, quiesce_guest)
             .context("stopping the VM from the host")?;
         wait_for_alive_lock_released(&state_dir, HOST_STOP_RELEASE_WAIT)?;
         Ok(outcome)
@@ -232,7 +232,7 @@ const HOST_STOP_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_se
 /// Wait until no minvmd (supervisor or VMM child) holds `state_dir`'s alive
 /// lock, so the next `min start` can take it.
 pub(crate) fn wait_for_alive_lock_released(
-    state_dir: &minvmd::state::StateDir,
+    state_dir: &vmhost::state::StateDir,
     timeout: std::time::Duration,
 ) -> Result<(), anyhow::Error> {
     let deadline = std::time::Instant::now() + timeout;
@@ -276,7 +276,7 @@ pub(crate) async fn shut_down_host_daemon(
     use minimald_rpc::{Shutdown, ShutdownRequest, ShutdownResponse};
     let force_command = format!("min host stop {host} --force");
     let drain_budget = if vm_dir.is_some() && !force {
-        minvmd::cmd::stop::GUEST_SHUTDOWN_TIMEOUT.saturating_sub(client::RPC_TIMEOUT)
+        vmhost::stop::GUEST_SHUTDOWN_TIMEOUT.saturating_sub(client::RPC_TIMEOUT)
     } else {
         std::time::Duration::ZERO
     };
@@ -309,7 +309,7 @@ pub(crate) async fn shut_down_host_daemon(
             );
         }
         let outcome = stop_vm_from_host_at(vm_dir, false, force_command).await?;
-        if !acknowledged && outcome == minvmd::cmd::stop::HostStop::GuestUnacknowledged {
+        if !acknowledged && outcome == vmhost::stop::HostStop::GuestUnacknowledged {
             eprintln!("{HOST_UNACKNOWLEDGED_STOP_CAVEAT}");
         }
         return Ok(());
@@ -321,7 +321,7 @@ pub(crate) async fn shut_down_host_daemon(
         let dir = vm_dir.clone();
         tokio::task::spawn_blocking(move || {
             wait_for_vm_stopped_at(&dir, HOST_STOP_RELEASE_WAIT)
-                && minvmd::state::StateDir::new(dir).is_ok_and(|state_dir| {
+                && vmhost::state::StateDir::new(dir).is_ok_and(|state_dir| {
                     wait_for_alive_lock_released(&state_dir, HOST_STOP_RELEASE_WAIT).is_ok()
                 })
         })
@@ -362,7 +362,7 @@ pub(crate) async fn shut_down_host_daemon(
 /// Whether the VM whose state directory is `dir` is down within `timeout`.
 /// A state that cannot be read is no proof that it stopped.
 fn wait_for_vm_stopped_at(dir: &std::path::Path, timeout: std::time::Duration) -> bool {
-    let Ok(state_dir) = minvmd::state::StateDir::new(dir.to_path_buf()) else {
+    let Ok(state_dir) = vmhost::state::StateDir::new(dir.to_path_buf()) else {
         return false;
     };
     let deadline = std::time::Instant::now() + timeout;
@@ -580,29 +580,48 @@ pub(crate) fn rpc_not_served(e: &anyhow::Error) -> bool {
     })
 }
 
-pub async fn cmd_box_stop(global: &GlobalArgs, args: BoxStopArgs) -> Result<(), anyhow::Error> {
+pub async fn cmd_box_stop(
+    global: &GlobalArgs,
+    args: BoxStopArgs,
+    filter: TypeFilter,
+    verb: &'static str,
+) -> Result<(), anyhow::Error> {
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
     let mut out = std::io::stdout().lock();
-    let stopped = stop_box_on_hosts(hosts, &mut out, &args.target, args.force).await?;
-    // A stopped box is not live, so the VM host daemon retires its `host_ip` egress rules. An
-    // attach admits them again. Best-effort: a box of another mode has no rules. The retire goes to
-    // the VM that keeps the box, which need not be the selected one.
-    let control_sock = box_host_control_sock(&stopped.host);
-    retire_stopped_box_with_vm_host(control_sock, stopped.box_id).await;
+    let stopped = stop_box_on_hosts(hosts, &mut out, &args, filter, verb).await?;
+    // A stopped box is not live, so the VM host daemon retires its
+    // `host_ip` egress rules. The row and the name hold stay until the box
+    // is removed. An attach admits the rules again. Best-effort: a box of
+    // another mode has no rules, and no VM host daemon means nothing to do.
+    // The retire goes to the VM that keeps the box, which need not be the
+    // selected one. A stop of one exec leaves the box running.
+    if let Some(stopped) = stopped {
+        let control_sock = box_host_control_sock(&stopped.host);
+        retire_stopped_box_with_vm_host(control_sock, stopped.box_id).await;
+    }
     Ok(())
 }
 
+/// The stop over the local `hosts`. With `--exec`, stops that one command
+/// and returns `None`. Else resolves the address among the boxes `filter`
+/// admits, stops that box on the host that keeps it, and returns it.
 pub(crate) async fn stop_box_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     out: &mut impl std::io::Write,
-    target: &str,
-    force: bool,
-) -> Result<ResolvedBox, anyhow::Error> {
-    let resolved = resolve_box_on_hosts(hosts, target, "box stop").await?;
+    args: &BoxStopArgs,
+    filter: TypeFilter,
+    verb: &'static str,
+) -> Result<Option<ResolvedBox>, anyhow::Error> {
+    let target = args.target.as_str();
+    if let Some(exec) = args.exec.as_deref() {
+        box_stop_exec_on_hosts(hosts, out, target, exec, filter, verb).await?;
+        return Ok(None);
+    }
+    let resolved = resolve_box_over(hosts, target, filter, verb).await?;
     let mut client = gated_box_host_client(&resolved.host).await?;
-    stop_named_box(&mut client, out, resolved.box_id, target, force).await?;
-    Ok(resolved)
+    stop_named_box(&mut client, out, resolved.box_id, target, args.force).await?;
+    Ok(Some(resolved))
 }
 
 /// [`stop_listed_box`] for a box the person named: a box that is already stopped is not stopped
@@ -677,12 +696,19 @@ fn write_stop_line(
     }
 }
 
-/// `min box rm <box> [--force]`: removes the box. A running box without
+/// `min box rm <box> [--force]`, and the same under a type noun: removes
+/// the box, found among the boxes `filter` admits. A running box without
 /// `--force` is refused on stderr with exit 2: the refusal
 /// returns as a [`BoxRunningRefusal`], and the process maps it to its exit
 /// code. Without `--force`, a box whose files changed or could not be
-/// checked is removed only when a person confirms it on a terminal.
-pub async fn cmd_box_rm(global: &GlobalArgs, args: BoxRmArgs) -> Result<(), anyhow::Error> {
+/// checked is removed only when a person confirms it on a terminal. `verb`
+/// is the command as the person typed it, for the log.
+pub async fn cmd_box_rm(
+    global: &GlobalArgs,
+    args: BoxRmArgs,
+    filter: TypeFilter,
+    verb: &'static str,
+) -> Result<(), anyhow::Error> {
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
     let mut prompt = RmPrompt {
@@ -695,8 +721,7 @@ pub async fn cmd_box_rm(global: &GlobalArgs, args: BoxRmArgs) -> Result<(), anyh
             confirm(question, false)
         }),
     };
-    let (host, removed) = match rm_box_on_hosts(hosts, &args.target, args.force, &mut prompt).await
-    {
+    let (host, removed) = match rm_box_on_hosts(hosts, &args, filter, verb, &mut prompt).await {
         Ok(removed) => removed,
         Err(e) if e.is::<RmAborted>() => {
             writeln!(std::io::stdout().lock(), "{RmAborted}")?;
@@ -790,20 +815,33 @@ pub(crate) struct RemovedBox {
     pub(crate) box_id: Option<boxes::BoxId>,
 }
 
-/// Resolves the address `target` over `hosts` and reaps that box on the
-/// host that keeps it, as [`rm_listed_box`] does, after [`rm_preflight`]
-/// with `prompt`. Returns that host and the box it reaped.
+/// Resolves the address of `args` over `hosts`, among the boxes `filter`
+/// admits, and reaps that box on the host that keeps it, as
+/// [`rm_listed_box`] does, after [`rm_preflight`] with `prompt`. Returns
+/// that host and the box it reaped. Prints nothing.
 pub(crate) async fn rm_box_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
-    target: &str,
-    force: bool,
+    args: &BoxRmArgs,
+    filter: TypeFilter,
+    verb: &'static str,
     prompt: &mut RmPrompt<'_>,
 ) -> Result<(crate::cmd::list::LocalHost, RemovedBox), anyhow::Error> {
-    let ResolvedBox { host, box_id, .. } = resolve_box_on_hosts(hosts, target, "box rm").await?;
-    let mut client = gated_box_host_client(&host).await?;
-    rm_preflight(&mut client, box_id, target, force, prompt).await?;
-    let removed = rm_listed_box(&mut client, box_id, target, force).await?;
-    Ok((host, removed))
+    let target = args.target.as_str();
+    let ResolvedBox { host, box_id, .. } = resolve_box_over(hosts, target, filter, verb).await?;
+    let removed = async {
+        let mut client = gated_box_host_client(&host).await?;
+        rm_preflight(&mut client, box_id, target, args.force, prompt).await?;
+        rm_listed_box(&mut client, box_id, target, args.force).await
+    }
+    .await
+    // The refusal names the removal the person typed.
+    .map_err(|error| match error.downcast::<BoxRunningRefusal>() {
+        Ok(refusal) => anyhow::Error::new(refusal.typed(verb)),
+        Err(error) => error,
+    });
+    let outcome = if removed.is_ok() { "ok" } else { "error" };
+    tracing::info!(verb, box_id = %box_id, outcome);
+    Ok((host, removed?))
 }
 
 /// The gate every rm path runs before [`rm_listed_box`], so `min box rm`,
@@ -2763,6 +2801,50 @@ mod tests {
         assert_eq!(
             plain.sentence(),
             "Checking /s/boxes/web/tree/my dir failed: permission denied."
+        );
+    }
+
+    #[tokio::test]
+    async fn command_line_stops_a_vm_host_through_the_crate() {
+        use vmhost::lifecycle::Lifecycle;
+        use vmhost::state::{State, StateDir};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::new(dir.path().to_path_buf()).unwrap();
+        state_dir
+            .write_state(&State {
+                lifecycle: Lifecycle::Running,
+                vmm_pid: Some(u32::MAX),
+                ..State::stopped()
+            })
+            .unwrap();
+        let outcome =
+            stop_vm_from_host_at(dir.path().to_path_buf(), true, "min host stop vm".into())
+                .await
+                .unwrap();
+        assert_eq!(outcome, vmhost::stop::HostStop::NothingSignalled);
+        assert_eq!(
+            state_dir.read_state().unwrap().lifecycle,
+            Lifecycle::Stopped
+        );
+
+        let _alive = state_dir
+            .try_acquire_alive_lock()
+            .unwrap()
+            .expect("no daemon holds the lock");
+        state_dir
+            .write_state(&State {
+                lifecycle: Lifecycle::Starting,
+                ..State::stopped()
+            })
+            .unwrap();
+        let booting =
+            stop_vm_from_host_at(dir.path().to_path_buf(), true, "min host stop vm".into())
+                .await
+                .unwrap_err();
+        assert_eq!(
+            booting.to_string(),
+            "the VM is still booting; retry `min host stop vm` once it is up"
         );
     }
 }

@@ -10,70 +10,55 @@ use crate::completion;
 use crate::completions;
 use crate::diag;
 
-/// The top-level help, written by hand because clap cannot group subcommands. `$computer` is the
-/// indented list under "This computer:", the one part that changes with the `remote-access`
-/// feature. The options are written out because clap's `{options}` prints the long help for
-/// `--help`, and the global options carry long help for the subcommands.
-macro_rules! top_level_help {
-    ($computer:literal) => {
-        concat!(
-            "{about-with-newline}\n",
-            "{usage-heading} {usage}\n",
-            "\n",
-            "Run min with no command to attach to a box of this\n",
-            "project. With no box here, min attaches to your one\n",
-            "other box or lets you pick one. With no box at all,\n",
-            "it starts one. Without a terminal, it prints a report.\n",
-            "\n",
-            "Get started:\n",
-            "  auth       Sign in to GitHub for your boxes\n",
-            "  secret     Store the secrets that boxes use by name\n",
-            "  init       Write minimal.toml for this project\n",
-            "\n",
-            "Work with boxes:\n",
-            "  ls         List the boxes of every project\n",
-            "  box        Create, inspect, stop and remove any box\n",
-            "  session    Start, attach to and stop session boxes\n",
-            "  task       Run the project's tasks, each in a box\n",
-            "  loadout    List the loadouts that add your tools\n",
-            "  net        Forward a box's ports to this computer\n",
-            "  dash       Browse and manage boxes full screen\n",
-            "\n",
-            "Project:\n",
-            "  add        Add a package to minimal.toml\n",
-            "  update     Re-pin the registry to its latest commit\n",
-            "  type       List the Box Types this project can use\n",
-            "\n",
-            "This computer:\n",
-            $computer,
-            "\n",
-            "Options:\n",
-            "  -C, --repo-dir <DIR>    Use DIR as the project\n",
-            "      --provider <NAME>   One of: local, local-minvmd\n",
-            "      --vm <NAME>         Use this named minvmd VM\n",
-            "      --no-input          Fail instead of asking\n",
-            "  -v, --verbose           Print the detail lines of a start\n",
-            "  -h, --help              Print help\n",
-            "  -V, --version           Print version\n",
-            "\n",
-            "Examples:\n",
-            "  min auth login\n",
-            "  min\n",
-            "  min ls\n",
-            "\n",
-            "Docs: https://minimal.dev/docs",
-        )
-    };
-}
-
-#[cfg(not(feature = "remote-access"))]
-pub(crate) const TOP_LEVEL_HELP: &str = top_level_help!(
-    "  host, provider, finalize-install, doctor,\n  bug, diag, dirs, version, completions\n"
-);
-
-#[cfg(feature = "remote-access")]
-pub(crate) const TOP_LEVEL_HELP: &str = top_level_help!(
-    "  host, provider, finalize-install, doctor,\n  bug, diag, dirs, version, completions,\n  mesh\n"
+/// The top-level help, written by hand because clap cannot group subcommands. The options are
+/// written out because clap's `{options}` prints the long help for `--help`, and the global options
+/// carry long help for the subcommands.
+pub(crate) const TOP_LEVEL_HELP: &str = concat!(
+    "{about-with-newline}\n",
+    "{usage-heading} {usage}\n",
+    "\n",
+    "Run min with no command to attach to a box of this\n",
+    "project. With no box here, min attaches to your one\n",
+    "other box or lets you pick one. With no box at all,\n",
+    "it starts one. Without a terminal, it prints a report.\n",
+    "\n",
+    "Get started:\n",
+    "  auth       Sign in to GitHub for your boxes\n",
+    "  secret     Store the secrets that boxes use by name\n",
+    "  init       Write minimal.toml for this project\n",
+    "\n",
+    "Work with boxes:\n",
+    "  ls         List the boxes of every project\n",
+    "  box        Create, inspect, stop and remove any box\n",
+    "  session    Start, attach to and stop session boxes\n",
+    "  task       Run the project's tasks, each in a box\n",
+    "  loadout    List the loadouts that add your tools\n",
+    "  net        Forward a box's ports to this computer\n",
+    "  dash       Browse and manage boxes full screen\n",
+    "\n",
+    "Project:\n",
+    "  add        Add a package to minimal.toml\n",
+    "  update     Re-pin the registry to its latest commit\n",
+    "  type       List the Box Types this project can use\n",
+    "\n",
+    "This computer:\n",
+    "  host, provider, finalize-install, doctor,\n  bug, diag, dirs, version, completions\n",
+    "\n",
+    "Options:\n",
+    "  -C, --repo-dir <DIR>    Use DIR as the project\n",
+    "      --provider <NAME>   One of: local, local-minvmd\n",
+    "      --vm <NAME>         Use this named minvmd VM\n",
+    "      --no-input          Fail instead of asking\n",
+    "  -v, --verbose           Print the detail lines of a start\n",
+    "  -h, --help              Print help\n",
+    "  -V, --version           Print version\n",
+    "\n",
+    "Examples:\n",
+    "  min auth login\n",
+    "  min\n",
+    "  min ls\n",
+    "\n",
+    "Docs: https://minimal.dev/docs",
 );
 
 /// The heading, whether each verb gets its own line with its one-line help or the verbs share one
@@ -727,18 +712,6 @@ pub enum Command {
         after_long_help = "Examples:\n  min diag collect --upload\n  min diag upload minimal-diag-20261204T031500Z.tar.zst\n  min diag delete <id> <token>"
     )]
     Diag(diag::DiagArgs),
-    /// Join this computer to another computer's WireGuard mesh
-    ///
-    /// min mesh join records the other computer's address and prints the
-    /// steps to swap public keys by hand. Over the mesh, this computer
-    /// reaches the task boxes there that have their own IP address. min
-    /// mesh status shows this computer's public key, subnets and peers.
-    /// min mesh leave removes the record that min mesh join wrote.
-    #[cfg(feature = "remote-access")]
-    #[command(
-        after_long_help = "Examples:\n  min mesh join mesh.example.com:51820\n  min mesh status\n  min mesh leave"
-    )]
-    Mesh(MeshArgs),
     /// Proxy stdio to a daemon UDS socket (used as an SSH ProxyCommand).
     #[command(hide = true)]
     Proxy(ProxyArgs),
@@ -1482,14 +1455,14 @@ pub struct TypedBoxListArgs {
     pub output: Option<BoxListOutputFormat>,
 }
 
-impl TypedBoxListArgs {
-    /// The rendering asked for: `--json` is `-o json`.
-    #[must_use]
-    pub fn output(&self) -> Option<BoxListOutputFormat> {
-        if self.json {
-            Some(BoxListOutputFormat::Json)
-        } else {
-            self.output
+impl From<TypedBoxListArgs> for BoxListArgs {
+    fn from(args: TypedBoxListArgs) -> Self {
+        Self {
+            all: args.all,
+            box_type: None,
+            parent: args.parent,
+            json: args.json,
+            output: args.output,
         }
     }
 }
@@ -1704,7 +1677,7 @@ pub enum BoxExecRefusal {
 pub struct FinishedBox {
     /// The code its run exited with.
     pub exit_code: Option<i32>,
-    /// The command that runs its entry again, such as `min task run fail`.
+    /// The command that runs its entry again, such as `min box run fail`.
     pub rerun: Option<String>,
 }
 
@@ -1736,7 +1709,7 @@ impl BoxExecRefusal {
             crate::human_output::Problem::new(format!("{shown} has finished ({how})."))
                 .then(format!("min box logs {word}"), "what it printed");
         if let Some(rerun) = &finished.rerun {
-            problem = problem.then(rerun.clone(), "run the task again");
+            problem = problem.then(rerun.clone(), "run it again");
         }
         Some(problem)
     }
@@ -2331,44 +2304,6 @@ pub struct BoxOverrideArgs {
     pub no_hooks: bool,
 }
 
-// Not a doc comment: the help of min mesh is the doc comment on `Command::Mesh`.
-#[cfg(feature = "remote-access")]
-#[derive(Debug, Args)]
-pub struct MeshArgs {
-    #[command(subcommand)]
-    pub command: MeshCommand,
-}
-
-#[cfg(feature = "remote-access")]
-#[derive(Debug, Subcommand)]
-pub enum MeshCommand {
-    /// Record another computer's mesh address and print the key steps
-    ///
-    /// min mesh join writes the address to a file on this computer. Then it
-    /// prints the steps to swap public keys with the other computer. You
-    /// swap the keys by hand. min refuses an address with no host or with
-    /// port 0.
-    Join(MeshJoinArgs),
-    /// Remove the mesh record that min mesh join wrote
-    ///
-    /// min mesh leave removes the record on this computer only. Remove
-    /// this computer's peer entry on the other computer too.
-    Leave,
-    /// Show this computer's mesh public key, subnets and peers
-    ///
-    /// min mesh status asks the daemon for its WireGuard public key, the
-    /// subnets it shares with the mesh and the last handshake with each
-    /// peer. With no mesh set up, it says so.
-    Status,
-}
-
-#[cfg(feature = "remote-access")]
-#[derive(Debug, Args)]
-pub struct MeshJoinArgs {
-    /// The other computer's mesh address, as host:port
-    pub address: String,
-}
-
 // The `Default` value is the no-flags invocation, which a bare `min <cmd>` resolves to and the
 // `git-remote-min` helper mode uses.
 //
@@ -2405,7 +2340,13 @@ pub struct GlobalArgs {
     )]
     pub config_dir: Option<PathBuf>,
     /// One of: local, local-minvmd
-    #[arg(long, global = true, value_name = "NAME", hide_possible_values = true)]
+    #[arg(
+        long,
+        global = true,
+        value_name = "NAME",
+        hide_possible_values = true,
+        value_parser = provider_value_parser()
+    )]
     pub provider: Option<Provider>,
     /// Use this named minvmd VM
     #[arg(long, global = true, value_name = "NAME")]
@@ -2652,7 +2593,8 @@ pub enum Provider {
     /// /dev/kvm opens).
     LocalMinvmd,
     /// The old name of `local`.
-    // Read as `local`, with a hint on stderr after the command ends.
+    // Read as `local` with a hint on stderr after the command ends. From 0.9.0 the `--provider`
+    // parser refuses it.
     #[value(hide = true)]
     LocalMinimald,
 }
@@ -2690,24 +2632,12 @@ macro_rules! network_help {
 
 pub(crate) const NETWORK_HELP: &str = network_help!();
 
-pub(crate) const NETWORK_LONG_HELP: &str = concat!(
-    network_help!(),
-    ".\n\n",
-    "The hyphenated spellings `no-net`, `host-net`, and `own-ip` are still accepted, but each \
-     prints a one-line hint naming the current spelling."
-);
+pub(crate) const NETWORK_LONG_HELP: &str = concat!(network_help!(), ".");
 
 /// A literal so that the long helps can open with it with `concat!`.
 macro_rules! box_network_help {
     () => {
         "Choose the box's network: none, host_ip or own_ip"
-    };
-}
-
-macro_rules! network_spellings_help {
-    () => {
-        "min still accepts the old spellings no-net, host-net and own-ip. Each one prints a \
-         one-line hint with the new spelling."
     };
 }
 
@@ -2723,8 +2653,7 @@ pub(crate) const BOX_NETWORK_LONG_HELP: &str = concat!(
     "The flag replaces the network.mode of the entry. Without the flag, the box takes the \
      network.mode that minimal.toml declares for the entry, else host_ip.\n\n",
     "On a host that runs boxes in a VM, min task run and min box run take own_ip only with \
-     --name or the entry's [box] name.\n\n",
-    network_spellings_help!()
+     --name or the entry's [box] name."
 );
 
 /// The parser of `--allow-service`: a name the Service Library holds.
@@ -2754,19 +2683,45 @@ pub(crate) fn parse_dns_host(raw: &str) -> Result<String, String> {
     )
 }
 
-/// Parses the `--network <none|host_ip|own_ip>` value. The hyphenated spellings `no-net`,
-/// `host-net` and `own-ip` still parse to the same modes, each printing a one-line hint naming
-/// the current spelling.
+/// The parser of `--provider`. It keeps the names that `Provider` offers, and from the refusing
+/// release on it refuses `local-minimald` as a usage error that names `local`, whatever command
+/// follows the flag.
+pub(crate) fn provider_value_parser() -> impl clap::builder::TypedValueParser<Value = Provider> {
+    provider_value_parser_at(mfile::legacy::this_release())
+}
+
+/// [`provider_value_parser`] at `release`.
+pub(crate) fn provider_value_parser_at(
+    release: &'static str,
+) -> impl clap::builder::TypedValueParser<Value = Provider> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::EnumValueParser::<Provider>::new().try_map(move |provider| {
+        crate::hosts::refuse_old_provider(provider, crate::hosts::ProviderSource::Flag, release)
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Parses the `--network <none|host_ip|own_ip>` value at the release this build reports.
 pub(crate) fn parse_network_mode(raw: &str) -> Result<CliNetworkMode, String> {
+    parse_network_mode_at(raw, mfile::legacy::this_release())
+}
+
+/// Parses the `--network <none|host_ip|own_ip>` value at `release`. Inside the grace window the
+/// hyphenated spellings `no-net`, `host-net` and `own-ip` parse to the same modes, each printing a
+/// one-line hint naming the current spelling. From the refusing release on, each one is a usage
+/// error that names the current spelling.
+pub(crate) fn parse_network_mode_at(raw: &str, release: &str) -> Result<CliNetworkMode, String> {
+    if mfile::legacy::past_grace(release)
+        && let Some(refusal) = mfile::network::legacy_mode_refusal(raw)
+    {
+        tracing::info!(spelling = raw, "refused the old --network spelling");
+        return Err(refusal);
+    }
     let mode = match raw {
         "none" | "no-net" => CliNetworkMode::NoNet,
         "host_ip" | "host-net" => CliNetworkMode::HostNet,
         "own_ip" | "own-ip" => CliNetworkMode::OwnIp,
-        _ => {
-            return Err("expected one of none, host_ip, own_ip (the hyphenated \
-                 no-net, host-net, own-ip are accepted as legacy spellings)"
-                .to_owned());
-        }
+        _ => return Err("expected one of none, host_ip, own_ip".to_owned()),
     };
     if let Some(hint) = legacy_network_hint(raw) {
         eprintln!("{hint}");
@@ -2783,7 +2738,24 @@ pub(crate) fn legacy_network_hint(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod network_hint_tests {
-    use super::legacy_network_hint;
+    use super::{CliNetworkMode, legacy_network_hint, parse_network_mode_at};
+
+    #[test]
+    fn network_flag_old_spellings_are_refused_from_0_9() {
+        for (legacy, current) in mfile::network::LEGACY_MODES {
+            assert_eq!(
+                parse_network_mode_at(legacy, "0.9.0"),
+                Err(format!(
+                    "{legacy} is now called {current}. Use --network {current}."
+                ))
+            );
+            assert!(parse_network_mode_at(legacy, "0.8.0").is_ok(), "{legacy}");
+        }
+        assert_eq!(
+            parse_network_mode_at("own_ip", "0.9.0"),
+            Ok(CliNetworkMode::OwnIp)
+        );
+    }
 
     #[test]
     fn network_flag_and_table_share_one_hint() {
@@ -2792,7 +2764,8 @@ mod network_hint_tests {
             let mut spec: toml::Table =
                 toml::from_str(&format!("[network]\nmode = \"{legacy}\"\n"))
                     .expect("test TOML parses");
-            let table = mfile::network::canonicalize(&mut spec).expect("the table is accepted");
+            let table =
+                mfile::network::canonicalize_at(&mut spec, "0.8.0").expect("the table is accepted");
             assert_eq!(
                 table,
                 std::slice::from_ref(&flag),
@@ -2952,6 +2925,15 @@ pub struct AttachArgs {
     /// to this project's session box.
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub session: Option<String>,
+}
+
+impl From<AttachArgs> for BoxAttachArgs {
+    fn from(args: AttachArgs) -> Self {
+        Self {
+            target: args.session,
+            exec: None,
+        }
+    }
 }
 
 #[derive(Debug, Args)]

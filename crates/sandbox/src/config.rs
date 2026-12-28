@@ -156,6 +156,74 @@ impl Hash for SandboxMapped {
     }
 }
 
+/// What a rootfs layer is, for link order: the package it comes from, the outputs of a subset of
+/// that package (none for the whole package), and an id that tells apart two layers agreeing on
+/// both, such as the layer's spec hash.
+///
+/// Layers are hardlinked into the rootfs first-writer-wins, so their order decides which file
+/// stays at a path that two layers ship. Named layers link in ascending `LayerName` order:
+/// package name, then outputs, then id. The order depends only on what the box declares, never on
+/// where a layer sits on the host, so the same inputs give the same box whether a dependency was
+/// cached, fetched or built in this run.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LayerName {
+    package: String,
+    outputs: Vec<String>,
+    id: String,
+}
+
+impl LayerName {
+    /// The name of a layer of `package`, or of the subset of it made of `outputs` when there are
+    /// any. The outputs are sorted, so their order in a declaration does not matter.
+    pub fn new<O, S>(package: impl Into<String>, outputs: O, id: impl Into<String>) -> Self
+    where
+        O: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut outputs: Vec<String> = outputs.into_iter().map(Into::into).collect();
+        outputs.sort();
+        outputs.dedup();
+        Self {
+            package: package.into(),
+            outputs,
+            id: id.into(),
+        }
+    }
+
+    /// The package the layer comes from.
+    #[must_use]
+    pub fn package(&self) -> &str {
+        &self.package
+    }
+
+    /// The outputs of the subset the layer is, sorted; empty for a whole package.
+    #[must_use]
+    pub fn outputs(&self) -> &[String] {
+        &self.outputs
+    }
+}
+
+impl std::fmt::Display for LayerName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.package)?;
+        if !self.outputs.is_empty() {
+            write!(f, "[{}]", self.outputs.join(","))?;
+        }
+        Ok(())
+    }
+}
+
+/// A layer of the rootfs. A set of them iterates in link order: unnamed layers first, by host
+/// path, then named layers by [`LayerName`].
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RootfsLayer {
+    /// What the layer is. `None` for a layer that only has a host path, such as a session's;
+    /// such a layer is ordered by that path.
+    pub name: Option<LayerName>,
+    /// Where the layer's contents are on the host.
+    pub mapped: SandboxMapped,
+}
+
 /// The different ways the working directory in the sandbox is to be setup.
 #[derive(Debug)]
 pub enum WdSetup {
@@ -341,11 +409,12 @@ pub struct Config {
     ///    given path are created but empty, and the given path is bind-mounted
     ///    into the sandbox.
     pub wd: WdSetup,
-    /// The set of files that should be mapped into the root filesystem of the sandbox.
+    /// The layers mapped into the root filesystem of the sandbox.
     ///
-    /// `BTreeSet`: iteration order is assembly order (entries are hardlinked
-    /// first-writer-wins), so it must be deterministic across processes.
-    pub rootfs: BTreeSet<SandboxMapped>,
+    /// Iteration order is link order: layers are hardlinked first-writer-wins, so the order
+    /// decides which layer's file stays where two ship the same path. Named layers are ordered
+    /// by [`LayerName`], not by host path (see [`RootfsLayer`]).
+    pub rootfs: BTreeSet<RootfsLayer>,
 
     /// Synthesize the host's resolver into the sandbox, when no provider
     /// decides the network; a provider's plan names its own.
@@ -398,6 +467,44 @@ pub struct Config {
     /// test knob ([`Self::with_forced_cover_fallback`]), never set in production.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) force_cover_fallback: bool,
+
+    /// The daemon's slot for this box, for a box the box launcher gives a
+    /// range of ids of its own ([`Self::with_id_slot`]): the range is the
+    /// slot's (`boxplan::ids::range_of_slot`). Read only where the planner
+    /// refuses to map the box onto the daemon's own ids.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) id_slot: Option<IdSlot>,
+}
+
+/// A daemon's slot for one box, and what keeps the slot that box's alone:
+/// the sandbox holds it, and so does each launch made from it for as long
+/// as the launch lives.
+#[derive(Clone)]
+pub struct IdSlot {
+    number: u32,
+    held: std::sync::Arc<dyn Send + Sync>,
+}
+
+impl IdSlot {
+    /// The slot `number`, which is the box's until the last copy of `held`
+    /// is dropped.
+    #[must_use]
+    pub fn new(number: u32, held: std::sync::Arc<dyn Send + Sync>) -> Self {
+        Self { number, held }
+    }
+
+    /// The slot's number.
+    #[must_use]
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+}
+
+impl std::fmt::Debug for IdSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let holders = std::sync::Arc::strong_count(&self.held);
+        write!(f, "IdSlot({}, held by {holders})", self.number)
+    }
 }
 
 /// A command to be run in the sandbox.
@@ -599,6 +706,7 @@ impl Config {
             daemon_id: None,
             classifier_leaf: None,
             force_cover_fallback: false,
+            id_slot: None,
         }
     }
 
@@ -696,14 +804,32 @@ impl Config {
         self
     }
 
-    /// Adds the set of [SandboxMapped] objects to the root fs.
+    /// Adds the set of [SandboxMapped] objects to the root fs as unnamed layers, which link in
+    /// host-path order before any named layer.
     pub fn with_rootfs<I: Iterator<Item = SandboxMapped>>(mut self, rootfs: I) -> Self {
-        self.rootfs.extend(rootfs);
+        self.rootfs
+            .extend(rootfs.map(|mapped| RootfsLayer { name: None, mapped }));
         self
     }
-    /// Adds the given [SandboxMapped] object to the root fs.
+    /// Adds the given [SandboxMapped] object to the root fs as an unnamed layer.
     pub fn with_add_rootfs(mut self, file: SandboxMapped) -> Self {
-        self.rootfs.insert(file);
+        self.rootfs.insert(RootfsLayer {
+            name: None,
+            mapped: file,
+        });
+        self
+    }
+    /// Adds named layers to the root fs. They link in [`LayerName`] order, whatever their host
+    /// paths, so a package build's box does not depend on where its dependencies sit on the host.
+    pub fn with_named_rootfs<I: IntoIterator<Item = (LayerName, SandboxMapped)>>(
+        mut self,
+        layers: I,
+    ) -> Self {
+        self.rootfs
+            .extend(layers.into_iter().map(|(name, mapped)| RootfsLayer {
+                name: Some(name),
+                mapped,
+            }));
         self
     }
     /// Sets what this sandbox's network looks like when no provider decides it.
@@ -769,11 +895,16 @@ impl Config {
 
     /// The CPU weight the sandbox asks hakoniwa to apply, if any.
     ///
-    /// hakoniwa applies a weight by moving the first process into a systemd scope of its own
-    /// before the pre-exec closure runs. The closure's move into the classifier leaf is then
-    /// refused with `EACCES`, because the kernel allows it only to a writer of the `cgroup.procs`
-    /// of the closest cgroup the two share, which from that scope is the root cgroup. So a box
-    /// with a leaf gets no weight.
+    /// hakoniwa applies a weight by moving the sandbox's first process into
+    /// a systemd scope of its own (`hakoniwa.slice`, under the user manager
+    /// for a daemon that is not root) before the pre-exec closure runs. A
+    /// box with a classifier leaf must then move that process into its leaf
+    /// (NET-079), and the kernel allows the move only to a writer of the
+    /// `cgroup.procs` of the closest cgroup the two share, which from such a
+    /// scope is the root cgroup: the join fails with `EACCES` and the box's
+    /// package build never runs (gominimal/inbox#1219). So a box with a
+    /// leaf gets no weight here: the leaf, not a scope, is the cgroup its
+    /// processes belong to.
     #[must_use]
     pub fn hakoniwa_cpu_weight(&self) -> Option<u64> {
         if self.classifier_leaf.is_some() {
@@ -805,6 +936,17 @@ impl Config {
     #[cfg(test)]
     pub(crate) fn with_forced_cover_fallback(mut self) -> Self {
         self.force_cover_fallback = true;
+        self
+    }
+
+    /// Gives the box the daemon's slot `slot`, which no other live box of the
+    /// daemon may have. Under the box launcher, a daemon whose boxes cannot
+    /// be mapped onto its own ids gives each the range of ids of its slot,
+    /// so no two of its boxes share an id; a slot with no range leaves such
+    /// a box refused.
+    #[must_use]
+    pub fn with_id_slot(mut self, slot: IdSlot) -> Self {
+        self.id_slot = Some(slot);
         self
     }
 
@@ -1058,6 +1200,51 @@ fn fit_box_name(name: &str, budget: usize) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// A layer's place in link order comes from its name, never its host path: the same layers
+    /// at other temporary paths, added in another order, link in the same order. A subset's
+    /// outputs are one name in any order.
+    #[test]
+    fn named_layers_link_in_name_order_whatever_their_paths() {
+        let gawk_bin = |outputs: [&str; 2]| LayerName::new("gawk", outputs, "h3");
+        assert_eq!(gawk_bin(["man", "bin"]), gawk_bin(["bin", "man"]));
+        assert_eq!(gawk_bin(["man", "bin"]).to_string(), "gawk[bin,man]");
+
+        let layers = |paths: [&str; 3]| {
+            [
+                LayerName::new("gawk-bootstrap", std::iter::empty::<String>(), "h1"),
+                LayerName::new("gawk", std::iter::empty::<String>(), "h2"),
+                gawk_bin(["bin", "man"]),
+            ]
+            .into_iter()
+            .zip(paths.map(|p| SandboxMapped::Dir(PathBuf::from(p))))
+        };
+        let link_order = |config: &Config| -> Vec<String> {
+            config
+                .rootfs
+                .iter()
+                .map(|l| l.name.as_ref().expect("named").to_string())
+                .collect()
+        };
+        let cached = Config::new("a").with_named_rootfs(layers([
+            "/cache/0a1b",
+            "/cache/ff00",
+            "/cache/77aa",
+        ]));
+        let built_here = Config::new("b").with_named_rootfs(
+            layers([
+                "/built/temp/.tmpZZZ-1",
+                "/built/temp/.tmpAAA-2",
+                "/cache/0000",
+            ])
+            .rev(),
+        );
+        assert_eq!(
+            link_order(&cached),
+            ["gawk", "gawk[bin,man]", "gawk-bootstrap"]
+        );
+        assert_eq!(link_order(&cached), link_order(&built_here));
+    }
+
     #[test]
     fn copies_of_one_file_under_two_names_are_two_entries() {
         use std::collections::HashSet;
@@ -1090,6 +1277,38 @@ mod tests {
     fn a_path_with_no_file_name_has_no_own_copy() {
         assert_eq!(SandboxMapped::file_copy("/".into()), None);
         assert_eq!(SandboxMapped::file_copy("/pkg/..".into()), None);
+    }
+
+    /// Both launchers give a box's `/dev/pts` the same options.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_devpts_remount_has_the_options_the_launch_kernel_plans() {
+        // The kernel reads the two modes as octal and `max` by its prefix,
+        // so only the modes are compared as numbers.
+        let number = |name: &str, text: &str| {
+            if name == "max" {
+                text.to_owned()
+            } else {
+                format!(
+                    "{:o}",
+                    u32::from_str_radix(text, 8).expect("an octal number")
+                )
+            }
+        };
+        let mut ours: Vec<(&str, String)> = BOX_DEVPTS_REMOUNT_DATA
+            .to_str()
+            .expect("ASCII options")
+            .split(',')
+            .map(|option| option.split_once('=').expect("an option with a value"))
+            .map(|(name, value)| (name, number(name, value)))
+            .collect();
+        let mut planned: Vec<(&str, String)> = boxplan::mounts::DEVICE_PTS_OPTIONS
+            .iter()
+            .map(|(name, value)| (*name, number(name, value)))
+            .collect();
+        ours.sort_unstable();
+        planned.sort_unstable();
+        assert_eq!(ours, planned);
     }
 
     #[test]

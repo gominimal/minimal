@@ -16,6 +16,8 @@
 //! assert!(RelPath::<Host>::try_new("/oops/absolute").is_err());
 //! ```
 
+pub mod replace;
+
 use camino::{Utf8Components, Utf8Path, Utf8PathBuf};
 use core::fmt;
 use core::marker::PhantomData;

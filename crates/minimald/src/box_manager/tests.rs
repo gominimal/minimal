@@ -117,6 +117,7 @@ fn sample_config() -> minimald_rpc::BoxConfig {
         ends_with_run: false,
         attrs: Default::default(),
         sealed_deliveries: Vec::new(),
+        host_task_attachments: Vec::new(),
         root_certificate: None,
         host_trusted_cas: Vec::new(),
         creating_verb: minimald_rpc::CreatingVerb::Session,
@@ -2431,6 +2432,57 @@ async fn creation_order_holder_follows_box_id_time_order() {
             .expect("each created box has a record");
         assert_eq!(record.id, *id, "the record is keyed by the box id");
     }
+}
+
+/// The task attachment entries a create request carries ride the box's
+/// stored record, which is where a launch reads them. A create that carries
+/// one that is not an absolute path is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_task_attachments_ride_the_record() {
+    let (_state, _cache, mngr) = manager().await;
+    let held = vec![
+        boxes::HostTaskAttachment {
+            path: "/work/build-cache".to_string(),
+            file: false,
+            decision: boxes::HostTaskAttachmentDecision::ReadWrite,
+        },
+        boxes::HostTaskAttachment {
+            path: "/work/token".to_string(),
+            file: true,
+            decision: boxes::HostTaskAttachmentDecision::Ignored,
+        },
+    ];
+    let config = minimald_rpc::BoxConfig {
+        host_task_attachments: held.clone(),
+        ..sample_config()
+    };
+    let id = mngr.create_session(config, None).await.unwrap();
+    let record = mngr
+        .get_record(BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the created box has a record");
+    assert_eq!(record.host_task_attachments, held);
+
+    let refused = mngr
+        .create_session(
+            minimald_rpc::BoxConfig {
+                name: Some("relative".to_string()),
+                host_task_attachments: vec![boxes::HostTaskAttachment {
+                    path: "work/build-cache".to_string(),
+                    file: false,
+                    decision: boxes::HostTaskAttachmentDecision::ReadWrite,
+                }],
+                ..sample_config()
+            },
+            None,
+        )
+        .await
+        .expect_err("an entry that is not an absolute path is refused");
+    assert!(
+        refused.to_string().contains("is not an absolute path"),
+        "{refused}"
+    );
 }
 
 /// The sealed values a create request carries ride the box's stored record, and a host launch
@@ -5905,6 +5957,11 @@ fn stand_in_classifier_tree() -> (TempDir, std::path::PathBuf, String) {
         .expect("the step writes the table's marker");
     std::fs::create_dir_all(root.join("ct-mark-mask-0x30000000"))
         .expect("the step records the ct-mark mask beside the marker");
+    std::fs::create_dir_all(root.join(format!(
+        "rules-version-{}",
+        crate::net::classifier::RULES_VERSION
+    )))
+    .expect("the step records the rules version beside the marker");
     let mountinfo = format!(
         "35 30 0:26 / {} rw,relatime shared:2 - cgroup2 cgroup2 rw,nsdelegate\n",
         root.display()
@@ -9162,4 +9219,125 @@ async fn stop_during_create_is_refused_and_leaves_the_create_to_finish() {
     mngr.shutdown(false)
         .await
         .expect("a stopped box does not block an unforced shutdown");
+}
+
+/// Writes each file of the 0.8.0 fixture under `state`, at the path the
+/// fixture names relative to the `sessions` directory.
+fn write_records_0_8(state: &std::path::Path) {
+    let fixture: serde_json_lenient::Value =
+        serde_json_lenient::from_str(include_str!("testdata/records_0_8.json")).unwrap();
+    let sessions = state.join("sessions");
+    for (rel, text) in fixture["files"].as_object().unwrap() {
+        let path = sessions.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text.as_str().unwrap()).unwrap();
+    }
+}
+
+/// A daemon starts over the box records that release 0.8.0 wrote, and
+/// lists and shows each box with its name, type, project, entry and
+/// state. The running record has no process after the restart, so the
+/// start records it as stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_box_records_written_by_0_8() {
+    struct Expected {
+        name: &'static str,
+        box_type: &'static str,
+        entry: &'static str,
+        state: &'static str,
+        reason: Option<&'static str>,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    }
+    let expected = [
+        Expected {
+            name: "webapp",
+            box_type: "session",
+            entry: "default",
+            state: "stopped",
+            reason: Some("stopped"),
+            exit_code: None,
+            signal: None,
+        },
+        Expected {
+            name: "notes",
+            box_type: "session",
+            entry: "default",
+            state: "stopped",
+            reason: Some("stopped"),
+            exit_code: None,
+            signal: Some(15),
+        },
+        Expected {
+            name: "task-build-3f2a",
+            box_type: "task",
+            entry: "build",
+            state: "exited",
+            reason: Some("exit"),
+            exit_code: Some(0),
+            signal: None,
+        },
+        Expected {
+            name: "task-check-all-9c1e",
+            box_type: "task",
+            entry: "check_all",
+            state: "exited",
+            reason: Some("timeout"),
+            exit_code: None,
+            signal: None,
+        },
+    ];
+    let state = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    write_records_0_8(state.path());
+    let mngr = manager_over(state.path(), cache.path()).await;
+
+    let listed = mngr.list_boxes(None).await.unwrap();
+    let names: Vec<_> = listed.iter().map(|entry| entry.name.as_deref()).collect();
+    assert_eq!(
+        names,
+        expected.iter().map(|e| Some(e.name)).collect::<Vec<_>>(),
+        "the listing of the 0.8.0 records"
+    );
+    let root = HostAbsPath::try_new("/home/alice/proj").unwrap();
+    for (entry, want) in listed.iter().zip(&expected) {
+        let name = want.name;
+        assert_eq!(
+            entry.box_type.as_deref(),
+            Some(want.box_type),
+            "{name}: box_type"
+        );
+        assert_eq!(
+            entry.project_root.as_ref(),
+            Some(&root),
+            "{name}: project_root"
+        );
+        assert_eq!(
+            entry.project_name.as_deref(),
+            Some("proj"),
+            "{name}: project_name"
+        );
+        assert_eq!(entry.entry.as_deref(), Some(want.entry), "{name}: entry");
+        assert_eq!(
+            entry.name_origin,
+            boxes::NameOrigin::Written,
+            "{name}: name_origin"
+        );
+        assert_eq!(entry.state, want.state, "{name}: state");
+        assert_eq!(entry.reason.as_deref(), want.reason, "{name}: reason");
+        assert_eq!(entry.exit_code, want.exit_code, "{name}: exit_code");
+        assert_eq!(entry.signal, want.signal, "{name}: signal");
+
+        let shown = mngr
+            .show_box(entry.box_id)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name}: show finds the box"));
+        assert_eq!(shown.record, *entry, "{name}: show and list agree");
+    }
+    assert_eq!(
+        mngr.list_boxes(Some(&root)).await.unwrap().len(),
+        expected.len(),
+        "the project's listing of the 0.8.0 records"
+    );
 }

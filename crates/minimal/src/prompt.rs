@@ -149,6 +149,77 @@ impl InteractivePrompt {
             UserChoice::readonly_only()
         }
     }
+
+    /// Asks about each of a task's attachment entries outside `~/` that no rule decides, as
+    /// [`PolicyHooks::on_attachment_unapproved`] asks about an attachment, with a question
+    /// ([`host_entry_question`]) that names the access the entry's setting gives and says that
+    /// the task's box mounts the path on this machine.
+    pub(crate) fn on_host_entry_unapproved(
+        &self,
+        source: &Source,
+        entries: &[(&camino::Utf8Path, mfile::AttachmentSetting)],
+    ) -> HookResult<AttachmentsPolicy> {
+        self.ask_attachments(
+            entries
+                .iter()
+                .map(|(path, setting)| (*path, host_entry_question(source, path, setting))),
+        )
+    }
+
+    /// Asks `question` about each attachment `path` and records the permanent choices.
+    fn ask_attachments<'p>(
+        &self,
+        asked: impl IntoIterator<Item = (&'p camino::Utf8Path, String)>,
+    ) -> HookResult<AttachmentsPolicy> {
+        let choices = self.choices();
+        let mut decisions = Vec::new();
+        let mut policy_touched = false;
+        let mut policy = self.attachments_policy.borrow_mut();
+        for (path, question) in asked {
+            let choice = match self.prompter.ask(&question, choices) {
+                Ok(c) => c,
+                Err(_) => return HookResult::Abort,
+            };
+            match apply_attachment_choice(&mut policy, path.as_str(), choice, &mut policy_touched) {
+                AttachmentStep::Decision(d) => decisions.push(d),
+                AttachmentStep::Abort => return HookResult::Abort,
+            }
+        }
+        if policy_touched {
+            HookResult::decided_with_policy(decisions, policy.clone())
+        } else {
+            HookResult::decided(decisions)
+        }
+    }
+}
+
+/// The question about an attachment `path` from `source`, which a box gets a copy of.
+fn attachment_question(source: &Source, path: &camino::Utf8Path) -> String {
+    format!(
+        "{} wants to attach `{}`",
+        source_label(source),
+        path.as_str()
+    )
+}
+
+/// The question about a task's attachment entry `path` outside `~/`, from `source`, with the
+/// entry's `setting`: the task's box mounts the path on this machine, not a copy of it.
+fn host_entry_question(
+    source: &Source,
+    path: &camino::Utf8Path,
+    setting: &mfile::AttachmentSetting,
+) -> String {
+    let source = source_label(source);
+    match setting {
+        mfile::AttachmentSetting::ReadOnly => format!(
+            "{source} wants to read `{path}` on this machine. The task's box mounts it \
+             live, read-only."
+        ),
+        mfile::AttachmentSetting::ReadWrite => format!(
+            "{source} wants read and write access to `{path}` on this machine. The task's \
+             box mounts it live, so the task can change or delete what is there."
+        ),
+    }
 }
 
 fn source_label(source: &Source) -> String {
@@ -197,31 +268,11 @@ impl PolicyHooks for InteractivePrompt {
         _policy: AttachmentsPolicy,
         items: &[Unapproved<'_, camino::Utf8Path>],
     ) -> HookResult<AttachmentsPolicy> {
-        let choices = self.choices();
-        let mut decisions = Vec::with_capacity(items.len());
-        let mut policy_touched = false;
-        let mut policy = self.attachments_policy.borrow_mut();
-        for item in items {
-            let path = item.item();
-            let msg = format!(
-                "{} wants to attach `{}`",
-                source_label(item.source()),
-                path.as_str()
-            );
-            let choice = match self.prompter.ask(&msg, choices) {
-                Ok(c) => c,
-                Err(_) => return HookResult::Abort,
-            };
-            match apply_attachment_choice(&mut policy, path.as_str(), choice, &mut policy_touched) {
-                AttachmentStep::Decision(d) => decisions.push(d),
-                AttachmentStep::Abort => return HookResult::Abort,
-            }
-        }
-        if policy_touched {
-            HookResult::decided_with_policy(decisions, policy.clone())
-        } else {
-            HookResult::decided(decisions)
-        }
+        self.ask_attachments(
+            items
+                .iter()
+                .map(|item| (item.item(), attachment_question(item.source(), item.item()))),
+        )
     }
 
     fn on_hook_unapproved(
@@ -908,6 +959,71 @@ mod tests {
         ];
         let out = hook.on_var_unapproved(VarsPolicy::empty(), &items);
         assert!(matches!(out, HookResult::Abort));
+    }
+
+    /// Records each question it is asked and answers `AllowOnce`.
+    struct RecordingPrompter(std::rc::Rc<RefCell<Vec<String>>>);
+
+    impl Prompter for RecordingPrompter {
+        fn ask(&self, message: &str, _options: &[UserChoice]) -> io::Result<UserChoice> {
+            self.0.borrow_mut().push(message.to_owned());
+            Ok(UserChoice::AllowOnce)
+        }
+    }
+
+    /// The question about a task's entry outside `~/` names the access its setting gives and
+    /// says the box mounts the path on this machine. The question about an attachment, which a
+    /// box gets a copy of, keeps its words.
+    #[test]
+    fn a_task_host_entry_question_names_its_access_and_the_live_mount() {
+        let source = project_source();
+        let path = camino::Utf8Path::new("/work/x");
+        assert_eq!(
+            host_entry_question(&source, path, &mfile::AttachmentSetting::ReadWrite),
+            "Project at /proj wants read and write access to `/work/x` on this machine. The \
+             task's box mounts it live, so the task can change or delete what is there."
+        );
+        assert_eq!(
+            host_entry_question(&source, path, &mfile::AttachmentSetting::ReadOnly),
+            "Project at /proj wants to read `/work/x` on this machine. The task's box mounts \
+             it live, read-only."
+        );
+        assert_eq!(
+            attachment_question(&source, path),
+            "Project at /proj wants to attach `/work/x`"
+        );
+
+        let asked = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let hook = InteractivePrompt::with_prompter(
+            Box::new(RecordingPrompter(std::rc::Rc::clone(&asked))),
+            true,
+        );
+        let other = camino::Utf8Path::new("/work/y");
+        let HookResult::Decided { decisions, .. } = hook.on_host_entry_unapproved(
+            &source,
+            &[
+                (path, mfile::AttachmentSetting::ReadWrite),
+                (other, mfile::AttachmentSetting::ReadOnly),
+            ],
+        ) else {
+            panic!("an answer for each entry");
+        };
+        assert_eq!(
+            decisions,
+            vec![ItemDecision::AllowOnce, ItemDecision::AllowOnce]
+        );
+        let _ = hook.on_attachment_unapproved(
+            AttachmentsPolicy::empty(),
+            &[Unapproved::new(path, &source)],
+        );
+        assert_eq!(
+            *asked.borrow(),
+            vec![
+                host_entry_question(&source, path, &mfile::AttachmentSetting::ReadWrite),
+                host_entry_question(&source, other, &mfile::AttachmentSetting::ReadOnly),
+                attachment_question(&source, path),
+            ]
+        );
     }
 
     #[test]

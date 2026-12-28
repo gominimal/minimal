@@ -446,9 +446,11 @@ pub(crate) fn activate_hook_budget(
         .filter_map(|h| h.on_activate())
         .map(|s| s.timeout())
         .sum();
-    let project: Duration = match mfile::File::from_dir_quiet(project_root.as_std_path()) {
+    let project: Duration = match crate::project_file_quiet(project_root) {
         Ok(file) => {
-            diagnostics.add(&file);
+            if let Some(file) = &file {
+                diagnostics.add(file);
+            }
             crate::entry_project_hooks(project_root, entry)
                 .inspect_err(|error| {
                     tracing::debug!(

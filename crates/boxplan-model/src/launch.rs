@@ -15,7 +15,7 @@ use std::hash::{Hash, Hasher};
 pub struct Keyed<T>(pub T);
 
 impl Keyed<CredState> {
-    fn key(&self) -> (u8, [bool; 17]) {
+    fn key(&self) -> (u8, [bool; 18]) {
         let CredState {
             uid_is_box,
             gid_is_box,
@@ -35,6 +35,7 @@ impl Keyed<CredState> {
             in_working_directory,
             descriptors_marked,
             execed,
+            under_init,
         } = self.0;
         let groups = match groups {
             Groups::Inherited => 0u8,
@@ -61,6 +62,7 @@ impl Keyed<CredState> {
                 in_working_directory,
                 descriptors_marked,
                 execed,
+                under_init,
             ],
         )
     }

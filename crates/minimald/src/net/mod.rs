@@ -8,6 +8,12 @@ pub mod dns;
 pub mod listeners;
 pub mod loopback;
 pub mod policy;
+pub mod shared_decision;
+
+#[cfg(test)]
+mod decision_cases;
+#[cfg(test)]
+mod decision_compare;
 pub mod proxy;
 pub mod switch;
 
@@ -24,9 +30,6 @@ pub mod guest_dns;
 // start-time fact of whether this host can decide egress per box. Not
 // `#[cfg(not(test))]`, because its unit tests run over a stand-in tree.
 pub mod classifier;
-
-#[cfg(feature = "networking-wg")]
-pub mod wg;
 
 use std::collections::VecDeque;
 use std::io;

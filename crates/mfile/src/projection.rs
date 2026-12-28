@@ -84,7 +84,7 @@ impl TypeFacts {
             .and_then(toml::Value::as_table)
             .and_then(|b| b.get("type"))
             .and_then(toml::Value::as_str)
-            .unwrap_or(boxes::UNTYPED_BOX_TYPE)
+            .unwrap_or(boxtypes::UNTYPED_BOX_TYPE)
             .to_owned();
         let stated_root = spec
             .get("type")
@@ -1050,7 +1050,7 @@ mod tests {
 
     #[test]
     fn box_root_fills_no_token_mode() {
-        assert_eq!(builtin_token_mode(boxes::UNTYPED_BOX_TYPE), None);
-        assert_eq!(builtin_token_mode(boxes::SESSION_BOX_TYPE), Some("user"));
+        assert_eq!(builtin_token_mode(boxtypes::UNTYPED_BOX_TYPE), None);
+        assert_eq!(builtin_token_mode(boxtypes::SESSION_BOX_TYPE), Some("user"));
     }
 }
