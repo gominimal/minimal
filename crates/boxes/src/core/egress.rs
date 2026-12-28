@@ -5,7 +5,7 @@
 //! rules. A frame's admit-or-drop decision is the shared network kernel's. Nothing here touches
 //! sockets, tasks or clocks, which lets the Kani harnesses exhaust the decisions.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::{DynamicIngress, EgressPolicy, IngressPolicy, IpProto};
@@ -1155,7 +1155,7 @@ pub enum ListenVerdict {
 /// path, so each gate builds this key from the L4 header it parses anyway. The tuple is the whole
 /// identity: no address, port range or protocol is carved out, so a record answers exactly the
 /// conversation it was opened for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FlowTuple {
     proto: u8,
     src: [u8; 4],
@@ -1346,8 +1346,9 @@ pub enum InboundFlow {
 /// whole life with a hand-held clock.
 #[derive(Debug, Clone)]
 pub struct ReplyFlows {
-    /// The live records, keyed by the client's five-tuple.
-    flows: HashMap<FlowTuple, ReplyRecord>,
+    /// The live records, keyed by the client's five-tuple. Ordered, so which record a full table
+    /// gives up does not change from run to run.
+    flows: BTreeMap<FlowTuple, ReplyRecord>,
     /// The working values the record's timers read, held as fields so the
     /// relay-level proofs can shrink them for a hand-held clock.
     udp_unreplied_window: Duration,
@@ -1377,7 +1378,7 @@ impl ReplyFlows {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            flows: HashMap::new(),
+            flows: BTreeMap::new(),
             udp_unreplied_window: REPLY_UDP_UNREPLIED_WINDOW,
             udp_replied_window: REPLY_UDP_REPLIED_WINDOW,
             tcp: TcpWindows {
@@ -1462,9 +1463,9 @@ impl ReplyFlows {
 
     /// Gives up records the box has closed, so a flow that is over does not hold the place of a new
     /// one. Every record both sides closed goes first, in one pass, so the flows that follow find
-    /// room without one. With none of those, the first record found that only the box closed goes:
-    /// looking for the one nearest its end would read the whole table for each new flow. Returns
-    /// whether any went.
+    /// room without one. With none of those, the first record in key order that only the box closed
+    /// goes: looking for the one nearest its end would read the whole table for each new flow.
+    /// Returns whether any went.
     fn give_up_box_closed(&mut self) -> bool {
         if !self.may_hold_box_closed {
             return false;
