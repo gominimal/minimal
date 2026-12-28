@@ -2711,8 +2711,9 @@ fn reply_tuple(pkt: &L4Packet) -> egress::FlowTuple {
 }
 
 /// The box's reply-flow record: the table of inbound flows the ingress leg delivered, behind
-/// one mutex both legs share, with the two one-shot flags the log lines read. The table is the
-/// shared [`egress::ReplyFlows`], so the in-VM gate and the host gate hold the same bounds.
+/// one mutex both legs share, with the two one-shot flags the log lines read. The host gate holds
+/// its own table, `netcore::flow::Flows`, with the same windows and cap; the two differ in some of
+/// the rules for a flow that is closing.
 struct ReplyFlowGate {
     /// The per-box table, behind the mutex the two relay legs share.
     flows: Mutex<egress::ReplyFlows>,

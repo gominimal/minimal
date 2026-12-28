@@ -263,9 +263,11 @@ pub const REPLY_TCP_IDLE_CAP: Duration = Duration::from_mins(5);
 pub const REPLY_TCP_CLOSING_WINDOW: Duration = Duration::from_mins(2);
 
 /// How long a TCP inbound flow's record keeps admitting after both sides have sent a FIN, for the
-/// box's last ACK and for what it sends again. No later segment extends it. Both gates read this
-/// window.
-pub const REPLY_TCP_CLOSED_WINDOW: Duration = Duration::from_secs(10);
+/// box's last ACK and for what it sends again. Both FINs sent does not mean both arrived: behind a
+/// client that closed first, a lost segment of the answer is sent again after the box's FIN, at
+/// about 0.2, 0.6, 1.4, 3, 6, 13, 25 and 51 seconds. No later segment extends it, so it is as long
+/// as Linux keeps its own closed connection (`TIME_WAIT`, 60 s). Both gates read this window.
+pub const REPLY_TCP_CLOSED_WINDOW: Duration = Duration::from_mins(1);
 
 /// How many inbound flows one box holds records for, failing closed. A new inbound flow that finds
 /// the table full is refused at ingress: the opening frame is not delivered, so the client's
@@ -1354,8 +1356,11 @@ pub struct ReplyFlows {
     /// The per-box cap on live records.
     cap: usize,
     /// Whether a record the box has closed may be in the table. A search that finds none clears it
-    /// and the box's next FIN sets it, so a flood past the cap searches once.
+    /// and the box's next FIN sets it, so new flows alone never search a table without one twice.
     may_hold_box_closed: bool,
+    /// Whether a record both sides have closed may be in the table. The second FIN sets it, and the
+    /// pass that removes them all clears it.
+    may_hold_closed: bool,
     /// How rarely the sweep runs once the table is at its cap.
     sweep_interval: Duration,
     /// When the last sweep ran, so a flood past the cap buys at most one
@@ -1382,6 +1387,7 @@ impl ReplyFlows {
             },
             cap: REPLY_MAX_FLOWS_PER_BOX,
             may_hold_box_closed: false,
+            may_hold_closed: false,
             sweep_interval: REPLY_FLOW_SWEEP_INTERVAL,
             last_sweep: None,
             refused_at_cap: 0,
@@ -1438,6 +1444,7 @@ impl ReplyFlows {
             let fin = flags & TCP_FIN != 0;
             record.tcp_segment(fin, false, self.tcp, now);
             self.may_hold_box_closed |= fin;
+            self.may_hold_closed |= record.closed();
         } else {
             record.replied = true;
             record.deadline = now + self.udp_replied_window;
@@ -1453,18 +1460,26 @@ impl ReplyFlows {
         self.may_hold_box_closed
     }
 
-    /// Gives up one record the box has closed, so a flow that is over does not hold the place of a
-    /// new one. A record both sides closed goes first, then the one nearest its end. Returns
-    /// whether one went.
+    /// Gives up records the box has closed, so a flow that is over does not hold the place of a new
+    /// one. Every record both sides closed goes first, in one pass, so the flows that follow find
+    /// room without one. With none of those, the first record found that only the box closed goes:
+    /// looking for the one nearest its end would read the whole table for each new flow. Returns
+    /// whether any went.
     fn give_up_box_closed(&mut self) -> bool {
         if !self.may_hold_box_closed {
             return false;
         }
+        if std::mem::take(&mut self.may_hold_closed) {
+            let before = self.flows.len();
+            self.flows.retain(|_, record| !record.closed());
+            if self.flows.len() < before {
+                return true;
+            }
+        }
         let victim = self
             .flows
             .iter()
-            .filter(|(_, record)| record.box_closed)
-            .min_by_key(|(_, record)| (!record.closed(), record.deadline))
+            .find(|(_, record)| record.box_closed)
             .map(|(tuple, _)| *tuple);
         let Some(tuple) = victim else {
             self.may_hold_box_closed = false;
@@ -1499,6 +1514,7 @@ impl ReplyFlows {
                 // A client's FIN lands here: a half-close, not an end. Ending the record would drop
                 // the box's answer to a client that shut down its sending side after its request.
                 record.tcp_segment(false, flags & TCP_FIN != 0, self.tcp, now);
+                self.may_hold_closed |= record.closed();
                 return InboundFlow::Refreshed;
             } else {
                 // A UDP record the box already answered stays on the replied window. The client's
@@ -2432,6 +2448,68 @@ mod tests {
         assert!(
             !flows.reply_admits(answer, TCP_ACK, t0 + REPLY_TCP_CLOSING_WINDOW),
             "a box that closed is not admitted for as long as an open flow"
+        );
+    }
+
+    /// The client half-closes first, as `nc -N` does, and a segment of the answer is lost. The box
+    /// sends it again behind its FIN, with the wait doubled each time, and the record admits it.
+    #[test]
+    fn a_client_that_closed_first_still_gets_what_the_box_sends_again() {
+        let t0 = Instant::now();
+        let opening = FlowTuple::new(IPPROTO_TCP, [100, 64, 255, 253], 58412, LEASE, 8000);
+        let answer = opening.reversed();
+        let mut flows = ReplyFlows::new();
+        assert_eq!(
+            flows.observe_inbound(opening, TCP_SYN, t0),
+            InboundFlow::Recorded { filled: false }
+        );
+        assert_eq!(
+            flows.observe_inbound(opening, TCP_FIN | TCP_ACK, t0),
+            InboundFlow::Refreshed
+        );
+        assert!(flows.reply_admits(answer, TCP_FIN | TCP_ACK, t0));
+        let mut wait = Duration::from_millis(200);
+        let mut at = t0;
+        for retry in 1..=8 {
+            at += wait;
+            wait *= 2;
+            assert!(
+                flows.reply_admits(answer, TCP_ACK, at),
+                "retry {retry}, {:?} after both FINs",
+                at.duration_since(t0)
+            );
+        }
+        assert!(!flows.reply_admits(answer, TCP_ACK, t0 + REPLY_TCP_CLOSED_WINDOW));
+    }
+
+    /// At the cap, one pass removes every flow both sides closed, and the next new flows find room
+    /// without giving up a flow only the box closed.
+    #[test]
+    fn one_new_flow_at_the_cap_clears_every_flow_both_sides_closed() {
+        let t0 = Instant::now();
+        let flow = |port| FlowTuple::new(IPPROTO_TCP, [203, 0, 113, 7], port, LEASE, 8080);
+        let mut flows = ReplyFlows::new();
+        flows.shrink_cap(4);
+        for port in 1..=4 {
+            let _ = flows.observe_inbound(flow(port), TCP_SYN, t0);
+            assert!(flows.reply_admits(flow(port).reversed(), TCP_FIN | TCP_ACK, t0));
+        }
+        for port in 1..=3 {
+            assert_eq!(
+                flows.observe_inbound(flow(port), TCP_FIN | TCP_ACK, t0),
+                InboundFlow::Refreshed
+            );
+        }
+        for port in 5..=7 {
+            assert_eq!(
+                flows.observe_inbound(flow(port), TCP_SYN, t0),
+                InboundFlow::Recorded { filled: false }
+            );
+            assert_eq!(flows.len(), usize::from(port) - 3);
+        }
+        assert!(
+            flows.record_of(flow(4)).is_some(),
+            "only the box closed it, and there was room"
         );
     }
 
