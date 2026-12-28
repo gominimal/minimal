@@ -19,7 +19,7 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,8 @@ use boxes::core::bep::Quic443;
 use boxes::core::bep::{SecretGrant, Steering};
 use boxes::core::egress::{self, DropReason, FrameSummary, IngressRules, ListenVerdict};
 use boxes::core::zone_answer;
+use netcore::flow::{Conversation, Flows, Inbound, Windows};
+use netcore::time::Span;
 use switch::refusal;
 
 /// `ioctl` request number for `TUNSETIFF`, typed as [`libc::Ioctl`] because the request argument is
@@ -1707,7 +1709,7 @@ impl BoxGate {
             // The listener watcher asks this gate, so it and the inbound leg read one decision.
             ingress: IngressRules::from_policy(policy.ingress.as_ref()),
             dns,
-            flows: ReplyFlowGate::new(),
+            flows: ReplyFlowGate::new(lease),
             peer_conversations: PeerConversations::new(subnet),
             quic443_blocked,
             proxy: subnet.box_egress_proxy_address(),
@@ -2170,7 +2172,7 @@ impl BoxGate {
     /// [`address_referenced`]).
     fn references_peer(&self, peer: Ipv4Addr, now: Instant) -> bool {
         let live = |seen: &Instant, ttl: Duration| now.duration_since(*seen) < ttl;
-        self.flows.names_peer(peer.octets(), now)
+        self.flows.names_peer(peer, now)
             || self.peer_conversations.names_peer(peer, now)
             || self
                 .conntrack
@@ -2587,9 +2589,8 @@ impl BoxGate {
         let Some(pkt) = parse_ipv4_l4(frame) else {
             return false;
         };
-        let tuple = reply_tuple(&pkt);
         self.flows
-            .reply_admits(tuple, pkt.tcp_flags, Instant::now())
+            .reply_admits(reply_conversation(&pkt), pkt.tcp_flags, Instant::now())
     }
 
     /// The ingress leg's half of the reply-flow record: what one frame the leg is about to deliver
@@ -2598,10 +2599,10 @@ impl BoxGate {
     /// and only an opening packet delivered to a published port opens a record.
     ///
     /// `None` means no record applies (no L4 header, or return traffic on a port the box did not
-    /// publish) and the leg delivers the frame silently. `Some(InboundFlow::RefusedAtCap)` means
+    /// publish) and the leg delivers the frame silently. `Some(Inbound::TableFull)` means
     /// the table is at its cap: the leg delivers nothing and the client's connect fails. Every
     /// other `Some` is a delivered frame.
-    fn record_delivered_inbound(&self, frame: &[u8]) -> Option<egress::InboundFlow> {
+    fn record_delivered_inbound(&self, frame: &[u8]) -> Option<Inbound> {
         let pkt = parse_ipv4_l4(frame)?;
         // Only a port the declaration published is recorded. The check is repeated here so the
         // invariant holds at the recording call and not by the caller's position in the leg. TCP
@@ -2615,11 +2616,11 @@ impl BoxGate {
         if !published {
             return None;
         }
-        let outcome = self
-            .flows
-            .observe_inbound(reply_tuple(&pkt), pkt.tcp_flags, Instant::now());
+        let outcome =
+            self.flows
+                .observe_inbound(inbound_conversation(&pkt), pkt.tcp_flags, Instant::now());
         match outcome {
-            egress::InboundFlow::Recorded { filled } => {
+            Inbound::Opened => {
                 // One line per box at its first record, naming the published port the flow arrived
                 // at.
                 if self.flows.claim_first_record() {
@@ -2632,7 +2633,7 @@ impl BoxGate {
                 }
                 // One line when the table first fills: new inbound flows are then refused at the
                 // cap until the sweep reclaims one.
-                if filled && self.flows.claim_table_filled() {
+                if self.flows.has_no_room() && self.flows.claim_table_filled() {
                     tracing::info!(
                         switch_addr = %self.label,
                         cap = self.flows.cap(),
@@ -2640,7 +2641,7 @@ impl BoxGate {
                     );
                 }
             }
-            egress::InboundFlow::RefusedAtCap => {
+            Inbound::TableFull => {
                 // Rate-limited per flow: one refused flow is one line, naming the client whose
                 // connect was refused.
                 self.limiter.warn(
@@ -2652,8 +2653,12 @@ impl BoxGate {
                     INBOUND_FLOW_CAP_RULE,
                 );
             }
-            egress::InboundFlow::Refreshed | egress::InboundFlow::Ended => {}
-            egress::InboundFlow::Untracked => {}
+            // A frame to another address, such as a broadcast, is delivered, and the box has no
+            // reply to it that a record would admit.
+            Inbound::Refreshed { .. }
+            | Inbound::Ended
+            | Inbound::Untracked
+            | Inbound::NotThisBox => {}
         }
         Some(outcome)
     }
@@ -2698,25 +2703,130 @@ impl BoxGate {
     }
 }
 
-/// The reply-flow identity of one L4 packet's addressing in the direction the client spoke it. The
-/// ingress leg records it and the egress leg's lookup reverses it.
-fn reply_tuple(pkt: &L4Packet) -> egress::FlowTuple {
-    egress::FlowTuple::new(
-        pkt.proto,
-        pkt.src.ip().octets(),
-        pkt.src.port(),
-        pkt.dst.ip().octets(),
-        pkt.dst.port(),
-    )
+/// The conversation a frame toward the box belongs to: its source is the client.
+fn inbound_conversation(pkt: &L4Packet) -> Conversation {
+    conversation(pkt.proto, pkt.src, pkt.dst)
+}
+
+/// The conversation a frame from the box belongs to when it is a reply: its destination is the
+/// client.
+fn reply_conversation(pkt: &L4Packet) -> Conversation {
+    conversation(pkt.proto, pkt.dst, pkt.src)
+}
+
+fn conversation(proto: u8, client: SocketAddrV4, at_box: SocketAddrV4) -> Conversation {
+    Conversation {
+        proto,
+        client: u32::from(*client.ip()),
+        client_port: client.port(),
+        box_addr: u32::from(*at_box.ip()),
+        box_port: at_box.port(),
+    }
+}
+
+/// One box's inbound flows: the table the host's gate holds too, with the same windows and cap,
+/// and the clients it can name.
+struct ReplyTable {
+    /// The one thing that decides. Every other field only says what to ask it.
+    flows: Flows,
+    /// The client, protocol, client port and box port of every flow `flows` opened. A flow that is
+    /// over may stay here until the next prune, so an answer read from here is asked of `flows`.
+    opened: BTreeSet<(u32, u8, u16, u16)>,
+    /// The box's address, the only one `flows` records a flow to.
+    box_addr: u32,
+    windows: Windows,
+    cap: usize,
+    /// The instant the table's milliseconds count from.
+    origin: Instant,
+}
+
+impl ReplyTable {
+    fn new(box_addr: u32, windows: Windows, cap: usize) -> Self {
+        let sweep = Span {
+            ms: millis(egress::REPLY_FLOW_SWEEP_INTERVAL),
+        };
+        Self {
+            flows: Flows::new(box_addr, cap, windows, sweep)
+                .expect("the reply windows are ordered and the cap is one the table can number"),
+            opened: BTreeSet::new(),
+            box_addr,
+            windows,
+            cap,
+            origin: Instant::now(),
+        }
+    }
+
+    fn at(&self, now: Instant) -> netcore::time::Instant {
+        netcore::time::Instant {
+            ms: millis(now.saturating_duration_since(self.origin)),
+        }
+    }
+
+    fn observe_inbound(&mut self, flow: Conversation, flags: u8, now: Instant) -> Inbound {
+        let now = self.at(now);
+        let outcome = self.flows.inbound(flow, flags, now);
+        if outcome == Inbound::Opened {
+            // A prune leaves at most `cap`, so the next one is at least `cap` new flows away.
+            if self.opened.len() >= self.cap.saturating_mul(2) {
+                let (flows, box_addr) = (&self.flows, self.box_addr);
+                self.opened
+                    .retain(|key| flows.has_live(opened_conversation(*key, box_addr), now));
+            }
+            self.opened
+                .insert((flow.client, flow.proto, flow.client_port, flow.box_port));
+        }
+        outcome
+    }
+
+    fn names_peer(&self, peer: Ipv4Addr, now: Instant) -> bool {
+        let (peer, now) = (u32::from(peer), self.at(now));
+        self.opened
+            .range((peer, 0, 0, 0)..=(peer, u8::MAX, u16::MAX, u16::MAX))
+            .any(|key| {
+                self.flows
+                    .has_live(opened_conversation(*key, self.box_addr), now)
+            })
+    }
+}
+
+/// The conversation a key of [`ReplyTable::opened`] stands for.
+fn opened_conversation(
+    (client, proto, client_port, box_port): (u32, u8, u16, u16),
+    box_addr: u32,
+) -> Conversation {
+    Conversation {
+        proto,
+        client,
+        client_port,
+        box_addr,
+        box_port,
+    }
+}
+
+fn millis(length: Duration) -> u64 {
+    u64::try_from(length.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The windows both gates hold a flow's record for. No record that is still live is given up at the
+/// cap but one both sides have closed, as on the host's gate.
+fn reply_windows() -> Windows {
+    Windows {
+        tcp_idle_ms: millis(egress::REPLY_TCP_IDLE_CAP),
+        tcp_closing_ms: millis(egress::REPLY_TCP_CLOSING_WINDOW),
+        tcp_closed_ms: millis(egress::REPLY_TCP_CLOSED_WINDOW),
+        udp_unreplied_ms: millis(egress::REPLY_UDP_UNREPLIED_WINDOW),
+        udp_replied_ms: millis(egress::REPLY_UDP_REPLIED_WINDOW),
+        evict_after_ms: None,
+    }
 }
 
 /// The box's reply-flow record: the table of inbound flows the ingress leg delivered, behind
-/// one mutex both legs share, with the two one-shot flags the log lines read. The host gate holds
-/// its own table, `netcore::flow::Flows`, with the same windows and cap; the two differ in some of
-/// the rules for a flow that is closing.
+/// one mutex both legs share, with the counter and the two one-shot flags the log lines read.
 struct ReplyFlowGate {
     /// The per-box table, behind the mutex the two relay legs share.
-    flows: Mutex<egress::ReplyFlows>,
+    flows: Mutex<ReplyTable>,
+    /// How many inbound flows the table refused at its cap. It outlives the records.
+    refused_at_cap: AtomicU64,
     /// Whether the box's first-record line has been said.
     first_record: AtomicBool,
     /// Whether the table-first-filled line has been said, once per box and not once per re-fill.
@@ -2724,92 +2834,99 @@ struct ReplyFlowGate {
 }
 
 impl ReplyFlowGate {
-    fn new() -> Self {
+    fn new(box_addr: Ipv4Addr) -> Self {
         Self {
-            flows: Mutex::new(egress::ReplyFlows::new()),
+            flows: Mutex::new(ReplyTable::new(
+                u32::from(box_addr),
+                reply_windows(),
+                egress::REPLY_MAX_FLOWS_PER_BOX,
+            )),
+            refused_at_cap: AtomicU64::new(0),
             first_record: AtomicBool::new(false),
             table_filled: AtomicBool::new(false),
         }
     }
 
-    fn reply_admits(&self, tuple: egress::FlowTuple, flags: u8, now: Instant) -> bool {
+    fn table(&self) -> std::sync::MutexGuard<'_, ReplyTable> {
         self.flows
             .lock()
             .expect("the reply-flow lock is held only across one decision")
-            .reply_admits(tuple, flags, now)
     }
 
-    fn observe_inbound(
-        &self,
-        tuple: egress::FlowTuple,
-        flags: u8,
-        now: Instant,
-    ) -> egress::InboundFlow {
-        self.flows
-            .lock()
-            .expect("the reply-flow lock is held only across one decision")
-            .observe_inbound(tuple, flags, now)
+    /// Whether a frame the box sent answers a live inbound flow. An admitted frame passes without
+    /// the egress rules, because a destination they refuse is what a reply to a client is.
+    fn reply_admits(&self, flow: Conversation, flags: u8, now: Instant) -> bool {
+        let mut table = self.table();
+        let now = table.at(now);
+        table.flows.reply(flow, flags, now)
+    }
+
+    fn observe_inbound(&self, flow: Conversation, flags: u8, now: Instant) -> Inbound {
+        let outcome = self.table().observe_inbound(flow, flags, now);
+        if outcome == Inbound::TableFull {
+            self.refused_at_cap.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
     }
 
     /// Whether a record live at `now` names `peer` as its client ([`BoxGate::references_peer`]).
-    fn names_peer(&self, peer: [u8; 4], now: Instant) -> bool {
-        self.flows
-            .lock()
-            .expect("the reply-flow lock is held only across one decision")
-            .names_peer(peer, now)
+    fn names_peer(&self, peer: Ipv4Addr, now: Instant) -> bool {
+        self.table().names_peer(peer, now)
     }
 
+    /// Ends every record. The at-cap counter stays.
     fn clear(&self) {
-        self.flows
-            .lock()
-            .expect("the reply-flow lock is held only across one decision")
-            .clear();
+        let mut table = self.table();
+        *table = ReplyTable::new(table.box_addr, table.windows, table.cap);
     }
 
     fn end_tcp_port(&self, port: u16) {
-        self.flows
-            .lock()
-            .expect("the reply-flow lock is held only across one decision")
-            .end_port(IPPROTO_TCP, port);
+        self.table().flows.end_port(IPPROTO_TCP, port);
+    }
+
+    /// Whether the table is at its cap with no flow in it that both sides have closed, so that a
+    /// new flow finds room only when a record expires.
+    fn has_no_room(&self) -> bool {
+        let table = self.table();
+        table.flows.is_full() && !table.flows.may_hold_closed()
     }
 
     /// The per-box cap, read from the table so a shrunk cap is the one the filled line names.
     fn cap(&self) -> usize {
-        self.flows
-            .lock()
-            .expect("the reply-flow lock is held only across one decision")
-            .cap()
+        self.table().flows.capacity()
     }
 
     fn refused_at_cap(&self) -> u64 {
-        self.flows
-            .lock()
-            .expect("the reply-flow lock is held only across one decision")
-            .refused_at_cap()
+        self.refused_at_cap.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
     fn record_count(&self) -> usize {
-        self.flows
-            .lock()
-            .expect("the reply-flow lock is held only across one decision")
-            .len()
+        self.table().flows.len()
     }
 
+    /// Replaces the empty table by one with shorter windows. The closing windows never outlast
+    /// `tcp_idle`.
     #[cfg(test)]
     fn shrink_windows(&self, unreplied: Duration, replied: Duration, tcp_idle: Duration) {
-        self.flows
-            .lock()
-            .expect("the reply-flow lock is held only across one decision")
-            .shrink_windows(unreplied, replied, tcp_idle);
+        let mut table = self.table();
+        let idle = millis(tcp_idle);
+        let windows = Windows {
+            tcp_idle_ms: idle,
+            tcp_closing_ms: table.windows.tcp_closing_ms.min(idle),
+            tcp_closed_ms: table.windows.tcp_closed_ms.min(idle),
+            udp_unreplied_ms: millis(unreplied),
+            udp_replied_ms: millis(replied),
+            evict_after_ms: None,
+        };
+        *table = ReplyTable::new(table.box_addr, windows, table.cap);
     }
 
+    /// Replaces the empty table by one with a smaller cap.
     #[cfg(test)]
     fn shrink_cap(&self, cap: usize) {
-        self.flows
-            .lock()
-            .expect("the reply-flow lock is held only across one decision")
-            .shrink_cap(cap);
+        let mut table = self.table();
+        *table = ReplyTable::new(table.box_addr, table.windows, cap);
     }
 
     /// Claims the first-record line: `true` exactly once per gate.
@@ -3622,7 +3739,7 @@ where
         if let Some(gate) = &gate
             && matches!(
                 gate.record_delivered_inbound(&frame[..n]),
-                Some(egress::InboundFlow::RefusedAtCap)
+                Some(Inbound::TableFull)
             )
         {
             continue;
@@ -3831,7 +3948,7 @@ pub(crate) mod tests {
                     SRC,
                     9999
                 )),
-                Some(egress::InboundFlow::Recorded { .. })
+                Some(Inbound::Opened)
             ),
             "a connection to a listen-published port opens a reply-flow record, so the box can answer it"
         );
@@ -3877,8 +3994,8 @@ pub(crate) mod tests {
     #[test]
     fn gate_admits_an_exposed_port_until_the_expose_is_revoked() {
         let gate = BoxGate::for_box(
-            "100.64.0.10".into(),
-            Ipv4Addr::new(100, 64, 0, 10),
+            LEASE.to_string(),
+            LEASE,
             &boxes::BoxPolicy::default(),
             SwitchSubnet::default(),
             None,
@@ -3896,7 +4013,7 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 gate.record_delivered_inbound(&syn(3000)),
-                Some(egress::InboundFlow::Recorded { .. })
+                Some(Inbound::Opened)
             ),
             "a connection to an exposed port opens a reply-flow record"
         );
@@ -3962,7 +4079,7 @@ pub(crate) mod tests {
                     SRC,
                     80
                 )),
-                Some(egress::InboundFlow::Recorded { .. })
+                Some(Inbound::Opened)
             ),
             "a connection to the declared port opens a reply-flow record"
         );
@@ -7693,8 +7810,8 @@ pub(crate) mod tests {
         assert!(!address_referenced(holder), "nothing names it any more");
     }
 
-    /// A TCP conversation a live box is in with the address holds it past any tail's TTL, until a
-    /// RST ends the reply-flow record or its window expires it.
+    /// A TCP conversation a live box is in with the address holds it past any tail's TTL, until the
+    /// window its record is on passes: the idle one, or the shorter ones behind a FIN or an RST.
     #[test]
     fn address_referenced_follows_live_tcp_conversations() {
         // Addresses no other test publishes in the process-wide table.
@@ -7717,8 +7834,8 @@ pub(crate) mod tests {
         assert_eq!(
             peer_gate
                 .flows
-                .observe_inbound(reply_tuple(&open), SYN, now),
-            egress::InboundFlow::Recorded { filled: false }
+                .observe_inbound(inbound_conversation(&open), SYN, now),
+            Inbound::Opened
         );
         assert!(
             address_referenced(holder),
@@ -7726,12 +7843,16 @@ pub(crate) mod tests {
         );
         let answer = parse_ipv4_l4(&egress_tcp_segment(peer, 8080, holder, 40000, ACK))
             .expect("the reply parses");
-        assert!(peer_gate.flows.reply_admits(reply_tuple(&answer), ACK, now));
+        assert!(
+            peer_gate
+                .flows
+                .reply_admits(reply_conversation(&answer), ACK, now)
+        );
         assert!(address_referenced(holder), "the box's reply refreshes it");
         assert!(
             peer_gate
                 .flows
-                .reply_admits(reply_tuple(&answer), FIN | ACK, now)
+                .reply_admits(reply_conversation(&answer), FIN | ACK, now)
         );
         assert!(
             peer_gate.references_peer(holder, now),
@@ -7745,26 +7866,30 @@ pub(crate) mod tests {
         assert_eq!(
             peer_gate
                 .flows
-                .observe_inbound(reply_tuple(&open), SYN, now),
-            egress::InboundFlow::Recorded { filled: false }
+                .observe_inbound(inbound_conversation(&open), SYN, now),
+            Inbound::Refreshed { replied: false }
         );
         assert!(address_referenced(holder));
         assert_eq!(
             peer_gate
                 .flows
-                .observe_inbound(reply_tuple(&open), RST | ACK, now),
-            egress::InboundFlow::Ended
+                .observe_inbound(inbound_conversation(&open), RST | ACK, now),
+            Inbound::Ended
         );
         assert!(
-            !address_referenced(holder),
-            "the record the holder's RST ended holds nothing"
+            peer_gate.references_peer(holder, now),
+            "a reset conversation still admits the box's segments toward the address"
+        );
+        assert!(
+            !peer_gate.references_peer(holder, now + egress::REPLY_TCP_CLOSED_WINDOW),
+            "the record the holder's RST closed holds nothing past its window"
         );
 
         assert_eq!(
             peer_gate
                 .flows
-                .observe_inbound(reply_tuple(&open), SYN, now),
-            egress::InboundFlow::Recorded { filled: false }
+                .observe_inbound(inbound_conversation(&open), SYN, now),
+            Inbound::Refreshed { replied: false }
         );
         assert!(peer_gate.references_peer(holder, now));
         assert!(
@@ -8029,10 +8154,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// A reply-flow record ends at an RST from either end, at its window's edge, and at revocation
-    /// or box stop. A FIN from either end ends nothing at once.
+    /// A reply-flow record ends at its window's edge, an RST's shorter one included, and at
+    /// revocation or box stop. No segment ends it at once.
     #[tokio::test]
-    async fn reply_records_end_on_rst_timeout_and_revocation() {
+    async fn reply_records_end_on_timeout_and_revocation() {
         let mut harness = spawn_test_relay_with(&deny_all_with_published_ports(), |gate| {
             gate.shrink_reply_windows(
                 Duration::from_millis(150),
@@ -8060,6 +8185,7 @@ pub(crate) mod tests {
         let abort = egress_tcp_segment(client, 51000, LEASE, 8080, RST | ACK);
         deliver_inbound(&mut harness, &abort).await;
         assert_delivered(&mut harness, &abort).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
         let answer = egress_tcp_segment(LEASE, 8080, client, 51000, ACK);
         harness.box_end.write_all(&answer).unwrap();
         harness.box_end.write_all(&sentinel).unwrap();
@@ -8069,7 +8195,7 @@ pub(crate) mod tests {
             .expect("the switch side stays open");
         assert_eq!(
             next, sentinel,
-            "a record the client's RST ended admits nothing"
+            "a record the client's RST closed admits nothing past its window"
         );
 
         deliver_inbound(&mut harness, &syn).await;
@@ -8104,6 +8230,111 @@ pub(crate) mod tests {
             0,
             "session stop ended the box's records with the relay"
         );
+    }
+
+    /// The rules the box's gate shares with the host's: the first FIN from either side starts the
+    /// closing window, an RST or the second FIN the closed one, which nothing extends, and a SYN on
+    /// the same ports makes the flow an open one again.
+    #[test]
+    fn a_closing_flow_keeps_its_record_for_the_shared_windows() {
+        let client = Ipv4Addr::new(203, 0, 113, 7);
+        let toward_box = parse_ipv4_l4(&egress_tcp_segment(client, 51000, LEASE, 8080, SYN))
+            .map(|pkt| inbound_conversation(&pkt))
+            .expect("the segment parses");
+        let from_box = parse_ipv4_l4(&egress_tcp_segment(LEASE, 8080, client, 51000, ACK))
+            .map(|pkt| reply_conversation(&pkt))
+            .expect("the segment parses");
+        assert_eq!(toward_box, from_box, "both directions name one flow");
+
+        let step = Duration::from_millis(1);
+        for (first, second, window) in [
+            (FIN | ACK, None, egress::REPLY_TCP_CLOSING_WINDOW),
+            (FIN | ACK, Some(FIN | ACK), egress::REPLY_TCP_CLOSED_WINDOW),
+            (RST | ACK, None, egress::REPLY_TCP_CLOSED_WINDOW),
+        ] {
+            let gate = ReplyFlowGate::new(LEASE);
+            let now = Instant::now();
+            assert!(!gate.reply_admits(from_box, SYN, now));
+            assert_eq!(gate.observe_inbound(toward_box, SYN, now), Inbound::Opened);
+            let _ = gate.observe_inbound(toward_box, first, now);
+            if let Some(flags) = second {
+                assert!(gate.reply_admits(from_box, flags, now));
+            }
+            let last = now + window.saturating_sub(step);
+            assert!(gate.names_peer(client, last), "{first:#x} {second:?}");
+            assert!(!gate.names_peer(client, now + window));
+            assert!(gate.reply_admits(from_box, ACK, last));
+            let extended = window == egress::REPLY_TCP_CLOSING_WINDOW;
+            assert_eq!(
+                gate.reply_admits(from_box, ACK, now + window),
+                extended,
+                "only a flow one side still has open is extended: {first:#x} {second:?}"
+            );
+        }
+
+        let gate = ReplyFlowGate::new(LEASE);
+        let now = Instant::now();
+        let _ = gate.observe_inbound(toward_box, SYN, now);
+        let _ = gate.observe_inbound(toward_box, RST | ACK, now);
+        assert_eq!(
+            gate.observe_inbound(toward_box, SYN, now),
+            Inbound::Refreshed { replied: false }
+        );
+        assert!(gate.reply_admits(from_box, ACK, now + egress::REPLY_TCP_CLOSED_WINDOW));
+    }
+
+    /// Flows both sides closed give their places to new ones, every client of a live flow stays
+    /// named however many flows came before, and the clients of flows that are over are forgotten.
+    #[test]
+    fn a_full_table_names_its_live_clients_and_forgets_the_rest() {
+        let gate = ReplyFlowGate::new(LEASE);
+        gate.shrink_cap(4);
+        let client = |last: u8| Ipv4Addr::new(203, 0, 113, last);
+        let flow = |last: u8| {
+            conversation(
+                IPPROTO_TCP,
+                SocketAddrV4::new(client(last), 51000),
+                SocketAddrV4::new(LEASE, 8080),
+            )
+        };
+        let now = Instant::now();
+        assert_eq!(gate.observe_inbound(flow(1), SYN, now), Inbound::Opened);
+        for last in 2..=100 {
+            assert_eq!(gate.observe_inbound(flow(last), SYN, now), Inbound::Opened);
+            assert!(gate.names_peer(client(1), now), "after {last} clients");
+            assert!(gate.names_peer(client(last), now));
+            let _ = gate.observe_inbound(flow(last), FIN | ACK, now);
+            assert!(gate.reply_admits(flow(last), FIN | ACK, now));
+        }
+        assert!(
+            !gate.names_peer(client(2), now),
+            "its record gave its place"
+        );
+        assert!(!gate.names_peer(client(200), now), "it never connected");
+
+        // A broadcast or any other frame not addressed to the box opens nothing.
+        let elsewhere = conversation(
+            IPPROTO_UDP,
+            SocketAddrV4::new(client(200), 51000),
+            SocketAddrV4::new(Ipv4Addr::BROADCAST, 8080),
+        );
+        assert_eq!(gate.observe_inbound(elsewhere, 0, now), Inbound::NotThisBox);
+        assert!(!gate.reply_admits(elsewhere, 0, now));
+        assert!(!gate.names_peer(client(200), now));
+        assert!(gate.table().opened.len() <= 8, "the names are bounded too");
+
+        // A flow only the box closed keeps its place, as on the host's gate.
+        let full = ReplyFlowGate::new(LEASE);
+        full.shrink_cap(1);
+        assert_eq!(full.observe_inbound(flow(1), SYN, now), Inbound::Opened);
+        assert!(full.has_no_room());
+        assert!(full.reply_admits(flow(1), FIN | ACK, now));
+        assert_eq!(full.observe_inbound(flow(2), SYN, now), Inbound::TableFull);
+        assert_eq!(full.refused_at_cap(), 1);
+        full.clear();
+        assert_eq!((full.record_count(), full.refused_at_cap()), (0, 1));
+        assert!(!full.names_peer(client(1), now));
+        assert_eq!(full.observe_inbound(flow(2), SYN, now), Inbound::Opened);
     }
 
     /// A client's FIN is a half-close: a client that shuts down its sending side after its request
