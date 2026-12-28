@@ -2423,6 +2423,24 @@ detached. The first push into an empty workspace checks out the branch that
 the fresh repository's HEAD already names, if the push includes it.
 Otherwise it checks out the first pushed branch.
 
+A change inside a git repository nested in the worktree does not stop the
+checkout. A push that removes a nested repository from the branch does: the
+ref moves, the nested repository stays, and the push warns that it skipped
+the checkout.
+
+A push or a fetch runs none of the hooks, filters or other programs that the
+box's repository names. Of the settings in the box's `.git/config` it reads
+only `core.autocrlf`, `core.eol`, `core.fileMode`, `core.ignoreCase`,
+`core.sparseCheckout`, `core.sparseCheckoutCone`, `core.symlinks` and
+`extensions.objectFormat`. If the box's repository uses a clean or smudge
+filter, such as Git LFS, files that pass through the filter can read as
+uncommitted changes, and each push then skips the checkout.
+
+A push or a fetch is refused, with the reason, when the box's `.git` is a
+file or a link, when its refs are stored as reftables, and when its
+`.git/config` asks for another repository format that `min` does not
+support.
+
 The helper implements only the `connect` capability. On `connect`, it opens
 an exec channel to `minimald` over the Unix domain socket that the rest of
 `min` uses, and relays git's pack protocol across it. It needs no `ssh` or

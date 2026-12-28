@@ -67,6 +67,98 @@ pub fn ready_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+/// How often a READY wait checks that the VMM child is still alive.
+#[cfg(any(minvmd_libkrun, test))]
+const VMM_EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long a READY wait still reads events after the VMM child ended. A guest that reports why it
+/// cannot boot powers off next, so its report can be behind the exit.
+#[cfg(any(minvmd_libkrun, test))]
+const VMM_EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Why a READY wait ended without an event from the guest.
+#[cfg(any(minvmd_libkrun, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NoBeacon {
+    TimedOut,
+    VmmExited(std::process::ExitStatus),
+    /// Nothing listens for the guest's report any more, so none can arrive.
+    ListenerStopped,
+}
+
+/// The next event from the guest, or why none can come. `vmm_exit` returns the VMM child's exit
+/// status once it has ended, and the wait then ends after [`VMM_EXIT_GRACE`] instead of running to
+/// `deadline`.
+#[cfg(any(minvmd_libkrun, test))]
+pub(crate) fn recv_until_vmm_exit<T>(
+    events: &std::sync::mpsc::Receiver<T>,
+    deadline: std::time::Instant,
+    mut vmm_exit: impl FnMut() -> Option<std::process::ExitStatus>,
+) -> Result<T, NoBeacon> {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match events.recv_timeout(remaining.min(VMM_EXIT_POLL)) {
+            Ok(event) => return Ok(event),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(vmm_exit().map_or(NoBeacon::ListenerStopped, NoBeacon::VmmExited));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(status) = vmm_exit() {
+                    return events
+                        .recv_timeout(VMM_EXIT_GRACE)
+                        .map_err(|_| NoBeacon::VmmExited(status));
+                }
+                if remaining.is_zero() {
+                    return Err(NoBeacon::TimedOut);
+                }
+            }
+        }
+    }
+}
+
+/// The error for a boot whose READY wait ended without a beacon. The VMM child shares this
+/// process's stderr, so what it printed is above this error in the same place.
+#[cfg(any(minvmd_libkrun, test))]
+pub(crate) fn no_beacon_error(
+    ended: &NoBeacon,
+    ready_timeout: std::time::Duration,
+    boot_log: &std::path::Path,
+) -> anyhow::Error {
+    let console = format!(
+        "If the guest started, its console output is in {}.",
+        boot_log.display()
+    );
+    match ended {
+        NoBeacon::TimedOut => anyhow::anyhow!(
+            "boot timed out after {} s: the VM did not report that it was ready (raise \
+             {READY_TIMEOUT_ENV} to wait longer). {console}",
+            ready_timeout.as_secs(),
+        ),
+        NoBeacon::VmmExited(status) => anyhow::anyhow!(
+            "the VM process ended before the guest was ready ({status}). Any error it printed is \
+             above this one. {console}"
+        ),
+        NoBeacon::ListenerStopped => anyhow::anyhow!(
+            "the start failed: minvmd stopped waiting before the VM reported that it was ready. \
+             {console}"
+        ),
+    }
+}
+
+/// The file the guest's console (hvc0) is written to: `MINVMD_BOOT_LOG`, default
+/// `<host dir>/boot.log`.
+#[cfg(minvmd_libkrun)]
+pub(crate) fn boot_log_path() -> std::path::PathBuf {
+    std::env::var_os("MINVMD_BOOT_LOG")
+        .filter(|v| !v.is_empty())
+        .map_or_else(
+            || crate::state::host_dir().join("boot.log"),
+            std::path::PathBuf::from,
+        )
+}
+
 /// Environment variable overriding the [`DEFAULT_VM_RAM_MIB`] guest RAM size.
 pub const VM_RAM_MIB_ENV: &str = "MINVMD_VM_RAM_MIB";
 

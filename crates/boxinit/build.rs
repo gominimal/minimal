@@ -30,9 +30,15 @@ fn main() {
     if let Ok(linker) = std::env::var("RUSTC_LINKER") {
         theirs.push(format!("-Clinker={linker}"));
     }
+    // The last attempt is the build's linker again, without the option that keeps the toolchain's
+    // own startup objects out: a toolchain built without rust-lld, such as the one in a box,
+    // rejects it on its gnu targets, which would otherwise stop both attempts above.
     let mut said = String::new();
-    for (at, linker) in [own, theirs].iter().enumerate() {
-        match compile(&target, &out, linker).and_then(|()| stands_alone(&out)) {
+    for (at, (linker, self_contained)) in [(&own, true), (&theirs, true), (&theirs, false)]
+        .into_iter()
+        .enumerate()
+    {
+        match compile(&target, &out, linker, self_contained).and_then(|()| stands_alone(&out)) {
             Ok(()) => {
                 if at > 0 {
                     println!(
@@ -82,7 +88,12 @@ fn stands_alone(image: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn compile(target: &str, out: &Path, linker: &[String]) -> Result<(), String> {
+fn compile(
+    target: &str,
+    out: &Path,
+    linker: &[String],
+    self_contained: bool,
+) -> Result<(), String> {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let ran = Command::new(rustc)
         .args([
@@ -97,7 +108,8 @@ fn compile(target: &str, out: &Path, linker: &[String]) -> Result<(), String> {
             "-Copt-level=s",
             "-Cstrip=symbols",
         ])
-        .args(["-Crelocation-model=static", "-Clink-self-contained=no"])
+        .arg("-Crelocation-model=static")
+        .args(self_contained.then_some("-Clink-self-contained=no"))
         .args(["-Clink-arg=-static", "-Clink-arg=-nostdlib"])
         .args(linker)
         .arg("-o")

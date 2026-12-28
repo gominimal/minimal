@@ -361,7 +361,18 @@ fn open_lock_file(path: impl AsRef<std::path::Path>) -> std::io::Result<std::fs:
         .open(path)
 }
 
+/// Gives `SIGCHLD` its default action. A process keeps the signals its caller ignored, across an
+/// exec too, and the kernel keeps no exit status for the children of one that ignores `SIGCHLD`: a
+/// daemon started that way would lose the status of every box and helper it waits for.
+fn keep_exit_statuses() {
+    // SAFETY: the default action runs no code of ours, and this process has one thread.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+}
+
 fn main() -> Result<(), MainError> {
+    // First, so the subcommands below and everything they start have it too.
+    keep_exit_statuses();
+
     // We re-exec to power some machinery for joining namespaces, do that before async/other-threads
     // are setup.
     if std::env::args_os()
