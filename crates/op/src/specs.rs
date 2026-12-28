@@ -506,9 +506,9 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
             .await?;
         let build_ms = Instant::now().duration_since(start).as_millis() as usize;
 
-        // Nothing below awaits, so the entered span is never held across an
+        // Exited before the await below, so the entered span is never held across an
         // await point.
-        let _commit = info_span!("build.outputs.commit").entered();
+        let commit = info_span!("build.outputs.commit").entered();
 
         let out_dir = opts
             .cache
@@ -574,7 +574,14 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
 
         // The builds that mount this output in this run see what they would see had it been
         // fetched from the cache. The outputs are copies, so nothing else changes with them.
-        common::archive::settle_tree(out_dir.path())?;
+        // The walk blocks, so it leaves the async worker.
+        let commit = commit.exit();
+        let out_dir = tokio::task::spawn_blocking(move || {
+            commit.in_scope(|| common::archive::settle_tree(out_dir.path()))?;
+            Ok::<_, std::io::Error>(out_dir)
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
 
         sandbox.keep_dir(false);
         build_op.set_done();
