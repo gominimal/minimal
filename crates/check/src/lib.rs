@@ -67,6 +67,7 @@ impl tokio::io::AsyncWrite for SharedBuf {
     }
 }
 
+mod dev_deps;
 mod naming;
 mod outputs;
 mod poll_timing;
@@ -653,7 +654,7 @@ async fn check_package_measured(
         // `poll_timing::spawn_blocking`, as `OutputTypesValid`, `MissingRuntimeDeps` and
         // `OutputsFreeOfDetbuild` do.
 
-        let (r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12) = tokio::join!(
+        let (r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13) = tokio::join!(
             run_checker!(naming::SpecNameMatchesDir),
             run_checker!(naming::SpecNameValid),
             run_checker!(naming::CycleBreakerNaming),
@@ -666,8 +667,9 @@ async fn check_package_measured(
             run_checker!(BuildScriptDisallowedPatterns),
             run_checker!(StandaloneTestCheck),
             run_checker!(sources::SourceUrlsValid),
+            run_checker!(dev_deps::DevDepsExist),
         );
-        let results = [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12];
+        let results = [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13];
         // Kept before any early return below, so a package whose check fails
         // still says where its time went.
         timings.graph = Some(results.iter().map(|(name, _, t)| (*name, *t)).collect());

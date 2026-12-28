@@ -379,6 +379,12 @@ in
             ),
     },
 
+    dev_deps = {
+        name = "development dependencies",
+        desc = "Names of packages a person needs to change this package but its build does not use, such as the generator of files the source archive already ships. They are not in the build box, and changing them never rebuilds the package.",
+        validate = Array String,
+    },
+
     build_cost_multiple = {
         name = "build cost multiple",
         desc = "Hint to build infrastructure that this build is much more intensive than the typical, by some factor.",
