@@ -141,6 +141,7 @@ pub fn compress_dir<P: AsRef<Path>>(
     override_level: Option<i32>,
     match_globs: &Option<globset::GlobSet>,
 ) -> Result<(std::fs::File, [u8; 32]), std::io::Error> {
+    let root = std::fs::canonicalize(dir.as_ref())?;
     let mut tar_file = tempfile::tempfile()?;
     let mut hasher = super::HashWriter(Sha256::new());
     {
@@ -154,7 +155,7 @@ pub fn compress_dir<P: AsRef<Path>>(
             dir.as_ref(),
             ".",
             match_globs,
-            DirLinks::KeepInner,
+            DirLinks::KeepInner(&root),
         )?;
         tar_builder.into_inner()?.finish()?;
     }
@@ -166,19 +167,27 @@ pub fn compress_dir<P: AsRef<Path>>(
 
 /// What becomes of a symlink to a directory when a tree is written to a tarball.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DirLinks {
-    /// A link whose target stays inside the tree is written as a link. Any other is followed.
-    KeepInner,
+enum DirLinks<'a> {
+    /// A link that leads to the same directory in the extracted tree as in the tree at this
+    /// canonical path is written as a link. Any other is followed, and so is every link beneath
+    /// it: what it leads to moves to the link's place, where a relative target means another path.
+    KeepInner(&'a Path),
     /// Every one is followed: a directory is written with the files the link leads to.
     Follow,
 }
 
-/// Whether the symlink at `tar_path` in a tarball leads to a path inside the tarball, read the
-/// way extraction reads it.
-fn link_stays_inside(link: &Path, tar_path: &Path) -> std::io::Result<bool> {
+/// Whether the symlink to a directory at `link`, packed as `tar_path`, leads to the same directory
+/// of the tree at `root` (a canonical path) once extracted. Extraction reads the target by its
+/// text alone, so the path the text gives has to be the one the filesystem gives.
+fn link_stays_inside(link: &Path, tar_path: &Path, root: &Path) -> std::io::Result<bool> {
     let target = std::fs::read_link(link)?;
     let base = tar_path.parent().unwrap_or_else(|| Path::new(""));
-    Ok(normalize_within_root(&base.join(target)).is_some())
+    let Some(by_text) = normalize_within_root(&base.join(target)) else {
+        return Ok(false);
+    };
+    let real = std::fs::canonicalize(link)?;
+    Ok(real.starts_with(root)
+        && std::fs::canonicalize(root.join(by_text)).is_ok_and(|path| path == real))
 }
 
 /// Recursively adds the specified directory to the given tarball.
@@ -207,7 +216,7 @@ fn add_tree<W: Write>(
     src_dir: &Path,
     tar_prefix: &str,
     match_globs: &Option<globset::GlobSet>,
-    dir_links: DirLinks,
+    dir_links: DirLinks<'_>,
 ) -> std::io::Result<()> {
     let mut entries: Vec<_> = std::fs::read_dir(src_dir)?
         .map(|e| match e {
@@ -230,19 +239,27 @@ fn add_tree<W: Write>(
             .map(|gs| gs.is_match(&tar_path))
             .unwrap_or(true);
         // A link no glob matches is followed, since a glob may name files beneath it.
-        let keep_link = dir_links == DirLinks::KeepInner
-            && matched
-            && entry.file_type()?.is_symlink()
-            && link_stays_inside(&path, &tar_path)?;
+        let is_dir = path.is_dir();
+        let is_dir_link = is_dir && entry.file_type()?.is_symlink();
+        let keep_link = match dir_links {
+            DirLinks::KeepInner(root) => {
+                is_dir_link && matched && link_stays_inside(&path, &tar_path, root)?
+            }
+            DirLinks::Follow => false,
+        };
 
-        if path.is_dir() && !keep_link {
+        if is_dir && !keep_link {
             tar.append_dir(&tar_path, &path)?;
             add_tree(
                 tar,
                 &path,
                 &tar_path.to_string_lossy(),
                 match_globs,
-                dir_links,
+                if is_dir_link {
+                    DirLinks::Follow
+                } else {
+                    dir_links
+                },
             )?;
         } else if matched {
             tar.append_path_with_name(&path, &tar_path)?;
@@ -1344,6 +1361,33 @@ mod tests {
         let dir = out.path().join("shared");
         assert!(std::fs::symlink_metadata(&dir).unwrap().is_dir());
         assert_eq!(std::fs::read(dir.join("shared.txt")).unwrap(), b"shared");
+    }
+
+    #[test]
+    fn a_link_whose_target_would_change_is_followed() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("pkg")).unwrap();
+        std::fs::create_dir(outside.path().join("dep")).unwrap();
+        std::fs::write(outside.path().join("dep/file"), b"outside").unwrap();
+        symlink("../dep", outside.path().join("pkg/dep")).unwrap();
+
+        let src = tempfile::tempdir().unwrap();
+        // The tree has a `dep` of its own, which a kept link would lead to instead.
+        std::fs::create_dir(src.path().join("dep")).unwrap();
+        std::fs::write(src.path().join("dep/file"), b"inside").unwrap();
+        symlink(outside.path().join("pkg"), src.path().join("imported")).unwrap();
+        symlink("imported/../dep", src.path().join("alias")).unwrap();
+
+        let out = packed_and_extracted(src.path());
+
+        for rel in ["imported/dep/file", "alias/file"] {
+            assert_eq!(
+                std::fs::read(out.path().join(rel)).unwrap(),
+                b"outside",
+                "{rel}"
+            );
+        }
     }
 
     #[test]
