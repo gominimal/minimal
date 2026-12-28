@@ -8,6 +8,9 @@ pub enum Error {
     Output(#[from] OutputError),
     #[error("{}: I/O error on path {}: {}", .0, .1.display(), .2)]
     IO(&'static str, PathBuf, #[source] std::io::Error),
+    /// A step of a run that concerns no path failed: what the run was doing, and the cause.
+    #[error("{0}: {1}")]
+    Run(&'static str, #[source] std::io::Error),
     #[error(transparent)]
     HardlinkFailed(common::HardlinkError),
     #[error("Mapped files in rootfs are not supported: {}", .0.display())]

@@ -6179,7 +6179,7 @@ int main(int argc, char **argv) {
         };
         watchdog.abort();
         assert!(
-            matches!(&result, Err(Error::IO("writing to stdout writer", _, _))),
+            matches!(&result, Err(Error::Run("writing to stdout writer", _))),
             "{result:?}"
         );
     }
@@ -6254,7 +6254,26 @@ int main(int argc, char **argv) {
     /// hears the cancel.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_run_ends_though_its_program_closed_its_output() {
-        let name = "a_cancelled_run_ends_though_its_program_closed_its_output";
+        cancelled_with_its_output_closed(
+            "a_cancelled_run_ends_though_its_program_closed_its_output",
+            Through::Launcher,
+        )
+        .await;
+    }
+
+    /// The same of hakoniwa's run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_hakoniwa_run_ends_though_its_program_closed_its_output() {
+        cancelled_with_its_output_closed(
+            "a_cancelled_hakoniwa_run_ends_though_its_program_closed_its_output",
+            Through::Hakoniwa,
+        )
+        .await;
+    }
+
+    /// Cancels a run whose program closed its output and runs on, and expects
+    /// the run to end as cancelled.
+    async fn cancelled_with_its_output_closed(name: &str, through: Through) {
         let Some(Probe {
             base_dir,
             build: _build,
@@ -6284,10 +6303,21 @@ int main(int argc, char **argv) {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             fire.cancel();
         });
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            sandbox.run_launched(vec![invocation], Some(&mut out), Some(&mut err), cancel),
-        )
+        let (out, err) = (Some(&mut out), Some(&mut err));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            match through {
+                Through::Hakoniwa => {
+                    sandbox
+                        .run_with_cancel(vec![invocation], out, err, cancel)
+                        .await
+                }
+                Through::Launcher | Through::Chosen => {
+                    sandbox
+                        .run_launched(vec![invocation], out, err, cancel)
+                        .await
+                }
+            }
+        })
         .await
         .expect("the cancel ends the run");
         firing.await.unwrap();

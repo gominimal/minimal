@@ -562,9 +562,9 @@ where
     let at_gate = move |launching: &boxlaunch::Launching| -> io::Result<_> {
         if let Some(session_id) = held_for {
             // A box the proxy could not attribute does not run.
-            let first = launching.first_pid().ok_or_else(|| {
-                io::Error::other("box launcher: the box's first process is not known")
-            })?;
+            let first = launching
+                .first_pid()
+                .ok_or_else(|| io::Error::other("the box's first process is not known"))?;
             require_host_address_box_namespace_of(
                 session_id,
                 first.cast_unsigned(),

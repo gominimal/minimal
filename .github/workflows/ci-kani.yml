@@ -49,6 +49,7 @@ jobs:
         outputs:
             kani: ${{ steps.filter.outputs.kani }}
             netcore: ${{ steps.filter.outputs.netcore }}
+            models: ${{ steps.filter.outputs.models }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
               with:
@@ -90,8 +91,6 @@ jobs:
                         - "crates/netcore/**"
                         - "crates/boxplan/**"
                         - "crates/boxplan-model/**"
-                        # The models' certificates (model-certificates below).
-                        - "crates/fv-*/**"
                         - ".github/workflows/ci-kani.yml"
                         - ".github/actions/setup-kani/**"
                         - "justfile"
@@ -109,6 +108,14 @@ jobs:
                         - "Cargo.toml"
                         - "Cargo.lock"
                         - "scripts/kani.sh"
+                      # The launch models and the kernel their certificates
+                      # are checked against (model-certificates below).
+                      models:
+                        - "crates/{boxplan,boxplan-model,fv-*}/**"
+                        - ".github/workflows/ci-kani.yml"
+                        - ".github/actions/setup-rust/**"
+                        - "Cargo.toml"
+                        - "Cargo.lock"
 
     # The default lane's crates, three jobs side by side of about the same
     # length (scripts/kani.sh has the minutes of each crate). Every crate of
@@ -191,7 +198,7 @@ jobs:
     # verdict on each condition, for a reader to check or draw.
     model-certificates:
         needs: [changes]
-        if: github.event_name != 'pull_request' || needs.changes.outputs.kani == 'true'
+        if: github.event_name != 'pull_request' || needs.changes.outputs.models == 'true'
         runs-on: ubuntu-latest
         timeout-minutes: 20
         steps:

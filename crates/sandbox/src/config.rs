@@ -1171,13 +1171,8 @@ impl Config {
         channel: C,
     ) -> Result<Sandbox<C>, Error> {
         // A value of the variable that names no launcher builds no sandbox.
-        init_box_launcher_from_env().map_err(|e| {
-            Error::IO(
-                "reading the box launcher's choice",
-                PathBuf::new(),
-                std::io::Error::other(e),
-            )
-        })?;
+        init_box_launcher_from_env()
+            .map_err(|e| Error::Run("choosing what starts the box", std::io::Error::other(e)))?;
 
         fs::create_dir_all(base_dir.as_ref()).map_err(|e| {
             Error::IO(

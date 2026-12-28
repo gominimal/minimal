@@ -5,9 +5,8 @@
 
 use std::fs;
 use std::io::{self, IsTerminal as _, Read as _, Write as _};
-use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::Duration;
 
@@ -226,7 +225,7 @@ impl Drop for Caller {
 }
 
 fn given_up() -> io::Error {
-    io::Error::other("box launcher: the launch was given up before its program started")
+    io::Error::other("the launch was given up before its program started")
 }
 
 /// `tokio::task::spawn_blocking`, with the caller's current span entered
@@ -305,7 +304,9 @@ where
         Some(_) => planned_box.with_held_gate(),
         None => planned_box,
     };
-    let exec_failed = |e: io::Error| io::Error::other(format!("exec failed: box launcher: {e}"));
+    let spawn_failed =
+        |e: io::Error| io::Error::new(e.kind(), format!("starting the box's supervisor: {e}"));
+    let setup_failed = |e: io::Error| io::Error::new(e.kind(), format!("setting up the box: {e}"));
     // Gone once this future is: a worker reads it before it opens the gate,
     // and opens it under the same lock, so the caller cannot go between.
     let caller = Caller::present();
@@ -319,10 +320,10 @@ where
         // Declared before the launch, so dropped after it.
         let kept = kept;
         let mut planned_box = planned_box;
-        let mut launching = planned_box.spawn().map_err(exec_failed)?;
+        let mut launching = planned_box.spawn().map_err(spawn_failed)?;
         let mut tap = None;
         if own_address {
-            while launching.step(&mut telemetry).map_err(exec_failed)? {
+            while launching.step(&mut telemetry).map_err(setup_failed)? {
                 if launching.tap_ready() {
                     tap = launching.take_tap();
                     break;
@@ -368,7 +369,7 @@ where
         let mut reading = live
             .launching
             .drive(&mut live.telemetry)
-            .map_err(exec_failed)?;
+            .map_err(setup_failed)?;
         let mut held = None;
         if live.launching.held_at_its_gate() {
             if let Some(shares) = cpu_shares {
@@ -388,7 +389,7 @@ where
                 reading = live
                     .launching
                     .drive(&mut live.telemetry)
-                    .map_err(exec_failed)?;
+                    .map_err(setup_failed)?;
             }
         }
         if reading == Launch::Started
@@ -457,7 +458,7 @@ where
             let reading = live
                 .launching
                 .drive(&mut live.telemetry)
-                .map_err(exec_failed)?;
+                .map_err(setup_failed)?;
             if reading == Launch::Started
                 && let Some(pid) = live.launching.first_pid()
             {
@@ -496,15 +497,29 @@ where
     })
 }
 
-/// Waits for the box's supervisor to exit, or for `cancel`: true when the
-/// box ended first. Its end shows as its pidfd turning readable. A pidfd that
-/// cannot be watched answers true at once, and the caller's reap blocks as it
-/// did before.
-async fn ended_before_cancel(
-    launching: &boxlaunch::Launching,
+/// A descriptor for the process `pid` names now. The caller has not reaped
+/// that process yet, so the number is still its own.
+pub(crate) fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open with a pid and no flags; it touches no memory.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+    let fd = libc::c_int::try_from(fd)
+        .ok()
+        .filter(|fd| *fd >= 0)
+        .ok_or_else(io::Error::last_os_error)?;
+    // SAFETY: the call returned this descriptor just now, and nothing else
+    // owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Waits for a box's supervisor to exit, or for `cancel`: true when the
+/// box ended first. Its end shows as `pidfd`, the supervisor's, turning
+/// readable. A pidfd that could not be had or cannot be watched answers true
+/// at once, and the caller's reap then blocks until the box ends.
+pub(crate) async fn ended_before_cancel(
+    pidfd: io::Result<OwnedFd>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> bool {
-    let watched = launching.pidfd().try_clone_to_owned().and_then(|pidfd| {
+    let watched = pidfd.and_then(|pidfd| {
         // SAFETY: the `OwnedFd` is moved into the `AsyncFd`, so the
         // descriptor stays open and names the same pidfd until it drops.
         unsafe {
@@ -570,15 +585,12 @@ fn tee(
         let mut tail = Vec::new();
         let mut buf = [0u8; 8192];
         loop {
-            let n = pipe
-                .read(&mut buf)
-                .map_err(|e| Error::IO(reading, PathBuf::new(), e))?;
+            let n = pipe.read(&mut buf).map_err(|e| Error::Run(reading, e))?;
             let Some(read) = buf.get(..n).filter(|read| !read.is_empty()) else {
                 break;
             };
             if let Some(f) = file.as_mut() {
-                f.write_all(read)
-                    .map_err(|e| Error::IO(writing, PathBuf::new(), e))?;
+                f.write_all(read).map_err(|e| Error::Run(writing, e))?;
             }
             tail.extend_from_slice(read);
             if tail.len() > 2 * TAIL {
@@ -587,8 +599,7 @@ fn tee(
             let _ = chunks.blocking_send(read.to_vec());
         }
         if let Some(f) = file.as_mut() {
-            f.flush()
-                .map_err(|e| Error::IO(writing, PathBuf::new(), e))?;
+            f.flush().map_err(|e| Error::Run(writing, e))?;
         }
         if tail.len() > TAIL {
             tail.drain(..tail.len() - TAIL);
@@ -615,7 +626,7 @@ fn plan_error(e: PlanError) -> Error {
 }
 
 fn launch_error(e: io::Error) -> Error {
-    Error::IO("launching the box", PathBuf::new(), e)
+    Error::Run("launching the box", e)
 }
 
 /// How a box's program ended, read with the signal its init reported: the
@@ -723,7 +734,7 @@ impl<C: Channel> Sandbox<C> {
         let own = |stream: BorrowedFd<'_>| {
             stream
                 .try_clone_to_owned()
-                .map_err(|e| Error::IO("duplicating a standard stream", PathBuf::new(), e))
+                .map_err(|e| Error::Run("duplicating a standard stream", e))
         };
         let input = own(io::stdin().as_fd())?;
         let output = own(io::stdout().as_fd())?;
@@ -777,7 +788,7 @@ impl<C: Channel> Sandbox<C> {
             error.is_terminal(),
         );
         let (streams, relay) = if let Some(shown_on) = shape.shown_on {
-            let failed = |e| Error::IO("making the box's terminal", PathBuf::new(), e);
+            let failed = |e| Error::Run("making the box's terminal", e);
             let shown = match shown_on {
                 ShownOn::Output => output.try_clone(),
                 ShownOn::Error => error.try_clone(),
@@ -850,7 +861,7 @@ impl<C: Channel> Sandbox<C> {
             guard.teardown().await;
         }
         let (launching, status) = waited.map_err(|e| launch_error(io::Error::other(e)))?;
-        let status = status.map_err(|e| Error::IO("waiting for the box", PathBuf::new(), e))?;
+        let status = status.map_err(|e| Error::Run("waiting for the box", e))?;
         telemetry.supervisor_exit(status, reading == Launch::Started);
         let init_end = under_init.then(|| self.init_end_report_path());
         let first = as_its_init_reported(
@@ -998,8 +1009,7 @@ impl<C: Channel> Sandbox<C> {
                 match stdin.take() {
                     Some(slot) => {
                         if let Err(e) = slot(fs::File::from(input)) {
-                            refused =
-                                Some(Error::IO("passing stdin to the process", PathBuf::new(), e));
+                            refused = Some(Error::Run("passing stdin to the process", e));
                         }
                     }
                     // No stdin: the box reads its end.
@@ -1038,7 +1048,7 @@ impl<C: Channel> Sandbox<C> {
                     {
                         // Closed, so the reader drains the pipe with no one to send to.
                         stdout_rx.close();
-                        return Err(Error::IO("writing to stdout writer", PathBuf::new(), e));
+                        return Err(Error::Run("writing to stdout writer", e));
                     }
                 }
                 Ok::<(), Error>(())
@@ -1050,7 +1060,7 @@ impl<C: Channel> Sandbox<C> {
                     {
                         // Closed, so the reader drains the pipe with no one to send to.
                         stderr_rx.close();
-                        return Err(Error::IO("writing to stderr writer", PathBuf::new(), e));
+                        return Err(Error::Run("writing to stderr writer", e));
                     }
                 }
                 Ok::<(), Error>(())
@@ -1103,7 +1113,7 @@ impl<C: Channel> Sandbox<C> {
                     // close its output and run on. Its end is awaited where a
                     // cancel is still heard, so the reap below does not block.
                     if forwarded.is_ok()
-                        && !ended_before_cancel(&launching, &cancel).await
+                        && !ended_before_cancel(launching.pidfd().try_clone_to_owned(), &cancel).await
                     {
                         let ended = launching.end(&mut telemetry);
                         if let Err(error) = &ended {
@@ -1143,7 +1153,7 @@ impl<C: Channel> Sandbox<C> {
                         // The pipes are drained, so the box should have ended.
                         let status = launching
                             .wait()
-                            .map_err(|e| Error::IO("waiting for the box", PathBuf::new(), e))?;
+                            .map_err(|e| Error::Run("waiting for the box", e))?;
                         reaped = true;
                         telemetry.supervisor_exit(status, reading == Launch::Started);
                         let end = launch_end(status, reading, launching.first_exit(), &program);

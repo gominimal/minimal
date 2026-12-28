@@ -2944,6 +2944,9 @@ impl<C: Channel> Sandbox<C> {
             let mut child = forker::on_fork_thread(move || cmd.spawn())
                 .map_err(|e| Error::Execution(ExecutionError::SpawnFailed(e)))?;
 
+            // Taken before anything can reap the supervisor, so it names that process and no other.
+            let supervisor_pidfd = launch_run::pidfd_open(child.id());
+
             // The supervisor never runs the pre-exec closure that moves the program into the
             // leaf, so it is moved here. A `hakoniwa::Child` does not terminate on drop.
             if let Some(leaf) = &leaf {
@@ -3025,7 +3028,7 @@ impl<C: Channel> Sandbox<C> {
                     if let Some(net_guard) = net_guard {
                         net_guard.teardown().await;
                     }
-                    return Err(Error::IO("passing stdin to the process", PathBuf::new(), e));
+                    return Err(Error::Run("passing stdin to the process", e));
                 }
             }
 
@@ -3042,16 +3045,15 @@ impl<C: Channel> Sandbox<C> {
                     if let Some(mut pipe) = child_stdout {
                         let mut buf = [0u8; 8192];
                         loop {
-                            let n = pipe.read(&mut buf).map_err(|e| {
-                                Error::IO("reading stdout pipe", Default::default(), e)
-                            })?;
+                            let n = pipe
+                                .read(&mut buf)
+                                .map_err(|e| Error::Run("reading stdout pipe", e))?;
                             if n == 0 {
                                 break;
                             }
                             if let Some(f) = file.as_mut() {
-                                f.write_all(&buf[..n]).map_err(|e| {
-                                    Error::IO("writing stdout", Default::default(), e)
-                                })?;
+                                f.write_all(&buf[..n])
+                                    .map_err(|e| Error::Run("writing stdout", e))?;
                             }
                             tail.extend_from_slice(&buf[..n]);
                             if tail.len() > 8192 {
@@ -3063,8 +3065,7 @@ impl<C: Channel> Sandbox<C> {
                             let _ = stdout_tx.blocking_send(buf[..n].to_vec());
                         }
                         if let Some(f) = file.as_mut() {
-                            f.flush()
-                                .map_err(|e| Error::IO("flushing stdout", Default::default(), e))?;
+                            f.flush().map_err(|e| Error::Run("flushing stdout", e))?;
                         }
                     }
                     if tail.len() > 4096 {
@@ -3083,16 +3084,15 @@ impl<C: Channel> Sandbox<C> {
                     if let Some(mut pipe) = child_stderr {
                         let mut buf = [0u8; 8192];
                         loop {
-                            let n = pipe.read(&mut buf).map_err(|e| {
-                                Error::IO("reading stderr pipe", Default::default(), e)
-                            })?;
+                            let n = pipe
+                                .read(&mut buf)
+                                .map_err(|e| Error::Run("reading stderr pipe", e))?;
                             if n == 0 {
                                 break;
                             }
                             if let Some(f) = file.as_mut() {
-                                f.write_all(&buf[..n]).map_err(|e| {
-                                    Error::IO("writing stderr", Default::default(), e)
-                                })?;
+                                f.write_all(&buf[..n])
+                                    .map_err(|e| Error::Run("writing stderr", e))?;
                             }
                             tail.extend_from_slice(&buf[..n]);
                             if tail.len() > 8192 {
@@ -3102,8 +3102,7 @@ impl<C: Channel> Sandbox<C> {
                             let _ = stderr_tx.blocking_send(buf[..n].to_vec());
                         }
                         if let Some(f) = file.as_mut() {
-                            f.flush()
-                                .map_err(|e| Error::IO("flushing stderr", Default::default(), e))?;
+                            f.flush().map_err(|e| Error::Run("flushing stderr", e))?;
                         }
                     }
                     if tail.len() > 4096 {
@@ -3121,7 +3120,7 @@ impl<C: Channel> Sandbox<C> {
                     {
                         // Closed, so the reader drains the pipe with no one to send to.
                         stdout_rx.close();
-                        return Err(Error::IO("writing to stdout writer", Default::default(), e));
+                        return Err(Error::Run("writing to stdout writer", e));
                     }
                 }
                 Ok::<(), Error>(())
@@ -3133,7 +3132,7 @@ impl<C: Channel> Sandbox<C> {
                     {
                         // Closed, so the reader drains the pipe with no one to send to.
                         stderr_rx.close();
-                        return Err(Error::IO("writing to stderr writer", Default::default(), e));
+                        return Err(Error::Run("writing to stderr writer", e));
                     }
                 }
                 Ok::<(), Error>(())
@@ -3171,6 +3170,30 @@ impl<C: Channel> Sandbox<C> {
                         }
                         stdout_rx.close();
                         stderr_rx.close();
+                    }
+                    // Drained pipes need not mean an ended program: it can close its output and run
+                    // on. Its end is awaited where a cancel is still heard, so the reap below does
+                    // not block.
+                    if forwarded.is_ok()
+                        && !launch_run::ended_before_cancel(supervisor_pidfd, &cancel).await
+                    {
+                        if let Err(error) = child.kill() {
+                            tracing::debug!(%error, "killing a cancelled invocation");
+                        }
+                        if let Ok(Ok((f, _tail))) = stdout_thread.join() {
+                            self.stdout = f;
+                        }
+                        if let Ok(Ok((f, _tail))) = stderr_thread.join() {
+                            self.stderr = f;
+                        }
+                        if let Err(error) = child.wait() {
+                            tracing::debug!(%error, "reaping a cancelled invocation");
+                        }
+                        drop(spawned.take());
+                        if let Some(net_guard) = net_guard {
+                            net_guard.teardown().await;
+                        }
+                        return Err(Error::Execution(ExecutionError::Cancelled));
                     }
                     // An early error return from the closure leaves the child unreaped, and it may
                     // still run.
@@ -5733,7 +5756,7 @@ int main(void) {
             panic!("the run did not end the program after its writer failed");
         };
         assert!(
-            matches!(result, Err(Error::IO("writing to stdout writer", _, _))),
+            matches!(result, Err(Error::Run("writing to stdout writer", _))),
             "the run returns the writer's error: {result:?}"
         );
         assert_eq!(
