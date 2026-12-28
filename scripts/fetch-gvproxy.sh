@@ -5,7 +5,8 @@
 #
 # The switch is built from the pinned source plus vendor/gvproxy/patches/ by
 # scripts/build-gvproxy.sh, not downloaded: the upstream release leaves a
-# withdrawn port's accepted connections open. The build is reproducible, so
+# withdrawn port's accepted connections open, and drops a new connection from a
+# port whose last connection the switch closed first. The build is reproducible, so
 # its result must match the lock's digest for the asset.
 #
 # The asset defaults to the host platform's binary; pass an explicit asset name

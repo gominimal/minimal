@@ -936,9 +936,7 @@ impl Context {
             let (built, result) = LocalBackend::run_local_build(orchestrator, bin_provider).await;
 
             for (pending_dir, meta) in built {
-                pending_dir
-                    .finalize(meta)
-                    .map_err(|e| Error::Other(e.into()))?;
+                finalize_off_runtime(pending_dir, meta).await?;
             }
             match result {
                 Ok(()) => return Ok(()),
@@ -1313,9 +1311,7 @@ impl Context {
                 // uncached, which rcache's `dangling_hit` warning has recorded.
                 continue;
             };
-            pending_dir
-                .finalize(meta)
-                .map_err(|e| Error::Other(e.into()))?;
+            finalize_off_runtime(pending_dir, meta).await?;
         }
         tracing::trace!("package fetch took {:?}", fetch_start.elapsed());
 
@@ -1492,6 +1488,18 @@ pub enum AddDepMode {
     /// Add the specified packages to defaults.session.packages. A legacy
     /// top-level [session] table moves to [defaults.session] first.
     SessionPackages,
+}
+
+/// Moves `pending_dir` into the cache on a blocking thread. With tree digests turned on,
+/// finalizing reads every byte of the entry, which must not hold an async worker.
+async fn finalize_off_runtime(
+    pending_dir: lcache::PendingDir,
+    meta: lcache::EntryMeta,
+) -> Result<(), Error> {
+    tokio::task::spawn_blocking(move || pending_dir.finalize(meta))
+        .await
+        .map_err(|e| Error::Other(anyhow::anyhow!("cache finalize task failed: {e}")))?
+        .map_err(|e| Error::Other(e.into()))
 }
 
 fn not_a_table() -> Error {

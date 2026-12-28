@@ -1772,8 +1772,11 @@ impl BoxChannel {
             .await
             .map_err(std::io::Error::other)?;
 
-            res.outputs
-                .finalize(res.meta)
+            // With tree digests turned on, finalizing reads every byte of the entry.
+            let (outputs, meta) = (res.outputs, res.meta);
+            crate::traced::spawn_blocking(move || outputs.finalize(meta))
+                .await
+                .map_err(std::io::Error::other)?
                 .map_err(std::io::Error::other)?;
             Ok(())
         }

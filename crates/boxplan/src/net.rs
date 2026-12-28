@@ -291,9 +291,10 @@ pub proof fn lemma_the_planned_network_is_reported(mode: Mode, ipv6: Ipv6)
 
 } // verus!
 
-/// How a box is connected. The names are the architecture's. The type
-/// mirrors `boxes::NetworkMode` (`NoNet`, `HostNet`, `OwnIp`): this crate has
-/// no dependencies, so the crate that calls it converts one to the other.
+/// How a box is connected. The names are the architecture's. The variants
+/// match those of `boxtypes::NetworkMode` (`NoNet`, `HostNet`, `OwnIp`),
+/// which `crates/boxtypes/src/network.rs` defines. This crate has no
+/// dependencies, so it does not name that type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub enum Mode {
