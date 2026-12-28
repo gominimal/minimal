@@ -224,6 +224,22 @@ impl Drop for Caller {
     }
 }
 
+/// A step of a launch that failed, with its cause.
+#[derive(Debug, thiserror::Error)]
+#[error("{doing}: {source}")]
+struct StepFailed {
+    doing: &'static str,
+    source: io::Error,
+}
+
+impl StepFailed {
+    /// `source` as an error of the same kind that says what the launch was
+    /// doing.
+    fn wrap(doing: &'static str, source: io::Error) -> io::Error {
+        io::Error::new(source.kind(), Self { doing, source })
+    }
+}
+
 fn given_up() -> io::Error {
     io::Error::other("the launch was given up before its program started")
 }
@@ -304,9 +320,8 @@ where
         Some(_) => planned_box.with_held_gate(),
         None => planned_box,
     };
-    let spawn_failed =
-        |e: io::Error| io::Error::new(e.kind(), format!("starting the box's supervisor: {e}"));
-    let setup_failed = |e: io::Error| io::Error::new(e.kind(), format!("setting up the box: {e}"));
+    let spawn_failed = |e: io::Error| StepFailed::wrap("starting the box's supervisor", e);
+    let setup_failed = |e: io::Error| StepFailed::wrap("setting up the box", e);
     // Gone once this future is: a worker reads it before it opens the gate,
     // and opens it under the same lock, so the caller cannot go between.
     let caller = Caller::present();
@@ -1109,20 +1124,35 @@ impl<C: Channel> Sandbox<C> {
                         stdout_rx.close();
                         stderr_rx.close();
                     }
+                    // The pipes are drained or the box is ended, so the readers
+                    // are at their end.
+                    let stdout_read = stdout_thread.join().unwrap_or_else(|_| {
+                        Err(launch_error(io::Error::other(
+                            "the stdout reader panicked",
+                        )))
+                    });
+                    let stderr_read = stderr_thread.join().unwrap_or_else(|_| {
+                        Err(launch_error(io::Error::other(
+                            "the stderr reader panicked",
+                        )))
+                    });
                     // Drained pipes need not mean an ended box: a program can
                     // close its output and run on. Its end is awaited where a
                     // cancel is still heard, so the reap below does not block.
+                    // After an output error it is not awaited but ended.
                     if forwarded.is_ok()
+                        && stdout_read.is_ok()
+                        && stderr_read.is_ok()
                         && !ended_before_cancel(launching.pidfd().try_clone_to_owned(), &cancel).await
                     {
                         let ended = launching.end(&mut telemetry);
                         if let Err(error) = &ended {
                             tracing::debug!(%error, "ending a cancelled box");
                         }
-                        if let Ok(Ok((f, _tail))) = stdout_thread.join() {
+                        if let Ok((f, _tail)) = stdout_read {
                             self.stdout = f;
                         }
-                        if let Ok(Ok((f, _tail))) = stderr_thread.join() {
+                        if let Ok((f, _tail)) = stderr_read {
                             self.stderr = f;
                         }
                         if ended.is_ok()
@@ -1140,12 +1170,8 @@ impl<C: Channel> Sandbox<C> {
                     // return leaves it unreaped, and it may still run.
                     let mut reaped = false;
                     let outcome: Result<(), Error> = (|| {
-                        let (stdout_file, stdout_tail) = stdout_thread.join().map_err(|_| {
-                            launch_error(io::Error::other("the stdout reader panicked"))
-                        })??;
-                        let (stderr_file, stderr_tail) = stderr_thread.join().map_err(|_| {
-                            launch_error(io::Error::other("the stderr reader panicked"))
-                        })??;
+                        let (stdout_file, stdout_tail) = stdout_read?;
+                        let (stderr_file, stderr_tail) = stderr_read?;
                         self.stdout = stdout_file;
                         self.stderr = stderr_file;
                         forwarded?;

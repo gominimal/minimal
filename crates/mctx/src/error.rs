@@ -256,7 +256,7 @@ impl From<sandbox::Error> for Error {
     fn from(value: sandbox::Error) -> Self {
         match value {
             sandbox::Error::IO(s, p, e) => Self::IO(s, p, e),
-            sandbox::Error::Run(doing, e) => Self::Other(anyhow::anyhow!("{doing}: {e}")),
+            e @ sandbox::Error::Run(..) => Self::Other(anyhow::Error::new(e)),
             sandbox::Error::HardlinkFailed(e) => e.into(),
             sandbox::Error::Execution(e) => match e {
                 sandbox::error::ExecutionError::InvocationFailed {

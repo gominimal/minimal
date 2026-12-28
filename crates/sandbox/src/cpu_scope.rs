@@ -160,8 +160,17 @@ impl Drop for CpuScope {
         {
             return;
         }
-        if let Err(e) = call(self.system, "StopUnit", &(self.unit.as_str(), "replace")) {
-            tracing::debug!(unit = %self.unit, error = %e, "the box's scope was not stopped");
+        let (unit, system) = (std::mem::take(&mut self.unit), self.system);
+        let stop = move || {
+            if let Err(e) = call(system, "StopUnit", &(unit.as_str(), "replace")) {
+                tracing::debug!(unit, error = %e, "the box's scope was not stopped");
+            }
+        };
+        // The call waits for systemd, and a run drops its launch on an async
+        // worker, which must not wait.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(stop)),
+            Err(_) => stop(),
         }
     }
 }

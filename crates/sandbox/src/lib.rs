@@ -3171,19 +3171,24 @@ impl<C: Channel> Sandbox<C> {
                         stdout_rx.close();
                         stderr_rx.close();
                     }
+                    // The pipes are drained or the program is ended, so the readers are at their end.
+                    let stdout_read = stdout_thread.join().expect("stdout reader thread panicked");
+                    let stderr_read = stderr_thread.join().expect("stderr reader thread panicked");
                     // Drained pipes need not mean an ended program: it can close its output and run
                     // on. Its end is awaited where a cancel is still heard, so the reap below does
-                    // not block.
+                    // not block. After an output error it is not awaited but ended.
                     if forwarded.is_ok()
+                        && stdout_read.is_ok()
+                        && stderr_read.is_ok()
                         && !launch_run::ended_before_cancel(supervisor_pidfd, &cancel).await
                     {
                         if let Err(error) = child.kill() {
                             tracing::debug!(%error, "killing a cancelled invocation");
                         }
-                        if let Ok(Ok((f, _tail))) = stdout_thread.join() {
+                        if let Ok((f, _tail)) = stdout_read {
                             self.stdout = f;
                         }
-                        if let Ok(Ok((f, _tail))) = stderr_thread.join() {
+                        if let Ok((f, _tail)) = stderr_read {
                             self.stderr = f;
                         }
                         if let Err(error) = child.wait() {
@@ -3199,12 +3204,8 @@ impl<C: Channel> Sandbox<C> {
                     // still run.
                     let mut reaped = false;
                     let outcome: Result<(), Error> = (|| {
-                        let (stdout_file, stdout_tail) = stdout_thread
-                            .join()
-                            .expect("stdout reader thread panicked")?;
-                        let (stderr_file, stderr_tail) = stderr_thread
-                            .join()
-                            .expect("stderr reader thread panicked")?;
+                        let (stdout_file, stdout_tail) = stdout_read?;
+                        let (stderr_file, stderr_tail) = stderr_read?;
 
                         self.stdout = stdout_file;
                         self.stderr = stderr_file;

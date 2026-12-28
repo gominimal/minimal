@@ -3765,7 +3765,7 @@ static void reopen(int fd, int how) {
 int main(int argc, char **argv) {
   char b[4096];
   if (argc > 1 && !strcmp(argv[1], "flood")) { static char z[65536]; for (;;) if (write(1, z, sizeof z) < 0) return 0; }
-  if (argc > 1 && !strcmp(argv[1], "quiet")) { close(1); close(2); for (;;) pause(); }
+  if (argc > 1 && !strcmp(argv[1], "quiet")) { if (write(1, "x", 1) < 0) return 1; close(1); close(2); for (;;) pause(); }
   printf("argv0 %s\n", argv[0]);
   for (int i = 1; i < argc; i++) printf("arg %s\n", argv[i]);
   printf("ids %d %d %d %d\n", (int)getuid(), (int)geteuid(), (int)getgid(), (int)getegid());
@@ -6326,6 +6326,70 @@ int main(int argc, char **argv) {
                 &result,
                 Err(Error::Execution(crate::error::ExecutionError::Cancelled))
             ),
+            "{result:?}"
+        );
+    }
+
+    /// A run whose output file cannot be written ends with that error though
+    /// its program closed its output and runs on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_output_file_ends_the_run() {
+        failed_output_file("a_failed_output_file_ends_the_run", Through::Launcher).await;
+    }
+
+    /// The same of hakoniwa's run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_output_file_ends_a_hakoniwa_run() {
+        failed_output_file(
+            "a_failed_output_file_ends_a_hakoniwa_run",
+            Through::Hakoniwa,
+        )
+        .await;
+    }
+
+    /// Runs a program that writes, closes its output and runs on, with a
+    /// stdout file that takes nothing, and expects the write's error.
+    async fn failed_output_file(name: &str, through: Through) {
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("run-file-failed")
+            .with_launcher(crate::config::BoxLauncherChoice::Hakoniwa)
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false)
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        sandbox.stdout = Some(fs::File::options().write(true).open("/dev/full").unwrap());
+        let invocations = vec![crate::config::Invocation {
+            executable: "probe".to_owned(),
+            args: vec!["quiet".to_owned()],
+            envs: std::collections::HashMap::default(),
+        }];
+        // Cancelled when the run is late, so that a failure leaves no program behind.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let late = cancel.clone();
+        let watchdog = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            late.cancel();
+        });
+        let (out, err) = (None::<&mut Vec<u8>>, None::<&mut Vec<u8>>);
+        let result = match through {
+            Through::Hakoniwa => sandbox.run_with_cancel(invocations, out, err, cancel).await,
+            Through::Launcher | Through::Chosen => {
+                sandbox.run_launched(invocations, out, err, cancel).await
+            }
+        };
+        watchdog.abort();
+        assert!(
+            matches!(&result, Err(Error::Run("writing stdout", e)) if e.raw_os_error() == Some(libc::ENOSPC)),
             "{result:?}"
         );
     }
