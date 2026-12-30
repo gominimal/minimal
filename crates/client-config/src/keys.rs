@@ -1,35 +1,12 @@
-//! The session leader/subcommand key model: parsing logical key names from
-//! config, deriving their wire encodings across terminal keyboard protocols,
-//! and validating leaders against termios-special and wrapping-ambiguous
-//! chords.
-//!
-//! Two consumers share this module:
-//! - The *client* config ([`crate::config`]) holds keys as logical
-//!   names and validates them loudly at load (the UX gate).
-//! - The *daemon* reads the same names from per-channel SSH env vars at
-//!   attach and re-runs [`validate_leader`] as a silent safety backstop
-//!   before acting on the chord (the trust-boundary gate).
-//!
-//! ## Why the leader must not be termios-special
-//!
-//! A leader chord is *swallowed* by the daemon that sees it first, but the
-//! verbatim-forward subcommand writes a literal leader byte down the PTY, and
-//! a leaked leader could reach the PTY too. If that byte is a termios
-//! `c_cc` special — e.g. `ctrl-\` (`0x1c`, `VQUIT`) delivers `SIGQUIT` — the
-//! kernel line discipline acts on it *before* the application reads it,
-//! turning a detach gesture into a signal. [`validate_leader`] rejects such
-//! chords; see `termios(3)`. This is the finding that retired the issue's
-//! proposed `ctrl-\` default in favour of `ctrl-]` (`0x1d`, not special).
+//! The session leader and subcommand keys: parsing logical key names from config, deriving their
+//! wire encodings across terminal keyboard protocols, validating leaders, and matching chords in
+//! a stream of stdin bytes.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 /// Env var carrying the negotiated leader chord, e.g. `MINIMAL_SESSION_LEADER=ctrl-]`.
-///
-/// Sent by the client on the attach channel (alongside `MINIMAL_SESSION_ID`)
-/// and read back by the daemon's per-channel env handler. Each session-key
-/// var is independently optional; the daemon falls back per field.
 pub const LEADER_ENV: &str = "MINIMAL_SESSION_LEADER";
 /// Env var carrying the detach subcommand key, e.g. `MINIMAL_DETACH_KEY=d`.
 pub const DETACH_KEY_ENV: &str = "MINIMAL_DETACH_KEY";
@@ -39,20 +16,12 @@ pub const FORWARD_KEY_ENV: &str = "MINIMAL_FORWARD_KEY";
 /// Env var carrying the bell-on-leader flag, e.g. `MINIMAL_BELL_ON_LEADER=0`.
 pub const BELL_ENV: &str = "MINIMAL_BELL_ON_LEADER";
 
-/// Control bytes the kernel line discipline consumes before the application
-/// reads them (the termios `c_cc` set on Linux). Binding the leader to one
-/// means a leaked or verbatim-forwarded leader triggers kernel behavior — a
-/// signal, flow control, or line editing — not an application binding. See
-/// `termios(3)`.
+/// Control bytes the kernel line discipline consumes before the application reads them (the
+/// termios `c_cc` set on Linux). A leader bound to one would trigger kernel behavior, such as a
+/// signal, when it is forwarded verbatim. See `termios(3)`.
 ///
-/// Note this includes the *old* default `ctrl-w` (`0x17`, `VWERASE`), which
-/// the hard-cut to `ctrl-]` retires as a latent footgun.
-///
-/// DEL (`0x7f`, `VERASE` on Linux) is absent deliberately: no parseable
-/// [`Key`] can produce it — `ctrl-?` is rejected and plain keys stop at
-/// `0x7e` — so a `0x7f` entry would be dead weight suggesting a hazard that
-/// cannot arise. The *other* erase char, `ctrl-h` (`0x08`), is parseable and
-/// lives in [`AMBIGUOUS`] instead.
+/// DEL (`0x7f`) is absent because no parseable [`Key`] produces it. The other erase char, `ctrl-h`
+/// (`0x08`), is parseable and is in [`AMBIGUOUS`].
 const TERMIOS_SPECIAL: &[u8] = &[
     0x03, // ctrl-C  VINTR   (SIGINT)
     0x04, // ctrl-D  VEOF
@@ -67,18 +36,10 @@ const TERMIOS_SPECIAL: &[u8] = &[
     0x1c, // ctrl-\  VQUIT   (SIGQUIT)
 ];
 
-/// Control bytes that alias another commonly-typed key, so binding the leader
-/// to one is fragile across terminals. Each entry names the aliased key so
-/// the validation error can say *which* collision the user would hit:
-/// `ctrl-@` = `NUL`, `ctrl-h` = `Backspace` wherever the tty erase char is
-/// `^H` (the default on the BSDs, vs Linux's `^?`), `ctrl-i` = `TAB`,
-/// `ctrl-j` = `LF`, `ctrl-m` = `CR`, `ctrl-[` = `ESC`.
-///
-/// The parser's `ctrl-<glyph>` range (`@`..`~`, codepoint `0x40`..`0x7e`)
-/// already excludes `ctrl-<digit>` forms, so the historical case-wrapping
-/// aliases (`ctrl-2` = `ctrl-@`, `ctrl-6` = `ctrl-^`, …) — which depend on
-/// terminal-specific digit mappings — cannot arise; users get the canonical
-/// `ctrl-@`/`ctrl-^` forms or a parse error.
+/// Control bytes that alias another commonly-typed key, so binding the leader to one is fragile
+/// across terminals. Each entry names the aliased key for the validation error. The parser's
+/// `ctrl-<glyph>` range excludes `ctrl-<digit>`, so the case-wrapping aliases (`ctrl-2` =
+/// `ctrl-@`) cannot arise.
 const AMBIGUOUS: &[(u8, &str)] = &[
     (0x00, "NUL (also ctrl-Space)"),
     (0x08, "Backspace (tty erase is ^H on the BSDs)"),
@@ -88,16 +49,8 @@ const AMBIGUOUS: &[(u8, &str)] = &[
     (0x1b, "ESC"),
 ];
 
-/// A logical key as expressed in config: a base glyph plus an optional Ctrl
-/// modifier. Alt/Shift are not configurable yet; the parser rejects them.
-///
-/// Canonical config forms: `"ctrl-]"` (Ctrl + `]`), `"d"` (the plain glyph).
-/// Ctrl-chords accept any single ASCII glyph in `@`..`~` (codepoint
-/// `0x40`..`0x7e`); their wire byte is `codepoint & 0x1f`, the standard
-/// control-code mapping the kernel line discipline uses. Letters are
-/// normalised to lowercase, since `Ctrl+a` and `Ctrl+A` produce the same
-/// control code and terminals send the lowercase codepoint. Plain keys accept
-/// any single printable ASCII glyph (`0x20`..`0x7e`) and are case-sensitive.
+/// A logical key as expressed in config: a base glyph plus an optional Ctrl modifier. Alt and
+/// Shift are not configurable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Key {
     codepoint: u32,
@@ -108,35 +61,26 @@ pub struct Key {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum KeyError {
-    /// The string was not a single ASCII glyph or `ctrl-<glyph>`: e.g. `""`,
-    /// `"ctrl-"`, `"ctrl-foo"`, or a multi-byte glyph.
+    /// The string was not a single ASCII glyph or `ctrl-<glyph>`.
     #[error("unknown key `{0}`: expected a single ASCII glyph or `ctrl-<glyph>`")]
     UnknownKey(String),
-    /// A modifier other than `ctrl-` was used. Only `ctrl-` is configurable.
     #[error("unsupported modifier in `{0}`: only `ctrl-` is configurable")]
     UnsupportedModifier(String),
-    /// The leader is a termios `c_cc` special the kernel line discipline
-    /// consumes before the app (see `termios(3)`).
     #[error(
         "termios-special leader `{0}`: the kernel line discipline consumes it before the app (see termios(3))"
     )]
     TermiosSpecial(String),
-    /// The leader aliases another commonly-typed key; the second field
-    /// names what it aliases (e.g. `ctrl-i` aliases `TAB`).
+    /// The leader aliases another commonly-typed key. The second field names that key.
     #[error("wrapping-ambiguous leader `{0}`: it aliases {1}")]
     Ambiguous(String, &'static str),
-    /// The detach key equals the leader or the forward key: command mode
-    /// checks the detach key first, so the other binding would be
-    /// unreachable. The second field names the shadowed binding.
+    /// Command mode checks the detach key first, so a detach key equal to the leader or the forward
+    /// key makes the other binding unreachable. The second field names the shadowed binding.
     #[error("conflicting session keys: the detach key `{0}` shadows {1}")]
     ConflictingDetach(String, &'static str),
 }
 
-/// A tiny stack buffer for rendering one wire-form encoding without a heap
-/// allocation. The longest form is `\x1b[27;5;<cp>~`; parsed codepoints are
-/// ASCII (`<= 0x7e`, at most 3 digits), so 32 bytes is generous. Pushes past
-/// the end panic rather than truncate — the parse invariants make that
-/// unreachable, and a panic beats a silently wrong encoding.
+/// A stack buffer for rendering one wire-form encoding without a heap allocation. The longest
+/// form is `\x1b[27;5;<cp>~`, so 32 bytes is enough. Pushes past the end panic.
 #[derive(Default)]
 struct Scratch {
     buf: [u8; 32],
@@ -208,7 +152,6 @@ impl Key {
                 return Err(KeyError::UnsupportedModifier(s.to_string()));
             }
         }
-        // Plain single printable ASCII glyph.
         let Some(ch) = s.chars().next() else {
             return Err(KeyError::UnknownKey(s.to_string()));
         };
@@ -242,36 +185,26 @@ impl Key {
         })
     }
 
-    /// The single-byte form: the control code for a Ctrl-chord
-    /// (`codepoint & 0x1f`), or the glyph's own byte for a plain key.
-    ///
-    /// Safe: `parse` validates codepoints to the ASCII range (`0x20`..`0x7e`
-    /// for plain glyphs, `0x40`..`0x7e` for Ctrl-chords), so the cast never
-    /// truncates.
+    /// The single-byte form: the control code for a Ctrl-chord (`codepoint & 0x1f`), or the glyph's
+    /// own byte for a plain key. The cast never truncates because `parse` limits codepoints to
+    /// ASCII.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn plain_byte(&self) -> u8 {
         if self.ctrl {
-            // `& 0x1f` yields 0..=31 regardless of the codepoint.
             (self.codepoint & 0x1f) as u8
         } else {
             self.codepoint as u8
         }
     }
 
-    /// All wire forms this key can arrive as, across the plain, kitty, and
-    /// modifyOtherKeys keyboard protocols.
+    /// All wire forms this key can arrive as, across the plain, kitty, and modifyOtherKeys
+    /// keyboard protocols.
     ///
-    /// The kitty and modifyOtherKeys modifier field is `1 + bitmask`, where
-    /// Control is bit `4` — so a Ctrl-chord uses `5` (matching the shipped
-    /// `ctrl-w` encodings), and a plain key uses `1`. Kitty *omits* the
-    /// modifier field entirely when it would be `1`, so a plain key needs
-    /// both kitty forms (`CSI <cp> u` and `CSI <cp> ; 1 u`) or terminals in
-    /// report-all-keys mode go unmatched. modifyOtherKeys only CSI-encodes
-    /// *modified* keys, so plain keys have no modifyOtherKeys form (they
-    /// arrive as [`Self::plain_byte`]); the kitty forms are still included
-    /// since kitty can CSI-encode unmodified keys under "report all keys",
-    /// and they cannot false-match another key.
+    /// The modifier field of the kitty and modifyOtherKeys forms is `1 + bitmask`, with Control as
+    /// bit `4`. Kitty omits the field when it would be `1`, so a plain key has both kitty forms
+    /// (`CSI <cp> u` and `CSI <cp> ; 1 u`), which terminals in report-all-keys mode send.
+    /// modifyOtherKeys only encodes modified keys, so a plain key has no such form.
     #[must_use]
     pub fn encodings(&self) -> Vec<Vec<u8>> {
         let mut out = Vec::with_capacity(4);
@@ -279,20 +212,8 @@ impl Key {
         out
     }
 
-    /// Runs `f` over every wire form, rendering each into a stack buffer —
-    /// the allocation-free path the matchers use (one call per received
-    /// chunk in the daemon's stdin hot loop; `format!`-per-form would heap-
-    /// allocate 2–3 strings a keystroke). Kept private so the test-facing
-    /// [`Self::encodings`] stays the single ordered rendering of the forms,
-    /// and `encodings()` derives from this so the two can never drift.
-    ///
-    /// Two properties the chord matcher relies on:
-    /// - No form is a prefix of another form of the same key: the bare byte
-    ///   and any CSI differ at the first byte, and the kitty forms diverge
-    ///   at the `u` vs `;` after the codepoint digits. Exact-prefix matching
-    ///   is therefore unambiguous.
-    /// - Every multi-byte form starts with a byte that cannot be a plain
-    ///   keystroke (`0x1b`), so a plain byte and a CSI never alias.
+    /// Runs `f` over every wire form, rendered into a stack buffer so the matchers do not allocate
+    /// per received chunk. [`Self::encodings`] derives from this, so the two cannot drift.
     fn for_each_form(self, mut f: impl FnMut(&[u8])) {
         f(&[self.plain_byte()]);
         let mods = 1 + u32::from(self.ctrl) * 4;
@@ -326,10 +247,7 @@ impl Key {
         }
     }
 
-    /// The length of the longest wire form that is a prefix of `buf` — i.e.
-    /// a complete occurrence of this key at the start of `buf`, possibly
-    /// with more bytes after. The streaming chord matcher uses this to
-    /// consume a key out of a coalesced chunk.
+    /// The length of the longest wire form that is a prefix of `buf`.
     fn match_prefix_len(self, buf: &[u8]) -> Option<usize> {
         let mut best = None;
         self.for_each_form(|form| {
@@ -353,11 +271,8 @@ impl Key {
         hit
     }
 
-    /// Whether a received stdin chunk is exactly this key, across all its
-    /// wire forms (plain, kitty, modifyOtherKeys). A chunk that is the key
-    /// plus more bytes — a paste — is not a match; this whole-chunk equality
-    /// is the unit of the paste guard the streaming matcher ([`ChordMatcher`])
-    /// composes into partial-chunk matching.
+    /// Whether a received stdin chunk is exactly this key, across all its wire forms. A chunk that
+    /// is the key plus more bytes is not a match.
     #[must_use]
     pub fn matches_chunk(&self, chunk: &[u8]) -> bool {
         let mut hit = false;
@@ -392,16 +307,10 @@ impl<'de> Deserialize<'de> for Key {
     }
 }
 
-/// Validates a leader chord, rejecting termios-special and wrapping-ambiguous
-/// keys. This is the shared check both gates run: loudly at client config
-/// load (UX), and again at the daemon before acting on the negotiated chord
-/// (safety).
+/// Validates a leader chord, rejecting termios-special and wrapping-ambiguous keys. Client config
+/// load and the daemon both run this check.
 ///
-/// Only Ctrl-chords can be termios-special or ambiguous — plain keys are
-/// printable bytes (`0x20`..`0x7e`), never control codes — so a plain leader
-/// always passes. (A plain-printable leader is a poor choice — every press
-/// enters command mode — but it is the user's explicit choice and not a
-/// correctness or safety hazard, so it is not rejected here.)
+/// A plain leader always passes, because plain keys are printable bytes, never control codes.
 ///
 /// # Errors
 ///
@@ -420,15 +329,10 @@ pub fn validate_leader(key: &Key) -> Result<(), KeyError> {
     Ok(())
 }
 
-/// Validates the binding *set*, catching shadowed keys [`validate_leader`]
-/// can't see (it only judges the leader in isolation). Command mode checks
-/// the detach key before the forward key, and the leader is consumed before
-/// either, so a detach key equal to the leader or the forward key makes that
-/// other binding unreachable. `forward` == `leader` is *not* a conflict — it
-/// is the shipped default (a double-press forwards).
-///
-/// Like [`validate_leader`], this runs loudly at client config load and
-/// silently at the daemon (which falls the colliding field back to default).
+/// Validates the binding set, catching a detach key that shadows the leader or the forward key,
+/// which [`validate_leader`] cannot see. Command mode checks the detach key before the forward key,
+/// and the leader is consumed before either. `forward` equal to `leader` is not a conflict,
+/// because a double-press of the leader forwards.
 ///
 /// # Errors
 ///
@@ -450,31 +354,22 @@ pub fn validate_detach_unaliased(keys: &SessionKeys) -> Result<(), KeyError> {
     Ok(())
 }
 
-/// The negotiated per-channel session-key config: the leader chord that
-/// enters command mode, the subcommand keys, and whether entering command
-/// mode rings the terminal bell.
+/// The negotiated per-channel session-key config.
 ///
-/// Defaults match the shipped config: `leader = ctrl-]`, `detach = d`,
-/// `forward = ctrl-]` (forward defaults to the leader, so a double-press
-/// verbatim-forwards), `bell_on_leader = false`.
+/// Defaults are `leader = ctrl-]`, `detach = d`, `forward = ctrl-]` and `bell_on_leader = false`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionKeys {
-    /// The chord that enters command mode (swallowed, never forwarded except
-    /// via the forward subcommand).
+    /// The chord that enters command mode.
     pub leader: Key,
     /// The command-mode key that detaches this channel.
     pub detach_key: Key,
-    /// The command-mode key that verbatim-forwards a leader byte down the PTY
-    /// (hands the next keystroke to the layer below, for nested sessions).
+    /// The command-mode key that verbatim-forwards a leader byte down the PTY.
     pub forward_key: Key,
     /// Whether entering command mode writes BEL (`0x07`) to the channel.
     pub bell_on_leader: bool,
 }
 
-/// State of the per-channel session-key command mode: idle (keystrokes
-/// forward to the PTY) or awaiting the subcommand that follows a swallowed
-/// leader. Held per attach channel on the daemon; reset whenever a new
-/// channel attaches.
+/// State of the per-channel session-key command mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CommandMode {
     /// No leader pending; keystrokes forward to the PTY verbatim.
@@ -484,52 +379,39 @@ pub enum CommandMode {
     AwaitingSubcommand,
 }
 
-/// A non-forward effect the chord matcher decided for received bytes. The
-/// daemon maps each variant to its I/O effect; the decision itself is pure,
-/// so the transitions are unit-testable without a PTY or ssh channel. Bytes
-/// to forward arrive as data in [`FeedOutcome::Forward`], not as an action.
+/// A non-forward effect the chord matcher decided for received bytes. Bytes to forward arrive in
+/// [`FeedOutcome::Forward`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
-    /// Swallow an unbound command-mode token — a keypress (or an escape
-    /// sequence that proved not to be a bound subcommand) drops as a unit
-    /// and cancels command mode (mirroring tmux); subsequent bytes are back
-    /// in idle mode and forward normally.
+    /// An unbound command-mode token, or an escape sequence that proved not to be a bound
+    /// subcommand, dropped as a unit. It cancels command mode.
     Swallow,
     /// The leader matched: swallow it and enter command mode.
     EnterCommandMode,
-    /// The detach subcommand matched: tear down the attach channel (detach,
-    /// not exit — the session and its process keep running).
+    /// The detach subcommand matched: tear down the attach channel. The session keeps running.
     Detach,
-    /// The forward subcommand matched: write a leader byte down the PTY —
-    /// a nested daemon *that negotiated the same leader*, if any, swallows
-    /// it and enters its own command mode.
+    /// The forward subcommand matched: write a leader byte down the PTY, so a nested daemon that
+    /// negotiated the same leader enters its own command mode.
     ForwardLeader,
 }
 
 impl Default for SessionKeys {
     fn default() -> Self {
-        // `parse` is infallible for these shipped defaults; panicking here
-        // would mean the defaults themselves are broken, which is a
-        // programmer error worth surfacing immediately.
         let leader = Key::parse("ctrl-]").expect("default leader parses");
         Self {
             leader,
             detach_key: Key::parse("d").expect("default detach key parses"),
-            forward_key: leader, // forward defaults to the leader
+            forward_key: leader,
             bell_on_leader: false,
         }
     }
 }
 
 impl SessionKeys {
-    /// Parses the per-channel session keys from the SSH channel's env vars,
-    /// falling back per field to the defaults when a var is absent (so an old
-    /// `min` client, or a non-`min` ssh client, still gets a working leader).
-    ///
-    /// `forward` falls back to the negotiated `leader`, not a hardcoded key,
-    /// so a remapped leader still gets a sensible default forward. Parse
-    /// failures are silent here — the daemon's [`Self::validated_or_default`]
-    /// is the backstop that logs and falls back on a *valid-but-unsafe* chord.
+    /// Parses the per-channel session keys from the SSH channel's env vars, falling back per field
+    /// to the defaults when a var is absent or does not parse, so an old `min` client or a
+    /// non-`min` ssh client still gets a working leader. `forward` falls back to the negotiated
+    /// `leader`.
     #[must_use]
     pub fn from_env(env: &BTreeMap<String, String>) -> Self {
         let default = Self::default();
@@ -556,14 +438,10 @@ impl SessionKeys {
         }
     }
 
-    /// Re-validates the negotiated keys at the trust boundary (the daemon),
-    /// falling back *per field*: a termios-special or ambiguous leader a
-    /// buggy or malicious client could send reverts to the default leader
-    /// without touching valid subcommand remaps, and a detach key that
-    /// shadows the leader or the forward key reverts to the default detach
-    /// key. The client's load-time validation is the loud/UX gate; this is
-    /// the silent safety backstop — bad input degrades the smallest field,
-    /// never garbling the screen.
+    /// Re-validates the negotiated keys at the trust boundary, falling back per field. A
+    /// termios-special or ambiguous leader reverts to the default leader, and a detach key that
+    /// shadows the leader or the forward key reverts to the default detach key. Valid subcommand
+    /// remaps are untouched.
     #[must_use]
     pub fn validated_or_default(mut self) -> Self {
         let default = Self::default();
@@ -573,10 +451,8 @@ impl SessionKeys {
                 leader = self.leader.as_config_str(),
                 "rejecting negotiated session leader; falling back to the default leader",
             );
-            // A forward that only ever *defaulted* to this rejected leader
-            // moves with it (`from_env` falls forward back to the leader when
-            // the client sent no explicit forward); an explicit forward remap
-            // is a distinct, safe field and survives.
+            // A forward that only defaulted to the rejected leader moves with it (`from_env` falls
+            // forward back to the leader). An explicit forward remap survives.
             if self.forward_key == self.leader {
                 self.forward_key = default.leader;
             }
@@ -603,10 +479,7 @@ impl SessionKeys {
     }
 }
 
-/// One decision the streaming chord matcher made for some received bytes.
-/// Outcomes arrive in stream order; the daemon maps each to its I/O effect
-/// (writes the forwarded bytes down the PTY, rings the terminal bell on the
-/// channel, tears the channel down on detach).
+/// One decision the chord matcher made for some received bytes. Outcomes arrive in stream order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedOutcome {
     /// Bytes that are not part of any chord: write them to the PTY.
@@ -616,31 +489,14 @@ pub enum FeedOutcome {
     Action(KeyAction),
 }
 
-/// The streaming session-key chord matcher: one per attach channel, fed each
-/// stdin chunk as it arrives off the SSH channel.
+/// The streaming session-key chord matcher: one per attach channel, fed each stdin chunk.
 ///
-/// Whole-chunk matching (`advance` before this) silently broke the moment SSH
-/// coalesced the leader and its subcommand into one message (`\x1dd`), split
-/// a multi-byte kitty encoding across two messages, or coalesced a fast
-/// double-press in command mode. This matcher consumes a byte stream instead:
-/// it scans positionally, matches a key's wire forms as prefixes anywhere in
-/// the stream (longest form wins), and holds a trailing *strict prefix* of
-/// some form in a small buffer until the next chunk resolves it. The buffer
-/// is bounded by the longest wire form (under 16 bytes), so it cannot grow.
-///
-/// Two consequences of the streaming model:
-///
-/// - There is no paste guard at the chord layer: a leader byte mid-chunk is a
-///   chord, indistinguishable from coalesced keystrokes. Real pastes are the
-///   terminal's and the app's business (bracketed paste), not this layer's.
-/// - A chunk *ending* in a strict prefix of some form (e.g. a bare `ESC`,
-///   which prefixes every kitty form) is held until the next chunk proves or
-///   disproves it — a one-keystroke delay on such bytes, versus silently
-///   missing split multi-byte chords.
-///
-/// The matcher owns the [`CommandMode`] and the pending buffer, so a fresh
-/// attach constructs a fresh matcher and can never inherit a stale
-/// awaiting-subcommand state or half a candidate.
+/// It matches wire forms as prefixes anywhere in the stream, longest form first, so a leader and
+/// subcommand coalesced into one chunk match, as does a kitty form split across two. A trailing
+/// strict prefix of some form is held until the next chunk or [`ChordMatcher::flush`]. There is no
+/// paste guard: a leader byte mid-chunk is a chord, because it is indistinguishable from
+/// coalesced keystrokes. The matcher owns the command mode and the held bytes, so each attach
+/// constructs a fresh one and cannot inherit a stale state.
 pub struct ChordMatcher {
     keys: SessionKeys,
     mode: CommandMode,
@@ -692,7 +548,6 @@ impl ChordMatcher {
     /// chord bytes themselves are consumed.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<FeedOutcome> {
         let mut out = Vec::new();
-        // Reassemble: any held partial candidate continues into this chunk.
         let owned;
         let buf: &[u8] = if self.pending.is_empty() {
             chunk
@@ -719,8 +574,6 @@ impl ChordMatcher {
                         frs = i;
                         self.mode = CommandMode::AwaitingSubcommand;
                     } else if self.keys.leader.is_form_prefix(&buf[i..]) {
-                        // Trailing split candidate: flush the data run, hold
-                        // the candidate until the next chunk resolves it.
                         if frs < i {
                             out.push(FeedOutcome::Forward(buf[frs..i].to_vec()));
                         }
@@ -755,8 +608,6 @@ impl ChordMatcher {
                         end += 1;
                     }
                     if end == buf.len() {
-                        // The remainder is a strict prefix: hold it and stay
-                        // awaiting (a split CSI completing on the next chunk).
                         self.pending.extend_from_slice(&buf[i..]);
                         return out;
                     }
@@ -778,18 +629,11 @@ impl ChordMatcher {
         out
     }
 
-    /// Release any held split candidate as data, cancelling command mode.
+    /// Releases any held split candidate as data and cancels command mode. The caller invokes this
+    /// after an idle gap, so a lone `ESC` (a prefix of every kitty form) reaches the PTY instead of
+    /// wedging, for example in vim insert mode.
     ///
-    /// A held candidate is a *strict* prefix of some wire form, so on its own
-    /// it can never complete a chord — the stream stopped mid-keystroke. The
-    /// caller invokes this after an idle gap (see the daemon's stdin loop) so
-    /// a lone `ESC` (a prefix of every kitty form) is forwarded to the PTY
-    /// instead of being held until the next, possibly never-arriving, chunk —
-    /// which would wedge it in e.g. vim insert mode. Command mode is
-    /// cancelled, tmux-style, since the subcommand never completed.
-    ///
-    /// Returns the held bytes (empty when nothing is held); the daemon writes
-    /// them to the PTY as ordinary data.
+    /// Returns the held bytes, empty when nothing is held.
     pub fn flush(&mut self) -> Vec<u8> {
         if self.pending.is_empty() {
             return Vec::new();
@@ -841,8 +685,6 @@ mod tests {
 
     #[test]
     fn ctrl_letter_normalised_to_lowercase() {
-        // Ctrl+A and Ctrl+a are the same control code; terminals send the
-        // lowercase codepoint, so both parse to 97 (not 65).
         assert_eq!(
             Key::parse("ctrl-A").unwrap(),
             Key {
@@ -885,8 +727,6 @@ mod tests {
             Key::parse("ctrl-foo"),
             Err(KeyError::UnknownKey(_))
         ));
-        // ctrl-<digit> is outside the @..~ range: rejected, so the
-        // ctrl-2=ctrl-@ case-wrapping alias cannot arise.
         assert!(matches!(Key::parse("ctrl-2"), Err(KeyError::UnknownKey(_))));
         assert!(matches!(Key::parse("ctrl-?"), Err(KeyError::UnknownKey(_))));
         assert!(matches!(Key::parse("ab"), Err(KeyError::UnknownKey(_))));
@@ -921,8 +761,6 @@ mod tests {
 
     #[test]
     fn encodings_match_shipped_ctrl_w_forms() {
-        // The derived forms for ctrl-w must equal the old hardcoded constants,
-        // proving the derivation is a faithful generalisation.
         let w = Key::parse("ctrl-w").unwrap();
         assert_eq!(w.plain_byte(), 0x17);
         assert_eq!(
@@ -940,12 +778,7 @@ mod tests {
         let d = Key::parse("d").unwrap();
         assert_eq!(
             d.encodings(),
-            vec![
-                vec![0x64],
-                // Kitty omits the modifier field when it would be 1.
-                b"\x1b[100u".to_vec(),
-                b"\x1b[100;1u".to_vec(),
-            ]
+            vec![vec![0x64], b"\x1b[100u".to_vec(), b"\x1b[100;1u".to_vec(),]
         );
     }
 
@@ -960,10 +793,7 @@ mod tests {
     fn validate_accepts_safe_leaders() {
         assert!(validate_leader(&Key::parse("ctrl-]").unwrap()).is_ok());
         assert!(validate_leader(&Key::parse("ctrl-^").unwrap()).is_ok());
-        // `ctrl-_` is `0x1f`, the highest control byte: the upper boundary of
-        // the accepted set, next to the rejected `ctrl-^`+1 range edge.
         assert!(validate_leader(&Key::parse("ctrl-_").unwrap()).is_ok());
-        // A plain-printable leader is a poor choice but not unsafe.
         assert!(validate_leader(&Key::parse("d").unwrap()).is_ok());
     }
 
@@ -1014,7 +844,6 @@ mod tests {
 
     #[test]
     fn from_env_forward_falls_back_to_leader() {
-        // forward absent -> defaults to the negotiated leader, not ctrl-].
         let mut env = BTreeMap::new();
         env.insert(LEADER_ENV.to_string(), "ctrl-^".to_string());
         let keys = SessionKeys::from_env(&env);
@@ -1064,8 +893,6 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert(LEADER_ENV.to_string(), "ctrl-c".to_string());
         let keys = SessionKeys::from_env(&env);
-        // A malicious/buggy client sending ctrl-c falls back to the default,
-        // never acting on the unsafe chord.
         assert_eq!(keys.validated_or_default(), SessionKeys::default());
     }
 
@@ -1081,7 +908,6 @@ mod tests {
     #[test]
     fn matches_chunk_accepts_every_encoding() {
         let leader = Key::parse("ctrl-]").unwrap();
-        // Plain byte, kitty, and modifyOtherKeys forms all match.
         assert!(leader.matches_chunk(&[0x1d]));
         assert!(leader.matches_chunk(b"\x1b[93;5u"));
         assert!(leader.matches_chunk(b"\x1b[27;5;93~"));
@@ -1090,11 +916,8 @@ mod tests {
     #[test]
     fn matches_chunk_rejects_paste_and_prefix() {
         let leader = Key::parse("ctrl-]").unwrap();
-        // A paste (leader byte plus more) is not a match.
         assert!(!leader.matches_chunk(b"\x1dxyz"));
-        // A bare prefix of a multi-byte form is not a match.
         assert!(!leader.matches_chunk(b"\x1b[93"));
-        // A different key is not a match.
         assert!(!leader.matches_chunk(b"\x1b[119;5u"));
     }
 
@@ -1110,7 +933,6 @@ mod tests {
 
     #[test]
     fn feed_idle_leader_enters_command_mode() {
-        // Every leader encoding enters command mode.
         for chunk in [&[0x1d][..], b"\x1b[93;5u", b"\x1b[27;5;93~"] {
             let mut m = ChordMatcher::new(SessionKeys::default());
             assert_eq!(
@@ -1124,8 +946,6 @@ mod tests {
 
     #[test]
     fn feed_coalesced_leader_and_detach() {
-        // SSH coalescing `ctrl-]` and `d` into one message must still detach:
-        // the whole-chunk matcher model silently failed here.
         let mut m = ChordMatcher::new(SessionKeys::default());
         assert_eq!(
             m.feed(b"\x1dd"),
@@ -1163,7 +983,6 @@ mod tests {
 
     #[test]
     fn feed_command_mode_forward_key_forwards_leader() {
-        // Default forward key is the leader itself: a double-press forwards.
         let mut m = ChordMatcher::new(SessionKeys::default());
         assert_eq!(
             m.feed(&[0x1d]),
@@ -1183,16 +1002,12 @@ mod tests {
             m.feed(&[0x1d]),
             vec![FeedOutcome::Action(KeyAction::EnterCommandMode)]
         );
-        // An unbound key is swallowed (not forwarded) and exits command mode.
         assert_eq!(m.feed(b"x"), vec![FeedOutcome::Action(KeyAction::Swallow)]);
-        // After the cancel, idle resumes: a normal key forwards again.
         assert_eq!(m.feed(b"x"), vec![FeedOutcome::Forward(b"x".to_vec())]);
     }
 
     #[test]
     fn feed_command_mode_double_press_eats_nothing() {
-        // A fast `dd` arriving in one chunk detaches and forwards the second
-        // `d` — the whole-chunk matcher swallowed both bytes as "unbound".
         let mut m = ChordMatcher::new(SessionKeys::default());
         assert_eq!(
             m.feed(b"\x1ddd"),
@@ -1206,10 +1021,6 @@ mod tests {
 
     #[test]
     fn feed_command_mode_paste_detach_fires_then_forwards_rest() {
-        // No paste guard at the chord layer (see the ChordMatcher docs): a
-        // pasted "detach" in command mode begins with the detach byte and is
-        // indistinguishable from coalesced keystrokes. Real pastes are
-        // bracketed-paste's business.
         let mut m = ChordMatcher::new(SessionKeys::default());
         assert_eq!(
             m.feed(&[0x1d]),
@@ -1227,10 +1038,7 @@ mod tests {
     #[test]
     fn feed_split_kitty_leader_across_chunks() {
         let mut m = ChordMatcher::new(SessionKeys::default());
-        // A kitty form split at a chunk boundary: nothing forwards while the
-        // candidate is pending...
         assert_eq!(m.feed(b"\x1b[9"), vec![]);
-        // ...and the chord fires when the form completes.
         assert_eq!(
             m.feed(b"3;5u"),
             vec![FeedOutcome::Action(KeyAction::EnterCommandMode)]
@@ -1251,18 +1059,14 @@ mod tests {
 
     #[test]
     fn feed_held_candidate_flushes_as_data_on_mismatch() {
-        // A bare ESC ends the chunk: held as a possible kitty prefix...
         let mut m = ChordMatcher::new(SessionKeys::default());
         assert_eq!(m.feed(b"\x1b"), vec![]);
-        // ...but it wasn't one, so it and the next byte forward as data.
         assert_eq!(m.feed(b"x"), vec![FeedOutcome::Forward(b"\x1bx".to_vec())]);
         assert_eq!(m.mode(), CommandMode::Idle);
     }
 
     #[test]
     fn feed_held_idle_candidate_flushes_before_a_real_leader() {
-        // ESC held idle, then the leader byte arrives: the ESC is data, the
-        // leader is the chord.
         let mut m = ChordMatcher::new(SessionKeys::default());
         assert_eq!(m.feed(b"\x1b"), vec![]);
         assert_eq!(
@@ -1276,9 +1080,6 @@ mod tests {
 
     #[test]
     fn feed_held_subcommand_candidate_swallows_as_a_unit_on_mismatch() {
-        // In command mode, ESC is a prefix of the bound subcommands' kitty
-        // forms, so it is held. When `[A` proves it is none of them, the
-        // whole failed token drops: no half-sequence leaks to the PTY.
         let mut m = ChordMatcher::new(SessionKeys::default());
         assert_eq!(
             m.feed(&[0x1d]),
@@ -1298,25 +1099,17 @@ mod tests {
 
     #[test]
     fn flush_releases_held_idle_candidate_as_data() {
-        // A bare ESC ends the chunk: held as a possible kitty prefix of the
-        // leader. The stream goes quiet, so the idle flush releases it as
-        // data instead of holding it for a next chunk that never comes.
         let mut m = ChordMatcher::new(SessionKeys::default());
         assert_eq!(m.feed(b"\x1b"), vec![]);
         assert!(m.has_pending());
         assert_eq!(m.mode(), CommandMode::Idle);
         assert_eq!(m.flush(), vec![0x1b]);
         assert!(!m.has_pending());
-        // A second flush is a no-op.
         assert_eq!(m.flush(), Vec::<u8>::new());
     }
 
     #[test]
     fn flush_cancels_command_mode_and_releases_held_subcommand() {
-        // In command mode, a bare ESC is a prefix of the bound subcommands'
-        // kitty forms, so it is held. The stream goes quiet: the idle flush
-        // releases the ESC as data and cancels command mode (the subcommand
-        // never completed).
         let mut m = ChordMatcher::new(SessionKeys::default());
         assert_eq!(
             m.feed(&[0x1d]),
@@ -1332,18 +1125,14 @@ mod tests {
 
     #[test]
     fn feed_remapped_leader_uses_negotiated_keys() {
-        // A client that remapped leader=ctrl-^, detach=x, forward=ctrl-].
         let mut env = BTreeMap::new();
         env.insert(LEADER_ENV.to_string(), "ctrl-^".to_string());
         env.insert(DETACH_KEY_ENV.to_string(), "x".to_string());
         env.insert(FORWARD_KEY_ENV.to_string(), "ctrl-]".to_string());
         let keys = SessionKeys::from_env(&env);
 
-        // The old default leader (ctrl-], 0x1d) no longer enters command mode.
         let mut m = ChordMatcher::new(keys);
         assert_eq!(m.feed(&[0x1d]), vec![FeedOutcome::Forward(vec![0x1d])]);
-        // The remapped leader (ctrl-^, 0x1e) coalesced with the remapped
-        // detach key (x) detaches.
         assert_eq!(
             m.feed(b"\x1ex"),
             vec![
@@ -1351,7 +1140,6 @@ mod tests {
                 FeedOutcome::Action(KeyAction::Detach),
             ],
         );
-        // The remapped forward key (ctrl-]) forwards the leader.
         let mut m = ChordMatcher::new(keys);
         assert_eq!(
             m.feed(b"\x1e\x1d"),
@@ -1364,7 +1152,6 @@ mod tests {
 
     #[test]
     fn matches_chunk_accepts_plain_key_kitty_forms() {
-        // Kitty report-all-keys mode sends `d` without the modifier field.
         let d = Key::parse("d").unwrap();
         assert!(d.matches_chunk(b"d"));
         assert!(d.matches_chunk(b"\x1b[100u"));
@@ -1373,14 +1160,11 @@ mod tests {
 
     #[test]
     fn validate_detach_unaliased_accepts_shipped_default() {
-        // forward == leader is the shipped default: not a conflict.
         assert!(validate_detach_unaliased(&SessionKeys::default()).is_ok());
     }
 
     #[test]
     fn validate_detach_unaliased_rejects_shadowing() {
-        // detach == leader shadows the forward binding (the default forward
-        // is the leader; the leader is consumed before either).
         let err = validate_detach_unaliased(&SessionKeys {
             detach_key: SessionKeys::default().leader,
             ..SessionKeys::default()
@@ -1390,7 +1174,6 @@ mod tests {
             err,
             KeyError::ConflictingDetach(ref d, s) if d == "ctrl-]" && s == "the leader chord"
         ));
-        // detach == forward (distinct from the leader) shadows the forward key.
         let err = validate_detach_unaliased(&SessionKeys {
             detach_key: Key::parse("x").unwrap(),
             forward_key: Key::parse("x").unwrap(),
@@ -1405,7 +1188,6 @@ mod tests {
 
     #[test]
     fn validated_or_default_is_field_scoped_for_a_bad_leader() {
-        // A bad leader reverts; valid subcommand remaps survive.
         let mut env = BTreeMap::new();
         env.insert(LEADER_ENV.to_string(), "ctrl-c".to_string());
         env.insert(DETACH_KEY_ENV.to_string(), "x".to_string());
@@ -1416,8 +1198,6 @@ mod tests {
 
     #[test]
     fn validated_or_default_reverts_a_shadowing_detach_key() {
-        // detach == leader reaches forward-of-leader unreachable; the detach
-        // field alone reverts.
         let default = SessionKeys::default();
         let keys = SessionKeys {
             detach_key: default.leader,

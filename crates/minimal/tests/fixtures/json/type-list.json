@@ -1,0 +1,30 @@
+[
+  {
+    "schema": "min/v1/type",
+    "name": "session",
+    "source": "builtin",
+    "extends": null,
+    "root": "session"
+  },
+  {
+    "schema": "min/v1/type",
+    "name": "task",
+    "source": "builtin",
+    "extends": null,
+    "root": "task"
+  },
+  {
+    "schema": "min/v1/type",
+    "name": "box",
+    "source": "builtin",
+    "extends": null,
+    "root": "box"
+  },
+  {
+    "schema": "min/v1/type",
+    "name": "rust-dev",
+    "source": "project",
+    "extends": "session",
+    "root": "session"
+  }
+]

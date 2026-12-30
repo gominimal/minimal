@@ -1,8 +1,4 @@
-//! The dependency graph.
-//!
-//! This file owns the [Graph] data structure and its query / mutation surface.
-//! The construction path (decoding [decode::Layer]s, walking upstream chains,
-//! ingesting build declarations) lives in `loader.rs`.
+//! The [Graph] data structure and its query and mutation surface.
 
 #![allow(clippy::result_large_err)]
 #![allow(clippy::single_match)]
@@ -70,41 +66,28 @@ impl PartialOrd for SearchMatch {
 }
 
 /// The in-memory representation of the software supply chain: all packages, profiles, and stacks.
-///
-/// Fields are crate-visible so `loader.rs` can mutate them during ingest. External
-/// callers should go through the accessor methods below.
 #[derive(Debug, Clone)]
 pub struct Graph {
-    /// All the build-specs known to this dependency graph.
     pub(crate) builds: Arena<BuildSpec>,
     /// The top level build-specs (i.e. non-transitive) that were read when
     /// constructing this dependency graph.
     pub top_levels: Vec<BuildSpecRef>,
 
-    /// Stacks (a way to build a directory of software) by name.
-    ///
-    /// Ordered by name so `iter_stacks` is deterministic: `min init` selects a
-    /// stack with a stable sort that preserves the iteration order for ties.
+    /// Ordered by name so `iter_stacks` is deterministic: `min init` selects a stack with a stable
+    /// sort that preserves the iteration order for ties.
     pub(crate) stacks: BTreeMap<String, Stack>,
 
-    /// Container specs by name.
-    ///
-    /// Ordered by name for the same reason as [`Self::stacks`]: `iter_containers`
-    /// feeds the wire writers, so hash order would make the serialised bytes
-    /// differ run to run for the same graph.
+    /// Ordered by name because `iter_containers` feeds the wire writers, and hash order would make
+    /// the serialised bytes differ run to run for the same graph.
     pub(crate) containers: BTreeMap<String, Container>,
 
-    /// Indexes build-specs by name.
     pub(crate) by_name: HashMap<String, BuildSpecRef>,
 
-    /// The series of layers which were chained together to build this graph.
     pub(crate) supply_chain: Vec<SpecOrigin>,
 
-    /// The [Target] this graph was built for.
     pub(crate) target: Target,
 
-    /// The cache of build specs to their [SpecHash]. There is also a
-    /// reverse cache of [SpecHash]'s to the build spec they correspond to.
+    /// Build specs to their [SpecHash], and the reverse.
     #[allow(clippy::type_complexity)]
     hash_cache: Arc<
         RwLock<(
@@ -260,7 +243,6 @@ impl Graph {
             let stack = self.stack(name).ok_or_else(|| Error::NoSuchStack {
                 name: name.to_string(),
             })?;
-            // Upsert the packages list
             task.packages.extend(
                 stack
                     .build_packages
@@ -270,7 +252,6 @@ impl Graph {
                     .cloned()
                     .collect::<Vec<_>>(),
             );
-            // Set environment variables, but only if they are not set already
             for (k, v) in &stack.build_env_vars {
                 if !task.vars.contains_key(k) {
                     task.vars.insert(k.clone(), v.clone());
@@ -351,30 +332,26 @@ impl Graph {
             let output_matches: IndexMap<String, FuzzyMatch> = build
                 .outputs
                 .iter()
-                .filter_map(|(name, o)| {
-                    match (name.as_str(), o) {
-                        // Filter low-signal outputs.
-                        ("bins", BuildOutput::Binary { .. }) => None,
-                        ("libs", BuildOutput::Library { .. }) => None,
-                        (_, BuildOutput::Data { .. }) => None,
-                        // Match binaries by name or usr/bin/{s}
-                        (_, BuildOutput::Binary { glob, .. }) => {
-                            if let Some(m) = fuzzy_match(term, name.as_str())
-                                && m > min_output_match
-                            {
-                                return Some((name.to_string(), m));
-                            }
-                            if let Some(bin_name) = glob.strip_prefix("usr/bin/")
-                                && let Some(m) = fuzzy_match(term, bin_name)
-                                && m > min_output_match
-                            {
-                                return Some((name.to_string(), m));
-                            }
-
-                            None
+                .filter_map(|(name, o)| match (name.as_str(), o) {
+                    ("bins", BuildOutput::Binary { .. }) => None,
+                    ("libs", BuildOutput::Library { .. }) => None,
+                    (_, BuildOutput::Data { .. }) => None,
+                    (_, BuildOutput::Binary { glob, .. }) => {
+                        if let Some(m) = fuzzy_match(term, name.as_str())
+                            && m > min_output_match
+                        {
+                            return Some((name.to_string(), m));
                         }
-                        _ => None,
+                        if let Some(bin_name) = glob.strip_prefix("usr/bin/")
+                            && let Some(m) = fuzzy_match(term, bin_name)
+                            && m > min_output_match
+                        {
+                            return Some((name.to_string(), m));
+                        }
+
+                        None
                     }
+                    _ => None,
                 })
                 .collect();
 
@@ -393,8 +370,6 @@ impl Graph {
             }
         }
 
-        // Little-known fact: into_iter() of a vec followed by a collect into a vec
-        // where the memory needed is less, doesnt allocate.
         results
             .into_sorted_vec()
             .into_iter()
@@ -407,11 +382,8 @@ impl Graph {
         &self.supply_chain
     }
 
-    /// Builds an arbitrary graph and asserts it survives a wire round-trip:
-    /// `from_bytes(to_bytes(g))` must preserve every spec (name + spec-hash)
-    /// and the top-level count. The in-crate entry point for the
-    /// `graph_roundtrip` fuzz target — graphs aren't hand-constructible from
-    /// outside the crate, so the builder lives here.
+    /// Builds an arbitrary graph and asserts that `from_bytes(to_bytes(g))` preserves every spec
+    /// name and hash and the top-level count.
     #[cfg(feature = "fuzzing")]
     #[doc(hidden)]
     pub fn fuzz_roundtrip(data: &[u8]) {
@@ -430,7 +402,6 @@ impl Graph {
             });
             refs.push(bsr);
         }
-        // An arbitrary subset become top-levels (exercises ref remapping).
         let mut tops = Vec::new();
         for &r in &refs {
             if u.arbitrary().unwrap_or(false) {
@@ -467,10 +438,6 @@ impl Graph {
     }
 
     /// Inserts a build spec into the arena and registers it by name.
-    /// Returns the [`BuildSpecRef`] for the inserted spec.
-    ///
-    /// Test/fuzzing-only: production graphs are built by the decoder via
-    /// [`Graph::from_parts`].
     #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn insert_build(&mut self, spec: BuildSpec) -> BuildSpecRef {
         let name = spec.name.clone();
@@ -480,7 +447,7 @@ impl Graph {
         bsr
     }
 
-    /// Assembles a graph from pre-built components (used by the wire reader).
+    /// Assembles a graph from pre-built components.
     pub(crate) fn from_parts(
         builds: Arena<BuildSpec>,
         top_levels: Vec<BuildSpecRef>,
@@ -617,26 +584,22 @@ mod tests {
 
         let dp = Graph::new().ingest(layer).unwrap();
 
-        // Exact match should rank highest
         let results = dp.fuzzy_name_search("libffi", 3);
         assert_eq!(results.len(), 3);
         assert_eq!(dp.get(&results[0].0).unwrap().name, "libffi");
         assert_eq!(results[0].1.name, Some(FuzzyMatch::ExactMatch));
 
-        // Partial match: "lib" should prefer libffi/libxml2 over zlib
         let results = dp.fuzzy_name_search("lib", 2);
         let names: Vec<&str> = results
             .iter()
             .map(|r| dp.get(&r.0).unwrap().name.as_str())
             .collect();
         assert!(names.contains(&"libffi") || names.contains(&"libxml2"));
-        // "lib" is a prefix of libffi/libxml2
         assert!(matches!(
             results[0].1.name,
             Some(FuzzyMatch::PrefixMatch { .. })
         ));
 
-        // Limiting num_results works
         let results = dp.fuzzy_name_search("lib", 1);
         assert_eq!(results.len(), 1);
     }
@@ -674,15 +637,12 @@ mod tests {
 
         let graph = Graph::new().ingest(layer).unwrap();
 
-        // Serialize and deserialize
         let bytes = graph.to_bytes().expect("serialization failed");
         let restored = Graph::from_bytes(&bytes).expect("deserialization failed");
 
-        // Verify by_name lookups work
         assert!(restored.by_name("shared").is_some());
         assert!(restored.by_name("top").is_some());
 
-        // Verify spec_hash returns identical values
         for (bsr, build) in graph.iter() {
             let restored_bsr = restored.by_name(&build.name).unwrap();
             assert_eq!(
@@ -693,20 +653,17 @@ mod tests {
             );
         }
 
-        // Verify top_levels match
         assert_eq!(graph.top_levels.len(), restored.top_levels.len());
         for (orig, rest) in graph.top_levels.iter().zip(restored.top_levels.iter()) {
             assert_eq!(orig, rest);
         }
 
-        // Verify cross-references resolve correctly
         let top = restored.get(restored.by_name("top").unwrap()).unwrap();
         assert_eq!(top.build_deps.len(), 1);
         let shared_bsr = restored.by_name("shared").unwrap();
         assert_eq!(top.build_deps[0].as_build().unwrap(), shared_bsr);
         assert_eq!(top.runtime_deps[0].bsr(), shared_bsr);
 
-        // Verify supply chain preserved
         assert_eq!(
             graph.software_supply_chain().len(),
             restored.software_supply_chain().len()

@@ -1,13 +1,9 @@
 #![no_main]
 
-//! Fuzz `diagnostics::redact::mask_argv` — the default-deny mask a bundle
-//! applies to an argv whose element boundaries are known (spec 10 R5.6,
-//! R5.7).
+//! Fuzz `diagnostics::redact::mask_argv`.
 //!
-//! The input is split at NUL bytes into elements, as `/proc/<pid>/cmdline`
-//! is. The target asserts what the function promises for every argv, beyond
-//! not panicking on any text: the masked argv has as many elements as the
-//! argv, and masking it again changes nothing.
+//! The input is split at NUL bytes into elements, as `/proc/<pid>/cmdline` is. The masked argv
+//! must have as many elements as the argv, and masking it again must change nothing.
 
 use libfuzzer_sys::fuzz_target;
 

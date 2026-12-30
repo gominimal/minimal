@@ -1,0 +1,36 @@
+# For each property of the launch model: in how many reachable states, over every instance, it is false.
+# A pin, not a prediction: the number the model gives, which must not move unless the model or the property does.
+# A property that is false nowhere says nothing a check could notice.
+# property	false in
+core	6173
+coreButGate	3179
+coreButMaps	3831
+coreButProgram	5004
+coreButStarted	5995
+everExeced implies released	12600
+execAccepted	999
+gateRespected	2824
+gateWaitsForTheRelease	1204
+gateWaitsForTheTap	2700
+gateWaitsForTheTerminal	1204
+groupsAsTheStartFixes	340
+mapsRespected	2172
+mountsWaitForTheBinds	2424
+noEarlyProgram	829
+noOrphan	1330
+noSpuriousEnd	862
+not(awaits(GATE) and tap == 3 and terminal == 2 and not(released) and not(gateReleased))	256
+not(reading == Started and running and not(supKilled))	322
+not(running and not(pdeathsig))	4391
+not(running and supKilled)	2924
+not(running)	5610
+not(supKilled and pc == 7 and boxAlive)	904
+orphanNeedsDisarm	132
+orphanNeedsKillAndDisarm	230
+orphanNeedsSupervisorKilled	158
+owedRespected	7532
+reading != Failed({ stage: 8, errno: 5 })	410
+reading != Started	3363
+safety	7087
+startedIsHonest	8
+startedMeansExeced	572

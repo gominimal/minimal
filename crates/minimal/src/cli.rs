@@ -1,9 +1,7 @@
 //! `clap` argument definitions for the `min` CLI.
 
 use clap::{Args, Subcommand, ValueEnum};
-// Re-exported so the crate-root glob (`pub use cli::*`) keeps `Parser` in scope
-// for tests that call `Cli::try_parse_from`, exactly as the old single-module
-// layout did.
+// Re-exported so the crate-root glob (`pub use cli::*`) keeps `Parser` in scope for tests.
 pub(crate) use clap::Parser;
 use clap_complete::Shell;
 use std::path::PathBuf;
@@ -12,17 +10,128 @@ use crate::completion;
 use crate::completions;
 use crate::diag;
 
+/// The top-level help, written by hand because clap cannot group subcommands. The options are
+/// written out because clap's `{options}` prints the long help for `--help`, and the global options
+/// carry long help for the subcommands.
+pub(crate) const TOP_LEVEL_HELP: &str = concat!(
+    "{about-with-newline}\n",
+    "{usage-heading} {usage}\n",
+    "\n",
+    "Run min with no command to attach to a box of this\n",
+    "project. With no box here, min attaches to your one\n",
+    "other box or lets you pick one. With no box at all,\n",
+    "it starts one. Without a terminal, it prints a report.\n",
+    "\n",
+    "Get started:\n",
+    "  auth       Sign in to GitHub for your boxes\n",
+    "  secret     Store the secrets that boxes use by name\n",
+    "  init       Write minimal.toml for this project\n",
+    "\n",
+    "Work with boxes:\n",
+    "  ls         List the boxes of every project\n",
+    "  box        Create, inspect, stop and remove any box\n",
+    "  session    Start, attach to and stop session boxes\n",
+    "  task       Run the project's tasks, each in a box\n",
+    "  loadout    List the loadouts that add your tools\n",
+    "  net        Forward a box's ports to this computer\n",
+    "  dash       Browse and manage boxes full screen\n",
+    "\n",
+    "Project:\n",
+    "  add        Add a package to minimal.toml\n",
+    "  update     Re-pin the registry to its latest commit\n",
+    "  type       List the Box Types this project can use\n",
+    "\n",
+    "This computer:\n",
+    "  host, provider, finalize-install, doctor,\n  bug, diag, dirs, version, completions\n",
+    "\n",
+    "Options:\n",
+    "  -C, --repo-dir <DIR>    Use DIR as the project\n",
+    "      --provider <NAME>   One of: local, local-minvmd\n",
+    "      --vm <NAME>         Use this named minvmd VM\n",
+    "      --no-input          Fail instead of asking\n",
+    "  -v, --verbose           Print the detail lines of a start\n",
+    "  -h, --help              Print help\n",
+    "  -V, --version           Print version\n",
+    "\n",
+    "Examples:\n",
+    "  min auth login\n",
+    "  min\n",
+    "  min ls\n",
+    "\n",
+    "Docs: https://minimal.dev/docs",
+);
+
+/// The heading, whether each verb gets its own line with its one-line help or the verbs share one
+/// line, and the verbs.
+pub(crate) type VerbGroup = (&'static str, bool, &'static [&'static str]);
+
+pub(crate) const BOX_VERB_GROUPS: &[VerbGroup] = &[
+    ("Create and use", true, &["start", "attach", "exec", "run"]),
+    (
+        "Look",
+        false,
+        &["list", "show", "logs", "events", "spec", "audit", "wait"],
+    ),
+    (
+        "Change",
+        false,
+        &["stop", "resume", "restart", "rename", "cp"],
+    ),
+    ("Clean up", false, &["rm", "prune"]),
+];
+
+pub(crate) const SESSION_VERB_GROUPS: &[VerbGroup] = &[
+    ("Create and use", true, &["start", "attach"]),
+    ("Look", false, &["list", "logs"]),
+    ("Change", false, &["stop"]),
+    ("Clean up", false, &["rm"]),
+];
+
+/// Lists the verbs of `min box` and `min session` in groups. The detailed groups read each verb's
+/// one-line help from the verb, so the lines cannot drift from it.
+fn grouped_verb_help(cmd: clap::Command) -> clap::Command {
+    let groups = match cmd.get_name() {
+        "box" => BOX_VERB_GROUPS,
+        "session" => SESSION_VERB_GROUPS,
+        _ => return cmd,
+    };
+    let width = groups
+        .iter()
+        .filter(|(_, detailed, _)| *detailed)
+        .flat_map(|(_, _, verbs)| verbs.iter())
+        .map(|verb| verb.len())
+        .max()
+        .unwrap_or(0);
+    let mut verbs = String::new();
+    for (heading, detailed, names) in groups {
+        verbs.push_str(&format!("{heading}:\n"));
+        if *detailed {
+            for name in *names {
+                let about = cmd
+                    .find_subcommand(name)
+                    .and_then(clap::Command::get_about)
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                verbs.push_str(&format!("  {name:<width$}  {about}\n"));
+            }
+        } else {
+            verbs.push_str(&format!("  {}\n", names.join("  ")));
+        }
+    }
+    // `{all-args}` would list the verbs a second time, so the options come
+    // from `{options}`, which lists the global options with -h.
+    cmd.help_template(format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{verbs}\nOptions:\n{{options}}{{after-help}}"
+    ))
+}
+
 #[derive(Parser)]
 #[command(name = "min", version = version::VERSION, long_version = version::LONG_VERSION)]
-#[command(
-    about = "min, the Minimal session CLI — create, attach to, and manage sandboxed development sessions"
-)]
-#[command(subcommand_required = false)]
+#[command(about = "min runs your coding agent in a box on this computer.")]
+#[command(help_template = TOP_LEVEL_HELP)]
+#[command(subcommand_required = false, max_term_width = 100)]
+#[command(mut_subcommands(grouped_verb_help))]
 pub struct Cli {
-    // Optional: a bare `min` (no subcommand) routes into a session in a
-    // terminal, and prints a read-only state report otherwise — see
-    // `cmd_bare`. Keeps every named subcommand reachable unchanged when one
-    // is supplied.
     #[command(subcommand)]
     pub command: Option<Command>,
 
@@ -30,25 +139,20 @@ pub struct Cli {
     pub global_args: GlobalArgs,
 }
 
-/// A retired word: a verb, refused where `min` expects a command, or a
-/// flag, refused by the command it was given to.
 enum Retired {
-    /// A verb, by its spelling.
     Verb(&'static str),
     /// A long flag, by its name without `--`.
     Flag(&'static str),
 }
 
-/// Retired spellings (BCLI-042, `ssh-forward`), each with the command path
-/// where it was written, by the commands' own names, and the tip naming
-/// what replaced it. The parser still refuses each one as an unknown
-/// command or flag, with exit code 2, and runs nothing.
+/// Each entry is the command path where the word was written, the word, and the tip naming its
+/// replacement. The parser still refuses the word as an unknown command or flag.
 const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
     (
         &[],
         Retired::Verb("ssh-forward"),
         "`min ssh-forward` was removed: forward a box port with \
-         `min net forward <SESSION> <LOCAL>:<PORT>`",
+         `min net forward <BOX> <LOCAL>:<PORT>`",
     ),
     (
         &[],
@@ -59,8 +163,6 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
     (
         &["session"],
         Retired::Verb("activate"),
-        // 0.7's `activate` attached only with `--attach`, and `min session
-        // start` attaches unless `--detach` is given (BCLI-029).
         "`min session activate` was removed: start a session without attaching with \
          `min session start --detach`. For `min session activate --attach`, run \
          `min session start`",
@@ -105,6 +207,18 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
         "`min ls --raw` was removed: list the boxes as JSON with `min ls -o json`",
     ),
     (
+        &["session", "list"],
+        Retired::Flag("raw"),
+        "`min session list --raw` was removed: list the session boxes of every project as \
+         JSON with `min session list --all -o json`",
+    ),
+    (
+        &["task", "list"],
+        Retired::Flag("raw"),
+        "`min task list` takes no `--raw`: list the boxes as JSON with \
+         `min task list -o json`",
+    ),
+    (
         &["task", "run"],
         Retired::Flag("path"),
         "`min task run --path` was removed: run the task in another project with \
@@ -126,10 +240,8 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
     ),
 ];
 
-/// The commands that `args`, the command line without the program name,
-/// names, by their own names, and the first word after them that names no
-/// command. Options and the values they take are skipped, so a value is
-/// never read as a command.
+/// The commands that `args`, the command line without the program name, names, and the first
+/// word after them that names no command. Options and their values are skipped.
 fn command_path(args: &[String]) -> (Vec<String>, Option<String>) {
     use clap::CommandFactory as _;
     let mut command = Cli::command();
@@ -179,8 +291,7 @@ fn command_path(args: &[String]) -> (Vec<String>, Option<String>) {
     (path, None)
 }
 
-/// The tip for the retired spelling that `err` refuses in `args`, the
-/// command line without the program name.
+/// `args` is the command line without the program name.
 fn retired_tip(err: &clap::Error, args: &[String]) -> Option<&'static str> {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
     let (path, next) = command_path(args);
@@ -215,10 +326,205 @@ fn retired_tip(err: &clap::Error, args: &[String]) -> Option<&'static str> {
     }
 }
 
-/// Adds a tip naming the replacement when `err` refuses a retired verb or
-/// flag in `args`, the command line without the program name. The parser
-/// still refuses the spelling, with its usage and exit code 2; the tip says
-/// where it went.
+/// Where the command word `arg` that the parser refused sits in `args`, for a command whose words
+/// are `path` and that takes one box before the command: the first word equal to `arg` after the
+/// path, its options and the box. `min box exec web -t web` refuses the second `web`, not the box.
+fn refused_command_at(args: &[String], path: &[String], arg: &str) -> Option<usize> {
+    let mut words_seen = 0;
+    let mut box_seen = false;
+    for (at, word) in args.iter().enumerate() {
+        if word.starts_with('-') {
+            continue;
+        }
+        // The command's own words, in order. A word between them is the
+        // value of a global option, such as the folder of `-C`.
+        if let Some(next) = path.get(words_seen) {
+            if word == next {
+                words_seen += 1;
+            }
+            continue;
+        }
+        if !box_seen {
+            box_seen = true;
+            continue;
+        }
+        if word == arg {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// A usage mistake that the parser refused, as one `error:` line and a next step in place of the
+/// parser's usage block. `None` for any other refusal, and for a retired spelling, whose tip the
+/// parser's text carries.
+#[must_use]
+pub fn usage_problem(err: &clap::Error, args: &[String]) -> Option<crate::human_output::Problem> {
+    use crate::human_output::Problem;
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if retired_tip(err, args).is_some() {
+        return None;
+    }
+    let (path, _) = command_path(args);
+    // A step is a command to paste: each word is quoted as the shell reads it, so a folder with a
+    // space stays one argument.
+    let named = |words: &[String]| {
+        std::iter::once("min".to_owned())
+            .chain(words.iter().map(|word| crate::cmd::shell_word(word)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let command = named(&path);
+    let help = (format!("{command} --help"), "show what it takes");
+    let string = |kind| match err.get(kind) {
+        Some(ContextValue::String(value)) => Some(value.clone()),
+        Some(ContextValue::Strings(values)) => values.first().cloned(),
+        _ => None,
+    };
+    let printable = |text: &str| crate::human_errors::printable(text);
+    match err.kind() {
+        ErrorKind::InvalidSubcommand => {
+            let word = printable(&string(ContextKind::InvalidSubcommand)?);
+            // The parser suggests by alias too; the person reads the name.
+            let suggested = string(ContextKind::SuggestedSubcommand).and_then(|suggested| {
+                use clap::CommandFactory as _;
+                let mut at = Cli::command();
+                for word in &path {
+                    at = at.find_subcommand(word)?.clone();
+                }
+                at.get_subcommands()
+                    .find(|sub| {
+                        sub.get_name() == suggested
+                            || sub.get_all_aliases().any(|alias| alias == suggested)
+                    })
+                    .map(|sub| sub.get_name().to_owned())
+            });
+            let lead = if path.is_empty() {
+                format!("No command {word}.")
+            } else {
+                format!("{command} has no command {word}.")
+            };
+            let problem = match suggested {
+                Some(suggested) => Problem::new(format!("{lead} Did you mean {suggested}?")),
+                None => Problem::new(lead),
+            };
+            Some(problem.then(format!("{command} --help"), "list the commands"))
+        }
+        ErrorKind::UnknownArgument => {
+            let arg = string(ContextKind::InvalidArg)?;
+            let shown = printable(&arg);
+            if arg == "--path" || arg.starts_with("--path=") {
+                let mut words = args.to_vec();
+                let at = words.iter().position(|word| *word == arg)?;
+                let dir = match arg.strip_prefix("--path=") {
+                    Some(dir) => {
+                        words.remove(at);
+                        dir.to_owned()
+                    }
+                    None if at + 1 < words.len() => {
+                        let dir = words.remove(at + 1);
+                        words.remove(at);
+                        dir
+                    }
+                    None => {
+                        words.remove(at);
+                        String::new()
+                    }
+                };
+                let dir = if dir.is_empty() {
+                    "<dir>".to_owned()
+                } else {
+                    crate::cmd::shell_word(&dir)
+                };
+                let rest = named(&words);
+                let rest = rest.strip_prefix("min").unwrap_or(&rest);
+                return Some(
+                    Problem::new(format!(
+                        "{command} has no --path option. -C before the command names the \
+                         project folder."
+                    ))
+                    .then(
+                        format!("min -C {dir}{rest}"),
+                        "run it in the project in that folder",
+                    ),
+                );
+            }
+            if !arg.starts_with('-') {
+                // A command that takes the box's command after `--`, such
+                // as `min box exec <box> -- <command>`: the `--` is missing.
+                if takes_last(&path)
+                    && let Some(at) = refused_command_at(args, &path, &arg)
+                {
+                    let mut words = args.to_vec();
+                    words.insert(at, "--".to_owned());
+                    return Some(
+                        Problem::new("Put -- before the command:")
+                            .with_detail([format!("    {}", named(&words))]),
+                    );
+                }
+                return Some(
+                    Problem::new(format!("{command} got one argument too many: {shown}."))
+                        .then(help.0, help.1),
+                );
+            }
+            // The parser's tip to pass a value that looks like an option:
+            // put `--` before it. Only a command that takes the box's
+            // command after `--` passes a value on that way.
+            let passes_on = takes_last(&path)
+                && matches!(
+                    err.get(ContextKind::Suggested),
+                    Some(ContextValue::StyledStrs(tips))
+                        if tips.iter().any(|tip| tip.to_string().contains("'-- "))
+                );
+            if passes_on && let Some(at) = args.iter().position(|word| *word == arg) {
+                let mut words = args.to_vec();
+                words.insert(at, "--".to_owned());
+                return Some(
+                    Problem::new(format!("{command} has no option {shown}."))
+                        .then(named(&words), format!("pass {shown} on, after --"))
+                        .then(help.0, help.1),
+                );
+            }
+            let problem = match string(ContextKind::SuggestedArg) {
+                Some(suggested) => Problem::new(format!(
+                    "{command} has no option {shown}. Did you mean {}?",
+                    printable(&suggested)
+                )),
+                None => Problem::new(format!("{command} has no option {shown}.")),
+            };
+            Some(problem.then(help.0, help.1))
+        }
+        ErrorKind::ArgumentConflict => {
+            let first = printable(&string(ContextKind::InvalidArg)?);
+            let problem = match string(ContextKind::PriorArg) {
+                Some(prior) => Problem::new(format!(
+                    "{first} and {} cannot be used together.",
+                    printable(&prior)
+                )),
+                None => Problem::new(format!("{first} cannot be used with the other options.")),
+            };
+            Some(problem.then(help.0, help.1))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the command at `path` takes its last values after `--`, as
+/// `min box exec <box> -- <command>` does.
+fn takes_last(path: &[String]) -> bool {
+    use clap::CommandFactory as _;
+    let mut at = Cli::command();
+    for word in path {
+        match at.find_subcommand(word) {
+            Some(sub) => at = sub.clone(),
+            None => return false,
+        }
+    }
+    at.get_positionals().any(clap::Arg::is_last_set)
+}
+
+/// Adds a tip naming the replacement when `err` refuses a retired verb or flag in `args`, the
+/// command line without the program name. The parser still refuses the spelling.
 pub fn with_retired_command_hint(mut err: clap::Error, args: &[String]) -> clap::Error {
     use clap::error::{ContextKind, ContextValue};
     if let Some(tip) = retired_tip(&err, args) {
@@ -232,116 +538,272 @@ pub fn with_retired_command_hint(mut err: clap::Error, args: &[String]) -> clap:
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// List the boxes of every project, with this machine's host rows: the
-    /// shortcut for `min box list --all`
-    //
-    // Deliberate exception to the `<noun> <verb>` convention (documented in
-    // docs/reference/cli.md): `min ls` — the highest-traffic command in the
-    // CLI — keeps this bare top-level form, as the daily shortcut for
-    // `min box list --all`. It is not an alias of
-    // `min session list`, which is `min box list` filtered to session boxes
-    // (BCLI-030) and takes the `min box list` flags. Not an oversight — do
-    // not remove it.
+    /// List the boxes of every project
+    ///
+    /// min ls is the shortcut for min box list --all. It prints the boxes
+    /// of every project, the current project's first. -o wide adds more
+    /// columns, and a footer with each host's resources and the addresses
+    /// that open box names on this computer.
+    #[command(after_long_help = "Examples:\n  min ls\n  min ls -o wide\n  min ls -o json")]
     Ls(LsArgs),
-    // BCLI-042: no bare `min stop`. `min host stop` takes its place.
-    /// Session subcommands: the box commands for session boxes
-    #[command(visible_alias = "sessions")]
+    /// Start, attach to and stop session boxes
+    ///
+    /// A session box is a box of the session Box Type. It has a terminal
+    /// that you attach to. These verbs work only on session boxes. min box
+    /// works on boxes of every Box Type.
+    #[command(
+        visible_alias = "sessions",
+        after_long_help = "Examples:\n  min session start\n  min session list\n  min session stop <box>"
+    )]
     Session(SessionArgs),
-    /// Loadout management subcommands
-    #[command(visible_alias = "loadouts")]
+    /// List the loadouts that add your tools
+    ///
+    /// A loadout is a TOML file that adds packages, environment variables
+    /// and attachments to a box. min reads your loadouts from the loadouts
+    /// directory in ~/.config/minimal, as NAME.toml or NAME/loadout.toml.
+    /// --config-dir or $XDG_CONFIG_HOME moves that directory. min session
+    /// start and min box start apply the loadouts you name with --loadout,
+    /// else the ones that the default_loadouts key of the [loadouts] table
+    /// in config.toml lists. With neither, min applies your loadout named
+    /// default, when you have one. When you have no loadout, min writes a
+    /// default loadout first, unless write_default = false is set in the
+    /// [loadouts] table.
+    #[command(
+        visible_alias = "loadouts",
+        after_long_help = "Examples:\n  min loadout list\n  min session start --loadout <name>"
+    )]
     Loadout(LoadoutArgs),
-    /// Task subcommands: run the project's tasks, each in a box of its own
-    #[command(visible_alias = "tasks")]
+    /// Run the project's tasks, each in a box
+    ///
+    /// A task is an entry in the [tasks] table of minimal.toml. Each min
+    /// task run creates a box of the task Box Type. The box stays after the
+    /// task ends, so you can read its output and its exit code.
+    #[command(
+        visible_alias = "tasks",
+        after_long_help = "Examples:\n  min task run <task>\n  min task list\n  min task logs <box>"
+    )]
     Task(TaskArgs),
-    /// Network subcommands: bring a box's services to the laptop
+    /// Forward a box's ports to this computer
+    ///
+    /// min net forward makes a service that runs in a box answer on
+    /// localhost on this computer.
+    #[command(
+        after_long_help = "Examples:\n  min net forward <box> 8080:3000\n  min net forward <box> 0:3000"
+    )]
     Net(NetArgs),
-    /// Box subcommands: create, run, inspect, stop and remove boxes
-    #[command(visible_alias = "boxes")]
+    /// Create, inspect, stop and remove any box
+    ///
+    /// These verbs work on boxes of every Box Type, such as session and
+    /// task. Name a box by its name, its id or the start of its id, as min
+    /// box list prints them.
+    #[command(
+        visible_alias = "boxes",
+        after_long_help = "Examples:\n  min box list\n  min box show <box>\n  min box exec <box> -- ls"
+    )]
     Box(BoxArgs),
-    /// Host subcommands: the daemons on this machine that run boxes
-    #[command(visible_alias = "hosts")]
+    /// List, show and stop the hosts that run your boxes
+    ///
+    /// A host is one daemon on this computer that runs boxes. Each host
+    /// belongs to a provider. The first host of the local provider is
+    /// local0. The first host of the local-minvmd provider is local-minvmd0,
+    /// and that provider runs its daemon in a VM. A host of local-minvmd is
+    /// a VM host.
+    #[command(
+        visible_alias = "hosts",
+        after_long_help = "Examples:\n  min host list\n  min host show local-minvmd0\n  min host stop local-minvmd0"
+    )]
     Host(HostArgs),
-    /// Provider subcommands: the kinds of local host this machine runs
-    #[command(visible_alias = "providers")]
+    /// List the providers that run your boxes
+    ///
+    /// A provider is a kind of host. On Linux, the local provider runs the
+    /// daemon on this computer. The local-minvmd provider runs the daemon in
+    /// a VM. On macOS, local-minvmd is the only provider. Inside a box, min
+    /// also has the local-box provider.
+    ///
+    /// The --provider option picks the provider for one command. Without
+    /// it, min uses MIN_PROVIDER, then the provider key in config.toml.
+    /// After those, it uses local-minvmd where /dev/kvm opens for you, and
+    /// local where it does not. On macOS, --provider changes nothing.
+    ///
+    /// The --vm option names the minvmd VM to use instead of the default
+    /// one. A named VM keeps its own state directory, socket and in-VM
+    /// daemon, so several VMs can run side by side on this computer. It
+    /// needs the local-minvmd provider. The local provider runs no VMs, so
+    /// it refuses --vm. The name default, or no name, means the default VM.
+    #[command(
+        visible_alias = "providers",
+        after_long_help = "Examples:\n  min provider list\n  min provider list --all"
+    )]
     Provider(ProviderArgs),
-    /// Type subcommands: the box types this project can use
-    #[command(visible_alias = "types")]
+    /// List the Box Types this project can use
+    ///
+    /// A Box Type sets the defaults and constraints of a box. min has
+    /// built-in types, such as session and task. A project can add its own
+    /// types in the [box_types] table of minimal.toml.
+    #[command(
+        visible_alias = "types",
+        after_long_help = "Examples:\n  min type list\n  min type show task\n  min type list -o json"
+    )]
     Type(TypeArgs),
-    /// Finish the install on this host: every privileged step it still needs, in one run (`--show` names them, `--show --script` prints the script, `--undo` removes them)
+    /// Run the root steps this computer still needs for boxes
+    ///
+    /// min finalize-install checks each part of the install that needs
+    /// root, such as box names, egress enforcement and KVM access. It lists
+    /// each part and its state. Then it writes one script for the parts
+    /// that are missing and runs it with sudo, so sudo asks once. When
+    /// nothing is missing, it runs nothing and exits 0. --show lists the
+    /// parts and runs nothing. --undo removes what the script installed.
+    #[command(
+        after_long_help = "Examples:\n  min finalize-install --show\n  min finalize-install\n  min finalize-install --undo"
+    )]
     FinalizeInstall(FinalizeInstallArgs),
-    /// Print important directories and file paths for debugging
+    /// Print the directories and files that min uses
+    ///
+    /// min dirs prints the config, state and cache paths, such as
+    /// config.toml, the loadouts directory and the daemon logs. It marks
+    /// each path that exists.
+    ///
+    /// Every min command takes two options that move these directories.
+    ///
+    /// --config-dir <DIR> moves the config paths. min reads config.toml,
+    /// your loadouts and its other settings from the minimal directory
+    /// inside DIR. The default is $XDG_CONFIG_HOME when it is an absolute
+    /// path, else $HOME/.config. macOS uses the same rule, not
+    /// ~/Library/Application Support.
+    ///
+    /// --minimal-dir <DIR> moves the state paths. The box records, the
+    /// provider instances and the rest of min's state live in DIR. The
+    /// default is $XDG_STATE_HOME/minimal when XDG_STATE_HOME is an
+    /// absolute path, else $HOME/.local/state/minimal. Linux and macOS use
+    /// the same rule.
+    #[command(after_long_help = "Examples:\n  min dirs\n  min --config-dir ~/minimal-test dirs")]
     Dirs,
-    /// Check this host for problems: today, that no record of the audit log
-    /// was changed or removed
+    /// Check that no record of the egress audit log was changed
     ///
-    /// Exits 0 when the audit log verifies or audit files are missing, and 6
-    /// when a record was changed or removed.
-    // BEP-049: whole-log verification of the audit chain is a `min doctor`
-    // check, never a `min box audit` flag.
+    /// The Box Egress Proxy writes an audit log of the requests that boxes
+    /// make. min doctor reads that log on this computer and checks that no
+    /// record was changed or removed. It exits 0 when the log checks out or
+    /// has no records. It also exits 0 when old audit files are missing
+    /// and the files that remain check out, because min removes old audit
+    /// files itself. It exits 6 and names the record when a record was
+    /// changed or removed.
+    #[command(after_long_help = "Examples:\n  min doctor\n  min doctor || echo \"exit code $?\"")]
     Doctor,
-    /// Collect a diagnostic bundle (logs, state, config) to send to the
-    /// minimal dev team.
+    /// Collect a diagnostic bundle for a bug report
     ///
-    /// Writes `minimal-diag-<timestamp>.tar.zst` to the current directory.
-    /// Secret-shaped values (env vars, tokens) are redacted and session/
-    /// project file contents are never included — only name/size listings.
-    /// Works even when no daemon is running; never starts one.
-    ///
-    /// The same command as `min diag collect`, kept under its own name
-    /// because it is what everyone already types and what every bug report
-    /// asks for.
+    /// min bug writes minimal-diag-<timestamp>.tar.zst to the current
+    /// directory. The bundle holds logs, config, state and process and
+    /// network listings from this computer and from each daemon. min
+    /// redacts values that look like secrets, such as tokens. It lists the
+    /// files of boxes and projects by name and size, and never copies
+    /// their contents. It never starts a daemon, so it works when none
+    /// runs. --upload sends the bundle to the diag portal. min bug is the
+    /// same command as min diag collect.
+    #[command(
+        after_long_help = "Examples:\n  min bug\n  min bug --upload --context \"min session start hangs\"\n  min bug --no-guest"
+    )]
     Bug(diag::BugArgs),
-    /// Collect diagnostic bundles and send them for diagnosis
+    /// Collect a diagnostic bundle, send it, or delete it
+    ///
+    /// min diag collect writes the same bundle as min bug. min diag upload
+    /// sends a bundle to the diag portal and prints its report URL. min
+    /// diag delete removes a bundle from the portal before it expires.
+    #[command(
+        after_long_help = "Examples:\n  min diag collect --upload\n  min diag upload minimal-diag-20261204T031500Z.tar.zst\n  min diag delete <id> <token>"
+    )]
     Diag(diag::DiagArgs),
-    /// WireGuard mesh: join, leave, and inspect remote-access state
-    #[cfg(feature = "remote-access")]
-    Mesh(MeshArgs),
     /// Proxy stdio to a daemon UDS socket (used as an SSH ProxyCommand).
     #[command(hide = true)]
     Proxy(ProxyArgs),
-    /// Sign in to GitHub, and show the sign-in that boxes use
+    /// Sign in to GitHub for your boxes
+    ///
+    /// min auth login signs you in to GitHub through the Minimal GitHub App.
+    /// Your boxes then reach the repositories that you let the Minimal
+    /// GitHub App reach.
+    /// min keeps the sign-in in the host keychain, or in an encrypted file
+    /// on a Linux host with no Secret Service keyring.
+    #[command(
+        after_long_help = "Examples:\n  min auth login\n  min auth login --device\n  min auth status"
+    )]
     Auth(AuthArgs),
-    /// Store, list and remove the secrets that boxes reference by name
-    #[command(visible_alias = "secrets")]
+    /// Store the secrets that boxes use by name
+    ///
+    /// min secret set keeps a secret in the host keychain under a name. The
+    /// secret's rule in config.toml names the hosts it goes to and the
+    /// header or field that carries it. The Box Egress Proxy adds the
+    /// secret to each request from a box to those hosts. The box never
+    /// gets the value.
+    #[command(
+        visible_alias = "secrets",
+        after_long_help = "Examples:\n  min secret set anthropic-api-key\n  min secret list\n  min secret rm anthropic-api-key"
+    )]
     Secret(SecretArgs),
-    // NET-109: `min login` is the alias for `min auth login`, so it takes
-    // the same arguments and runs the same sign-in.
     /// Sign in to GitHub (the same as min auth login)
     ///
-    /// Opens GitHub in your browser. With `--device`, or in a build with no
-    /// browser sign-in, prints a code to enter at github.com instead. The
-    /// token is kept in the host keychain. On a Linux host with no Secret
-    /// Service keyring, it is kept in an encrypted file in your home
-    /// directory.
+    /// min opens GitHub in your browser. With --device, or in a build
+    /// without browser sign-in, min prints a code to enter at github.com
+    /// instead. min keeps the token in the host keychain. On a Linux host
+    /// with no Secret Service keyring, min keeps it in an encrypted file in
+    /// your home directory. When the Minimal GitHub App has no
+    /// installation, min names the page where you choose the repositories
+    /// your boxes can reach.
+    #[command(hide = true)]
     Login(AuthLoginArgs),
-    // `init`, `add`, and `update` are deliberate exceptions to the
-    // `<noun> <verb>` convention (documented in docs/reference/cli.md): they
-    // are passthroughs to the project-configuration commands of the same name
-    // in `mip`, and keeping the spelling identical across the two CLIs is
-    // worth more than the hierarchy. Do not move them under a noun.
-    /// Automatically initialize minimal configuration based on your source tree
+    // `init`, `add` and `update` share their names with the project-configuration commands in
+    // `mip`, so they stay top-level. The flags can differ: the host `min add` names the
+    // session-packages flag `--box`, while `mip add` keeps `--session`.
+    /// Write minimal.toml for this project
+    ///
+    /// min init reads the files in this directory and writes a minimal.toml
+    /// that fits them. It shows the file and asks before it writes. --yes
+    /// writes without asking. min init refuses to replace a minimal.toml
+    /// that exists unless you give --force.
+    ///
+    /// With an entry name and --type, min init adds that entry to the
+    /// minimal.toml that exists instead. --session NAME and --task NAME
+    /// do the same for those types.
+    #[command(
+        after_long_help = "Examples:\n  min init\n  min init --yes\n  min init web --type session"
+    )]
     Init(InitArgs),
-    /// Add a new tool or dependency
+    /// Add a package to minimal.toml
+    ///
+    /// min add writes the packages to one list in this project's
+    /// minimal.toml, and you pick the list with one flag. --box adds them
+    /// to every new session box. --runtime and --build add them as runtime
+    /// or build dependencies. --task NAME adds them to a task that
+    /// minimal.toml declares. With the local provider, min downloads the
+    /// packages now. With the local-minvmd provider, the next min session
+    /// start downloads them.
+    #[command(
+        after_long_help = "Examples:\n  min add --box git gh\n  min add --build protobuf\n  min add --task lint ruff"
+    )]
     Add(AddArgs),
-    /// Re-pin upstream & sideloads to their latest commits (not a self-update)
+    /// Re-pin the registry to its latest commit
     ///
-    /// Re-pins the project's `[upstream]` link (and any sideloads) in
-    /// `minimal.toml` to the current head of each tracking branch, rewriting
-    /// `locked_commit`, then refreshes the local checkouts to match. The
-    /// standard library is embedded in the `min` binary and is only refreshed
-    /// or verified locally — its commit is not re-pinned. This leaves
-    /// `minimal.toml` modified in your working tree (a diff to commit),
-    /// and the next `min session start` materializes the new closure, which
-    /// can take several minutes on the first start.
+    /// min update moves locked_commit in minimal.toml to the head of the
+    /// branch that [upstream] tracks, and does the same for each sideload
+    /// that names a branch. Then it refreshes the local copies. The
+    /// standard library is part of the min binary, so its commit does not
+    /// move. Commit the change to minimal.toml. With the local provider,
+    /// min downloads the new packages now. With the local-minvmd provider,
+    /// the next min session start downloads them, and that can take
+    /// several minutes.
     ///
-    /// This does not update the `min` binary itself; reinstall it with the
-    /// installer to do that.
+    /// min update does not update min itself. Run the installer again to
+    /// do that.
+    #[command(after_long_help = "Examples:\n  min update\n  git diff minimal.toml")]
     Update(UpdateArgs),
-    /// Print CLI and daemon version information
-    Version,
-    /// Check now whether your channel has a newer release.
+    /// Print the version of min and of the daemon
     ///
-    /// min makes this check by itself once a day; see
+    /// min version always prints the min version. When the daemon answers,
+    /// it also prints the daemon version and the standard library version.
+    /// It never starts a daemon.
+    #[command(after_long_help = "Examples:\n  min version\n  min --version")]
+    Version,
+    /// Check now whether your channel has a newer release
+    ///
+    /// min makes this check by itself once a day. See
     /// https://docs.minimal.dev/reference/telemetry#update-check for what
     /// it sends and how to turn it off.
     #[command(name = "update-check", hide = true)]
@@ -375,16 +837,24 @@ pub enum Command {
     /// Never starts a daemon and never fails: no daemon means no output.
     #[command(name = completion::COMPLETE_SESSION_STR, hide = true)]
     CompleteSessionStr(CompleteSessionStrArgs),
-    /// Open the interactive session manager TUI (`dash`)
+    /// Browse and manage boxes full screen
     ///
-    /// Full-screen terminal UI for browsing, inspecting, and managing
-    /// sessions across every running provider on the host (native minimald
-    /// and the minvmd microVM). Requires a terminal.
+    /// min dash opens a full-screen view of the boxes on every host that
+    /// runs on this computer. It covers the local and local-minvmd
+    /// providers. Pick a box to see its details, and press Enter to attach
+    /// to it. You can also create, rename and remove boxes there. It needs
+    /// a terminal. When no daemon runs, min starts one first.
+    #[command(after_long_help = "Examples:\n  min dash")]
     Dash,
-    /// Print or install the shell tab-completion integration
+    /// Set up tab completion of min commands in your shell
+    ///
+    /// Tab completion fills in min commands, flags and box names as you
+    /// type. min completions install sets it up for bash, zsh and fish.
+    /// min completions print prints the setup for one shell, for you to
+    /// load yourself.
     #[command(
         visible_alias = "completion",
-        long_about = "Print or install the shell tab-completion integration for the min CLI.\n\n   source <(min completions print bash)\n   min completions install"
+        after_long_help = "Examples:\n  min completions install\n  min completions install zsh\n  source <(min completions print bash)"
     )]
     Completions(CompletionsArgs),
 }
@@ -401,20 +871,30 @@ pub struct SessionArgs {
     reason = "one value per run, parsed once from the command line"
 )]
 pub enum SessionCommand {
-    // BCLI-030: `min box list`, filtered to session boxes.
-    /// List the session boxes of the current project, in any state, as
-    /// `min box list` lists boxes. `--all` lists the session boxes of every
-    /// project
+    /// List this project's session boxes
+    ///
+    /// The list has session boxes in any state, in the table that min box
+    /// list prints. --all lists the session boxes of every project.
     #[command(visible_alias = "ls")]
     List(TypedBoxListArgs),
-    // BCLI-042: no `activate`, `destroy`, `exec`, `rename`, `policy`,
-    // `hooks` or `run` here. They fail as unknown commands.
-    /// Create a box from a session entry of the project and attach this
-    /// terminal to it. `--detach` creates the box, prints its id and returns
-    Start(SessionStartArgs),
-    /// Attach this terminal to a session box's terminal. With no box named,
-    /// attach to this project's running session box that has a terminal,
-    /// else to its only stopped or exited one, which starts again
+    /// Create a session box and attach this terminal to it
+    ///
+    /// min session start creates the box from a session entry in
+    /// minimal.toml. With no minimal.toml, it uses a default session entry.
+    /// --detach creates the box, prints its id and returns.
+    #[command(mut_arg("entry", |arg| arg
+        .help("The session entry of minimal.toml to create the box from")
+        .long_help(
+            "The session entry of minimal.toml to create the box from\n\n\
+             With no entry named, min uses the session entry named default, else the \
+             project's only session entry. A project with no session entry gets a default one."
+        )))]
+    Start(BoxStartArgs),
+    /// Attach this terminal to a session box
+    ///
+    /// With no box named, min attaches to this project's running session
+    /// box that has a terminal. When none runs, it attaches to the
+    /// project's only stopped or exited session box, which starts again.
     Attach(AttachArgs),
     /// Register a session as an SSH remote in Zed's settings
     ///
@@ -437,18 +917,20 @@ pub enum SessionCommand {
     #[command(name = "setup-zed", verbatim_doc_comment)]
     #[command(hide = true)]
     SetupZed(SetupZedArgs),
-    /// Show what a session's terminal printed, from its start. `-f` keeps
-    /// showing new output until the session is removed or the command is
-    /// interrupted
-    Logs(BoxLogsArgs),
-    // BCLI-030: `min box stop`, filtered to session boxes.
-    /// Stop a running session box and keep it, as `min box stop` does.
-    /// `--force` kills every process in the box at once, with no grace
-    /// period
+    /// Show what a session box printed
+    ///
+    /// The output starts from the box's start. -f keeps showing new output
+    /// until the box is removed or you interrupt the command.
+    Logs(BoxLogsExecArgs),
+    /// Stop a running session box and keep it
+    ///
+    /// It works as min box stop does. --force kills every process in the
+    /// box at once, with no grace period.
     Stop(BoxStopArgs),
-    // BCLI-030: `min box rm`, filtered to session boxes.
-    /// Remove a stopped or exited session box, as `min box rm` does. A
-    /// running box is refused unless `--force` is given
+    /// Remove a stopped or exited session box
+    ///
+    /// It works as min box rm does. min refuses a running box unless you
+    /// give --force.
     Rm(BoxRmArgs),
 }
 
@@ -465,32 +947,18 @@ pub struct SetupZedArgs {
     pub print: bool,
 }
 
-/// The typed failure a machine-output run fails its walk into: the
-/// `code`, `message` and `hint` of the one `min/v1/error` object the CLI's
-/// `main` writes on stderr when the run ends non-zero. Keyed on the output
-/// mode rather than on any one command — every command that takes `-o json`
-/// fails into this, and `main`'s single machine-mode error emitter (keyed
-/// the same way, in `main.rs`, shared by all of them) is the only thing
-/// that turns one into bytes — so the next command that takes `-o json`
-/// calls the mechanism directly: its walk names the failure kinds it can
-/// tell apart and fails into this payload, with no sentinel of its own.
-///
-/// [`std::error::Error`] so the failure can ride the `anyhow` chain across
-/// the library boundary to `main`, the way the task-status type does.
+/// The `code`, `message` and `hint` of the `min/v1/error` object that `main` writes on stderr when
+/// a machine-output run ends non-zero. It is a [`std::error::Error`] so it can ride the `anyhow`
+/// chain to `main`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineModeFailure {
-    /// The failure's kind: a name a script branches on — the
-    /// architecture's codes, `not_found` for a missing thing (with the
-    /// kind of thing that was missing in the message and the hint),
-    /// `policy_unavailable` — never a single
-    /// command's own spelling.
+    /// A name a script branches on, never a single command's own spelling.
     code: &'static str,
     message: String,
     hint: String,
 }
 
 impl MachineModeFailure {
-    /// One failure, from the three parts the error object carries.
     #[must_use]
     pub fn new(code: &'static str, message: String, hint: String) -> Self {
         Self {
@@ -500,28 +968,23 @@ impl MachineModeFailure {
         }
     }
 
-    /// The failure's kind — the `code` of the error object.
     #[must_use]
     pub fn code(&self) -> &'static str {
         self.code
     }
 
-    /// The message beside it: the same chain the text mode's error line
-    /// carries.
     #[must_use]
     pub fn message(&self) -> &str {
         &self.message
     }
 
-    /// The hint beside them: one line naming what to do about the failure,
-    /// or the kind of thing that was missing.
     #[must_use]
     pub fn hint(&self) -> &str {
         &self.hint
     }
 
-    /// The failure with an old-spelling hint added to its `hint` field, so
-    /// the error object carries it and no separate line prints (BCLI-042).
+    /// Adds an old-spelling hint to `hint`, so the error object carries it and no separate line
+    /// prints.
     #[must_use]
     pub fn with_alias_hint(mut self, alias_hint: &str) -> Self {
         self.hint = if self.hint.is_empty() {
@@ -545,9 +1008,8 @@ impl std::fmt::Display for MachineModeFailure {
 
 impl std::error::Error for MachineModeFailure {}
 
-/// The context a machine-output command puts on a failure to write its own
-/// document to stdout, so the machine-mode error path can tell that failure
-/// (`output_failed`) from any other I/O error the run met on the way.
+/// Context on a failure to write a machine-output command's own document to stdout, so the error
+/// path can tell it (`output_failed`) from any other I/O error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputWriteError;
 
@@ -565,132 +1027,177 @@ pub struct BoxArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum BoxCommand {
-    /// Show the spec of an entry of the project before a start, or the
-    /// spec a box was created with. An entry's spec names the minimal.toml
-    /// table or flag that set each value. With no entry or box named, show
-    /// how the project's box reaches GitHub through the local proxy: the
-    /// proxy's root certificate fingerprint, each secret with its hosts,
-    /// the steering mode and the UDP 443 stance
+    /// Show the spec of an entry of minimal.toml, or of a box
+    ///
+    /// For an entry of minimal.toml, the spec names the minimal.toml table
+    /// or flag that set each value. For a box, it is the spec the box was
+    /// created with.
+    ///
+    /// With no entry or box named, min box spec shows how the project's box
+    /// reaches GitHub through the local proxy. It shows the proxy's root
+    /// certificate fingerprint, each secret with its hosts, the steering
+    /// mode and the UDP 443 stance.
     Spec(BoxSpecArgs),
-    /// Show what the local proxy recorded for one box: each request it
-    /// admitted or refused, each secret minted for the box, and the box's
-    /// revocation. A removed box's records stay readable by its id
+    /// Show what the local proxy recorded for a box
+    ///
+    /// The records are each request the proxy admitted or refused, each
+    /// secret minted for the box, and the box's revocation. A removed box's
+    /// records stay readable by its id.
     Audit(BoxAuditArgs),
-    /// List the boxes of the current project, in any state: their id,
-    /// name, type, parent, project and state, with how a stopped or exited
-    /// box ended, and the provider and host each box runs on. `--all`
-    /// lists the boxes of every project
+    /// List this project's boxes
+    ///
+    /// The list has boxes in any state, the current project's first. The
+    /// table shows each box's name, state, type and entry, then its project
+    /// and the project's folder. The state of a stopped or exited box says
+    /// how it ended.
+    /// -o wide puts the id first, and adds every box's network, address,
+    /// provider, host, parent and last activity. --all lists the boxes of every
+    /// project.
     List(BoxListArgs),
-    /// Show one box: its id, name, type, parent, project, state, how it
-    /// ended, when it was created, its last activity and title, its address,
-    /// egress and ports, whether its spec is stored, the identity it runs
-    /// under, and its provider and host. `--network` shows
-    /// the box's effective network policy in its place
+    /// Show the details of one box
     ///
-    /// `Name origin` says where the box's name came from: `written` for a
-    /// name given with `--name` or the spec's `[box] name`, and `derived`
-    /// for a name Minimal made from the project's name and the entry's.
+    /// The first line gives the box's name, type and state, and how an
+    /// ended box ended. The lines below give its project and entry, when it
+    /// was created, the disk an ended box uses, its network and ports, its
+    /// parent and title, where its name came from, its identity and its id.
+    /// A detail the box does not have is left out. The commands that read
+    /// the box next follow. --network shows the box's network policy in
+    /// their place.
     ///
-    /// `Identity` is the per-box identity the box runs under. `none` means
-    /// the box has none, because this host is not enrolled with a Gatehouse.
-    /// `unknown` means the host reports an identity that this `min` does not
-    /// know.
+    /// Name says where the box's name came from: written for a name given
+    /// with --name or the spec's [box] name, and derived for a name Minimal
+    /// made from the project's name and the entry's.
+    ///
+    /// Identity is the per-box identity the box runs under. The value none
+    /// means the box has no identity, because this host is not enrolled
+    /// with a Gatehouse. The value unknown means the host reports an
+    /// identity that this min does not know.
     Show(BoxShowArgs),
-    /// Stop a running box and keep it: its record, its events and its
-    /// files stay until `min box rm` removes them. `--force` kills every
-    /// process in the box at once, with no grace period
-    Stop(BoxStopArgs),
-    /// Remove a stopped or exited box: its record, its events and its
-    /// files. A running box is refused unless `--force` is given, which
-    /// stops the box at once and then removes it
-    Rm(BoxRmArgs),
-    /// Stop a box that runs until it is stopped, if it runs, and start it
-    /// again from the settings it was created with. The box keeps its id,
-    /// its name and its files. A box that runs to completion cannot
-    /// restart: run it again with `min box run`
-    Restart(BoxRestartArgs),
-    /// Attach this terminal to a box's terminal. With no box named, attach
-    /// to this project's running box that has a terminal, else to its only
-    /// stopped or exited one, which starts again
-    Attach(BoxAttachArgs),
-    /// Start a stopped or exited box that has a terminal again, from the
-    /// spec it was created with, and attach this terminal to it. A box that
-    /// is not stopped or exited is refused. Attach to a running box with
-    /// `min box attach`
-    Resume(BoxResumeArgs),
-    /// Create a box from an entry of the project. A box with a terminal
-    /// attaches this terminal to it, unless `--detach` is given. Any other
-    /// box starts with no input, and the command prints its id and returns
-    Start(BoxStartArgs),
-    /// Create a box from an entry of the project, run it without a terminal
-    /// and exit with its exit code. This command's stdin, stdout and stderr
-    /// are the box's. `--detach` starts the box, prints its id and returns
+    /// Stop a running box and keep it
     ///
-    /// The box's network and egress come from `--network`, the egress flags
-    /// and the entry's `network` keys in minimal.toml, as for `min task
-    /// run`. This command's flags go before the entry's own arguments. A
-    /// network or egress flag after an entry argument is refused. An
-    /// argument that shares a flag's name goes after `--`.
+    /// The box's record, events and files stay until min box rm removes
+    /// them. --force kills every process in the box at once, with no grace
+    /// period. --exec stops one command and leaves the box running.
+    Stop(BoxStopArgs),
+    /// Remove a stopped or exited box
+    ///
+    /// min box rm removes the box's record, events and files. It refuses a
+    /// running box unless you give --force, which stops the box at once and
+    /// then removes it.
+    Rm(BoxRmArgs),
+    /// Stop a box and start it again with the same settings
+    ///
+    /// It works on a box that runs until it is stopped. min box restart
+    /// stops the box if it runs, then starts it from the settings it was
+    /// created with. The box keeps its id, its name and its files. A box
+    /// that runs to completion cannot restart. Run it again with min box
+    /// run.
+    Restart(BoxRestartArgs),
+    /// Open a terminal in a box
+    ///
+    /// With no box named, min attaches to this project's running box that
+    /// has a terminal. When none runs, it attaches to the project's only
+    /// stopped or exited box, which starts again. --exec attaches to a
+    /// command that min box exec -t started.
+    Attach(BoxAttachArgs),
+    /// Start a stopped box again, and attach this terminal to it unless --detach
+    ///
+    /// It works on a stopped or exited box that has a terminal. The box
+    /// starts from the spec it was created with. min refuses a box that is
+    /// not stopped or exited. To attach to a running box, use min box
+    /// attach. --detach starts the box and returns without attaching, and
+    /// needs no terminal. With --detach, a box that runs already is left as
+    /// it is.
+    Resume(BoxResumeArgs),
+    /// Create a box from an entry of minimal.toml
+    ///
+    /// With no minimal.toml, min uses a default session entry. When the box
+    /// has a terminal, min attaches this terminal to it, unless
+    /// you give --detach. Any other box starts with no input, and min prints
+    /// its id and returns.
+    Start(BoxStartArgs),
+    /// Run an entry and exit with its code
+    ///
+    /// The box runs without a terminal. This command's stdin, stdout and
+    /// stderr are the box's. --detach starts the box, prints its id and
+    /// returns.
+    ///
+    /// The box's network and egress come from --network, the egress flags
+    /// and the entry's network keys in minimal.toml, as for min task run.
+    /// This command's flags go before the entry's own arguments. min refuses
+    /// a network or egress flag after an entry argument. An entry argument
+    /// that has a flag's name goes after --.
     Run(BoxRunArgs),
-    /// Run a command in a running box and exit with the command's exit
-    /// code. `-t` gives the command a terminal, and `--detach` starts it
-    /// and returns its exec id
+    /// Run one command in a running box
+    ///
+    /// min box exec exits with the command's exit code. -t gives the command
+    /// a terminal. --detach starts the command and prints its exec id.
     Exec(BoxExecArgs),
-    /// Wait until a box ends and exit with its exit code. A box that ended
-    /// already returns at once. A box stopped by a signal exits with 128
-    /// plus the signal, and a box that ran past its own timeout with 124
+    /// Wait for a box to end and exit with its exit code
+    ///
+    /// For a box that ended already, min returns at once. A box stopped by
+    /// a signal gives exit code 128 plus the signal number. A box that ran
+    /// past its own timeout gives exit code 124.
     Wait(BoxWaitArgs),
-    /// Show what happened to a box: each event the daemon recorded for
-    /// it, such as its creation, each start and stop, each exec and its
-    /// exit, oldest first. A stopped or exited box keeps its events until
-    /// `min box rm` removes it
+    /// Show the events recorded for a box
+    ///
+    /// An event is a change to the box, such as its creation, each start and
+    /// stop, and each exec and its exit. The list runs oldest first. A
+    /// stopped or exited box keeps its events until min box rm removes it.
     Events(BoxEventsArgs),
-    /// Copy a file out of a box to this machine. A stopped or exited box
-    /// keeps its files, so a copy from it works too
+    /// Copy a file out of a box to this computer
+    ///
+    /// A stopped or exited box keeps its files, so a copy from it works too.
     Cp(BoxCpArgs),
-    /// Give a box a new name. The box keeps its id, its state and its
-    /// files. A name that a running box on the same host holds is refused
+    /// Give a box a new name
+    ///
+    /// The box keeps its id, its state and its files. min refuses a name
+    /// that a running box on the same host has.
     Rename(BoxRenameArgs),
-    /// Remove every stopped or exited box: its record, its events and its
-    /// files. A running box is never removed. `--older-than` and `--parent`
-    /// narrow what is removed. Off a terminal, `--yes` is required
+    /// Remove every stopped or exited box
+    ///
+    /// min box prune removes each box's record, events and files. It never
+    /// removes a running box. --older-than and --parent narrow what it
+    /// removes. Without a terminal, it needs --yes.
     Prune(BoxPruneArgs),
-    /// Show what a box printed, from its start. A stopped or exited box
-    /// keeps its output until `min box rm` removes it. `-f` keeps showing
-    /// new output until the box is removed or the command is interrupted.
-    /// `--exec` shows what one command that `min box exec` started printed
+    /// Show what a box printed
+    ///
+    /// The output starts from the box's start. A stopped or exited box
+    /// keeps its output until min box rm removes it. -f keeps showing new
+    /// output until the box is removed or you interrupt the command. --exec
+    /// shows what one command that min box exec started printed.
     Logs(BoxLogsExecArgs),
 }
 
-// BOX-155 (BCLI-012): `min session logs`, `min task logs` and
-// `min box logs`, each `<box> [-f]`, with one set of arguments.
+// Shared by `min session logs`, `min task logs` and `min box logs`.
 #[derive(Debug, Args)]
 pub struct BoxLogsArgs {
-    /// The box: its id, the start of its id, or its name, as `min box list`
-    /// prints them
+    /// The box: its name, its id or the start of its id
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
-    /// Show the output so far, then keep showing new output as the box
-    /// writes it, until the box is removed or the command is interrupted
+    /// Keep showing new output as the box writes it
+    ///
+    /// min shows the output so far, then each new line, until the box is
+    /// removed or you interrupt the command.
     #[arg(short = 'f', long)]
     pub follow: bool,
-    /// Write the box's own output byte for byte, with its terminal control
-    /// codes. Without `--raw`, the codes are removed from the output of a
-    /// box with a terminal when stdout is not a terminal. `--exec` output is
-    /// always written unchanged, so `--exec` does not take `--raw`
+    /// Write the box's output byte for byte, with its terminal codes
+    ///
+    /// Without --raw, min removes the terminal control codes from the
+    /// output of a box with a terminal when stdout is not a terminal.
     #[arg(long)]
     pub raw: bool,
 }
 
-// BCLI-012, BCLI-056: `min box logs <box> [-f | --exec <id>]`. Only the box
-// noun takes `--exec`, so `min session logs` and `min task logs` keep
-// `BoxLogsArgs` alone.
 #[derive(Debug, Args)]
 pub struct BoxLogsExecArgs {
     #[command(flatten)]
     pub logs: BoxLogsArgs,
-    /// Show what one command printed, by the exec id that `min box exec`
-    /// printed for it. The command can be running or ended
+    /// Show what one command printed, by its exec id
+    ///
+    /// The exec id is the one min box exec printed for the command. The
+    /// command can be running or ended. min always writes --exec output
+    /// unchanged, so --exec does not take --raw.
     #[arg(
         long = "exec",
         value_name = "EXEC_ID",
@@ -699,23 +1206,24 @@ pub struct BoxLogsExecArgs {
     pub exec: Option<String>,
 }
 
-// BOX-162 (BCLI-016): `min box events <box> | --parent <box> [-o jsonl] [--follow]`.
 #[derive(Debug, Args)]
 #[command(group(clap::ArgGroup::new("box_or_parent").required(true).args(["target", "parent"])))]
 pub struct BoxEventsArgs {
-    /// The box: its id, the start of its id, or its name, as `min box list`
-    /// prints them
+    /// The box: its name, its id or the start of its id
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: Option<String>,
-    /// Show the events of every child box of this box together, in time
-    /// order, each event naming its box
+    /// Show the events of every child box of this box
+    ///
+    /// The events come together in time order, and each one names its box.
     #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub parent: Option<String>,
     /// Write each event as one JSON object on its own line
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxEventsOutputFormat>,
-    /// Show the events so far, then keep showing new events as they
-    /// happen, until the box is removed or the command is interrupted
+    /// Keep showing new events as they happen
+    ///
+    /// min shows the events so far, then each new event, until the box is
+    /// removed or you interrupt the command.
     #[arg(short = 'f', long)]
     pub follow: bool,
 }
@@ -727,16 +1235,19 @@ pub enum BoxEventsOutputFormat {
     Jsonl,
 }
 
-// BOX-017 (BCLI-062): `min box cp <box>:<path> <local>`.
 #[derive(Debug, Args)]
 pub struct BoxCpArgs {
-    /// The file to copy, as `<box>:<path>`. `<box>` is the box's id, the
-    /// start of its id, or its name. A relative `<path>` is in the box's
-    /// home directory, and `/workbench/<path>` is in its copy of the project
+    /// The file to copy, as BOX:PATH
+    ///
+    /// BOX is the box's name, its id or the start of its id. A relative
+    /// PATH is in the box's home directory. /workbench/PATH is in the box's
+    /// copy of the project.
     #[arg(value_name = "BOX:PATH")]
     pub source: String,
-    /// Where to write the file on this machine. An existing directory
-    /// receives the file under its own name
+    /// Where to write the file on this computer
+    ///
+    /// When LOCAL is a directory that exists, the file goes in it under its
+    /// own name.
     #[arg(value_name = "LOCAL")]
     pub destination: PathBuf,
 }
@@ -749,22 +1260,42 @@ pub struct HostArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum HostCommand {
-    /// List the local hosts: each daemon on this machine that runs boxes,
-    /// with its provider and whether it is running
+    /// List the hosts on this computer, with their provider and state
+    ///
+    /// The state is running, stopped or not responding. Each named VM that
+    /// you start with --vm is a host of its own, such as dev.local-minvmd0.
     #[command(visible_alias = "ls")]
-    List,
-    /// Show one local host: its provider, whether it is running, the socket
-    /// `min` connects to and the daemon version
+    List(HostListArgs),
+    /// Show a host's provider, state, socket and daemon version
+    ///
+    /// The socket is the one that min connects to for this host.
     Show(HostShowArgs),
-    /// Stop each running box on a local host, then its daemon, and its VM
-    /// on a VM host
+    /// Stop every running box on a host, then its daemon
+    ///
+    /// min stops each box as min box stop does. On a VM host, the VM stops
+    /// with the daemon. A host that is not running stays as it is, and min
+    /// exits 0.
     Stop(HostStopArgs),
 }
 
-// BCLI-048: `min host show <host>`.
+#[derive(Debug, Args)]
+pub struct HostListArgs {
+    /// The format to write the hosts in (default: a table)
+    #[arg(short = 'o', long = "output", value_enum)]
+    pub output: Option<HostListOutputFormat>,
+}
+
+/// The rendering `min host list` writes, beside the table default.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum HostListOutputFormat {
+    /// One JSON array of `min/v1/host` objects, each with the host's name,
+    /// provider and state
+    Json,
+}
+
 #[derive(Debug, Args)]
 pub struct HostShowArgs {
-    /// The host, as `min host list` prints it (`local0`, `local-minvmd0`)
+    /// The host, as min host list prints it, such as local0 or local-minvmd0
     pub host: String,
     /// The format to write the host in (default: text)
     #[arg(short = 'o', long = "output", value_enum)]
@@ -779,13 +1310,14 @@ pub enum HostShowOutputFormat {
     Json,
 }
 
-// BCLI-049: `min host stop <host> [--force]`.
 #[derive(Debug, Args)]
 pub struct HostStopArgs {
-    /// The host, as `min host list` prints it (`local0`, `local-minvmd0`)
+    /// The host, as min host list prints it, such as local0 or local-minvmd0
     pub host: String,
-    /// Force-stop each box, and stop the daemon without waiting for it to
-    /// shut down cleanly. On a VM host, the VM is stopped from this machine
+    /// Force-stop each box, and stop the daemon without a clean shutdown
+    ///
+    /// On a VM host, min also stops the VM from this computer. It does this
+    /// even when the daemon or a box does not answer.
     #[arg(long, short, default_value_t = false)]
     pub force: bool,
 }
@@ -798,17 +1330,22 @@ pub struct ProviderArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ProviderCommand {
-    /// List the provider this command selects, with its hosts. `--all`
-    /// lists every local provider on this machine
+    /// List the provider that min uses, with its hosts
+    ///
+    /// On macOS, min always uses local-minvmd. On Linux, min uses
+    /// --provider, else MIN_PROVIDER, else the provider key in config.toml,
+    /// else the default for this computer. --all lists every provider on
+    /// this computer that has a host, and local-box when min runs inside a
+    /// box.
     #[command(visible_alias = "ls")]
     List(ProviderListArgs),
 }
 
-// BCLI-052: `min provider list [--all]`.
 #[derive(Debug, Args)]
 pub struct ProviderListArgs {
-    /// List every local provider on this machine, not only the one this
-    /// command selects
+    /// List every provider on this computer that has a host
+    ///
+    /// When min runs inside a box, the list has the local-box provider too.
     #[arg(long)]
     pub all: bool,
 }
@@ -821,16 +1358,23 @@ pub struct TypeArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum TypeCommand {
-    /// List the box types: the built-in types and the types this
-    /// project's minimal.toml defines, each with where it comes from
+    /// List the Box Types this project can use
+    ///
+    /// The list has the built-in types and each type in the [box_types]
+    /// table of minimal.toml. Each row shows where the type comes from and
+    /// the type it extends.
+    ///
+    /// To define a type, add a [box_types.<name>] table to minimal.toml,
+    /// with extends set to the type it builds on.
     #[command(visible_alias = "ls")]
     List(TypeListArgs),
-    /// Show one box type: the type it extends, and its defaults and
-    /// constraints, each with the type that sets it
+    /// Show the defaults and constraints of one Box Type
+    ///
+    /// The output names the type it extends. Each default and constraint
+    /// names the type that sets it.
     Show(TypeShowArgs),
 }
 
-// BCLI-019: `min type list [-o json|yaml|toml]`.
 #[derive(Debug, Default, Args)]
 pub struct TypeListArgs {
     /// Write the types in this format instead of a table
@@ -838,11 +1382,9 @@ pub struct TypeListArgs {
     pub output: Option<TypeOutputFormat>,
 }
 
-// BCLI-020: `min type show <name> [-o json|yaml|toml]`.
 #[derive(Debug, Args)]
 pub struct TypeShowArgs {
-    /// The type, as `min type list` prints it (`session`, `task`, or a
-    /// type of this project)
+    /// The Box Type, as min type list prints it, such as session or task
     pub name: String,
     /// Write the type in this format instead of text
     #[arg(short = 'o', long = "output", value_enum)]
@@ -852,271 +1394,334 @@ pub struct TypeShowArgs {
 /// The formats `min type list` and `min type show` write, beside text.
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum TypeOutputFormat {
-    /// JSON: one object for each type
+    /// One JSON object for each type
     Json,
-    /// YAML: one mapping for each type
+    /// One YAML mapping for each type
     Yaml,
-    /// TOML: one table for each type
+    /// One TOML table for each type
     Toml,
 }
 
-// BOX-158 (BCLI-001, BCLI-051): `min box list [--all] [-o json]`, and
-// BCLI-026's `--type <name>` and `--parent <box>`.
 #[derive(Debug, Args)]
 pub struct BoxListArgs {
-    /// List the boxes of every project, not only the boxes of the current
-    /// project
+    /// List the boxes of every project, not only this one
     #[arg(long)]
     pub all: bool,
-    /// List only the boxes of this type, such as `session` or `task`
+    /// List only the boxes of this Box Type, such as session or task
     #[arg(long = "type", value_name = "TYPE", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub box_type: Option<String>,
-    /// List only the child boxes of this box: its id, the start of its id,
-    /// or its name
+    /// List only the child boxes of this box
+    ///
+    /// Name the box by its name, its id or the start of its id.
     #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub parent: Option<String>,
-    /// Write the boxes as a JSON array, one object for each box, and
-    /// nothing else
+    /// Write the boxes as one JSON array. The same as `-o json`
+    #[arg(long, conflicts_with = "output")]
+    pub json: bool,
+    /// Write the list as JSON, or as a table with more columns
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
 }
 
-// BCLI-030: `min session list` and `min task list` are `min box list` for
-// one Box Type, so they take the flags of `min box list` except `--type`,
-// which the noun fixes.
+impl BoxListArgs {
+    /// The rendering asked for: `--json` is `-o json`.
+    #[must_use]
+    pub fn output(&self) -> Option<BoxListOutputFormat> {
+        if self.json {
+            Some(BoxListOutputFormat::Json)
+        } else {
+            self.output
+        }
+    }
+}
+
+// `min session list` and `min task list` take the flags of `min box list` except `--type`, which
+// the noun fixes.
 #[derive(Debug, Args)]
 pub struct TypedBoxListArgs {
-    /// List the boxes of every project, not only the boxes of the current
-    /// project
+    /// List the boxes of every project, not only this one
     #[arg(long)]
     pub all: bool,
-    /// List only the child boxes of this box: its id, the start of its id,
-    /// or its name
+    /// List only the child boxes of this box
+    ///
+    /// Name the box by its name, its id or the start of its id.
     #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub parent: Option<String>,
-    /// Write the boxes as a JSON array, one object for each box, and
-    /// nothing else
+    /// Write the boxes as one JSON array. The same as `-o json`
+    #[arg(long, conflicts_with = "output")]
+    pub json: bool,
+    /// Write the list as JSON, or as a table with more columns
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
+}
+
+impl From<TypedBoxListArgs> for BoxListArgs {
+    fn from(args: TypedBoxListArgs) -> Self {
+        Self {
+            all: args.all,
+            box_type: None,
+            parent: args.parent,
+            json: args.json,
+            output: args.output,
+        }
+    }
 }
 
 /// The rendering `min box list` writes, beside the table default.
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum BoxListOutputFormat {
-    /// One JSON array of box objects
+    /// A JSON array with one object for each box, and nothing else
     Json,
-    /// The table, with the PARENT, PROVIDER, HOST and LAST ACTIVITY columns
-    /// too
+    /// The table with the ID, NETWORK, ADDRESS, PROVIDER, HOST, PARENT and
+    /// LAST ACTIVITY columns added
     Wide,
 }
 
-// BOX-159 (BCLI-003): `min box show <box>`, and BCLI-025's `--network`.
 #[derive(Debug, Args)]
 pub struct BoxShowArgs {
-    /// The box: its id, the start of its id, or its name, as `min box list`
-    /// prints them
+    /// The box: its name, its id or the start of its id
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
-    /// Show the box's effective network policy in place of the box: the
-    /// ingress and egress rules in force, and the ports the box published
-    /// while it runs. With `-o json`, write it as one JSON document. `-o
-    /// yaml` is not available with this flag
+    /// Show the box's network policy instead of the box
+    ///
+    /// The policy is the ingress and egress rules in force, and the ports
+    /// the box published while it runs. With -o json, min writes it as one
+    /// JSON document. -o yaml does not work with --network.
     #[arg(long)]
     pub network: bool,
-    /// Write the box and its running commands in this format instead of
-    /// text. With `--network`, only `json` is available
-    // BCLI-025: `--network` takes `-o json`, and `cmd_box_show` refuses
-    // `-o yaml` with it as a usage error.
+    /// Write the box and its running commands as JSON or YAML
+    ///
+    /// With --network, only json works.
+    // `cmd_box_show` refuses `-o yaml` with `--network` as a usage error.
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxShowOutputFormat>,
 }
 
 /// The formats `min box show` writes, beside text.
-// BCLI-033: each format carries one `min/v1/box` object, its execs as
-// `min/v1/exec` objects.
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum BoxShowOutputFormat {
-    /// JSON: one object for the box
+    /// One JSON object for the box
     Json,
-    /// YAML: one mapping for the box
+    /// One YAML mapping for the box
     Yaml,
 }
 
-// BOX-013 (BCLI-059), BOX-151 (BCLI-055):
-// `min box stop <box> [--force | --exec <id>]`.
 #[derive(Debug, Args)]
 pub struct BoxStopArgs {
-    /// The box: its id, the start of its id, or its name, as `min box list`
-    /// prints them
+    /// The box: its name, its id or the start of its id
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
     /// Kill every process in the box at once, with no grace period
     #[arg(long)]
     pub force: bool,
-    /// Stop only one command, by the exec id that `min box exec` printed
-    /// for it. The box and its other commands keep running
+    /// Stop one command, by its exec id, and not the box
+    ///
+    /// The exec id is the one min box exec printed for the command. The box
+    /// and its other commands keep running.
     #[arg(long = "exec", value_name = "EXEC_ID", conflicts_with = "force")]
     pub exec: Option<String>,
 }
 
-// BOX-176 (BCLI-074): `min box restart <box>`.
 #[derive(Debug, Args)]
 pub struct BoxRestartArgs {
-    /// The box: its id, the start of its id, or its name, as `min box list`
-    /// prints them
+    /// The box: its name, its id or the start of its id
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
 }
 
-// BCLI-068: `min box attach [<box>] [--exec <id>]`.
 #[derive(Debug, Args)]
 pub struct BoxAttachArgs {
-    /// The box: its id, the start of its id, its name, or
-    /// provider/host/name, as `min box list` prints them. Omit it to attach
-    /// to this project's box
+    /// The box: its name, its id or the start of its id
+    ///
+    /// You can also name the box as provider/host/name. Omit it to attach
+    /// to this project's box.
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: Option<String>,
-    /// Attach to a command that `min box exec -t` started in the box, by the
-    /// exec id it printed. Needs a box
+    /// Attach to a command in the box, by its exec id
+    ///
+    /// The command is one that min box exec -t started, and the exec id is
+    /// the one it printed. --exec needs a box named.
     #[arg(long = "exec", value_name = "EXEC_ID", requires = "target")]
     pub exec: Option<String>,
 }
 
-// BCLI-007, BCLI-009: `min box resume <box>`.
 #[derive(Debug, Args)]
 pub struct BoxResumeArgs {
-    /// The box: its id, the start of its id, its name, or
-    /// provider/host/name, as `min box list` prints them
+    /// The box: its name, its id or the start of its id
+    ///
+    /// You can also name the box as provider/host/name.
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
+    /// Start the box and return without attaching
+    ///
+    /// min needs no terminal, and exits 0 once the box runs. A box that
+    /// runs already is left as it is, and min exits 0.
+    #[arg(long)]
+    pub detach: bool,
 }
 
-// BOX-019 (BCLI-060, BCLI-004): `min box rm <box> [--force]`.
 #[derive(Debug, Args)]
 pub struct BoxRmArgs {
-    /// The box: its id, the start of its id, or its name, as `min box list`
-    /// prints them
+    /// The box: its name, its id or the start of its id
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
-    /// Remove a running box too: stop it at once, then remove it
+    /// Remove a running box too, after stopping it at once
     #[arg(long)]
     pub force: bool,
 }
 
-// BCLI-013, BCLI-014, BCLI-057:
-// `min box wait <box> [--timeout <d>] [--exec <id>]`.
 #[derive(Debug, Args)]
 pub struct BoxWaitArgs {
-    /// The box: its id, the start of its id, or its name, as `min box list`
-    /// prints them
+    /// The box: its name, its id or the start of its id
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
-    /// Stop waiting after this long: a number of seconds, or a number
-    /// followed by s, m or h, such as 30s, 5m or 1h. The box keeps running,
-    /// and the command exits with code 124
+    /// Stop waiting after this long, and exit with code 124
+    ///
+    /// DURATION is a number of seconds, or a number followed by s, m or h,
+    /// such as 30s, 5m or 1h. The box keeps running.
     #[arg(long, value_name = "DURATION", value_parser = mfile::duration::parse_timeout_secs)]
     pub timeout: Option<u64>,
-    /// Wait for one command, by the exec id that `min box exec` printed for
-    /// it, and exit with that command's exit code. The command can be
-    /// running or ended
+    /// Wait for one command, by its exec id, and exit with its exit code
+    ///
+    /// The exec id is the one min box exec printed for the command. The
+    /// command can be running or ended.
     #[arg(long = "exec", value_name = "EXEC_ID")]
     pub exec: Option<String>,
-    /// When the box ends, write how it ended in this format on stdout
-    // BCLI-013, BCLI-033: one `min/v1/wait` object. An exec has no such
-    // object, so `--exec` refuses the flag.
+    /// Write how the box ended as JSON on stdout
+    // An exec has no `min/v1/wait` object, so `--exec` refuses the flag.
     #[arg(short = 'o', long = "output", value_enum, conflicts_with = "exec")]
     pub output: Option<BoxWaitOutputFormat>,
 }
 
 /// The formats `min box wait` writes, beside text.
-// BCLI-033: the format carries one `min/v1/wait` object.
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum BoxWaitOutputFormat {
-    /// JSON: one object that lists how the box ended
+    /// One JSON object that says how the box ended
     Json,
 }
 
-// BOX-149 (BCLI-053): `min box exec <box> [-t|--detach] [--timeout <d>] -- <cmd>`.
 #[derive(Debug, Args)]
 pub struct BoxExecArgs {
-    /// The box: its id, the start of its id, or its name, as `min box list`
-    /// prints them
+    /// The box: its name, its id or the start of its id
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
-    /// Give the command a terminal and connect this terminal to it. The
-    /// command's exec id is printed on stderr
+    /// Give the command a terminal and connect this terminal to it
+    ///
+    /// min prints the command's exec id on stderr.
     #[arg(short = 't', long = "tty", conflicts_with = "detach")]
     pub tty: bool,
-    /// Start the command and return at once. Only the command's exec id is
-    /// printed, on stdout
+    /// Start the command and return at once
+    ///
+    /// min prints only the command's exec id, on stdout.
     #[arg(long)]
     pub detach: bool,
-    /// Stop the command when it runs for longer than this: a number of
-    /// seconds, or a number followed by s, m or h, such as 30s, 5m or 1h.
-    /// The command then ends with exit code 124
+    /// Stop the command after this long, with exit code 124
+    ///
+    /// DURATION is a number of seconds, or a number followed by s, m or h,
+    /// such as 30s, 5m or 1h.
     #[arg(long, value_name = "DURATION", value_parser = mfile::duration::parse_timeout_secs)]
     pub timeout: Option<u64>,
-    /// The command and its arguments, after `--`. The command runs as these
-    /// words, with no shell
+    /// The command and its arguments, after --
+    ///
+    /// min runs these words as the command, with no shell.
     #[arg(last = true, required = true, num_args = 1.., value_name = "COMMAND")]
     pub command: Vec<String>,
 }
 
-/// Why `min box exec` ran no command in the box: `-t` without a terminal
-/// (exit 2), the box is not running or stopped before the command started
-/// (BOX-149, exit 2), its spec turns exec off (BOX-153, exit 5), or the
-/// box's network rules could not be applied to the command (NET-079, exit
-/// 5). `target` is the box as the user named it.
+/// Why `min box exec` ran no command in the box. `target` is the box as the user named it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoxExecRefusal {
     /// `-t` ran with a stdin that is not a terminal, so nothing started.
     /// Exit 2.
-    NoTerminal {
-        /// The box as the user named it.
-        target: String,
-    },
+    NoTerminal { target: String },
     /// The box is not running. Exit 2.
     NotRunning {
-        /// The box as the user named it.
         target: String,
         /// The box's state as its host names it, such as `stopped`.
         state: String,
+        /// The box is stopped or exited and has a terminal, so
+        /// `min box resume --detach` starts it.
+        resumable: bool,
+        /// How a box that ended with its run ended, from its host's
+        /// listing, for the person's text. `None` when the host did not
+        /// list it.
+        finished: Option<FinishedBox>,
     },
     /// The box's spec sets `[io] exec_enabled = false`. Exit 5.
-    ExecDisabled {
-        /// The box as the user named it.
-        target: String,
-    },
+    ExecDisabled { target: String },
     /// The box's spec cannot be read, so exec stays off. Exit 5.
-    SpecUnreadable {
-        /// The box as the user named it.
-        target: String,
-    },
+    SpecUnreadable { target: String },
     /// The box stopped after the exec reached it, before the command
     /// started. Exit 2.
     StoppedBeforeStart {
-        /// The box as the user named it.
         target: String,
+        /// The box is stopped or exited and has a terminal, so
+        /// `min box resume --detach` starts it.
+        resumable: bool,
     },
+    /// The box was removed before the command started, as the exec
+    /// raced its removal. Exit 4.
+    RemovedBeforeStart { target: String },
     /// The box's host could not apply the box's network rules to the
     /// command, so the command never started. Exit 5.
     NetworkRulesNotApplied {
-        /// The box as the user named it.
         target: String,
         /// The error the host met, as the daemon's injection reported it.
         cause: String,
     },
 }
 
+/// How a box that `min box exec` found not running ended, as its host
+/// lists it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FinishedBox {
+    /// The code its run exited with.
+    pub exit_code: Option<i32>,
+    /// The command that runs its entry again, such as `min box run fail`.
+    pub rerun: Option<String>,
+}
+
 impl BoxExecRefusal {
-    /// The exit code `min box exec` ends with on this refusal, from the
-    /// architecture's exit-code table: 2 for the state, 5 for the spec.
+    /// The person's text ([`crate::human_errors`]) for a box that ended
+    /// with its run: that it finished and how, then its output and the
+    /// command that runs its entry again. `None` for every other refusal,
+    /// which prints its `Display`.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        let Self::NotRunning {
+            target,
+            state,
+            resumable: false,
+            finished: Some(finished),
+        } = self
+        else {
+            return None;
+        };
+        if state != "exited" {
+            return None;
+        }
+        let shown = crate::human_errors::printable(target);
+        let how = match finished.exit_code {
+            Some(code) => format!("exited with code {code}"),
+            None => "exited".to_owned(),
+        };
+        let word = crate::cmd::shell_word(target);
+        let mut problem =
+            crate::human_output::Problem::new(format!("{shown} has finished ({how})."))
+                .then(format!("min box logs {word}"), "what it printed");
+        if let Some(rerun) = &finished.rerun {
+            problem = problem.then(rerun.clone(), "run it again");
+        }
+        Some(problem)
+    }
+
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::NoTerminal { .. } | Self::NotRunning { .. } | Self::StoppedBeforeStart { .. } => {
                 2
             }
+            // The box is gone: not found, as for a box `min box rm` removed.
+            Self::RemovedBeforeStart { .. } => 4,
             Self::ExecDisabled { .. }
             | Self::SpecUnreadable { .. }
             | Self::NetworkRulesNotApplied { .. } => 5,
@@ -1132,6 +1737,7 @@ impl BoxExecRefusal {
             Self::ExecDisabled { .. } => "exec disabled",
             Self::SpecUnreadable { .. } => "spec unreadable",
             Self::StoppedBeforeStart { .. } => "stopped before start",
+            Self::RemovedBeforeStart { .. } => "removed before start",
             Self::NetworkRulesNotApplied { .. } => "network rules not applied",
         }
     }
@@ -1146,11 +1752,18 @@ impl std::fmt::Display for BoxExecRefusal {
                  Stdin is not a terminal. Run `min box exec {target} -- <command>` \
                  without -t, or run it from a terminal."
             ),
-            // BOX-149, BCLI-053: the refusal names the box's state.
-            Self::NotRunning { target, state } => write!(
-                f,
-                "{target} is {state}. Only a running box can run a command."
-            ),
+            Self::NotRunning {
+                target,
+                state,
+                resumable,
+                ..
+            } => {
+                write!(
+                    f,
+                    "{target} is {state}. Only a running box can run a command."
+                )?;
+                write_resume_hint(f, target, *resumable)
+            }
             Self::ExecDisabled { target } => write!(
                 f,
                 "{target} does not allow exec (its spec sets [io] exec_enabled = false)."
@@ -1159,8 +1772,12 @@ impl std::fmt::Display for BoxExecRefusal {
                 f,
                 "{target} does not allow exec: its spec cannot be read, so exec stays off."
             ),
-            Self::StoppedBeforeStart { target } => {
-                write!(f, "{target} stopped before the command started.")
+            Self::StoppedBeforeStart { target, resumable } => {
+                write!(f, "{target} stopped before the command started.")?;
+                write_resume_hint(f, target, *resumable)
+            }
+            Self::RemovedBeforeStart { target } => {
+                write!(f, "{target} was removed before the command started.")
             }
             Self::NetworkRulesNotApplied { target, cause } => write!(
                 f,
@@ -1174,38 +1791,37 @@ impl std::fmt::Display for BoxExecRefusal {
 
 impl std::error::Error for BoxExecRefusal {}
 
-/// A refusal of `min box stop`, `min box logs` or `min box wait` with
-/// `--exec <id>` (BCLI-055, BCLI-056, BCLI-057): the text is not an exec
-/// id, or the box's host knows no exec of that id.
+fn write_resume_hint(
+    f: &mut std::fmt::Formatter<'_>,
+    target: &str,
+    resumable: bool,
+) -> std::fmt::Result {
+    if resumable {
+        write!(f, " Run `min box resume --detach {target}` to start it.")
+    } else {
+        Ok(())
+    }
+}
+
+/// A refusal of `min box stop`, `min box logs` or `min box wait` with `--exec <id>`: the text is
+/// not an exec id, or the box's host knows no exec of that id. `target` is the box as the user
+/// named it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoxExecIdRefusal {
     /// The text is not an exec id. Exit 2.
     NotAnId {
-        /// The box as the user named it.
         target: String,
         /// The exec id as the user typed it.
         exec_id: String,
     },
     /// The box has no exec of this id, running or ended. Exit 4.
-    Unknown {
-        /// The box as the user named it.
-        target: String,
-        /// The exec id.
-        exec_id: String,
-    },
+    Unknown { target: String, exec_id: String },
     /// The box's host has no running exec of this id, and the box's events
     /// record no end for one, so no exit code is known. Exit 4.
-    NoExitCode {
-        /// The box as the user named it.
-        target: String,
-        /// The exec id.
-        exec_id: String,
-    },
+    NoExitCode { target: String, exec_id: String },
 }
 
 impl BoxExecIdRefusal {
-    /// The exit code the command ends with: 2 for text that is not an exec
-    /// id, 4 for an exec that is not found.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         match self {
@@ -1248,10 +1864,7 @@ impl std::fmt::Display for BoxExecIdRefusal {
 
 impl std::error::Error for BoxExecIdRefusal {}
 
-/// A command in a box that ran past its own timeout and was stopped
-/// (BOX-149, BCLI-053). `min box exec` and the wait for an exec end with
-/// exit 124 on it, and a machine-mode run answers it with `code =
-/// "timeout"`.
+/// A command in a box that ran past its own timeout and was stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxExecTimedOut {
     message: String,
@@ -1262,7 +1875,6 @@ impl BoxExecTimedOut {
     /// The exit code, as `timeout(1)` gives it.
     pub const EXIT_CODE: u8 = 124;
 
-    /// The `code` of the machine-mode error object.
     pub const CODE: &'static str = "timeout";
 
     /// The command `min box exec` ran in `target` with `--timeout`, after
@@ -1277,6 +1889,20 @@ impl BoxExecTimedOut {
         }
     }
 
+    /// `min box exec` in `target` with `--timeout`, when the box's host did
+    /// not take the command within `secs` seconds. The command did
+    /// not start, so the text does not say it ran.
+    #[must_use]
+    pub fn unanswered(target: &str, secs: u64) -> Self {
+        Self {
+            message: format!(
+                "min stopped waiting for {target} after the command's timeout of {secs}s, \
+                 because the box's host did not answer."
+            ),
+            hint: format!("Run `min box show {target}` to see the box."),
+        }
+    }
+
     /// The exec `exec_id` in `target`, as a wait for it found it.
     #[must_use]
     pub fn waited(target: &str, exec_id: &str) -> Self {
@@ -1288,7 +1914,6 @@ impl BoxExecTimedOut {
         }
     }
 
-    /// The hint of the machine-mode error object.
     #[must_use]
     pub fn hint(&self) -> &str {
         &self.hint
@@ -1303,37 +1928,43 @@ impl std::fmt::Display for BoxExecTimedOut {
 
 impl std::error::Error for BoxExecTimedOut {}
 
-// BOX-010 (BCLI-058): `min box rename <box> <name>`.
 #[derive(Debug, Args)]
 pub struct BoxRenameArgs {
-    /// The box: its id, the start of its id, or its name, as `min box list`
-    /// prints them
+    /// The box: its name, its id or the start of its id
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
     /// The new name for the box
     pub new_name: String,
 }
 
-// BOX-021 (BCLI-061, BCLI-005, BCLI-006): `min box prune [--older-than <d>]
-// [--parent <box>] [--yes] [--dry-run]`.
 #[derive(Debug, Args)]
 pub struct BoxPruneArgs {
-    /// Remove only the boxes that stopped or exited at least this long ago.
-    /// Takes a whole number of days, hours, minutes or seconds, such as
-    /// `7d`, `12h`, `30m` or `90s`
+    /// Remove only the boxes that ended at least this long ago
+    ///
+    /// AGE is a whole number of days, hours, minutes or seconds, such as
+    /// 7d, 12h, 30m or 90s. A box ends when it stops or exits.
     #[arg(long, value_name = "AGE", value_parser = parse_box_age)]
     pub older_than: Option<std::time::Duration>,
-    /// Remove only the child boxes of this box: its id, the start of its
-    /// id, or its name
+    /// Remove only the child boxes of this box
+    ///
+    /// Name the box by its name, its id or the start of its id.
     #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub parent: Option<String>,
     /// Remove the boxes without asking first
     #[arg(long, short)]
     pub yes: bool,
-    /// List the boxes prune would remove and the disk each one holds, and
-    /// remove nothing
+    /// List what prune would remove, and remove nothing
+    ///
+    /// The list shows each box and the disk space it holds.
     #[arg(long)]
     pub dry_run: bool,
+    /// Also remove boxes that hold work, such as changed files or commits
+    /// not pushed to any remote
+    ///
+    /// Without it, prune keeps such a box, as `min box rm` does, and names
+    /// it with its work.
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// Parses the `--older-than` age of `min box prune`: a whole number with a
@@ -1356,24 +1987,28 @@ pub(crate) fn parse_box_age(arg: &str) -> Result<std::time::Duration, String> {
     Ok(std::time::Duration::from_secs(secs))
 }
 
-// BEP-042: `min box audit <box|self> | --parent <box|self> [-o jsonl] [--follow]`.
 #[derive(Debug, Args)]
 #[command(group(clap::ArgGroup::new("box_or_parent").required(true).args(["target", "parent"])))]
 pub struct BoxAuditArgs {
-    /// The box: its id, or its name. A name reads the running box of that
-    /// name, else the newest box created under it. `self` is the box this
-    /// command runs in
+    /// The box: its name, its id or self
+    ///
+    /// A name reads the running box of that name, else the newest box
+    /// created under it. self is the box this command runs in.
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: Option<String>,
-    /// Show the records of every child box of this box (an id, a name or
-    /// `self`) together, each record naming its box
+    /// Show the records of every child box of this box
+    ///
+    /// Name the box by its name, its id or self. The records come together,
+    /// and each one names its box.
     #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub parent: Option<String>,
     /// Write each record as one JSON line, as the proxy wrote it
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxAuditOutputFormat>,
-    /// Show the records so far, then keep showing new records as the proxy
-    /// writes them, until interrupted
+    /// Keep showing new records as the proxy writes them
+    ///
+    /// min shows the records so far, then each new record, until you
+    /// interrupt the command.
     #[arg(long)]
     pub follow: bool,
 }
@@ -1385,18 +2020,19 @@ pub enum BoxAuditOutputFormat {
     Jsonl,
 }
 
-// BCLI-021, BCLI-022, BCLI-023 and BEP-038:
-// `min box spec [<entry>|<box>] [-o toml|json|yaml]`, with the override
-// flags of `min box start`. The project form keeps only `--network`.
+// Takes the override flags of `min box start`. The project form keeps only `--network`.
 #[derive(Debug, Args)]
 pub struct BoxSpecArgs {
-    /// An entry of the project's minimal.toml, else a box: its id, the
-    /// start of its id, or its name, as `min box list` prints them. With
-    /// none, show the project's proxy rows. Use --repo-dir to name another
-    /// project
+    /// An entry of minimal.toml, else a box
+    ///
+    /// min looks for an entry of this name first. Else it takes a box by its
+    /// name, its id or the start of its id. With neither, min shows the
+    /// project's proxy rows. Use --repo-dir to name another project.
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: Option<String>,
-    /// The format of an entry's or a box's spec (default: toml)
+    /// Write the spec as TOML, JSON or YAML
+    ///
+    /// Without the flag, min writes TOML.
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxSpecOutputFormat>,
     #[command(flatten)]
@@ -1423,15 +2059,23 @@ pub struct LoadoutArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum LoadoutCommand {
-    /// List loadouts from the user's config directory
+    /// List your loadouts
+    ///
+    /// Each row shows a loadout's name and description, and how many
+    /// packages, variables and attachments it adds. A * marks each loadout
+    /// that the default_loadouts key of the [loadouts] table in config.toml
+    /// lists. When a loadout does not load, min prints its
+    /// error on stderr, lists the other loadouts and exits with an error.
     #[command(visible_alias = "ls")]
     List(LoadoutListArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct LoadoutListArgs {
-    /// Override the loadouts directory (default:
-    /// `<config>/minimal/loadouts` per platform, e.g. `~/.config/minimal/loadouts` on Linux)
+    /// Read the loadouts from this directory
+    ///
+    /// The default is the loadouts directory in CONFIG/minimal. CONFIG is
+    /// the --config-dir directory, else $XDG_CONFIG_HOME, else ~/.config.
     #[arg(long)]
     pub dir: Option<PathBuf>,
 }
@@ -1443,198 +2087,142 @@ pub struct TaskArgs {
 }
 
 #[derive(Debug, Subcommand)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value per run, parsed once from the command line"
+)]
 pub enum TaskCommand {
-    /// Run a declared task in a task box
+    /// Run a task of minimal.toml in a new box
     ///
-    /// Creates a box for the project (named `<task>-<n>`), uploads the
-    /// project like `min session start`, runs the task inside it, and
-    /// exits with the task's exit code.
+    /// min task run creates a box, puts the project in it and runs the task
+    /// there. It exits with the task's exit code. --detach starts the box,
+    /// prints its id and returns.
     ///
-    /// The task runs without a terminal. A piped or redirected stdin goes to
-    /// the task, and the task reads EOF when that input ends. The task's
-    /// stdout is this command's stdout, and this command prints its own
-    /// lines on stderr, beside the task's stderr. So
-    /// `cat q.sql | min task run query > out.csv` gives the task q.sql and
+    /// The task runs without a terminal. Piped or redirected input goes to
+    /// the task, and the task reads end of file when that input ends. The
+    /// task's stdout is this command's stdout. min prints its own lines on
+    /// stderr, beside the task's stderr. So
+    /// cat q.sql | min task run query > out.csv gives the task q.sql and
     /// writes only the task's output to out.csv.
-    /// `--detach` starts the box, prints its id and returns.
     ///
-    /// When the task ends, the box stays with its exit code: see it with
-    /// `min box show <task>-<n>` and remove it with `min box rm <task>-<n>`.
-    /// Ctrl-C stops the box as `min box stop` does, the box stays, and this
-    /// command exits 130. For a task declared with `interactive = true`,
-    /// Ctrl-C destroys its box instead. Use `min session attach` for
-    /// interactive work.
+    /// When the task ends, its box stays with the task's exit code. min
+    /// task list shows the box, and min task rm removes it. Ctrl-C stops the
+    /// box as min box stop does. The box stays, and min exits with code 130.
+    /// For interactive work, start a session box with min session start.
     ///
-    /// The box's network mode is `--network`, else the `network.mode`
-    /// minimal.toml declares for the task, else host_ip. Its egress rules
-    /// are the `network.egress` keys minimal.toml declares for the task, in
-    /// `[defaults]`, `[defaults.task]` or the task's own entry.
-    /// `--allow-subnets`, `--allow-dns-hosts` and `--deny-subnets` add to
-    /// the file's lists, and `--allow-protocols` replaces its list.
-    /// `--deny-all-egress` drops the file's `allow_subnets` and
-    /// `allow_dns_hosts`, and cannot be combined with `--allow-subnets` or
-    /// `--allow-dns-hosts`. On a host that runs boxes in a VM, which every
-    /// macOS host is, `own_ip` is refused.
+    /// The box's network mode comes from --network, else the network.mode
+    /// that minimal.toml declares for the task, else host_ip. Its egress
+    /// rules are the network.egress keys that minimal.toml declares in
+    /// [defaults], [defaults.task] or the task's own entry.
+    /// --allow-subnets, --allow-dns-hosts, --allow-service and
+    /// --deny-subnets add to the file's lists. --allow-protocols replaces its list. --deny-all-egress
+    /// drops the file's allow_subnets and allow_dns_hosts.
     ///
-    /// This command's flags go before the task's own arguments. A network
-    /// or egress flag after a task argument is refused. A task argument
-    /// that shares a flag's name goes after `--`.
-    Run(TaskRunArgs),
-    // BCLI-015, BCLI-030: `min box list`, filtered to task boxes.
-    /// List the task boxes of the current project, in any state, as
-    /// `min box list` lists boxes. A task that ended shows its exit code,
-    /// as `exited (exit 3)`, until `min box prune` removes it. `--all`
-    /// lists the tasks of every project
+    /// This command's flags go before the task's own arguments. min refuses
+    /// a network or egress flag after a task argument. A task argument that
+    /// has a flag's name goes after --.
+    #[command(mut_arg("entry", |arg| arg.value_name("TASK").help("The task of minimal.toml to run")))]
+    #[command(mut_arg("detach", |arg| arg.long_help(
+        "Start the box, print its id and return\n\nThe task gets no input."
+    )))]
+    #[command(mut_arg("args", |arg| arg.help("Arguments for the task, passed to the args it declares")))]
+    Run(BoxRunArgs),
+    /// List this project's task boxes
+    ///
+    /// The list has task boxes in any state, in the table that min box list
+    /// prints. A task that ended shows its exit code, such as exited (exit
+    /// 3), until min task rm or min box prune removes its box. --all lists
+    /// the task boxes of every project.
     List(TypedBoxListArgs),
-    /// Show what a task printed, from its start. `-f` keeps showing new
-    /// output until the task's box is removed or the command is interrupted
-    Logs(BoxLogsArgs),
-    // BCLI-030: `min box stop`, filtered to task boxes.
-    /// Stop a running task box and keep it, as `min box stop` does.
-    /// `--force` kills every process in the box at once, with no grace
-    /// period
+    /// Show what a task printed
+    ///
+    /// min shows the output from the moment the box started. -f keeps showing new output
+    /// until the box is removed or you interrupt the command.
+    // Its completion offers task boxes only.
+    #[command(mut_arg("target", |arg| arg.add(completion::task_box_completer())))]
+    Logs(BoxLogsExecArgs),
+    /// Stop a running task box and keep it
+    ///
+    /// It works as min box stop does. --force kills every process in the
+    /// box at once, with no grace period.
     Stop(BoxStopArgs),
-    // BCLI-030: `min box rm`, filtered to task boxes.
-    /// Remove a stopped or exited task box, as `min box rm` does. A running
-    /// box is refused unless `--force` is given
+    /// Remove a stopped or exited task box
+    ///
+    /// It works as min box rm does. min refuses a running box unless you
+    /// give --force.
     Rm(BoxRmArgs),
 }
 
-// BCLI-069: `--name` is the requested name of the run's box, in place of
-// the task's `[box] name`.
-#[derive(Debug, Args)]
-pub struct TaskRunArgs {
-    /// Name of a task declared in the project's minimal.toml
-    pub task: String,
-    /// Name the box. This replaces the `[box] name` in minimal.toml
-    #[arg(long)]
-    pub name: Option<String>,
-    // BCLI-042: no `--path`. The global `-C <dir>` names the project.
-    // The same values and parser as `min session activate --network`, with
-    // help worded for a task box. With no flag, the box takes the task's
-    // `network.mode` from minimal.toml, else `NETWORK_DEFAULT`.
-    #[arg(
-        long,
-        value_name = NETWORK_VALUE_NAME,
-        value_parser = parse_network_mode,
-        help = TASK_NETWORK_HELP,
-        long_help = TASK_NETWORK_LONG_HELP
-    )]
-    pub network: Option<CliNetworkMode>,
-    #[command(flatten)]
-    pub egress: EgressArgs,
-    #[command(flatten)]
-    pub other: BoxOverrideArgs,
-    /// Start the box, print its id and return. The task gets no input.
-    #[arg(long)]
-    pub detach: bool,
-    /// Arguments to the task, passed through to its declared `args`.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
-    pub args: Vec<String>,
-}
-
-// BCLI-010, BCLI-035, BCLI-069, BCLI-070:
-// `min box run <entry> [--name <name>] [--detach] [-- <args>…]`.
 #[derive(Debug, Args)]
 pub struct BoxRunArgs {
-    /// Name of an entry declared in the project's minimal.toml: a task
+    /// The entry of minimal.toml to run
     pub entry: String,
-    /// Name the box. This replaces the `[box] name` in minimal.toml
+    /// Name the box, in place of the [box] name in minimal.toml
     #[arg(long)]
     pub name: Option<String>,
-    // BCLI-026: no `--path`. The global `-C <dir>` names the project.
-    /// Start the box, print its id and return. The box gets no input
+    /// Start the box, print its id and return
+    ///
+    /// The box gets no input.
     #[arg(long)]
     pub detach: bool,
-    // `min task run`'s network flags, from the same definitions: both verbs
-    // run a declared task through one run path.
-    #[arg(
-        long,
-        value_name = NETWORK_VALUE_NAME,
-        value_parser = parse_network_mode,
-        help = TASK_NETWORK_HELP,
-        long_help = TASK_NETWORK_LONG_HELP
-    )]
-    pub network: Option<CliNetworkMode>,
     #[command(flatten)]
-    pub egress: EgressArgs,
-    #[command(flatten)]
-    pub other: BoxOverrideArgs,
-    /// Arguments to the entry, passed through to its declared `args`
+    pub overrides: StartOverrideArgs,
+    /// Arguments for the entry, passed to the args it declares
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
     pub args: Vec<String>,
 }
 
-// BCLI-029, BCLI-069, BCLI-070, BCLI-072, and the override flags of
-// BCLI-024 and BCLI-073:
-// `min box start [<entry>] [--name <name>] [--detach]`.
 #[derive(Debug, Args)]
 pub struct BoxStartArgs {
-    /// Name of an entry declared in the project's minimal.toml. With none,
-    /// the entry named `default`, else the project's only entry
+    /// The entry of minimal.toml to create the box from
+    ///
+    /// With no entry named, min uses the entry named default. A project
+    /// with no session entry and no entry named default gets a default
+    /// session entry, and min uses that. Else min uses the project's only
+    /// entry.
     pub entry: Option<String>,
-    /// Name the box. This replaces the `[box] name` in minimal.toml
+    /// Name the box, in place of the [box] name in minimal.toml
     #[arg(long)]
     pub name: Option<String>,
-    /// Create the box, print its id and return. This terminal is not
-    /// attached to the box
+    /// Create the box, print its id and return
+    ///
+    /// min does not attach this terminal to the box.
     #[arg(long)]
     pub detach: bool,
     #[command(flatten)]
     pub overrides: StartOverrideArgs,
 }
 
-// BCLI-029, BCLI-069, BCLI-070, BCLI-071, and the override flags of
-// BCLI-024 and BCLI-073:
-// `min session start [<entry>] [--name <name>] [--detach]`.
-#[derive(Debug, Args)]
-pub struct SessionStartArgs {
-    /// Name of a session entry declared in the project's minimal.toml. With
-    /// none, the session entry named `default`, else the project's only
-    /// session entry
-    pub entry: Option<String>,
-    /// Name the box. This replaces the `[box] name` in minimal.toml
-    #[arg(long)]
-    pub name: Option<String>,
-    /// Create the box, print its id and return. This terminal is not
-    /// attached to the box
-    #[arg(long)]
-    pub detach: bool,
-    #[command(flatten)]
-    pub overrides: StartOverrideArgs,
-}
-
-// The override flags of `min box start` and `min session start` (BCLI-024,
-// BCLI-073). Each `[network]` flag replaces or adds to the key it names, in
-// the command-line layer that applies last. The egress flags are the ones
-// `min session activate` and `min task run` take, from the same definition.
+// Each `[network]` flag replaces or adds to the key it names, in the command-line layer that
+// applies last.
 //
-// Deliberately NOT a doc comment: clap propagates a flattened struct's doc
-// comment into the parent command's long_about.
+// Not a doc comment: clap propagates a flattened struct's doc comment into the parent command's
+// long_about.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
 pub struct StartOverrideArgs {
     #[arg(
         long,
         value_name = NETWORK_VALUE_NAME,
         value_parser = parse_network_mode,
-        help = START_NETWORK_HELP,
-        long_help = START_NETWORK_LONG_HELP
+        help = BOX_NETWORK_HELP,
+        long_help = BOX_NETWORK_LONG_HELP
     )]
     pub network: Option<CliNetworkMode>,
-    /// Publish a port of the box: `EXT:INT[/PROTO]`, with PROTO `tcp` or
-    /// `udp` (default `tcp`). Repeatable. Each use adds one port mapping to
-    /// the box's `network.ingress`. Requires `--network own_ip`. A task
-    /// entry does not take it
+    /// Publish a port of the box, as EXT:INT[/PROTO]
+    ///
+    /// PROTO is tcp or udp, and the default is tcp. Repeat the flag for more
+    /// ports. Each one adds a port mapping to the box's network.ingress.
+    /// --ingress needs --network own_ip.
     #[arg(long = "ingress", value_name = "EXT:INT[/PROTO]")]
     pub ingress: Vec<String>,
     #[command(flatten)]
     pub egress: EgressArgs,
-    /// Apply the named loadout from `<config>/minimal/loadouts/<NAME>.toml`.
-    /// Repeatable. With any `--loadout`, the client config's
-    /// `[loadouts].default_loadouts` are not applied. A task entry does not
-    /// take it
-    // BCLI-075: `--no-loadouts` with `--loadout` is a usage error, exit 2.
-    // The conflict is declared here because the run verbs take
+    /// Apply the loadout of this name
+    ///
+    /// min reads the loadout from CONFIG/minimal/loadouts/NAME.toml.
+    /// Repeat the flag for more loadouts. With any --loadout, min does not
+    /// apply the default_loadouts in the [loadouts] table of config.toml.
+    // The conflict with `--no-loadouts` is declared here because the run verbs take
     // `--no-loadouts` and no `--loadout`.
     #[arg(long = "loadout", value_name = "NAME", conflicts_with = "no_loadouts")]
     pub loadout: Vec<String>,
@@ -1642,31 +2230,30 @@ pub struct StartOverrideArgs {
     pub other: BoxOverrideArgs,
 }
 
-// The override flags that `min box start`, `min session start`, `min task
-// run` and `min box run` take beside `--network` and the egress flags, as
-// `min session activate` takes them (BCLI-024, BCLI-075, BCLI-076). They
-// are the rest of activate's `[network]` flags, `--no-loadouts` and
-// `--no-hooks`.
+// The override flags that `min box start`, `min session start`, `min task run` and `min box run`
+// take beside `--network` and the egress flags.
 //
-// Deliberately NOT a doc comment: clap propagates a flattened struct's doc
-// comment into the parent command's long_about.
+// Not a doc comment: clap propagates a flattened struct's doc comment into the parent command's
+// long_about.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
 pub struct BoxOverrideArgs {
-    /// How the box's requests to publish a port while it runs are decided:
-    /// `allow` publishes a port the box asks for with `min net expose` or
-    /// listens on inside `--dynamic-range`, `ask` puts each request to the
-    /// person attached to the box, and `deny`, the same as leaving the flag
-    /// unset, refuses every request. Sets the box's
-    /// `network.dynamic_ingress`. Requires `--network own_ip`.
+    /// Choose how min answers the box's requests to publish a port
+    ///
+    /// allow publishes a port that the box asks for with min net expose, or
+    /// that it listens on inside --dynamic-range. ask puts each request to
+    /// the person attached to the box. deny refuses every request, and is
+    /// the same as no flag. The flag sets the box's network.dynamic_ingress.
+    /// It needs --network own_ip.
     #[arg(
         long = "dynamic-ingress",
         value_name = "allow|ask|deny",
         value_parser = parse_dynamic_ingress_mode
     )]
     pub dynamic_ingress: Option<boxes::DynamicIngress>,
-    /// Port range `LO-HI`, both ends included, in which
-    /// `--dynamic-ingress allow` accepts requests, e.g. `8000-8443`. A
-    /// request outside it is refused. Requires `--dynamic-ingress`.
+    /// The ports that --dynamic-ingress allow accepts, as LO-HI
+    ///
+    /// The range includes both ends, as in 8000-8443. min refuses a request
+    /// outside it. The flag needs --dynamic-ingress.
     #[arg(
         long = "dynamic-range",
         value_name = "LO-HI",
@@ -1674,175 +2261,122 @@ pub struct BoxOverrideArgs {
         requires = "dynamic_ingress"
     )]
     pub dynamic_range: Option<(u16, u16)>,
-    /// Let the box reach the Box Egress Proxy, whatever its
-    /// `--allow-*`/`--deny-*` rules say. Without this flag, everything the
-    /// box sends to the proxy's address is dropped, unless minimal.toml
-    /// grants the box a secret through the proxy. Takes effect with
-    /// `--network own_ip`, and with `--network host_ip` on a host that runs
-    /// boxes in a VM.
+    /// Let the box reach the Box Egress Proxy whatever its egress rules say
+    ///
+    /// Without this flag, the box's network rules drop everything the box
+    /// sends to the proxy's address, unless minimal.toml grants the box a
+    /// secret through the proxy. The flag takes effect with --network
+    /// own_ip, and with --network host_ip on a host that runs boxes in a
+    /// VM.
     #[arg(long)]
     pub credentialed_upstream: bool,
-    /// Whether the box can send UDP to port 443, the traffic of HTTP/3.
-    /// `block` always blocks it, and `allow` always allows it. `auto`, the
-    /// same as leaving the flag unset, blocks it only when the box has a
-    /// credentialed upstream. Sets the box's `network.quic443`, in place of
-    /// the value in minimal.toml.
+    /// Choose whether the box can send UDP to port 443, which HTTP/3 uses
+    ///
+    /// With block, the box never sends it. With allow, it always can. With
+    /// auto, min blocks it only when the box has a credentialed upstream,
+    /// and auto is the same as no flag.
+    /// The flag sets the box's network.quic443, in place of the value in
+    /// minimal.toml.
     #[arg(
         long = "quic443",
         value_name = "auto|block|allow",
         value_parser = parse_quic443
     )]
     pub quic443: Option<boxes::core::bep::Quic443>,
-    /// Add this VPN network name to the box's `network.vpn_network_names`.
-    /// Repeatable. The box keeps the names, but this version of minimald
-    /// does not connect the box to a VPN.
+    /// Add a VPN network name to the box's network.vpn_network_names
+    ///
+    /// Repeat the flag for more names. The box keeps the names, but this
+    /// version of minimald does not connect the box to a VPN.
     #[arg(long = "vpn-network-names", value_name = "NAME")]
     pub vpn_network_names: Vec<String>,
-    /// Apply no loadouts, and not the client config's
-    /// `[loadouts].default_loadouts` either
+    /// Apply no loadouts, not even the default ones
+    ///
+    /// min does not apply the default_loadouts in the [loadouts] table of
+    /// config.toml either.
     #[arg(long)]
     pub no_loadouts: bool,
-    /// Run none of the box's lifecycle hooks, from the loadouts or from
-    /// minimal.toml. The choice is kept with the box, so it also holds
-    /// when the box is attached or detached, and when it ends
+    /// Run none of the box's lifecycle hooks
+    ///
+    /// min skips the hooks from the loadouts and from minimal.toml. The box
+    /// keeps this choice, so it also holds when the box is attached or
+    /// detached, and when it ends.
     #[arg(long)]
     pub no_hooks: bool,
 }
 
-/// WireGuard mesh subcommands for authenticated remote PTask access (UC7 /
-/// UC2b). The mesh lets a laptop, or another host's PTasks, reach this host's
-/// PTasks over an encrypted tunnel.
-#[cfg(feature = "remote-access")]
-#[derive(Debug, Args)]
-pub struct MeshArgs {
-    #[command(subcommand)]
-    pub command: MeshCommand,
-}
-
-#[cfg(feature = "remote-access")]
-#[derive(Debug, Subcommand)]
-pub enum MeshCommand {
-    /// Enrol this machine into a remote minimald's WireGuard mesh
-    ///
-    /// v1 uses manual key exchange: this records the target and prints the
-    /// steps to swap public keys. Once enrolled you can reach the remote
-    /// host's own-IP PTasks by their switch IPs over the tunnel.
-    ///
-    /// Example:
-    ///
-    ///   min mesh join mesh.example.com:51820
-    #[command(verbatim_doc_comment)]
-    Join(MeshJoinArgs),
-    /// Leave the WireGuard mesh and drop this machine's local enrolment
-    ///
-    /// Removes the local enrolment record written by `min mesh join`.
-    /// Peer entries on the remote minimald must be removed there (manual v1).
-    ///
-    /// Example:
-    ///
-    ///   min mesh leave
-    #[command(verbatim_doc_comment)]
-    Leave,
-    /// Show this minimald's mesh status: public key, advertised subnets, peers
-    ///
-    /// Queries the local minimald for its WireGuard public key, the switch
-    /// subnets it advertises to the mesh, and each peer's last handshake.
-    ///
-    /// Example:
-    ///
-    ///   min mesh status
-    #[command(verbatim_doc_comment)]
-    Status,
-}
-
-#[cfg(feature = "remote-access")]
-#[derive(Debug, Args)]
-pub struct MeshJoinArgs {
-    /// Address of the remote minimald exposing the mesh (`host:port`)
-    pub address: String,
-}
-
-// Shared arguments for all subcommands.
+// The `Default` value is the no-flags invocation, which a bare `min <cmd>` resolves to and the
+// `git-remote-min` helper mode uses.
 //
-// The `Default` value is the no-flags invocation (no overrides, native
-// backend) — what a bare `min <cmd>` resolves to, and what indirect
-// entrypoints like the `git-remote-min` helper mode (which git invokes
-// without any of our flags) use.
-//
-// Deliberately NOT a doc comment: clap propagates a flattened struct's doc
-// comment into the parent command's long_about, which would replace the
-// top-level `min --help` description with this text.
+// Not a doc comment: clap propagates a flattened struct's doc comment into the parent command's
+// long_about, which would replace the top-level `min --help` description with this text.
 #[derive(Debug, Default, Clone, Args)]
+#[command(next_help_heading = "Global options")]
 pub struct GlobalArgs {
-    /// Use the given directory as the repository root, instead of the current
-    /// working directory.
-    #[arg(long, short = 'C', global = true)]
+    /// Use DIR as the project
+    ///
+    /// min takes this directory as the project root and does not look in
+    /// the directories above it. Without the flag, min looks for the
+    /// project from the current directory up.
+    #[arg(long, short = 'C', global = true, value_name = "DIR")]
     pub repo_dir: Option<PathBuf>,
-    /// Override the base directory for minimal's state (default: platform
-    /// state dir).
-    ///
-    /// The session store, provider instances, and other on-disk state live
-    /// under `<minimal_dir>/`. Defaults to `$XDG_STATE_HOME/minimal` on Linux
-    /// (or `$HOME/.local/state/minimal` when that's unset); macOS also uses
-    /// `$HOME/.local/state/minimal`.
-    #[arg(long, global = true)]
+    // Left out of every help, as min dirs --help documents it, but not
+    // hidden: clap_complete offers a hidden option only to a typed prefix.
+    #[arg(
+        long,
+        global = true,
+        value_name = "DIR",
+        hide_short_help = true,
+        hide_long_help = true
+    )]
     pub minimal_dir: Option<PathBuf>,
-    /// Override the user config directory (default: platform config dir).
-    ///
-    /// Everything under `<config_dir>/minimal/` (config.toml, loadouts/,
-    /// ...) is resolved relative to this. Defaults to the platform's config
-    /// dir — `$XDG_CONFIG_HOME` on Linux (or `$HOME/.config` when
-    /// that's unset). macOS uses `$HOME/.config` for consistency with
-    /// state and cache dirs, not `~/Library/Application Support`.
-    #[arg(long, global = true)]
+    // Left out of every help, as min dirs --help documents it, but not
+    // hidden: clap_complete offers a hidden option only to a typed prefix.
+    #[arg(
+        long,
+        global = true,
+        value_name = "DIR",
+        hide_short_help = true,
+        hide_long_help = true
+    )]
     pub config_dir: Option<PathBuf>,
-    /// Select the daemon backend that hosts sessions.
-    ///
-    /// On Linux, `local` runs minimald on the host and `local-minvmd` runs it
-    /// inside the minvmd microVM. Without this flag, `min` uses
-    /// `MIN_PROVIDER`, then the `provider` key of config.toml, then
-    /// `local-minvmd` where /dev/kvm opens for you and `local` where it does
-    /// not. No effect on macOS, where minvmd is the only backend. `min
-    /// provider list --all` lists the providers on this machine.
-    #[arg(long, global = true, value_name = "PROVIDER")]
+    /// One of: local, local-minvmd
+    #[arg(
+        long,
+        global = true,
+        value_name = "NAME",
+        hide_possible_values = true,
+        value_parser = provider_value_parser()
+    )]
     pub provider: Option<Provider>,
-    /// Skip interactive prompts that need a terminal.
-    ///
-    /// Affects e.g. the session picker shown by `min session attach` with no
-    /// session argument. When a choice is ambiguous, the command errors with a
-    /// list of candidates instead of opening a picker. Implied when
-    /// stdin/stdout is not a terminal.
-    #[arg(long, global = true, default_value_t = false)]
-    pub no_input: bool,
-    /// Talk to this named minvmd VM instead of the default one.
-    ///
-    /// A named VM keeps its own state directory, socket, and in-VM daemon
-    /// under a per-name subdirectory of the provider dir, so several VMs can
-    /// run side by side on one host. Refused on the native `local`
-    /// backend, which hosts no VMs — named VMs need
-    /// `--provider local-minvmd` — and no effect on the default VM's paths
-    /// when the name is `default` or omitted.
+    /// Use this named minvmd VM
     #[arg(long, global = true, value_name = "NAME")]
     pub vm: Option<String>,
+    /// Fail instead of asking
+    ///
+    /// When a command needs you to pick, it prints the choices and fails
+    /// instead of opening a picker. min session attach does this when you
+    /// name no box and more than one box fits. min acts as if you gave this
+    /// flag when stdin or stdout is not a terminal.
+    #[arg(long, global = true, default_value_t = false)]
+    pub no_input: bool,
+    /// Print the detail lines of a start
+    ///
+    /// A box start then also prints the loadouts it applies, the box's
+    /// registration with the VM host and the state of the DNS service.
+    /// min box prune --dry-run lists every box it would remove.
+    #[arg(long, short = 'v', global = true, default_value_t = false)]
+    pub verbose: bool,
 }
 
 impl GlobalArgs {
-    /// Whether the minvmd microVM backend (DM1) is selected: by
-    /// `--provider local-minvmd`, or by the default a flagless command
-    /// resolves at dispatch ([`crate::hosts::resolve_default_provider`]).
+    /// Whether `--provider local-minvmd` is selected, by the flag or by the default a flagless
+    /// command resolves at dispatch ([`crate::hosts::resolve_default_provider`]).
     pub fn use_minvmd(&self) -> bool {
         matches!(self.provider, Some(Provider::LocalMinvmd))
     }
 
-    /// Publish `--vm` as this process's VM name so every host dir the
-    /// command resolves — socket, state dir, autospawn — names the same VM
-    /// (NET-052). Called once at dispatch, before any path resolution; the
-    /// default VM is untouched when the flag is absent (NET-053).
-    ///
-    /// # Errors
-    ///
-    /// [`anyhow::Error`] when the name breaks the naming rule
-    /// ([`paths::validate_vm_name`]).
+    /// Publishes `--vm` as this process's VM name so every host dir the command resolves names the
+    /// same VM. Called once at dispatch, before any path resolution.
     pub fn publish_vm_name(&self) -> anyhow::Result<()> {
         match &self.vm {
             Some(vm) => {
@@ -1862,9 +2396,8 @@ pub struct ActivateArgs {
     /// `-C`/`--repo-dir`, or the current working directory when neither
     /// is given.
     pub path: Option<String>,
-    // Not a flag: an internal start (the VM-host routing test) that must
-    // not upload the project sets it. BCLI-042 removed `--sync`, so every
-    // start from the command line uploads the project.
+    // Not a flag: an internal start (the VM-host routing test) that must not upload the project
+    // sets it.
     #[arg(skip)]
     pub skip_upload: bool,
     // The `--network` flag is shared with `min box spec`, so the two
@@ -1877,7 +2410,7 @@ pub struct ActivateArgs {
         long_help = NETWORK_LONG_HELP
     )]
     // `None` when `--network` is not typed, so the entry's `network.mode`
-    // can apply (#3238). [`ActivateArgs::network_mode`] gives the mode.
+    // can apply. [`ActivateArgs::network_mode`] gives the mode.
     pub network: Option<CliNetworkMode>,
     /// Static ingress port mapping `EXT:INT[/PROTO]` (PROTO = tcp|udp, default
     /// tcp). Repeatable. Requires `--network own_ip`.
@@ -1904,7 +2437,6 @@ pub struct ActivateArgs {
         requires = "dynamic_ingress"
     )]
     pub dynamic_range: Option<(u16, u16)>,
-    // The egress flags are shared with `min task run`, from one definition.
     #[command(flatten)]
     pub egress: EgressArgs,
     /// Let the box reach the Box Egress Proxy, whatever its
@@ -1946,8 +2478,8 @@ pub struct ActivateArgs {
 }
 
 impl ActivateArgs {
-    /// The arguments of a `min session activate` typed with no flag and no
-    /// path, from the one command model, so each default is the parser's.
+    /// The arguments of an activation with no flag and no path, parsed so each default is the
+    /// parser's.
     #[must_use]
     pub fn unflagged() -> Self {
         #[derive(Parser)]
@@ -1968,63 +2500,75 @@ impl ActivateArgs {
     }
 }
 
-// The egress flags of a box-creating command: `min session activate`,
-// `min task run` and `min box run` take them from this one definition.
-// `effective_egress` applies them to the egress minimal.toml declares
-// (arch#166, #3143): a list flag adds, `--allow-protocols` replaces, and
-// `--deny-all-egress` only narrows, so it refuses the two allow flags.
+// `effective_egress` applies these flags to the egress minimal.toml declares: a list flag adds,
+// `--allow-protocols` replaces, and `--deny-all-egress` only narrows, so it refuses the three
+// allow flags.
 //
-// Deliberately NOT a doc comment: clap propagates a flattened struct's doc
-// comment into the parent command's long_about.
+// Not a doc comment: clap propagates a flattened struct's doc comment into the parent command's
+// long_about.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
 pub struct EgressArgs {
-    /// Allow outbound traffic to this destination subnet, in CIDR form,
-    /// e.g. `10.0.0.0/8`. Repeatable. Adds to the `allow_subnets` that
-    /// minimal.toml declares for the box. Once any egress flag is given, an
-    /// `--allow-subnets` or `--allow-dns-hosts` list that is not given
-    /// allows nothing, unless the host opts out: `--allow-dns-hosts
-    /// github.com` alone reaches no address directly, and `--allow-subnets
-    /// 0.0.0.0/0` writes allow-all out. The egress flags are accepted with
-    /// `--network own_ip` and `--network host_ip`, and only `own_ip`
-    /// enforces these rules: a `host_ip` box is refused at creation or, on
-    /// a host that cannot filter it, runs with the rules unenforced.
-    /// `--network none` rejects every egress flag. `min box show <box>
-    /// --network` shows the rules a box ended up with.
+    /// Allow outbound traffic to this subnet, in CIDR form such as 10.0.0.0/8
+    ///
+    /// Repeat the flag for more subnets. It adds to the allow_subnets that
+    /// minimal.toml declares for the box. Once you give any egress flag, an
+    /// --allow-subnets or --allow-dns-hosts list that neither a flag nor
+    /// minimal.toml gives allows nothing, unless the host opts out. So with
+    /// no allow_subnets in minimal.toml, --allow-dns-hosts github.com alone
+    /// reaches no address directly. --allow-subnets 0.0.0.0/0, or
+    /// allow_subnets = ["0.0.0.0/0"] in minimal.toml, allows every address.
+    ///
+    /// The egress flags work with --network own_ip and --network host_ip.
+    /// own_ip enforces every rule. On a host_ip box, a host that filters
+    /// each box enforces only --deny-all-egress, and refuses a box with any
+    /// other egress rule. Any other host runs a host_ip box with the rules
+    /// unenforced. --network none rejects every egress flag.
+    ///
+    /// min box show BOX --network shows the rules a box ended up with.
     #[arg(long = "allow-subnets", value_name = "CIDR")]
     pub allow_subnets: Vec<String>,
-    /// Allow outbound traffic to this DNS hostname, e.g. `github.com`.
-    /// Repeatable. Adds to the `allow_dns_hosts` that minimal.toml declares
-    /// for the box. Given without `--allow-subnets`, the box reaches the
-    /// named hosts by name and no address directly; see `--allow-subnets`.
+    /// Allow outbound traffic to this DNS host name, such as github.com
+    ///
+    /// Repeat the flag for more hosts. It adds to the allow_dns_hosts that
+    /// minimal.toml declares for the box. When neither --allow-subnets nor
+    /// minimal.toml allows a subnet, the box reaches the named hosts by name
+    /// and no address directly.
     #[arg(long = "allow-dns-hosts", value_name = "HOST", value_parser = parse_dns_host)]
     pub allow_dns_hosts: Vec<String>,
-    /// Allow outbound traffic to every host of this service of the built-in
-    /// Service Library, e.g. `github`: the same as `--allow-dns-hosts` with
-    /// each of the service's hosts. Repeatable. It adds no secret. `min box
-    /// spec` shows the hosts it added
+    /// Allow outbound traffic to every host of this service, such as github
+    ///
+    /// The service comes from the built-in Service Library. The flag is the
+    /// same as --allow-dns-hosts with each of the service's hosts. Repeat
+    /// it for more services. It adds no secret. min box spec shows the
+    /// hosts it added.
     #[arg(long = "allow-service", value_name = "NAME", value_parser = parse_service_name)]
     pub allow_service: Vec<String>,
-    /// Allow this outbound transport protocol: tcp, udp, or icmp.
-    /// Repeatable; unset allows every protocol. Replaces the
-    /// `allow_protocols` that minimal.toml declares for the box. Narrows
-    /// what the other allow flags admit and admits nothing on its own.
+    /// Allow this outbound protocol: tcp, udp or icmp
+    ///
+    /// Repeat the flag for more protocols. It replaces the allow_protocols
+    /// that minimal.toml declares for the box. Without the flag, the box uses
+    /// the allow_protocols that minimal.toml declares, and with none there,
+    /// every protocol. It narrows what the other allow flags admit, and
+    /// admits nothing on its own.
     #[arg(long = "allow-protocols", value_name = "PROTO")]
     pub allow_protocols: Vec<String>,
-    /// Deny outbound traffic to this destination subnet, in CIDR form,
-    /// subtracted from what the allow flags admit. Repeatable; unset
-    /// denies nothing. Adds to the `deny_subnets` that minimal.toml
+    /// Deny outbound traffic to this subnet, in CIDR form
+    ///
+    /// The denied range comes out of what the allow flags admit. Repeat the
+    /// flag for more subnets. It adds to the deny_subnets that minimal.toml
     /// declares for the box, so it never drops a range the file denies.
     #[arg(long = "deny-subnets", value_name = "CIDR")]
     pub deny_subnets: Vec<String>,
-    /// Declare deny-all egress: the box reaches no external address. Drops
-    /// every `allow_subnets` and `allow_dns_hosts` value minimal.toml
-    /// declares for the box. Cannot be combined with `--allow-subnets` or
-    /// `--allow-dns-hosts`. The file's `allow_protocols` and `deny_subnets`
-    /// stay, and `--deny-subnets` and `--allow-protocols` still apply.
-    /// Unless the
-    /// host opts out, a `--network own_ip` box with no egress rules already
-    /// reaches no external address. With `--network host_ip` it is enforced
-    /// only on a host that can filter each box.
+    /// Let the box reach no external address
+    ///
+    /// min drops every allow_subnets and allow_dns_hosts value that
+    /// minimal.toml declares for the box. The flag cannot be combined with
+    /// --allow-subnets, --allow-dns-hosts or --allow-service. The file's
+    /// allow_protocols and deny_subnets stay, and --deny-subnets and
+    /// --allow-protocols still apply. Unless the host opts out, a --network
+    /// own_ip box with no egress rules already reaches no external address.
+    /// With --network host_ip, the host enforces it only when it can filter
+    /// each box.
     #[arg(
         long = "deny-all-egress",
         conflicts_with_all = ["allow_subnets", "allow_dns_hosts", "allow_service"]
@@ -2049,17 +2593,15 @@ pub enum Provider {
     /// /dev/kvm opens).
     LocalMinvmd,
     /// The old name of `local`.
-    // BCLI-046: read as `local` for one release, with a hint on stderr
-    // after the command ends.
+    // Read as `local` with a hint on stderr after the command ends. From 0.9.0 the `--provider`
+    // parser refuses it.
     #[value(hide = true)]
     LocalMinimald,
 }
 
-/// CLI surface for [`boxes::NetworkMode`]. Parsed by hand in
-/// [`parse_network_mode`] rather than derived from a `ValueEnum`: the hand
-/// parser is what accepts the legacy hyphenated spellings with a rename hint,
-/// which a derived enum cannot, and it keeps the `boxes` crate free of a
-/// clap dependency.
+/// CLI surface for [`boxes::NetworkMode`]. Parsed by hand in [`parse_network_mode`] because a
+/// derived `ValueEnum` cannot accept the legacy hyphenated spellings with a rename hint, and
+/// because the `boxes` crate stays free of a clap dependency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliNetworkMode {
     NoNet,
@@ -2067,21 +2609,16 @@ pub enum CliNetworkMode {
     OwnIp,
 }
 
-/// The `--network` value name, shared by `min session activate` and
-/// `min box spec`.
 pub(crate) const NETWORK_VALUE_NAME: &str = "none|host_ip|own_ip";
 
-/// The `--network` default, shared by `min session activate` and `min box
-/// spec`, so a preview with no flag is of a box created with no flag.
+/// Shared with `min box spec`, so a preview with no flag is of a box created with no flag.
 pub(crate) const NETWORK_DEFAULT: &str = "host_ip";
 
-/// The mode of [`NETWORK_DEFAULT`].
 pub(crate) fn default_network_mode() -> CliNetworkMode {
     parse_network_mode(NETWORK_DEFAULT).expect("the default network mode parses")
 }
 
-/// The first paragraph of the `--network` help, as a literal so that
-/// [`NETWORK_LONG_HELP`] can extend it.
+/// A literal so that [`NETWORK_LONG_HELP`] can extend it with `concat!`.
 macro_rules! network_help {
     () => {
         "Network mode for the session: `none` gives the session no network (every socket it \
@@ -2093,74 +2630,34 @@ macro_rules! network_help {
     };
 }
 
-/// The `--network` short help, shared by `min session activate` and `min
-/// box spec`.
 pub(crate) const NETWORK_HELP: &str = network_help!();
 
-/// The `--network` long help: the short help and the legacy spellings.
-pub(crate) const NETWORK_LONG_HELP: &str = concat!(
-    network_help!(),
-    ".\n\n",
-    "The hyphenated spellings `no-net`, `host-net`, and `own-ip` are still accepted, but each \
-     prints a one-line hint naming the current spelling."
-);
+pub(crate) const NETWORK_LONG_HELP: &str = concat!(network_help!(), ".");
 
-/// The first paragraph of the `--network` help of `min task run` and `min
-/// box run`, as a literal so that [`TASK_NETWORK_LONG_HELP`] can extend it.
-/// Neither verb takes `--ingress` yet (#3163), so this names neither a
-/// session nor ingress.
-macro_rules! task_network_help {
+/// A literal so that the long helps can open with it with `concat!`.
+macro_rules! box_network_help {
     () => {
-        "Network mode for the task box: `none` gives the box no network (every socket it opens \
-         to a destination outside itself fails), `host_ip` shares the host's network namespace, \
-         and `own_ip` gives the box its own IP address; unless the host opts out, an `own_ip` \
-         box with no egress rules can reach no external address. With no flag, the box takes \
-         the `network.mode` minimal.toml declares for the task, else `host_ip`"
+        "Choose the box's network: none, host_ip or own_ip"
     };
 }
 
-/// The `--network` short help of `min task run` and `min box run`.
-pub(crate) const TASK_NETWORK_HELP: &str = task_network_help!();
+pub(crate) const BOX_NETWORK_HELP: &str = box_network_help!();
 
-/// The `--network` long help of `min task run` and `min box run`: the short
-/// help, the VM-host refusal, and the legacy spellings.
-pub(crate) const TASK_NETWORK_LONG_HELP: &str = concat!(
-    task_network_help!(),
+pub(crate) const BOX_NETWORK_LONG_HELP: &str = concat!(
+    box_network_help!(),
     ".\n\n",
-    "On a host that runs boxes in a VM, `own_ip` is refused.\n\n",
-    "The hyphenated spellings `no-net`, `host-net`, and `own-ip` are still accepted, but each \
-     prints a one-line hint naming the current spelling."
+    "With none, the box has no network. Each socket it opens to a destination outside the box \
+     fails. host_ip shares the host's network namespace. own_ip gives the box its own IP \
+     address, so --ingress can publish its ports. Unless the host opts out, an own_ip box with \
+     no egress rules reaches no external address.\n\n",
+    "The flag replaces the network.mode of the entry. Without the flag, the box takes the \
+     network.mode that minimal.toml declares for the entry, else host_ip.\n\n",
+    "On a host that runs boxes in a VM, min task run and min box run take own_ip only with \
+     --name or the entry's [box] name."
 );
 
-/// The first paragraph of the `--network` help of `min box start` and `min
-/// session start`, as a literal so that [`START_NETWORK_LONG_HELP`] can
-/// extend it.
-macro_rules! start_network_help {
-    () => {
-        "Network mode for the box: `none` gives the box no network (every socket it opens to a \
-         destination outside itself fails), `host_ip` shares the host's network namespace, and \
-         `own_ip` gives the box its own IP address, so `--ingress` can publish ports. The flag \
-         replaces the entry's `network.mode`. With no flag, the box takes the \
-         `network.mode` minimal.toml declares for the entry, else `host_ip`"
-    };
-}
-
-/// The `--network` short help of `min box start` and `min session start`.
-pub(crate) const START_NETWORK_HELP: &str = start_network_help!();
-
-/// The `--network` long help of `min box start` and `min session start`:
-/// the short help, the VM-host refusal of a task entry, and the legacy
-/// spellings.
-pub(crate) const START_NETWORK_LONG_HELP: &str = concat!(
-    start_network_help!(),
-    ".\n\n",
-    "On a host that runs boxes in a VM, `own_ip` is refused for a task entry.\n\n",
-    "The hyphenated spellings `no-net`, `host-net`, and `own-ip` are still accepted, but each \
-     prints a one-line hint naming the current spelling."
-);
-
-/// The parser of `--allow-service`: a name the Service Library holds
-/// (gominimal/arch#209). Any other name is a usage error that lists the
+/// The parser of `--allow-service`: a name the Service Library holds.
+/// Any other name is a usage error that lists the
 /// services.
 pub(crate) fn parse_service_name(raw: &str) -> Result<String, String> {
     if boxes::core::services::service(raw).is_some() {
@@ -2174,7 +2671,7 @@ pub(crate) fn parse_service_name(raw: &str) -> Result<String, String> {
 
 /// The value of one `--allow-dns-hosts`: a DNS hostname, checked as the
 /// egress policy checks it, so a bad host is a usage error (exit 2) before
-/// anything runs (BCLI-034). Clap quotes the value in front of this text.
+/// anything runs. Clap quotes the value in front of this text.
 pub(crate) fn parse_dns_host(raw: &str) -> Result<String, String> {
     if boxes::is_valid_dns_host(raw) {
         return Ok(raw.to_owned());
@@ -2186,22 +2683,45 @@ pub(crate) fn parse_dns_host(raw: &str) -> Result<String, String> {
     )
 }
 
-/// Parses the `--network <none|host_ip|own_ip>` value (NET-037). The
-/// hyphenated spellings `no-net`, `host-net`, and `own-ip` predate the
-/// rename to the underscore forms and still parse to the same modes, each
-/// printing a one-line hint naming the current spelling, so scripts and
-/// muscle memory keep working through the rename window. Anything else is
-/// a clap error.
+/// The parser of `--provider`. It keeps the names that `Provider` offers, and from the refusing
+/// release on it refuses `local-minimald` as a usage error that names `local`, whatever command
+/// follows the flag.
+pub(crate) fn provider_value_parser() -> impl clap::builder::TypedValueParser<Value = Provider> {
+    provider_value_parser_at(mfile::legacy::this_release())
+}
+
+/// [`provider_value_parser`] at `release`.
+pub(crate) fn provider_value_parser_at(
+    release: &'static str,
+) -> impl clap::builder::TypedValueParser<Value = Provider> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::EnumValueParser::<Provider>::new().try_map(move |provider| {
+        crate::hosts::refuse_old_provider(provider, crate::hosts::ProviderSource::Flag, release)
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Parses the `--network <none|host_ip|own_ip>` value at the release this build reports.
 pub(crate) fn parse_network_mode(raw: &str) -> Result<CliNetworkMode, String> {
+    parse_network_mode_at(raw, mfile::legacy::this_release())
+}
+
+/// Parses the `--network <none|host_ip|own_ip>` value at `release`. Inside the grace window the
+/// hyphenated spellings `no-net`, `host-net` and `own-ip` parse to the same modes, each printing a
+/// one-line hint naming the current spelling. From the refusing release on, each one is a usage
+/// error that names the current spelling.
+pub(crate) fn parse_network_mode_at(raw: &str, release: &str) -> Result<CliNetworkMode, String> {
+    if mfile::legacy::past_grace(release)
+        && let Some(refusal) = mfile::network::legacy_mode_refusal(raw)
+    {
+        tracing::info!(spelling = raw, "refused the old --network spelling");
+        return Err(refusal);
+    }
     let mode = match raw {
         "none" | "no-net" => CliNetworkMode::NoNet,
         "host_ip" | "host-net" => CliNetworkMode::HostNet,
         "own_ip" | "own-ip" => CliNetworkMode::OwnIp,
-        _ => {
-            return Err("expected one of none, host_ip, own_ip (the hyphenated \
-                 no-net, host-net, own-ip are accepted as legacy spellings)"
-                .to_owned());
-        }
+        _ => return Err("expected one of none, host_ip, own_ip".to_owned()),
     };
     if let Some(hint) = legacy_network_hint(raw) {
         eprintln!("{hint}");
@@ -2209,21 +2729,34 @@ pub(crate) fn parse_network_mode(raw: &str) -> Result<CliNetworkMode, String> {
     Ok(mode)
 }
 
-/// The rename hint for a legacy `--network` spelling: one line naming the
-/// spelling typed and the current one. `None` for a current spelling, so
-/// only the old forms are announced. The line is the one `[network] mode`
-/// prints for the same spelling in minimal.toml (BOX-079), so the flag and
-/// the table cannot drift.
+/// The rename hint for a legacy `--network` spelling, `None` for a current one. The line is the
+/// one `[network] mode` prints for the same spelling in minimal.toml, so the flag and the table
+/// cannot drift.
 pub(crate) fn legacy_network_hint(raw: &str) -> Option<String> {
     mfile::network::legacy_mode_hint(raw)
 }
 
 #[cfg(test)]
 mod network_hint_tests {
-    use super::legacy_network_hint;
+    use super::{CliNetworkMode, legacy_network_hint, parse_network_mode_at};
 
-    // BOX-079 with NET-037: the `--network` flag and `[network] mode` print
-    // one hint, the same line for the same legacy spelling.
+    #[test]
+    fn network_flag_old_spellings_are_refused_from_0_9() {
+        for (legacy, current) in mfile::network::LEGACY_MODES {
+            assert_eq!(
+                parse_network_mode_at(legacy, "0.9.0"),
+                Err(format!(
+                    "{legacy} is now called {current}. Use --network {current}."
+                ))
+            );
+            assert!(parse_network_mode_at(legacy, "0.8.0").is_ok(), "{legacy}");
+        }
+        assert_eq!(
+            parse_network_mode_at("own_ip", "0.9.0"),
+            Ok(CliNetworkMode::OwnIp)
+        );
+    }
+
     #[test]
     fn network_flag_and_table_share_one_hint() {
         for (legacy, current) in mfile::network::LEGACY_MODES {
@@ -2231,7 +2764,8 @@ mod network_hint_tests {
             let mut spec: toml::Table =
                 toml::from_str(&format!("[network]\nmode = \"{legacy}\"\n"))
                     .expect("test TOML parses");
-            let table = mfile::network::canonicalize(&mut spec).expect("the table is accepted");
+            let table =
+                mfile::network::canonicalize_at(&mut spec, "0.8.0").expect("the table is accepted");
             assert_eq!(
                 table,
                 std::slice::from_ref(&flag),
@@ -2256,9 +2790,9 @@ impl From<CliNetworkMode> for boxes::NetworkMode {
     }
 }
 
-/// Parse an `--ingress EXT:INT[/PROTO]` spec into a [`boxes::PortMapping`].
-/// PROTO defaults to tcp; only tcp/udp are accepted (gvproxy's static forwarder
-/// exposes no other transport).
+/// Parses an `--ingress EXT:INT[/PROTO]` spec into a [`boxes::PortMapping`]. PROTO defaults to
+/// tcp. Only tcp and udp are accepted, because gvproxy's static forwarder exposes no other
+/// transport.
 pub(crate) fn parse_ingress_mapping(spec: &str) -> Result<boxes::PortMapping, anyhow::Error> {
     let (ports, proto) = match spec.split_once('/') {
         Some((ports, proto)) => (ports, parse_ingress_proto(proto)?),
@@ -2295,15 +2829,9 @@ pub(crate) fn parse_ingress_proto(proto: &str) -> Result<boxes::IpProto, anyhow:
     }
 }
 
-/// Parse a `--dynamic-ingress <allow|ask|deny>` value (NET-043) into the
-/// [`boxes::DynamicIngress`] stance the create request carries. The
-/// snake_case spellings are the record's own — the same words
-/// `min session policy` prints back — so what a person types to create the
-/// box is what they read from it later. `deny` parses the same as an unset
-/// flag reads: both are the deny-all default the policy module evaluates
-/// them as, but spelling it is still meaningful — it makes the ingress
-/// declaration, so `min session policy` shows the resolved row rather than
-/// no ingress block at all.
+/// Parses a `--dynamic-ingress <allow|ask|deny>` value into the [`boxes::DynamicIngress`] stance
+/// the create request carries. `deny` evaluates the same as an unset flag, but spelling it records
+/// the stance, so `min box show --network` prints it without the `(default)` mark.
 pub(crate) fn parse_dynamic_ingress_mode(raw: &str) -> Result<boxes::DynamicIngress, String> {
     match raw {
         "allow" => Ok(boxes::DynamicIngress::Allow),
@@ -2315,8 +2843,6 @@ pub(crate) fn parse_dynamic_ingress_mode(raw: &str) -> Result<boxes::DynamicIngr
     }
 }
 
-/// Parse a `--quic443` value into the box's stance on UDP to port 443
-/// (BCLI-024, BEP-018).
 pub(crate) fn parse_quic443(raw: &str) -> Result<boxes::core::bep::Quic443, String> {
     use boxes::core::bep::Quic443;
     match raw {
@@ -2329,14 +2855,10 @@ pub(crate) fn parse_quic443(raw: &str) -> Result<boxes::core::bep::Quic443, Stri
     }
 }
 
-/// Parse a `--dynamic-range <lo>-<hi>` value (NET-043) into the inclusive
-/// `(lo, hi)` pair the create request's `dynamic_allowed_range` carries.
-/// A malformed value (no `-`, a non-numeric end, a port outside u16), an
-/// inverted one (`hi` below `lo`), or a privileged one (`lo` below
-/// [`boxes::MIN_DYNAMIC_INGRESS_PORT`]) is a create-time error here, at the flag,
-/// rather than a daemon-side refusal after the box's directory exists: the
-/// user sees what they typed named in the error, with no half-created
-/// session behind it.
+/// Parses a `--dynamic-range <lo>-<hi>` value into the inclusive `(lo, hi)` pair the create
+/// request's `dynamic_allowed_range` carries. A malformed, inverted or privileged range (`lo`
+/// below [`boxes::MIN_DYNAMIC_INGRESS_PORT`]) is refused here, at the flag, before the box's
+/// directory exists.
 pub(crate) fn parse_dynamic_range(raw: &str) -> Result<(u16, u16), String> {
     let (lo, hi) = raw
         .split_once('-')
@@ -2354,8 +2876,7 @@ pub(crate) fn parse_dynamic_range(raw: &str) -> Result<(u16, u16), String> {
             "dynamic range '{raw}': the upper end must not be below the lower end"
         ));
     }
-    // The launch check's own bound and wording (`validate_policy`), so a
-    // privileged range is refused here, at the flag, in the same words.
+    // The launch check's own bound and wording (`validate_policy`).
     if lo < boxes::MIN_DYNAMIC_INGRESS_PORT {
         return Err(format!(
             "dynamic range '{raw}': {}",
@@ -2365,10 +2886,8 @@ pub(crate) fn parse_dynamic_range(raw: &str) -> Result<(u16, u16), String> {
     Ok((lo, hi))
 }
 
-/// Parse an `--allow-protocols <PROTO>` spec into an [`boxes::IpProto`].
-/// Egress rules name any transport the policy type carries, so unlike the
-/// ingress parser (whose vocabulary is gvproxy's static forwarder's), icmp is
-/// accepted here.
+/// Parses an `--allow-protocols <PROTO>` spec into an [`boxes::IpProto`]. Unlike the ingress
+/// parser, it accepts icmp, because egress rules name any transport the policy type carries.
 pub(crate) fn parse_egress_proto(proto: &str) -> Result<boxes::IpProto, anyhow::Error> {
     match proto.to_ascii_lowercase().as_str() {
         "tcp" => Ok(boxes::IpProto::Tcp),
@@ -2380,8 +2899,8 @@ pub(crate) fn parse_egress_proto(proto: &str) -> Result<boxes::IpProto, anyhow::
     }
 }
 
-/// Parse a `net forward <LOCAL>:<PORT>` spec into its laptop-side listener
-/// port and its box-side target port.
+/// Parses a `net forward <LOCAL>:<PORT>` spec into the local listener port and the box target
+/// port.
 pub(crate) fn parse_forward_spec(spec: &str) -> Result<(u16, u16), anyhow::Error> {
     let (local, port) = spec
         .split_once(':')
@@ -2400,11 +2919,21 @@ pub(crate) fn parse_forward_spec(spec: &str) -> Result<(u16, u16), anyhow::Error
 
 #[derive(Debug, Args)]
 pub struct AttachArgs {
-    /// The session box: its id, the start of its id, its name, or
-    /// provider/host/name, as `min session list` prints them. Omit it to
-    /// attach to this project's session box
+    /// The session box: its name, its id or the start of its id
+    ///
+    /// You can also name the box as provider/host/name. Omit it to attach
+    /// to this project's session box.
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub session: Option<String>,
+}
+
+impl From<AttachArgs> for BoxAttachArgs {
+    fn from(args: AttachArgs) -> Self {
+        Self {
+            target: args.session,
+            exec: None,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -2413,9 +2942,10 @@ pub struct LsArgs {
     /// does. The same as `-o json`
     #[arg(long, conflicts_with = "output")]
     pub json: bool,
-    /// `json` writes the boxes as one JSON array; `wide` adds the PARENT,
-    /// PROVIDER, HOST and LAST ACTIVITY columns, as `min box list -o wide`
-    /// does
+    /// `json` writes the boxes as one JSON array; `wide` adds the ID,
+    /// NETWORK, ADDRESS, PROVIDER, HOST, PARENT and LAST ACTIVITY columns,
+    /// as `min box list -o wide` does, and a footer with each host's
+    /// resources and the addresses that open box names on this computer
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
 }
@@ -2440,43 +2970,60 @@ pub struct NetArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum NetCommand {
-    /// Forward a box port to the laptop over the session
+    /// Forward a port of a box to localhost on this computer
     ///
-    /// Binds `localhost:<LOCAL>` and relays every accepted connection over
-    /// the session's SSH channel to `127.0.0.1:<PORT>` inside the box, so a
-    /// service running in the session answers on the laptop with nothing
-    /// installed or configured on the remote side. Stays in the foreground
-    /// and closes with the session.
+    /// min listens on localhost:LOCAL and sends each connection it accepts
+    /// to 127.0.0.1:PORT inside the box. You install nothing in the box.
+    /// min stays in the foreground. The forward ends when you
+    /// press Ctrl-C, when the box is removed, or when the daemon that runs
+    /// the box stops.
     Forward(NetForwardArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct NetForwardArgs {
-    /// Session identifier (UUID, unique id prefix, or session name)
-    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    /// The box: its name, its id or the start of its id
+    #[arg(value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub session: String,
-    /// Ports to relay, as `<LOCAL>:<PORT>` — the laptop-side listener and
-    /// the box-side port it forwards to (`8080:3000` answers on
-    /// `localhost:8080` from port 3000 in the box)
+    /// The ports, as LOCAL:PORT
+    ///
+    /// LOCAL is the port on this computer, and PORT is the port in the box.
+    /// 8080:3000 answers on localhost:8080 with the service on port 3000 in
+    /// the box. A LOCAL of 0 picks a free port, and min prints the port it
+    /// picked.
     #[arg(value_name = "LOCAL:PORT")]
     pub spec: String,
 }
 
 #[derive(Debug, Args)]
 pub struct FinalizeInstallArgs {
-    /// Name what is missing on this host and run nothing
+    /// List each part of the install and its state, and run nothing
     #[arg(long)]
     pub show: bool,
-    /// With --show, also print the script a run would execute, on stdout
+    /// With --show, also print the script that min would run
+    ///
+    /// The list goes to stderr and the script to stdout, so you can save
+    /// the script, read it and run it with sudo sh yourself.
     #[arg(long, requires = "show", conflicts_with = "json")]
     pub script: bool,
-    /// With --show, print the report as JSON (schema `min/v1/finalize-install`); exits non-zero while any part is missing
+    /// With --show, print the list as JSON
+    ///
+    /// The JSON follows the min/v1/finalize-install schema. min exits
+    /// non-zero while a part is missing.
     #[arg(long, requires = "show", conflicts_with = "undo")]
     pub json: bool,
-    /// Remove everything the step installed on this host (with --show --script, print the removal script instead)
+    /// Remove everything that the script installed on this computer
+    ///
+    /// The removal also runs with sudo. With --show --script, min prints
+    /// the removal script instead and runs nothing. It works with no daemon
+    /// running, and on a computer where nothing is installed.
     #[arg(long)]
     pub undo: bool,
-    /// The two contiguous connection-mark bits that egress enforcement uses, in hex (for example 0x0c000000). Use it when another firewall rule already uses the default bits. The boot service keeps the value
+    /// Set the two connection-mark bits that egress enforcement uses
+    ///
+    /// Give two bits next to each other in hex, such as 0x0c000000. Use it
+    /// when another firewall rule already uses the default bits. The boot
+    /// service keeps the value.
     #[arg(
         long,
         value_name = "MASK",
@@ -2491,35 +3038,42 @@ pub struct FinalizeInstallArgs {
 
 #[derive(Debug, Args)]
 pub struct InitArgs {
-    /// Skip confirmation, writing configuration based on auto-detection
+    /// Write minimal.toml without showing it and asking first
     #[arg(long, short, default_value_t = false)]
     pub yes: bool,
-    /// Overwrite an existing minimal.toml; without it, init refuses when one
-    /// already exists.
+    /// Replace a minimal.toml that exists
+    ///
+    /// Without --force, min init refuses when the file exists. min keeps
+    /// no copy of the old file.
     #[arg(long, default_value_t = false)]
     pub force: bool,
-    // BCLI-018: `<entry> --type <type>` appends one entry; each noun flag is
-    // the same append with that noun as the type. The flags are checked by
-    // hand in `cmd_init`, not with clap conflicts, so a conflict prints the
-    // one message the task fixes.
-    /// Name of the entry to append to minimal.toml (use with --type)
+    // The flags are checked by hand in `cmd_init`, not with clap conflicts, so a conflict prints
+    // one fixed message.
+    /// Add an entry with this name to minimal.toml, with --type
+    ///
+    /// Use 1 to 63 characters: a-z, 0-9 and hyphens. The name cannot start
+    /// or end with a hyphen. Some names are reserved.
+    ///
+    /// min looks for minimal.toml in this directory and the ones above it.
+    /// With -C, min looks only in that directory.
     #[arg(value_name = "ENTRY")]
     pub entry: Option<String>,
-    /// Type of the entry to append: session, task, or a type from [box_types]
+    /// Give the new entry this Box Type
+    ///
+    /// Use session, task, or a type from [box_types] that builds on one of
+    /// them.
     #[arg(long = "type", value_name = "TYPE")]
     pub box_type: Option<String>,
-    /// Append a session entry with this name (the same as <ENTRY> --type session)
+    /// Add a session entry with this name
+    ///
+    /// It does what min init NAME --type session does.
     #[arg(long, value_name = "NAME")]
     pub session: Option<String>,
-    /// Append a task entry with this name (the same as <ENTRY> --type task)
+    /// Add a task entry with this name
+    ///
+    /// It does what min init NAME --type task does.
     #[arg(long, value_name = "NAME")]
     pub task: Option<String>,
-    /// Append an agent entry with this name (the same as <ENTRY> --type agent)
-    #[arg(long, value_name = "NAME")]
-    pub agent: Option<String>,
-    /// Append a service entry with this name (the same as <ENTRY> --type service)
-    #[arg(long, value_name = "NAME")]
-    pub service: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -2527,7 +3081,7 @@ pub struct AddArgs {
     #[command(flatten)]
     pub kind: AddKind,
 
-    /// Packages to add, space-separated
+    /// The packages to add, separated by spaces
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = false, num_args = 0..)]
     pub packages: Vec<String>,
 }
@@ -2535,16 +3089,33 @@ pub struct AddArgs {
 #[derive(Debug, Args)]
 #[group(required = true, multiple = false)]
 pub struct AddKind {
-    /// Add to sessions using the project
-    #[arg(long)]
-    pub session: bool,
-    /// Add as a runtime dependency
+    /// Add the packages to every new session box
+    ///
+    /// min add writes the packages to [defaults.session] in minimal.toml.
+    /// Each new session box has them. A box that already exists does not
+    /// get them, even when it starts again. To add them to a running box,
+    /// run min add inside that box.
+    // `--session` is a hidden alias. Clap leaves a hidden alias out of the help, the usage line
+    // and its errors, and the alias satisfies the required kind group and its conflicts as --box
+    // does. `cmd_add` prints the rename hint when argv holds a typed `--session`.
+    #[arg(long = "box", alias = "session")]
+    pub in_box: bool,
+    /// Add the packages as runtime dependencies of the project
+    ///
+    /// min add writes them to runtime_packages in the [stack] table of
+    /// minimal.toml.
     #[arg(long)]
     pub runtime: bool,
-    /// Add as a build dependency
+    /// Add the packages as build dependencies of the project
+    ///
+    /// min add writes them to build_packages in the [stack] table of
+    /// minimal.toml.
     #[arg(long)]
     pub build: bool,
-    /// Add to a task's package list
+    /// Add the packages to the task with this name
+    ///
+    /// min add writes them to the packages list of the task in
+    /// minimal.toml. The task must exist. min add does not create it.
     #[arg(long)]
     pub task: Option<String>,
 }
@@ -2599,30 +3170,38 @@ pub struct AuthArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum AuthCommand {
-    /// Sign in to GitHub and keep the sign-in in the host keychain
+    /// Sign in to GitHub so your boxes can reach your repositories
     ///
-    /// Opens GitHub in your browser. With `--device`, or in a build with no
-    /// browser sign-in, prints a code to enter at github.com instead. The
-    /// token is kept in the host keychain. On a Linux host with no Secret
-    /// Service keyring, it is kept in an encrypted file in your home
-    /// directory.
+    /// min opens GitHub in your browser. With --device, or in a build
+    /// without browser sign-in, min prints a code to enter at github.com
+    /// instead. min keeps the token in the host keychain. On a Linux host
+    /// with no Secret Service keyring, min keeps it in an encrypted file in
+    /// your home directory. When the Minimal GitHub App has no
+    /// installation, min names the page where you choose the repositories
+    /// your boxes can reach.
     Login(AuthLoginArgs),
-    /// Show whether you are signed in to GitHub, and when the token expires
+    /// Show the GitHub account you are signed in as, and when its token
+    /// expires
     ///
-    /// Never prints the token.
+    /// min never prints the token. On Linux, it also names each key of the
+    /// Box Egress Proxy that Secret Service holds, which any program you run
+    /// can copy.
     Status,
     /// Sign out of GitHub and remove the sign-in from the host keychain
     ///
-    /// Boxes created before the sign-out lose GitHub access at their next
-    /// request, and their processes keep running. Also asks GitHub to revoke
-    /// the sign-in. A later `min auth login` gives those boxes no access
-    /// back.
+    /// min also asks GitHub to revoke the sign-in. Boxes created before the
+    /// sign-out lose GitHub access at their next request. Their processes
+    /// keep running. A later min auth login does not give those boxes
+    /// access again.
     Logout,
 }
 
 #[derive(Debug, Args)]
 pub struct AuthLoginArgs {
-    /// Sign in with a code entered at github.com, not in this browser
+    /// Sign in with a code that you enter at github.com
+    ///
+    /// Use it when this computer has no browser, or when you sign in from a
+    /// browser on another computer.
     #[arg(long)]
     pub device: bool,
 }
@@ -2637,29 +3216,44 @@ pub struct SecretArgs {
 pub enum SecretCommand {
     /// Store a secret in the host keychain under a name
     ///
-    /// Reads the value from the terminal, or from standard input when it is
-    /// not a terminal. Prints only the name. Only the Box Egress Proxy reads
-    /// the stored value without a prompt.
-    Set(SecretSetArgs),
-    /// List the stored secrets and the rules that use them
+    /// min reads the value from the terminal, or from standard input when it
+    /// is not a terminal. It prints only the name, never the value. For the
+    /// name of a service of the built-in library, or with --authority and a
+    /// header or field, min also writes the secret's rule to config.toml.
     ///
-    /// Never prints a value.
+    /// On macOS, only the Box Egress Proxy reads the stored value without a
+    /// prompt. On Linux, the host keychain is Secret Service, where any
+    /// program you run can read the value.
+    Set(SecretSetArgs),
+    /// List the stored secrets and the rules that send them
+    ///
+    /// Each secret shows its store, the hosts its rule sends it to, the
+    /// header or field that carries it and the rule's consent action. It
+    /// also shows whether the Box Egress Proxy reads the secret without a
+    /// prompt. min never prints a value.
     #[command(alias = "ls")]
     List(SecretListArgs),
-    /// Remove a stored secret
+    /// Remove a stored secret and its rule
+    ///
+    /// When config.toml holds the secret's rule, min shows the rule and asks
+    /// before it removes the secret and the rule. --yes removes both
+    /// without asking. Without a terminal and without --yes, min refuses
+    /// and changes nothing.
     Rm(SecretRmArgs),
 }
 
-/// The long help of `min secret set --service`: each service of the library
-/// that holds a stored secret, with the variable the provider's tools read
-/// it from (gominimal/minimal#3916), so two services with the same
-/// injection form are told apart by their variable.
-fn service_long_help() -> String {
+/// The long help of the name of `min secret set`. It lists each service that holds a stored secret
+/// with the variable the provider's tools read it from, so two services with the same injection
+/// form are told apart.
+fn secret_name_long_help() -> String {
     use boxes::core::services::{SERVICE_LIBRARY, ServiceSecret};
     let mut help = String::from(
-        "Write the secret's rule from a service of the built-in library. An unknown name \
-         lists the services. The services that hold a stored secret, each with the variable \
-         the provider's tools read it from:\n",
+        "The name to store the secret under. Use up to 128 ASCII letters, digits, dots, \
+         underscores and hyphens. The name cannot start with a hyphen. A name of a service of \
+         the built-in library writes that service's rule, which copies the service's hosts \
+         and the header that carries the secret, and takes no --authority, --header, \
+         --prefix or --basic-auth. These services hold a stored secret, each with the \
+         variable that the provider's tools read it from:\n",
     );
     let width = SERVICE_LIBRARY
         .iter()
@@ -2674,133 +3268,73 @@ fn service_long_help() -> String {
     help
 }
 
-/// The parser of the retired `--preset`: it refuses every value, naming
-/// `--service`, so clap exits 2. A preset whose rule a stored-secret service
-/// gives as it was, under the same name or another, names that service. A
-/// sign-in service names `min auth login`, as `--service` does. A service
-/// that gives hosts only names `network.uses` and `--allow-service`, as
-/// `--service` does. Any other
-/// value, and a bare `--preset`, lists the stored-secret services instead:
-/// the old `cloudflare`, `linear` and `sentry` presets sent the secret to
-/// an MCP host, and no service does.
-fn refuse_preset(name: &str) -> Result<String, String> {
-    use boxes::core::services::{self, ServiceSecret};
-    // The old `anthropic` preset sent a bearer token, the form of a Claude
-    // subscription's OAuth token (Karl's owner ruling, 2026-12-02).
-    let lookup = if name == "anthropic" {
-        "anthropic-oauth-token"
-    } else {
-        name
-    };
-    Err(
-        match services::service(lookup).map(|service| service.secret) {
-            Some(ServiceSecret::Store { .. }) => format!(
-                "--preset is replaced by --service. Run the command again with --service {lookup}"
-            ),
-            Some(ServiceSecret::Module { .. }) => format!(
-                "--preset is replaced by --service, and {lookup} is a sign-in, not a stored secret. \
-             Run `min auth login` to sign in"
-            ),
-            // A service that gives hosts only exists, but has no secret.
-            Some(ServiceSecret::None) => format!(
-                "--preset is replaced by --service, and {lookup} gives hosts only, with no \
-                 secret to store. To let a box reach its hosts, add \"{lookup}\" to \
-                 network.uses in minimal.toml, or start the box with --allow-service {lookup}"
-            ),
-            None => {
-                let names = services::SERVICE_LIBRARY
-                    .iter()
-                    .filter(|service| matches!(service.secret, ServiceSecret::Store { .. }))
-                    .map(|service| service.name)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let missing = if name.is_empty() {
-                    String::new()
-                } else {
-                    format!(", and there is no service named {name}")
-                };
-                format!(
-                    "--preset is replaced by --service{missing}. Run the command again with \
-                 --service <name>, where <name> is one of: {names}"
-                )
-            }
-        },
-    )
-}
-
 #[derive(Debug, Args)]
 pub struct SecretSetArgs {
-    /// The name that box specs use for the secret
+    /// The name to store the secret under, such as anthropic-api-key
+    ///
+    /// Use up to 128 ASCII letters, digits, dots, underscores and hyphens.
+    /// The name cannot start with a hyphen.
+    #[arg(long_help = secret_name_long_help())]
     pub id: String,
-    /// The store to keep the secret in (default: the host keychain)
+    /// Keep the secret in this store, keychain by default
+    ///
+    /// The one store, and the default, is keychain.
     #[arg(long)]
     pub store: Option<String>,
     // Neither of these fields carries a value into the store: each one is
     // here so that `set` refuses a value given on the command line with its
-    // own message (BEP-050), not with a generic usage error.
+    // own message, not with a generic usage error.
     #[arg(hide = true)]
     pub value: Option<String>,
     #[arg(long = "env", alias = "from-env", value_name = "VAR", hide = true)]
     pub env: Option<String>,
-    /// The host or host:port the secret is sent to; repeat for more than one.
-    /// Writes the secret's rule to your config.toml
-    #[arg(
-        long,
-        value_name = "HOST[:PORT]",
-        conflicts_with = "service",
-        requires = "form"
-    )]
+    /// Send the secret to this host or host:port
+    ///
+    /// Repeat it for more hosts. min writes the secret's rule to config.toml. Give --header or
+    /// --basic-auth with it.
+    #[arg(long, value_name = "HOST[:PORT]", requires = "form")]
     pub authority: Vec<String>,
-    /// The HTTP header that carries the secret
+    /// Send the secret in this HTTP header
     #[arg(long, value_name = "NAME", group = "form", requires = "authority")]
     pub header: Option<String>,
-    /// Text sent before the secret in the header, such as "Bearer "
+    /// Put this text before the secret in the header, such as "Bearer "
     #[arg(long, value_name = "TEXT", requires = "header")]
     pub prefix: Option<String>,
-    /// Send the secret as this basic authentication field: user or password
+    /// Send the secret as this HTTP basic authentication field: user or
+    /// password
     #[arg(long, value_name = "FIELD", group = "form", requires = "authority")]
     pub basic_auth: Option<String>,
-    /// Write the secret's rule from a service of the built-in library, such
-    /// as anthropic-api-key. An unknown name lists the services
-    #[arg(
-        long,
-        value_name = "NAME",
-        conflicts_with_all = ["header", "prefix", "basic_auth"],
-        long_help = service_long_help()
-    )]
-    pub service: Option<String>,
-    // `--service` replaced `--preset` of the 0.8 development line. The hidden
-    // flag is here so that `--preset` is a usage error that names `--service`
-    // (gominimal/arch#209), not a generic unknown argument.
-    #[arg(
-        long,
-        value_name = "NAME",
-        hide = true,
-        num_args = 0..=1,
-        default_missing_value = "",
-        value_parser = refuse_preset
-    )]
-    pub preset: Option<String>,
     /// Replace a different rule for this secret without asking
+    ///
+    /// Without a terminal and without --yes, min refuses to replace the rule
+    /// and changes nothing.
     #[arg(long, short)]
     pub yes: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct SecretListArgs {
-    /// The store to list (default: the host keychain)
+    /// List this store, keychain by default
+    ///
+    /// The one store, and the default, is keychain.
     #[arg(long)]
     pub store: Option<String>,
+    /// Show each secret's store and whole rule, and whether the Box Egress
+    /// Proxy reads it without a prompt
+    #[arg(short, long)]
+    pub verbose: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct SecretRmArgs {
     /// The name of the secret to remove
     pub id: String,
-    /// The store that holds the secret (default: the host keychain)
+    /// Remove the secret from this store, keychain by default
+    ///
+    /// The one store, and the default, is keychain.
     #[arg(long)]
     pub store: Option<String>,
-    /// Remove the secret's rule in your config.toml too, without asking
+    /// Remove the secret's rule in config.toml too, without asking
     #[arg(long, short)]
     pub yes: bool,
 }
@@ -2820,27 +3354,32 @@ pub struct CompletionsArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum CompletionsCommand {
-    /// Print the shell integration on stdout
+    /// Print the tab completion setup for one shell
+    ///
+    /// min prints a short script on stdout. Load it in your shell, or
+    /// add the line that loads it to your shell's startup file. The script
+    /// asks min what to complete, so box names stay current.
     #[command(
-        long_about = "Print the shell integration for a shell on stdout.\nSupported shells include bash, zsh, elvish and fish.\n\n   source <(min completions print bash)"
+        after_long_help = "Examples:\n  source <(min completions print bash)\n  min completions print fish > ~/.config/fish/completions/min.fish"
     )]
     Print(CompletionsPrintArgs),
-    /// Write the shell integration into each shell's completion directory
+    /// Set up tab completion for bash, zsh and fish
     #[command(
-        long_about = "Write the shell integration into each shell's user-level completion directory,\nand print every path written on stdout, one per line.\n\n   bash  ${XDG_DATA_HOME:-~/.local/share}/bash-completion/completions/min\n   zsh   ${XDG_DATA_HOME:-~/.local/share}/zsh/completions/_min\n   fish  ${XDG_CONFIG_HOME:-~/.config}/fish/completions/min.fish\n\nInstalling zsh completions also clears the compinit dump cache\n(${ZDOTDIR:-$HOME}/.zcompdump), when present, so compinit rebuilds it and picks\nup the new _min; the cleared path is reported on stderr.\n\nA shell that cannot be installed for (an unwritable shared directory, say) is\na warning on stderr, not a failure."
+        long_about = "Set up tab completion for bash, zsh and fish\n\nmin writes the setup to each shell's completion directory in your home\ndirectory, and prints each path it wrote on stdout:\n\n  bash  ${XDG_DATA_HOME:-~/.local/share}/bash-completion/completions/min\n  zsh   ${XDG_DATA_HOME:-~/.local/share}/zsh/completions/_min\n  fish  ${XDG_CONFIG_HOME:-~/.config}/fish/completions/min.fish\n\nFor zsh, min also removes ${ZDOTDIR:-$HOME}/.zcompdump when it exists, so\nzsh loads the new file. min names the removed file on stderr.\n\nWhen min cannot write for one shell, it prints a warning on stderr and\ngoes on with the next shell. It still exits 0.",
+        after_long_help = "Examples:\n  min completions install\n  min completions install zsh"
     )]
     Install(CompletionsInstallArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct CompletionsPrintArgs {
-    /// The shell to print the integration for
+    /// The shell to print the setup for
     #[arg(value_parser)]
     pub shell: Shell,
 }
 
 #[derive(Debug, Args)]
 pub struct CompletionsInstallArgs {
-    /// Shells to install for (default: every supported shell)
+    /// The shells to set up, every one of them when you name none
     pub shells: Vec<completions::InstallShell>,
 }

@@ -1,7 +1,5 @@
-//! The request and the command: the URL the child asks ([`request_url`]),
-//! the one bounded GET ([`fetch_latest`]), the detached child
-//! ([`spawn_background`]) and `min update-check` itself
-//! ([`cmd_update_check`]).
+//! The URL the child asks ([`request_url`]), the one bounded GET ([`fetch_latest`]), the detached
+//! child ([`spawn_background`]) and `min update-check` itself ([`cmd_update_check`]).
 
 use serde::Deserialize;
 
@@ -11,10 +9,16 @@ use super::{
 };
 use crate::cli::{GlobalArgs, UpdateCheckArgs};
 
-/// The request the child makes.
+/// `origin` is there only when the install record holds one. This is the one request that carries
+/// it.
 pub fn request_url(base: &str, install: &Install, id: &str) -> String {
+    let origin = install
+        .origin
+        .as_deref()
+        .map(|o| format!("&origin={o}"))
+        .unwrap_or_default();
     format!(
-        "{}/{}/{}?os={}&arch={}&install={}&id={}",
+        "{}/{}/{}?os={}&arch={}&install={}{origin}&id={}",
         base.trim_end_matches('/'),
         install.channel,
         install.key,
@@ -25,6 +29,31 @@ pub fn request_url(base: &str, install: &Install, id: &str) -> String {
     )
 }
 
+pub fn dry_run_lines(
+    url: &str,
+    off: Option<&super::UpdateDisabledReason>,
+    install: &Install,
+) -> Vec<String> {
+    let mut lines = vec![format!("GET {url}")];
+    lines.push(match off {
+        Some(off) => format!(
+            "disabled by {off}: the request is not made. {}",
+            off.remedy()
+        ),
+        None => "enabled: made at most once every 24 hours".to_string(),
+    });
+    lines.push(format!(
+        "this install: the {} channel at {}, installed by {}",
+        install.channel, install.key, install.method
+    ));
+    if let Some(origin) = &install.origin {
+        lines.push(format!(
+            "where the install command was copied from: {origin}"
+        ));
+    }
+    lines
+}
+
 pub(super) fn endpoint() -> String {
     std::env::var(ENDPOINT_VAR)
         .ok()
@@ -32,25 +61,19 @@ pub(super) fn endpoint() -> String {
         .unwrap_or_else(|| ENDPOINT.to_string())
 }
 
-/// The environment the detached child gets on top of the parent's: its
-/// telemetry muted signal by signal, so it exports and spools nothing of
-/// its own under the parent's opt-in (an integration test reading the
-/// parent's spool would see a stranger's `cmd` span; a collector would
-/// count a trace nobody ran). The `MINIMAL_` names win over the plain ones
-/// in mlog, so nothing the user set turns them back on. The vetoes are not
-/// used for this: `OTEL_SDK_DISABLED=true` and `MINIMAL_TELEMETRY=0` are
-/// switches of the check itself, and a child that set either on itself
-/// would stop its own request.
+/// The environment the detached child gets on top of the parent's: its telemetry muted signal by
+/// signal, so it exports and spools nothing under the parent's opt-in. The `MINIMAL_` names win
+/// over the plain ones in mlog, so nothing the user set turns them back on. The vetoes are not
+/// used, because `OTEL_SDK_DISABLED=true` and `MINIMAL_TELEMETRY=0` are switches of the check
+/// itself, and a child that set either on itself would stop its own request.
 pub(super) const CHILD_MUTE: [(&str, &str); 3] = [
     ("MINIMAL_OTEL_TRACES_EXPORTER", "none"),
     ("MINIMAL_OTEL_LOGS_EXPORTER", "none"),
     ("MINIMAL_OTEL_SPOOL", "0"),
 ];
 
-/// The detached child: this binary, `update-check --background`, its own
-/// process group, null stdio. Whether it was spawned. Only the config
-/// directory is passed on: `--minimal-dir` turns the check off, so a child
-/// never runs under an alternate state directory.
+/// Only the config directory is passed on: `--minimal-dir` turns the check off, so a child never
+/// runs under an alternate state directory.
 pub(super) fn spawn_background(global: &GlobalArgs) -> bool {
     use std::os::unix::process::CommandExt as _;
     let Ok(exe) = std::env::current_exe() else {
@@ -70,9 +93,8 @@ pub(super) fn spawn_background(global: &GlobalArgs) -> bool {
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
-    // Reaped by a thread of its own, so a long command (an attach, a task)
-    // does not carry a `<defunct>` entry for the two seconds the check
-    // takes. A short command exits first; the child is then init's to reap.
+    // Reaped by a thread of its own, so a long command (an attach, a task) does not carry a
+    // `<defunct>` entry while the check runs. After a short command exits, init reaps the child.
     let _ = std::thread::Builder::new()
         .name("update-check-reap".into())
         .spawn(move || {
@@ -81,22 +103,18 @@ pub(super) fn spawn_background(global: &GlobalArgs) -> bool {
     true
 }
 
-/// The `User-Agent` of the request: the same for every install, so the
-/// header carries nothing the six fields do not.
+/// The same for every install, so the header carries nothing the query does not.
 pub const USER_AGENT: &str = "min";
 
-/// The endpoint's answer.
 #[derive(Debug, Deserialize)]
 struct Answer {
     channel: String,
     latest: String,
 }
 
-/// One GET within [`REQUEST_BUDGET`], no retry. Any failure is `None`.
 pub async fn fetch_latest(url: &str) -> Option<(String, String)> {
-    // One fixed-host GET: a redirect would carry the query (the install id,
-    // the OS) to whatever host the answer named, over whatever scheme, so
-    // none is followed.
+    // A redirect would carry the query (the install id, the OS) to whatever host the answer
+    // named, over whatever scheme, so none is followed.
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(REQUEST_BUDGET)
@@ -114,10 +132,7 @@ pub async fn fetch_latest(url: &str) -> Option<(String, String)> {
         .then_some((answer.channel, answer.latest))
 }
 
-/// `min update-check`: the check, now. `--background` is the detached
-/// child (silent, exit 0 whatever happens); `--dry-run` prints the request
-/// that would be made and the switch that stops it, if any; neither flag
-/// makes the request in the foreground and prints the answer.
+/// `--background` is the detached child: silent, exit 0 whatever happens.
 pub async fn cmd_update_check(
     global: &GlobalArgs,
     args: UpdateCheckArgs,
@@ -132,16 +147,13 @@ pub async fn cmd_update_check(
     let state_path = dir.join(STATE_FILE);
     let mut state = read_state(&state_path);
     let install = read_install(&dir, std::env::current_exe().ok().as_deref());
-    // The placeholder is for the eye only: a request is never made with it.
-    // A foreground check the user asked for on a fresh install mints the id
-    // first, as a first command would; the background child never runs
-    // without one (its parent minted it).
-    // A disabled install keeps no id: the switches are read first.
+    // The placeholder is for the eye only: a request is never made with it. A foreground check on
+    // a fresh install mints the id first, as a first command would. A disabled install keeps no
+    // id, so the switches are read first.
     if state.install_id.is_none() && off.is_none() && !args.dry_run && !args.background {
-        // Sent only once it is on disk, and minted under the spawn lock by
-        // re-reading the file (as the per-command hook does): an id that was
-        // not written, or one written over another command's, would count
-        // the install twice.
+        // Minted under the spawn lock by re-reading the file, as the per-command hook does, and
+        // sent only once it is on disk. An id that was not written, or one written over another
+        // command's, would count the install twice.
         state = super::state::claim_install_id(&dir, &state_path)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
@@ -152,18 +164,9 @@ pub async fn cmd_update_check(
     let url = request_url(&endpoint(), &install, &id);
 
     if args.dry_run {
-        println!("GET {url}");
-        match off {
-            Some(off) => println!(
-                "disabled by {off}: the request is not made. {}",
-                off.remedy()
-            ),
-            None => println!("enabled: made at most once every 24 hours"),
+        for line in dry_run_lines(&url, off.as_ref(), &install) {
+            println!("{line}");
         }
-        println!(
-            "this install: the {} channel at {}, installed by {}",
-            install.channel, install.key, install.method
-        );
         return Ok(());
     }
     if args.background {
@@ -192,9 +195,8 @@ pub async fn cmd_update_check(
     }
 }
 
-/// What `min update-check` prints for an answer, in the notice's words. The
-/// client never orders versions, so a pointer other than the installed key
-/// is stated, not called newer.
+/// The client never orders versions, so a pointer other than the installed key is stated, not
+/// called newer.
 pub fn answer_line(channel: &str, latest: &str, key: &str) -> String {
     if latest == key {
         format!("the {channel} channel is at {latest}. You have it.")

@@ -13,37 +13,28 @@ use std::path::PathBuf;
 /// Errors that can occur when decoding nickel layers.
 #[derive(Debug)]
 pub enum Error {
-    /// An I/O error occurred.
     IO(std::io::Error),
-    /// An error parsing, typechecking, or evaluating Nickel.
     Nickel(Box<(Files, NclError)>),
-    /// A generic error with a custom message.
     Other(String),
 
-    /// An object which was expected to have a type hint but it was not found.
-    ///
-    /// A field named `ty` is set from application of a type from the minimal-ncl library.
+    /// An object had no type hint. The `ty` field is set by applying a type from the minimal-ncl
+    /// library.
     MissingTy(Files, TermPos),
-    /// An object was missing a field that was required.
     MissingField {
         files: Files,
         obj: ObjTy,
         pos: TermPos,
         field: &'static str,
     },
-    /// An object was used in a context where it is not valid.
     UnexpectedObject {
         files: Files,
         got: ObjTy,
         want: ObjTy,
         pos: TermPos,
     },
-    /// A value in the Nickel tree had a shape the decoder cannot read there.
-    ///
-    /// Nickel's own contracts do not catch every one of these: an `any_of`
-    /// contract does not fire on its element, and some fields are read
-    /// without a contract at all. The decoder re-checks the shape itself and
-    /// reports the offending value's position with this.
+    /// A value in the Nickel tree had a shape the decoder cannot read there. Nickel's contracts do
+    /// not catch every one of these: an `any_of` contract does not fire on its element, and some
+    /// fields are read without a contract at all.
     UnexpectedType {
         files: Files,
         pos: TermPos,
@@ -51,44 +42,39 @@ pub enum Error {
         what: String,
         /// The shape(s) accepted there, e.g. "a string or an array of strings".
         want: &'static str,
-        /// Nickel's class for the value actually found, absent when the value
-        /// is not in evaluated form.
+        /// Nickel's class for the value actually found, absent when the value is not in evaluated
+        /// form.
         got: Option<&'static str>,
     },
-    /// An object which was expected to be a build-spec was missing annotation
-    /// with a unique ID (see [crate::load::Loader]).
+    /// An object expected to be a build-spec had no unique ID annotation (see
+    /// [crate::load::Loader]).
     MissingID(Files, TermPos),
-    /// The output of a build-spec was referenced, but no such output exists.
     NoSuchOutput {
         files: Files,
         pos: TermPos,
         output: String,
     },
-    /// A target string was expected, but the given string was invalid.
     InvalidTarget {
         files: Files,
         pos: TermPos,
         got: String,
     },
-    /// Some packages which were requested were not found.
-    PackagesNotFound { packages: Vec<String> },
-    /// A newer version of the standard library is needed.
+    PackagesNotFound {
+        packages: Vec<String>,
+    },
     StdlibOutdated {
         need_version: String,
         needed_by: String,
         current_version: String,
     },
-    /// An attribute value was nested deeper than the supported limit.
-    ///
-    /// Construction is depth-capped at the trust boundary: unbounded nesting
-    /// would otherwise abort the process with an uncatchable stack overflow
-    /// during evaluation instead of surfacing a recoverable error.
-    AttrTooDeep { max_depth: usize },
-    /// The `file` of a `Local` input or a file `Source` could not be used.
-    ///
-    /// Such a file must sit in the package directory (the directory of the
-    /// `.ncl` file that names it). The message names the path and the reason,
-    /// never the file's content.
+    /// An attribute value was nested deeper than the supported limit. Construction is depth-capped
+    /// because unbounded nesting would abort the process with an uncatchable stack overflow during
+    /// evaluation.
+    AttrTooDeep {
+        max_depth: usize,
+    },
+    /// The `file` of a `Local` input or a file `Source` could not be used. The file must sit in
+    /// the package directory, and the message never includes its content.
     LocalInput {
         files: Files,
         pos: TermPos,
@@ -97,38 +83,31 @@ pub enum Error {
         path: PathBuf,
         why: LocalInputWhy,
     },
-    /// A Nickel file in a layer imports a file outside the layer.
-    ///
-    /// A layer's files may import each other and the minimal library, and
-    /// nothing else: the message names the importing file, the import string
-    /// and the layer root, never the imported file's content.
+    /// A Nickel file in a layer imports a file outside the layer. A layer's files may import each
+    /// other and the minimal library, and nothing else. The message never includes the imported
+    /// file's content.
     ImportOutside {
-        /// The importing file, when known. The check before loading knows it;
-        /// the check after loading sees only the files Nickel read, so there
-        /// `import` is the offending file's path and `file` is `None`.
+        /// The importing file, when known. The check before loading knows it. The check after
+        /// loading sees only the files Nickel read, so there `import` is the offending file's
+        /// path and `file` is `None`.
         file: Option<PathBuf>,
         import: String,
         root: PathBuf,
     },
-    /// A file the layer loads by its place in the layer (a package's
-    /// `build.ncl`, a stack's `stack.ncl`, ...) resolves outside the layer
-    /// through a symlink.
-    ///
-    /// The message names the link, the path the layer reaches it by, and the
-    /// layer root, never the content of what it leads to.
+    /// A file the layer loads by its place in the layer (a package's `build.ncl`, a stack's
+    /// `stack.ncl`, ...) resolves outside the layer through a symlink. The message never includes
+    /// the content of what it leads to.
     LinkOutside {
-        /// The symlink inside the layer that leads out of it: the entry file
-        /// itself or one of its directories.
+        /// The symlink inside the layer that leads out of it: the entry file itself or one of its
+        /// directories.
         link: PathBuf,
         root: PathBuf,
     },
 }
 
-/// The next step printed after an [Error::ImportOutside].
 const IMPORT_OUTSIDE_HINT: &str =
     "move the file into the layer, or remove the import that reads it";
 
-/// The next step printed after an [Error::LinkOutside].
 const LINK_OUTSIDE_HINT: &str =
     "replace the link with the directory or file itself, or remove it from the layer";
 
@@ -137,18 +116,15 @@ const LINK_OUTSIDE_HINT: &str =
 pub enum LocalInputWhy {
     /// The path is absolute or climbs out with `..`.
     Outside,
-    /// The path is plain, but resolves outside the package directory through
-    /// a symlink: the file itself or one of its directories is a link that
-    /// leads out.
+    /// The path is plain, but the file itself or one of its directories is a symlink that leads
+    /// out of the package directory.
     LinkOutside,
-    /// The string has no source position, so the decoder cannot tell which
-    /// `.ncl` file names it, nor the package directory it is relative to.
+    /// The string has no source position, so the decoder cannot tell which `.ncl` file names it
+    /// or the package directory it is relative to.
     NoPackage,
-    /// No file exists at the path.
     NotFound,
     /// The path names a directory or another non-regular file.
     NotAFile,
-    /// The file exists but could not be read.
     Unreadable(std::io::ErrorKind),
 }
 
@@ -171,7 +147,7 @@ impl fmt::Display for LocalInputWhy {
 }
 
 impl LocalInputWhy {
-    /// The next step printed under the refusal, one per reason.
+    /// The next step printed under the refusal.
     pub fn note(&self) -> &'static str {
         match self {
             LocalInputWhy::Outside => {
@@ -192,16 +168,16 @@ impl LocalInputWhy {
 }
 
 impl Error {
-    /// Creates a new error with a custom message.
+    /// Creates an [Error::Other] with a custom message.
     pub fn other<S: Into<String>>(msg: S) -> Self {
         Error::Other(msg.into())
     }
 
-    /// Creates an [Error::UnexpectedType] for a value read out of a Nickel
-    /// tree, taking its position and class from the value itself.
+    /// Creates an [Error::UnexpectedType] for a value read out of a Nickel tree, taking its
+    /// position and class from the value itself.
     ///
-    /// `val` must already be evaluated (see [crate::eval_if_closure]);
-    /// an unevaluated one has no class to report.
+    /// `val` must already be evaluated (see [crate::eval_if_closure]), because an unevaluated one
+    /// has no class to report.
     pub(crate) fn unexpected_type<S: Into<String>>(
         what: S,
         want: &'static str,
@@ -344,7 +320,6 @@ impl Error {
         use nickel_lang_core::files::FileId;
         use nickel_lang_core::position::RawSpan;
 
-        /// Create a primary label from a span.
         fn primary(span: &RawSpan) -> Label<FileId> {
             Label::primary(span.src_id, span.start.to_usize()..span.end.to_usize())
         }
@@ -567,7 +542,7 @@ impl Error {
         }
     }
 
-    /// Writes a human-friendly representation of the error to standard out.
+    /// Writes a human-friendly representation of the error to standard error.
     pub fn report_to_stderr(&self) {
         common::report_to_stderr(|w| self.report_to(w));
     }
@@ -763,7 +738,6 @@ mod tests {
         assert!(out.contains("42"), "expected max depth in: {out:?}");
     }
 
-    /// A path the decoder cannot place in a package is not called outside it.
     #[test]
     fn local_input_with_no_package_says_so() {
         let why = LocalInputWhy::NoPackage.to_string();
@@ -771,7 +745,6 @@ mod tests {
         assert!(!why.contains("outside"), "{why}");
     }
 
-    /// Each reason prints its own next step, and no other reason's.
     #[test]
     fn local_input_note_follows_the_reason() {
         let all = [
@@ -831,9 +804,6 @@ mod tests {
 
     #[test]
     fn nickel_error_renders_diagnostic() {
-        // A Nickel contract violation loaded through the decoder surfaces as
-        // `Error::Nickel`. `report_to` must render its underlying Nickel
-        // diagnostic to the writer rather than emitting nothing.
         let err = crate::Layer::new_for_test(
             "let {Attrs, ..} = import \"minimal.ncl\" in {unknown_attr = \"a\"} | Attrs"
                 .to_string(),
@@ -855,14 +825,8 @@ mod tests {
         );
     }
 
-    /// Every variant test above passes `TermPos::None`, so they exercise only
-    /// the unlabeled branch of `report_to`. When a variant instead carries a
-    /// real source position, `report_to` must attach a primary label and render
-    /// the offending source span — the user-facing "point at the code" output.
-    ///
-    /// Loading a bare record with no type annotation surfaces `Error::MissingTy`
-    /// carrying the record's real span, so its report must include both the
-    /// diagnostic message and the offending source rendered under the label.
+    /// The variant tests above pass `TermPos::None`, so only this one reaches the primary-label
+    /// branch of `report_to`.
     #[test]
     fn report_renders_source_span_for_positioned_error() {
         let err = crate::Layer::new_for_test("{ foo = 1 }".to_string())

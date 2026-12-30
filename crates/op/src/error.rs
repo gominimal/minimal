@@ -7,17 +7,13 @@ use lcache::CacheErr;
 #[derive(Debug, thiserror::Error)]
 #[allow(clippy::large_enum_variant)]
 pub enum Error {
-    /// An I/O error occurred.
     #[error("i/o error: {0}")]
     IO(#[from] std::io::Error),
-    /// An error interacting with the Cache occurred. The `CacheErr` is in the
-    /// message and is not the `source()`, so `{:#}` prints it once.
+    /// The `CacheErr` is in the message and is not the `source()`, so `{:#}` prints it once.
     #[error("cache error: {0}")]
     Cache(CacheErr),
-    /// An error during planning occurred.
     #[error("plan error: {1:?}")]
     Plan(Graph, #[source] PlanErr),
-    /// An error occurred during the setup or execution of a sandbox.
     #[error("sandbox error: {0}")]
     Sandbox(#[from] sandbox::Error),
     #[error("other: {0}")]
@@ -52,8 +48,6 @@ impl From<serde_json_lenient::Error> for Error {
 mod tests {
     use super::*;
 
-    /// A cache error reads once in a chain printed with `{:#}`: not
-    /// "cache error: not found: not found".
     #[test]
     fn a_cache_error_prints_its_cause_once() {
         let e = Error::Cache(CacheErr::NotFound);

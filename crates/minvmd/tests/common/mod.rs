@@ -1,9 +1,7 @@
 //! Helpers shared by minvmd's test targets (`mod common;`).
 //!
-//! The VM harnesses (`tests/*_integration.rs`) run on the VM lanes with
-//! `MINVMD_E2E=1`. Under it a harness that cannot run is a lane failure, never
-//! a green skip: [`skip_or_fail`] is the one place that decides, and
-//! [`gvproxy_bin`] provisions the switch the lanes do not hand the harness step.
+//! Under `MINVMD_E2E=1` a harness that cannot run is a lane failure, never a green skip.
+//! [`skip_or_fail`] decides, and [`gvproxy_bin`] provisions the switch.
 
 #![allow(
     dead_code,
@@ -21,36 +19,28 @@ use std::process::{Child, Command};
 
 use sha2::{Digest, Sha256};
 
-/// Whether this run is a VM-lane run (`MINVMD_E2E=1`).
 pub fn e2e() -> bool {
     std::env::var("MINVMD_E2E").as_deref() == Ok("1")
 }
 
-/// A harness's skip arm. Under `MINVMD_E2E=1` the run was asked to prove the
-/// harness, so a reason to skip is a failure and this panics; otherwise it
-/// prints a SKIPPED line and the caller returns.
+/// Panics under `MINVMD_E2E=1`. Otherwise prints a SKIPPED line and the caller returns.
 pub fn skip_or_fail(harness: &str, reason: &str) {
     assert!(!e2e(), "{harness}: cannot run under MINVMD_E2E=1: {reason}");
     eprintln!("{harness}: SKIPPED: {reason}");
 }
 
-/// The pinned package source a harness's `minimal.toml` carries when its box
-/// must launch: a box's sandbox resolves the baseline packages against the
-/// project's package graph, so a project without `[upstream]` has no `base` to
-/// launch with. The guest daemon fetches it over the switch as node-plane
-/// traffic, which no box's egress rules govern.
+/// A box's sandbox resolves the baseline packages against the project's package graph, so a
+/// project without `[upstream]` has no `base` to launch with. The guest daemon fetches it over
+/// the switch as node-plane traffic, which no box's egress rules govern.
 pub const PKGS_UPSTREAM: &str = r#"[upstream]
 repo = "https://github.com/gominimal/pkgs"
 branch = "main"
 locked_commit = "f4de33d06dada4edcf5076dded10e9c303cf597e"
 "#;
 
-/// Kills the process group `child` leads, then reaps `child`. A harness that
-/// spawns `minvmd boot --foreground` makes it a group leader
-/// (`process_group(0)`) so its `__krun-vmm` child dies with it: killing the
-/// parent alone reparents the VMM to init, where it keeps the VM running and
-/// holds the harness's inherited stdio open. The parent is also killed
-/// directly, so the reap cannot block on a group signal that missed.
+/// The harness makes `minvmd boot --foreground` a group leader (`process_group(0)`). Killing the
+/// parent alone reparents the VMM to init, where it keeps the VM running and holds the harness's
+/// stdio open. The parent is also killed directly so the reap cannot block on a missed group signal.
 #[expect(
     clippy::let_underscore_must_use,
     reason = "best-effort teardown: the group may already be gone"
@@ -64,13 +54,9 @@ pub fn kill_group(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// The gvproxy switch binary a harness hands the minvmd it spawns as
-/// `MINVMD_GVPROXY_BIN`, or `None` when the harness should skip (neither the
-/// variable nor `MINVMD_E2E=1` is set).
+/// `None` when the harness should skip: neither `MINVMD_GVPROXY_BIN` nor `MINVMD_E2E=1` is set.
 ///
-/// Under `MINVMD_E2E=1` the switch comes from `MINVMD_GVPROXY_BIN` when set,
-/// else from `scripts/fetch-gvproxy.sh` into a per-digest cache, and in every
-/// case its SHA-256 must match `vendor/gvproxy/gvproxy.lock`. Outside E2E an
+/// Under `MINVMD_E2E=1` the SHA-256 must match `vendor/gvproxy/gvproxy.lock`. Outside E2E an
 /// unpinned `MINVMD_GVPROXY_BIN` is used as given.
 pub fn gvproxy_bin() -> Option<PathBuf> {
     let set = std::env::var_os("MINVMD_GVPROXY_BIN")
@@ -79,7 +65,6 @@ pub fn gvproxy_bin() -> Option<PathBuf> {
     resolve_gvproxy(e2e(), set, &workspace_root())
 }
 
-/// [`gvproxy_bin`] with its inputs explicit.
 pub fn resolve_gvproxy(e2e: bool, set: Option<PathBuf>, workspace: &Path) -> Option<PathBuf> {
     if !e2e {
         return set;
@@ -93,16 +78,14 @@ pub fn resolve_gvproxy(e2e: bool, set: Option<PathBuf>, workspace: &Path) -> Opt
     Some(bin)
 }
 
-/// The repository root: nextest's runtime `CARGO_MANIFEST_DIR` (remapped by
-/// `--workspace-remap` when replaying an archive on another machine), else
-/// the compile-time one, two levels up.
+/// Prefers the runtime `CARGO_MANIFEST_DIR`, which nextest remaps with `--workspace-remap` when
+/// replaying an archive on another machine.
 pub fn workspace_root() -> PathBuf {
     std::env::var_os("CARGO_MANIFEST_DIR")
         .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from)
         .join("../..")
 }
 
-/// The pin in `vendor/gvproxy/gvproxy.lock` for this platform's asset.
 pub struct GvproxyLock {
     pub version: String,
     pub asset: &'static str,
@@ -114,7 +97,7 @@ impl GvproxyLock {
         let path = workspace.join("vendor/gvproxy/gvproxy.lock");
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
-        // The same asset mapping as scripts/fetch-gvproxy.sh.
+        // Keep in step with scripts/fetch-gvproxy.sh.
         let asset = match (std::env::consts::OS, std::env::consts::ARCH) {
             ("linux", "x86_64") => "gvproxy-linux-amd64",
             ("linux", "aarch64") => "gvproxy-linux-arm64",
@@ -134,7 +117,6 @@ impl GvproxyLock {
         }
     }
 
-    /// Panics, naming both digests, unless `bin`'s SHA-256 is the pinned one.
     pub fn verify(&self, bin: &Path) {
         let bytes = std::fs::read(bin)
             .unwrap_or_else(|e| panic!("reading gvproxy at {}: {e}", bin.display()));
@@ -152,8 +134,6 @@ impl GvproxyLock {
     }
 }
 
-/// The pinned gvproxy in a cache under `$RUNNER_TEMP` (else the system temp
-/// dir), fetched by `scripts/fetch-gvproxy.sh` when absent.
 fn fetch_cached(workspace: &Path, lock: &GvproxyLock) -> PathBuf {
     let root = std::env::var_os("RUNNER_TEMP")
         .filter(|v| !v.is_empty())
@@ -162,11 +142,8 @@ fn fetch_cached(workspace: &Path, lock: &GvproxyLock) -> PathBuf {
     fetch_cached_in(&root, workspace, lock)
 }
 
-/// [`fetch_cached`] with its cache root explicit. The cache is keyed on the
-/// asset's pinned digest, not on `version`: a patched build keeps the
-/// upstream version, so a switch cached under an earlier pin of the same
-/// version is fetched again rather than run as if it were the new pin. The
-/// fetch lands in a unique temp file renamed into place, so concurrent test
+/// The cache is keyed on the pinned digest, not on `version`, because a patched build keeps the
+/// upstream version. The fetch lands in a unique temp file renamed into place so concurrent test
 /// processes never see a partial binary.
 pub fn fetch_cached_in(root: &Path, workspace: &Path, lock: &GvproxyLock) -> PathBuf {
     let dir = root.join(format!("{}-{}", lock.asset, lock.sha256));
@@ -204,12 +181,8 @@ pub fn fetch_cached_in(root: &Path, workspace: &Path, lock: &GvproxyLock) -> Pat
     dest
 }
 
-/// Registers one box with the VM host daemon over its control socket: one
-/// request line in, one reply line out, the exchange `min session activate`
-/// makes before it creates the session. Returns the addresses the host's
-/// table allocated for the row and the box id it assigned, which the
-/// session's config must carry: the in-VM daemon checks the row by that id
-/// before each exec and refuses a box without one.
+/// The session's config must carry the returned box id, because the in-VM daemon checks the row
+/// by that id before each exec and refuses a box without one.
 pub fn register_box(
     control_sock: &Path,
     name: &str,

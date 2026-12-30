@@ -158,6 +158,13 @@ esac
 # bytes stay the checked bytes.
 "$ROOT/scripts/check-zoned-links.sh" "$BIN_DIR/minzoned"
 
+# Test code must not ship: refuse a built program that contains it.
+release_programs=("$BIN_DIR/mip" "$BIN_DIR/min" "$BIN_DIR/minimald" "$BIN_DIR/minvmd" "$BIN_DIR/minzoned")
+case "$TARGET" in
+    *-linux-*) release_programs+=("$BIN_DIR/bep") ;;
+esac
+"$ROOT/scripts/check-release-contents.sh" "${release_programs[@]}"
+
 # Completions from the built `min`: XDG overrides steer its user-level
 # install targets into a scratch dir, and ZDOTDIR keeps the zsh
 # compinit-dump cleanup off this host's ~.

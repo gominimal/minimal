@@ -1,42 +1,25 @@
-//! Kernel and rootfs image resolution.
+//! Kernel and rootfs image resolution from environment overrides and the image directory.
 //!
-//! Paths are supplied at runtime via environment variables. When an override is
-//! unset, each resolver falls back to the image directory: the first of the
-//! minimal data directory (`$XDG_DATA_HOME/minimal`, else
-//! `$HOME/.local/share/minimal`) and then each system data directory
-//! (`$XDG_DATA_DIRS`, else `/usr/local/share:/usr/share`, each with `minimal/`
-//! appended: where a machine-wide package puts the images) that holds every
-//! image whose override is unset, so all the defaulted images of one boot come
-//! from one directory, one install: a user directory missing a file (an
-//! interrupted or older install) is passed over whole, never mixed with the
-//! machine's copy. [`resolve_boot_images`] selects that directory once for
-//! the three images of a boot. A default install works with no env setup, a
-//! system install serves every user with no per-user copy, and a genuinely
-//! missing image still errors rather than silently returning a non-existent
-//! path.
+//! All images that fall back to a default come from one directory, never a mix: a user directory
+//! missing any of them is passed over whole.
 
 use std::path::{Path, PathBuf};
 
 use crate::error::{SearchedDir, VmError};
 
-/// Filenames the installer stamps into the `data/` prefix. Kept in sync with
-/// `scripts/stage-release.sh` (`data/vmlinuz`, `data/rootfs.img`,
-/// `data/initramfs.cpio`).
+/// Filenames the installer stamps into the `data/` prefix. `scripts/stage-release.sh` must match.
 const DEFAULT_KERNEL_FILE: &str = "vmlinuz";
 const DEFAULT_ROOTFS_FILE: &str = "rootfs.img";
 const DEFAULT_INITRAMFS_FILE: &str = "initramfs.cpio";
 
-/// Each guest image's override variable and default file name.
 const IMAGES: [(&str, &str); 3] = [
     ("MINVMD_KERNEL_PATH", DEFAULT_KERNEL_FILE),
     ("MINVMD_ROOTFS_PATH", DEFAULT_ROOTFS_FILE),
     ("MINVMD_INITRAMFS", DEFAULT_INITRAMFS_FILE),
 ];
 
-/// The minimal data directory: `$XDG_DATA_HOME/minimal`, else
-/// `$HOME/.local/share/minimal`. Mirrors the installer's `data` prefix
-/// resolution in `scripts/install.sh`. `None` when neither `XDG_DATA_HOME` nor
-/// `HOME` is set, so no default location can be computed.
+/// `$XDG_DATA_HOME/minimal`, else `$HOME/.local/share/minimal`, as in `scripts/install.sh`. `None`
+/// when neither variable is set.
 fn data_dir() -> Option<PathBuf> {
     data_dir_from(
         std::env::var("XDG_DATA_HOME").ok(),
@@ -44,7 +27,6 @@ fn data_dir() -> Option<PathBuf> {
     )
 }
 
-/// [`data_dir`] from the values of `XDG_DATA_HOME` and `HOME`.
 fn data_dir_from(xdg_data_home: Option<String>, home: Option<String>) -> Option<PathBuf> {
     if let Some(xdg) = xdg_data_home.filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg).join("minimal"));
@@ -53,12 +35,8 @@ fn data_dir_from(xdg_data_home: Option<String>, home: Option<String>) -> Option<
         .map(|home| PathBuf::from(home).join(".local/share/minimal"))
 }
 
-/// System data directories, each with `minimal/` appended: `$XDG_DATA_DIRS`
-/// (colon-separated), else `/usr/local/share:/usr/share` (the XDG base
-/// directory default). A machine-wide install puts the images here:
-/// `/usr/local/share/minimal` on macOS, `/usr/share/minimal` for a Linux
-/// package. Looked at after the user's own data directory, so a user's copy
-/// wins over the machine's.
+/// System data directories with `minimal/` appended: `$XDG_DATA_DIRS`, else
+/// `/usr/local/share:/usr/share`. Searched after the user's directory, so a user's copy wins.
 fn system_data_dirs() -> Vec<PathBuf> {
     let dirs = std::env::var("XDG_DATA_DIRS")
         .ok()
@@ -72,7 +50,6 @@ fn system_data_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-/// The override in `var` when set and non-empty, used verbatim.
 fn override_path(var: &str) -> Option<PathBuf> {
     std::env::var(var)
         .ok()
@@ -80,13 +57,10 @@ fn override_path(var: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The override of each image, in [`IMAGES`] order: kernel, rootfs, initramfs.
 fn overrides() -> [Option<PathBuf>; 3] {
     IMAGES.map(|(var, _)| override_path(var))
 }
 
-/// The images whose override is `None` in `overrides`, each with its file:
-/// the ones the image directory must hold.
 fn unset_images(overrides: &[Option<PathBuf>; 3]) -> Vec<(&'static str, &'static str)> {
     IMAGES
         .iter()
@@ -96,12 +70,8 @@ fn unset_images(overrides: &[Option<PathBuf>; 3]) -> Vec<(&'static str, &'static
         .collect()
 }
 
-/// Return the override in `var` when set and non-empty (used verbatim, without
-/// an existence check — the caller owns an explicit path). Otherwise return
-/// `default_file` in the image directory (see [`select_image_dir`]).
-///
-/// This selects the directory for one image. A caller that needs more than
-/// one image of a boot uses [`resolve_boot_images`], which selects it once.
+/// The override in `var` verbatim, with no existence check, else `default_file` in the directory
+/// chosen by [`select_image_dir`].
 fn resolve_or_default(var: &'static str, default_file: &str) -> Result<PathBuf, VmError> {
     if let Some(path) = override_path(var) {
         return Ok(path);
@@ -111,16 +81,10 @@ fn resolve_or_default(var: &'static str, default_file: &str) -> Result<PathBuf, 
         .map(|dir| dir.join(default_file))
 }
 
-/// The image directory: the first of `user` (the user's data directory, `None`
-/// when none resolves) and `system` (the system data directories) that holds,
-/// as files by `has_file`, every image in `unset` (each unset override with
-/// its file; see the module doc). `has_file` is [`Path::is_file`] outside
-/// tests.
+/// The first of `user` and `system` that holds, as files by `has_file`, every image in `unset`.
 ///
-/// Errors with `VmError::MissingImage`, `var` naming the image being resolved,
-/// when no directory holds them all, including when there is no directory to
-/// look in (no `XDG_DATA_HOME`, no `HOME` and no absolute `XDG_DATA_DIRS`
-/// entry).
+/// Errors with `VmError::MissingImage` when no directory holds them all or there is no directory to
+/// look in.
 fn select_image_dir(
     var: &'static str,
     unset: &[(&'static str, &'static str)],
@@ -149,10 +113,8 @@ fn select_image_dir(
     })
 }
 
-/// The lookup behind [`resolve_boot_images`], with its inputs passed in: each
-/// image's override, then the inputs of [`select_image_dir`]. The directory is
-/// selected once, so every defaulted image comes from it even when an install
-/// changes the data directories while the boot resolves.
+/// [`resolve_boot_images`] with its inputs passed in. The directory is selected once, so every
+/// defaulted image comes from it even if an install changes the data directories meanwhile.
 fn resolve_images_in(
     overrides: [Option<PathBuf>; 3],
     user: Option<PathBuf>,
@@ -162,9 +124,7 @@ fn resolve_images_in(
     let unset = unset_images(&overrides);
     let dir = match unset.first() {
         Some(&(var, _)) => select_image_dir(var, &unset, user, system, has_file)?,
-        // Every image has its override, so nothing is joined to the directory
-        // and none is needed: a boot with all three overrides set needs no
-        // data directory at all.
+        // All three overrides are set, so no data directory is needed.
         None => PathBuf::new(),
     };
     let [kernel, rootfs, initramfs] = overrides;
@@ -178,17 +138,12 @@ fn resolve_images_in(
 
 /// Arch-appropriate libkrun kernel format.
 ///
-/// - `aarch64`: the kernel is shipped **uncompressed** (`fetch-virtio-kernel.sh`
-///   gunzips the upstream `Image.gz`) and loaded with `KernelFormat::Raw`.
-///   Loading raw skips libkrun's gzip decompress, which measured ~77 ms (over
-///   half of boot-to-READY) versus a `PeGz` `Image.gz`. The aarch64 loader
-///   implements only RAW and PE_GZ.
-/// - `x86_64`:  `virtio-linux` ships a `bzImage` → `KernelFormat::ImageGz`.
-///   A bzImage is a PE/`MZ` container that embeds the `vmlinux` ELF as a
-///   gzip member; libkrun's `ImageGz` loader scans for the gzip magic
-///   (`1f 8b 08`), inflates that single member, and ELF-loads the result.
-///   Loading it as `Elf` directly fails (`krun_start_enter` → EINVAL) because
-///   the ELF loader is handed the PE container, not the inner vmlinux.
+/// - `aarch64`: the kernel ships uncompressed and loads as `Raw`, which skips libkrun's gzip
+///   decompress (about 77 ms, over half of boot-to-READY). The aarch64 loader implements only RAW
+///   and PE_GZ.
+/// - `x86_64`: the kernel is a `bzImage`, a PE container that embeds the `vmlinux` ELF as a gzip
+///   member. `ImageGz` inflates that member and ELF-loads it. `Elf` fails in `krun_start_enter`
+///   with EINVAL because the ELF loader is handed the PE container.
 #[cfg(minvmd_libkrun)]
 pub fn kernel_format() -> crate::krun::KernelFormat {
     #[cfg(target_arch = "aarch64")]
@@ -201,65 +156,32 @@ pub fn kernel_format() -> crate::krun::KernelFormat {
     }
 }
 
-/// Resolve the kernel path from `MINVMD_KERNEL_PATH`, falling back to
-/// `vmlinuz` in the image directory (the first data directory, the user's then
-/// the system ones, that holds every image whose override is unset) when the
-/// override is unset or empty.
-///
-/// Errors with `VmError::MissingImage` when the override is unset and no data
-/// directory holds those images, or there is no data directory to look in.
 pub fn resolve_kernel_path() -> Result<PathBuf, VmError> {
     resolve_or_default("MINVMD_KERNEL_PATH", DEFAULT_KERNEL_FILE)
 }
 
-/// Resolve the rootfs path from `MINVMD_ROOTFS_PATH`, falling back to
-/// `rootfs.img` in the image directory (see [`resolve_kernel_path`]) when the
-/// override is unset or empty.
-///
-/// This is the path to a read-only ext4 root disk image (loaded via
-/// `krun_add_disk2`), not a directory. Errors with `VmError::MissingImage` as
-/// [`resolve_kernel_path`] does.
+/// The rootfs is a read-only ext4 disk image, not a directory.
 pub fn resolve_rootfs_path() -> Result<PathBuf, VmError> {
     resolve_or_default("MINVMD_ROOTFS_PATH", DEFAULT_ROOTFS_FILE)
 }
 
-/// Resolve the initramfs path from `MINVMD_INITRAMFS`, falling back to
-/// `initramfs.cpio` in the image directory (see [`resolve_kernel_path`]) when
-/// the override is unset or empty.
-///
-/// This is the cpio initramfs whose `/init` is minimald (booted as pid-1).
-/// Errors with `VmError::MissingImage` as [`resolve_kernel_path`] does.
+/// The initramfs is a cpio archive whose `/init` is minimald.
 pub fn resolve_initramfs_path() -> Result<PathBuf, VmError> {
     resolve_or_default("MINVMD_INITRAMFS", DEFAULT_INITRAMFS_FILE)
 }
 
-/// Resolve all three boot image paths at once: (kernel, rootfs, initramfs).
-///
-/// Each override is honoured as its resolver honours it, and the image
-/// directory is selected once for the three, so one boot never takes its
-/// images from two directories, even when an install finishes the user's copy
-/// between two lookups. Errors with `VmError::MissingImage`, `var` naming the
-/// first image whose override is unset, when no data directory holds them.
-/// Used by the VMM child for the images it boots, by `minvmd run` and `boot`
-/// to fail fast and log them, and by tests that prove a fresh install resolves
-/// its payload with no overrides.
+/// Resolves (kernel, rootfs, initramfs) with one image directory selection, so one boot never takes
+/// its images from two directories, even if an install finishes the user's copy between lookups.
 pub fn resolve_boot_images() -> Result<(PathBuf, PathBuf, PathBuf), VmError> {
     resolve_images_in(overrides(), data_dir(), system_data_dirs(), Path::is_file)
 }
 
-/// Resolve the host gvproxy binary path: the `MINVMD_GVPROXY_BIN` override,
-/// then the installed location — the user-local `bin/gvproxy-min` the curl|sh
-/// installer stamps, else a system-wide path ([`switch::installed_gvproxy_bin`],
-/// the definition shared with minimald, which also honours the pre-rename
-/// `/usr/lib/minimal/bin/gvproxy` when only that exists).
+/// The `MINVMD_GVPROXY_BIN` override, else [`switch::installed_gvproxy_bin`].
 ///
-/// Unlike the kernel/rootfs/initramfs resolvers this never errors: gvproxy is
-/// only spawned for an own-IP VM, so an absent override is the common case, and
-/// the system path is returned as a last resort even if nothing exists there
-/// (the caller surfaces a spawn failure with that concrete path).
+/// Never errors: the system path is returned even if nothing exists there, so the caller's spawn
+/// failure names a concrete path.
 #[must_use]
 pub fn resolve_gvproxy_path() -> PathBuf {
-    // Explicit override, honoured verbatim.
     std::env::var("MINVMD_GVPROXY_BIN")
         .ok()
         .filter(|v| !v.is_empty())
@@ -311,7 +233,6 @@ mod tests {
         unsafe { std::env::remove_var(var) };
     }
 
-    // Write `files` into `<root>/minimal`, as an install would.
     fn install(root: &std::path::Path, files: &[&str]) {
         let dir = root.join("minimal");
         std::fs::create_dir_all(&dir).unwrap();
@@ -361,7 +282,6 @@ mod tests {
         let _g = ENV_LOCK.lock().unwrap();
         let home = tempfile::tempdir().unwrap();
         let system = tempfile::tempdir().unwrap();
-        // An interrupted or older install: no initramfs in the user's copy.
         install(home.path(), &[DEFAULT_KERNEL_FILE, DEFAULT_ROOTFS_FILE]);
         install(system.path(), &ALL_FILES);
 
@@ -490,10 +410,8 @@ mod tests {
 
     #[test]
     fn with_no_data_directory_the_systems_copy_serves() {
-        // The no-HOME daemon (a service account, a scrubbed environment):
-        // `data_dir` gives `None` (see the test above). Driven through
-        // `select_image_dir` rather than by clearing HOME, which other
-        // modules' tests read outside ENV_LOCK.
+        // Driven through `select_image_dir` rather than by clearing HOME, which other modules' tests
+        // read outside ENV_LOCK.
         let system = tempfile::tempdir().unwrap();
         install(system.path(), &ALL_FILES);
         let dir = system.path().join("minimal");
@@ -553,11 +471,6 @@ mod tests {
 
     #[test]
     fn a_boot_selects_its_image_directory_once() {
-        // An install finishes the user's copy while the boot resolves: the
-        // user's initramfs is absent at the first look and present at every
-        // later one. One selection sees one state, so all three images come
-        // from the system copy. A selection per image would take the kernel
-        // and rootfs from the system copy and the initramfs from the user's.
         let user = PathBuf::from("/home/me/.local/share/minimal");
         let system = PathBuf::from("/usr/share/minimal");
         let late = user.join(DEFAULT_INITRAMFS_FILE);
@@ -642,7 +555,6 @@ mod tests {
     #[test]
     fn returns_override_verbatim_without_existence_check() {
         let _g = ENV_LOCK.lock().unwrap();
-        // A non-existent explicit path is still honoured: the caller owns it.
         unsafe { std::env::set_var("MINVMD_KERNEL_PATH", "/boot/Image.gz") };
         let path = resolve_kernel_path().unwrap();
         assert_eq!(path, PathBuf::from("/boot/Image.gz"));
@@ -665,9 +577,7 @@ mod tests {
     #[test]
     fn errors_with_missing_image_when_default_absent() {
         let _g = ENV_LOCK.lock().unwrap();
-        // XDG_DATA_HOME and XDG_DATA_DIRS each point at an empty temp dir: the
-        // directories resolve but hold no image, whatever this host has
-        // installed under /usr/local/share or /usr/share.
+        // Both data directories are empty temp dirs, whatever this host has under /usr/share.
         let tmp = tempfile::tempdir().unwrap();
         let system = tempfile::tempdir().unwrap();
         scoped_data_dirs(tmp.path(), system.path());
@@ -688,7 +598,6 @@ mod tests {
         install(tmp.path(), &ALL_FILES);
 
         scoped_data_dirs(tmp.path(), system.path());
-        // Empty string must not be used as a path; it falls through to default.
         set_env("MINVMD_INITRAMFS", "");
         let path = resolve_initramfs_path().unwrap();
         assert_eq!(
@@ -698,8 +607,6 @@ mod tests {
         clear_env();
     }
 
-    // Remove every env var the gvproxy resolver consults, so a tier is only
-    // exercised by what the test sets explicitly.
     fn clear_gvproxy_env() {
         unsafe {
             std::env::remove_var("MINVMD_GVPROXY_BIN");
@@ -733,14 +640,10 @@ mod tests {
     fn gvproxy_tier3_system_path_when_no_local() {
         let _g = ENV_LOCK.lock().unwrap();
         clear_gvproxy_env();
-        // MINIMAL_BIN points at an empty dir: no user-local gvproxy present.
         let tmp = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("MINIMAL_BIN", tmp.path()) };
-        // One of the two system paths — the shared resolver prefers the legacy
-        // one on a host that still has it, so asserting a single path here
-        // would fail on exactly the pre-rename hosts that branch serves.
-        // `switch`'s own tests pin which branch wins; this one only proves the
-        // tier-2 miss falls through to a system path.
+        // Either system path may win: the shared resolver prefers the older one on hosts that still
+        // have it.
         let got = resolve_gvproxy_path();
         assert!(
             got.starts_with("/usr/lib/minimal/bin"),
@@ -763,10 +666,6 @@ mod tests {
         std::fs::write(&want_rootfs, b"rootfs").unwrap();
         std::fs::write(&want_initramfs, b"initramfs").unwrap();
 
-        // No overrides and no HOME — only XDG_DATA_HOME points at the installed
-        // layout. This is exactly the fresh-install case: the installer stamps
-        // the three guest images into the data prefix and the daemon resolves
-        // them with no env setup.
         unsafe {
             std::env::remove_var("MINVMD_KERNEL_PATH");
             std::env::remove_var("MINVMD_ROOTFS_PATH");
@@ -779,7 +678,6 @@ mod tests {
         assert_eq!(rootfs, want_rootfs);
         assert_eq!(initramfs, want_initramfs);
 
-        // Per-resolver checks match the combined helper.
         assert_eq!(resolve_kernel_path().unwrap(), want_kernel);
         assert_eq!(resolve_rootfs_path().unwrap(), want_rootfs);
         assert_eq!(resolve_initramfs_path().unwrap(), want_initramfs);
@@ -791,9 +689,6 @@ mod tests {
     #[test]
     fn kernel_format_matches_arch() {
         let fmt = kernel_format();
-        // aarch64 ships the uncompressed Image → RAW (skips the libkrun gzip
-        // decompress). x86_64 ships a bzImage → IMAGE_GZ (libkrun inflates the
-        // embedded gzip vmlinux and ELF-loads it).
         #[cfg(target_arch = "aarch64")]
         assert_eq!(fmt, crate::krun::KernelFormat::Raw);
         #[cfg(target_arch = "x86_64")]

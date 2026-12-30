@@ -3,8 +3,7 @@
 This runbook sets up an Apple Silicon Mac as a self-hosted GitHub Actions
 runner for this repository. The runner boots real libkrun microVMs on the
 Hypervisor framework. GitHub-hosted macOS runners cannot do that, because they
-are VMs and cannot nest a hypervisor
-([ci-strategy.md](../ci-strategy.md) §2 and §7).
+are VMs and cannot nest a hypervisor.
 
 Read the whole runbook before you start. Do step 1 before you register a
 second machine, or the release workflow can break.
@@ -50,7 +49,7 @@ The signing Mac sits alone in the `signing` runner group. That group admits
 only `release.yml` from `main` and from the `release/` branches it lists, so
 no other workflow reaches the Mac, whatever labels it asks for. Keep every
 other Mac out of the group. To add a release branch, see
-[Give the commit a branch](release-pipeline.md#2-give-the-commit-a-branch).
+[Cut the release line](release-pipeline.md#2-cut-the-release-line).
 
 A new job that signs or notarizes must also require `minimal-signing` and set
 `environment: release`. It must lock the keychain in an `if: always()` last

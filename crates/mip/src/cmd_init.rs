@@ -16,7 +16,6 @@ pub async fn cmd_init(args: InitArgs, config: Config) -> Result<(), Error> {
     let mut env = ProjectSetup::for_init(config)?;
     let plan = InitProject.run(&mut env)?;
 
-    // -- Confirmation prompt (unless --yes) --
     if !args.yes {
         let verb = if plan.toml_path.exists() {
             "overwrite"
@@ -45,10 +44,8 @@ pub async fn cmd_init(args: InitArgs, config: Config) -> Result<(), Error> {
         }
     }
 
-    // Write under the same lock and atomic rename `min init`, `min add` and
-    // `min update` use, so a concurrent edit is neither lost nor torn. `mip
-    // init` has always overwritten an existing file, so it keeps doing that;
-    // whether the file existed under the lock decides Created vs Updated.
+    // Same lock and atomic rename as `min init`, `min add` and `min update`, so a concurrent edit
+    // is neither lost nor torn.
     let mut existed = false;
     mfile::File::edit_exclusively::<Error>(&plan.toml_path, |content| {
         existed = content.is_some();

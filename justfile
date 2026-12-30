@@ -1,5 +1,5 @@
 # justfile — repo-wide task runner; the local twin of the frozen CI workflows
-# (docs/ci-strategy.md §8: CI YAML schedules, the logic lives here + scripts/).
+# (the CI YAML schedules, the logic lives here and in scripts/).
 # OS-specific recipes carry [linux]/[macos] attributes — `just --list` shows
 # only this host's. `just --list` renders ONLY the last comment line above a
 # recipe, so that line must be a standalone summary (warnings included);
@@ -29,6 +29,8 @@ minimald-bin := justfile_directory() / "target/debug/minimald"
 min-bin      := justfile_directory() / "target/debug/min"
 # State dir for the host-native minimald that `just up` runs on Linux.
 native-dir   := scratch / "native-state"
+# Home of the macOS `just shell`: its XDG dirs and the bin dir that leads PATH.
+dev-home     := scratch / "dev-home"
 
 # The workspace doesn't compile natively on macOS (minimald/lcache/mctx are
 # Linux-only): scope to the darwin-capable crates there; `just test-cross`
@@ -64,8 +66,7 @@ export MINVMD_LIFECYCLE_BOOT_TIMEOUT_SECS := env('MINVMD_LIFECYCLE_BOOT_TIMEOUT_
 default:
     @just --list
 
-# Installs nothing; each failed check prints the command that fixes it. The
-# list mirrors AGENTS.md §System dependencies.
+# It installs nothing. Each failed check prints the command that fixes it.
 #
 # Check this host for the tools the recipes need, and print a fix for each gap.
 preflight:
@@ -124,6 +125,10 @@ gvproxy:
 # Run one Go test on the patched gvproxy source (`just gvproxy-test TestUnexposeClosesOnlyItsOwnAcceptedConnections`).
 gvproxy-test name:
     scripts/build-gvproxy.sh --test {{quote(name)}}
+
+# Run every Go test the patches in vendor/gvproxy/patches/ add.
+gvproxy-test-patches:
+    scripts/build-gvproxy.sh --test-patches
 
 # Cross-compile minimald → initramfs /init.
 initramfs:
@@ -266,6 +271,12 @@ zoned-build:
 zoned-link-check: zoned-build
     scripts/check-zoned-links.sh target/debug/minzoned
 
+# The word patch no longer names a box's attachments; the script lists each line that says it.
+#
+# Check that no box code or user doc calls an attachment a patch.
+attachment-names-check:
+    scripts/check-attachment-names.sh
+
 # The .icns is committed (packaging/macos/AppIcon.icns); this re-renders it
 # from packaging/macos/app-icon.svg after a change to the source. Needs
 # rsvg-convert (`brew install librsvg`) and iconutil.
@@ -374,7 +385,124 @@ env:
       MINVMD_READY_TIMEOUT_SECS "$MINVMD_READY_TIMEOUT_SECS" \
       MINIMAL_SPAWN_TIMEOUT_SECS "$MINIMAL_SPAWN_TIMEOUT_SECS"
 
+# On macOS the shell behaves as if this checkout's debug build were the
+# installed Minimal, and reads nothing of the installed one:
+#
+# - .scratch/dev-home/bin leads PATH. It holds a wrapper for every program
+#   name the installer puts in ~/.local/bin: min, git-remote-min (the same
+#   binary under another name), minvmd and bep, plus a link for gvproxy-min.
+#   MINVMD_BEP_BIN and MINVMD_GVPROXY_BIN name the dev bep and gvproxy outright.
+# - Each wrapper sets XDG_STATE_HOME, XDG_CONFIG_HOME and XDG_DATA_HOME before
+#   it runs the dev build, so `min` dials its own minvmd socket and reads its
+#   own config.toml, loadouts and install records. Only Minimal's programs see
+#   them: the shell keeps its own, so fish, git and the rest keep their config
+#   and history. (On macOS the cache dir is ~/Library/Caches/minimal whatever
+#   XDG says; only `min dirs` prints it.)
+# - The programs `min` starts on the host (git, ssh, an editor) do see the
+#   dev XDG dirs, so those dirs link to every entry of the real ones except
+#   minimal's own: git still finds ~/.config/git.
+# - The state dir is ~/.local/state/mdev-<hash of this checkout's path>, not
+#   under .scratch: minvmd's sockets live in it, and macOS limits a unix
+#   socket path to 103 bytes. MINIMAL_DEV_STATE_HOME overrides it, and
+#   .scratch/dev-home/xdg/state links to it.
+# - Shell startup files can move ~/.local/bin back in front of the PATH they
+#   inherit (fish's fish_user_paths does), so the dev dir is put back in front
+#   after them: fish through -C, zsh through a ZDOTDIR that sources the user's
+#   own files first, bash through --rcfile.
+#
+# The login keychain is shared: `min secret` reads and writes the same
+# dev.minimal.secret items as the installed `min`. The macOS name-resolver
+# services that `min` installs are one per machine; don't install them here.
+#
+# The initramfs is rebuilt each time, as `just up` does: through `cross` when
+# Docker answers, else through zig (`initramfs-nodocker`). A VM already
+# running keeps the guest it booted: `minvmd stop` in the shell, then any
+# `min` command boots the new one. Don't use `just stop`, `just down` or
+# `just status` here: they run minvmd without the wrapper's XDG dirs, so they
+# reach the installed VM.
+#
+# Subshell where this checkout's build stands in for the installed Minimal (exit to leave).
+[macos]
+shell: artifacts gvproxy minvmd-build minimal-cli
+    #!/usr/bin/env sh
+    set -eu
+    # The guest minimald must come from this build too, or `min` refuses it.
+    if docker info >/dev/null 2>&1; then
+      "{{just_executable()}}" initramfs
+    else
+      "{{just_executable()}}" initramfs-nodocker
+    fi
+    home="{{dev-home}}"
+    hash=$(printf '%s' "{{justfile_directory()}}" | shasum | cut -c1-8)
+    state="${MINIMAL_DEV_STATE_HOME:-$HOME/.local/state/mdev-$hash}"
+    sock="$state/minimal/providers/local-minvmd0/guest-telemetry.sock"
+    if [ "${#sock}" -gt 103 ]; then
+      echo "The dev state dir $state is too long: minvmd's socket paths in it would pass the 103-byte limit macOS sets. Set MINIMAL_DEV_STATE_HOME to a shorter dir, then run \`just shell\` again." >&2
+      exit 1
+    fi
+    config="$home/xdg/config"
+    data="$home/xdg/data"
+    mkdir -p "$home/bin" "$home/libexec" "$home/zsh" "$state" "$config" "$data"
+    ln -sfn "$state" "$home/xdg/state"
+    # Link every entry of a real XDG dir into its dev twin, except Minimal's own.
+    mirror() {
+      for entry in "$1"/* "$1"/.[!.]*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        name=$(basename "$entry")
+        case "$name" in minimal|mdev-*) continue ;; esac
+        ln -sfn "$entry" "$2/$name"
+      done
+    }
+    mirror "${XDG_STATE_HOME:-$HOME/.local/state}" "$state"
+    mirror "${XDG_CONFIG_HOME:-$HOME/.config}" "$config"
+    mirror "${XDG_DATA_HOME:-$HOME/.local/share}" "$data"
+    # git runs a helper by its name, and `min` acts as one when called by it.
+    ln -sf "{{min-bin}}" "$home/libexec/git-remote-min"
+    wrap() {
+      printf '%s\n' '#!/bin/sh' \
+        "export XDG_STATE_HOME=\"$state\" XDG_CONFIG_HOME=\"$config\" XDG_DATA_HOME=\"$data\"" \
+        "exec \"$2\" \"\$@\"" > "$home/bin/$1"
+      chmod +x "$home/bin/$1"
+    }
+    wrap min "{{min-bin}}"
+    wrap git-remote-min "$home/libexec/git-remote-min"
+    wrap minvmd "{{minvmd-bin}}"
+    wrap bep "{{minvmd-dir}}/bep"
+    ln -sf "{{gvproxy}}" "$home/bin/gvproxy-min"
+    export MINVMD_BEP_BIN="{{minvmd-dir}}/bep" MINVMD_GVPROXY_BIN="{{gvproxy}}"
+    dev_path="$home/bin"
+    export MINIMAL_DEV_PATH="$dev_path" PATH="$dev_path:$PATH"
+    echo "minimal dev shell: this checkout's min, minvmd and bep, state in $state (exit to leave)"
+    sh="${SHELL:-sh}"
+    case "$(basename "$sh")" in
+      fish)
+        exec "$sh" -C 'set -gx PATH (string split : $MINIMAL_DEV_PATH) $PATH' ;;
+      zsh)
+        orig="${ZDOTDIR:-$HOME}"
+        printf '%s\n' \
+          "[ -f \"$orig/.zshenv\" ] && . \"$orig/.zshenv\"" \
+          > "$home/zsh/.zshenv"
+        printf '%s\n' \
+          "[ -f \"$orig/.zprofile\" ] && . \"$orig/.zprofile\"" \
+          > "$home/zsh/.zprofile"
+        printf '%s\n' \
+          "[ -f \"$orig/.zshrc\" ] && . \"$orig/.zshrc\"" \
+          'export PATH="$MINIMAL_DEV_PATH:$PATH"' \
+          "ZDOTDIR=\"$orig\"" \
+          > "$home/zsh/.zshrc"
+        ZDOTDIR="$home/zsh" exec "$sh" ;;
+      bash)
+        printf '%s\n' \
+          '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"' \
+          'export PATH="$MINIMAL_DEV_PATH:$PATH"' \
+          > "$home/bashrc"
+        exec "$sh" --rcfile "$home/bashrc" ;;
+      *)
+        exec "$sh" ;;
+    esac
+
 # Subshell with the dev env loaded (exit to leave).
+[linux]
 shell:
     @echo "minimal dev shell: target/debug on PATH, MINVMD_* set (exit to leave)"
     @MINVMD_GVPROXY_BIN="{{gvproxy}}" "${SHELL:-sh}"
@@ -483,7 +611,7 @@ clippy-strict BASE="":
 # graphs), `static` does not. On macOS the compiling collectors take the darwin
 # crate pair and the snapshot is marked darwin. Exit 2 is a failed gate, 3 an
 # incomplete snapshot; neither reads as clean.
-# CI: metrics.yml, dispatched alone or called by nightly-tests.yml (see docs/ci-strategy.md §6).
+# CI: metrics.yml, dispatched alone or called by nightly-tests.yml.
 #
 # Install the metrics tools at their pinned versions (scripts/metrics/install-tools.sh).
 metrics-tools:
@@ -510,6 +638,13 @@ metrics-diff BASE="" *args:
 # Check crate dependency directions against metrics/layers.toml.
 metrics-layers:
     python3 scripts/metrics/layers.py --rules metrics/layers.toml
+
+# Seconds, no compile: the daemon's networking against the box parts in metrics/parts.toml.
+# Exit non-zero names the networking part, the box part and each import between them.
+#
+# Check that the daemon's networking imports no code that runs boxes.
+metrics-networking:
+    bash scripts/metrics_test.sh this_tree_keeps_networking_alone
 
 # HISTORY is a checkout of the `metrics-data` branch: one <date>-<sha7>.json per
 # nightly snapshot. The nightly job fetches origin/metrics-data into
@@ -556,8 +691,8 @@ deny: (_need "cargo-deny" "cargo install cargo-deny --locked")
 msrv: (_need "cargo-hack" "cargo install cargo-hack --locked")
     cargo hack check --rust-version --workspace --all-targets --locked
 
-# miri on `switch` — the vsock/subnet/MAC primitives (docs/ci-strategy.md §6
-# "vsock framing"). Zero deps + pure integer/IP tests, so it compiles and
+# miri on `switch`, which holds the vsock, subnet and MAC helpers. It has zero dependencies and pure
+# integer/IP tests, so it compiles and
 # interprets under miri in seconds. Needs the nightly toolchain + miri component:
 #   rustup toolchain install nightly && rustup +nightly component add miri
 # CI: nightly-tests.yml `miri` (non-blocking). Widen the set as more crates prove clean.
@@ -566,9 +701,10 @@ msrv: (_need "cargo-hack" "cargo install cargo-hack --locked")
 miri:
     cargo +nightly miri test -p switch
 
-# Kani bounded-verification harnesses over the pure security cores
-# (rcache index_file parse, boxes PathDecision lattice). See
-# scripts/kani.sh for install + the 0.68.0 pin rationale. #1109.
+# Kani bounded-verification harnesses over the pure security cores: the
+# crates scripts/kani-harnesses.txt names (boxes, rcache, mlog, minvmd, bep,
+# boxplan, boxplan-model). See scripts/kani.sh for install + the 0.68.0 pin
+# rationale. #1109.
 kani: (_need "cargo-kani" "cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup")
     ./scripts/kani.sh
 
@@ -619,9 +755,15 @@ fuzz crate target *args: (_need "cargo-fuzz" "cargo install cargo-fuzz --locked"
 # `-E 'not binary(/_integration$/)'` stays one word (the macOS lane's unit step).
 #
 # Unit + in-process integration tests. CI: every lane's core-tests suite.
+#
+# Runs 2x the online CPUs as test threads, because many of the slowest tests
+# sleep on a deadline rather than use a CPU, and each holds a slot while it
+# waits. Set NEXTEST_TEST_THREADS to override; an explicit `--test-threads`
+# argument wins over both.
 [positional-arguments]
 test *args: _nextest
-    cargo nextest run {{scope}} {{ci-profile}} --locked --no-tests=fail "$@"
+    NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-$(( $(getconf _NPROCESSORS_ONLN) * 2 ))}" \
+        cargo nextest run {{scope}} {{ci-profile}} --locked --no-tests=fail "$@"
 
 # The tight loop while writing one test. Output is shown, so a test that prints
 # a measurement is readable without remembering `--no-capture`, and
@@ -631,10 +773,23 @@ test *args: _nextest
 # argument stays one word.
 #
 # Run the tests whose name contains a substring (`just test-one own_ip [-p minimald]`).
+#
+# With no `-p`, only the packages that define a matching test are built
+# (scripts/test-packages.sh), because a spec's `verify:` line names a test and no
+# crate, and the whole workspace's test binaries are more than a cold build can
+# hold on a 19G disk. A filter that no package defines runs against the
+# recipe's usual scope.
 [positional-arguments]
 test-one filter *args: _nextest
-    cargo nextest run {{ if args == "" { scope } else { "" } }} \
-        --locked --no-tests=fail --no-capture "$@"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    packages=""
+    if [ "$#" -eq 1 ]; then
+        packages="$(scripts/test-packages.sh "$1")"
+        [ -n "$packages" ] || packages="{{ scope }}"
+    fi
+    # shellcheck disable=SC2086 # the packages are `-p name` words
+    exec cargo nextest run $packages --locked --no-tests=fail --no-capture "$@"
 
 # Doctests — nextest can't run them, so they are their own surface.
 doctest:
@@ -712,12 +867,12 @@ hooks:
 #
 # The local PR gate set, cheapest first.
 [linux]
-ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest test-ignored zoned-link-check secret-service-links
+ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest test-ignored zoned-link-check secret-service-links attachment-names-check
     @echo "ci: local PR gates green"
 
 # The local PR gate set, cheapest first (`just test-cross` covers the Linux-only crates).
 [macos]
-ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest zoned-link-check secret-service-links
+ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest zoned-link-check secret-service-links attachment-names-check
     @echo "ci: local PR gates green"
 
 # Run the curl|sh installer's tests under every POSIX sh. CI: ci-shell-installer.yml.
@@ -746,9 +901,8 @@ lint-shell:
     bash scripts/lint-shell.sh
 
 # Names and descriptions come from each member's Cargo.toml, so the list cannot
-# drift from the workspace. Fails if any member lacks a description, which keeps
-# AGENTS.md §Workspace crates honest. Stdlib-only python3 is already a
-# prerequisite (AGENTS.md §System dependencies), so this adds no tool to any host.
+# drift from the workspace. Fails if any member lacks a description. It needs
+# only a stdlib python3, which `just preflight` already checks for.
 #
 # List workspace crates with their descriptions.
 crates:
@@ -763,62 +917,6 @@ crates:
     missing = sorted(p["name"] for p in packages if not p.get("description"))
     if missing:
         sys.exit("missing description: " + ", ".join(missing))
-
-# Not a CI gate. Default lints the markdown this branch touches (changed
-# against main, staged, unstaged, and untracked) so the common loop stays
-# short; pass files for specific ones, or --all for the whole tree. The
-# existing tree carries thousands of alerts: drive files you touch to zero,
-# leave untouched files' alerts alone. `vale sync` fetches the pinned packages
-# into styles/ (gitignored) and runs again whenever `.vale.ini` changes, so a
-# bumped pin moves the lint; --no-global keeps a personal ~/.vale.ini from
-# leaking its styles into the repo's run.
-#
-# Vale prose-lint this branch's markdown (`just lint-prose [files|--all]`).
-lint-prose *args: (_need "vale" "brew install vale (or a release binary: github.com/errata-ai/vale/releases)")
-    #!/usr/bin/env sh
-    set -eu
-    args={{quote(args)}}
-    # Re-sync when a package directory is missing, or when `.vale.ini` changed
-    # since the last sync. Vale keeps no version stamp of its own next to the
-    # synced styles, so an existence check alone would freeze a warm checkout
-    # at its first sync and ignore a later pin bump.
-    stamp="$(cksum .vale.ini)"
-    if [ ! -d styles/ai-tells ] || [ ! -d styles/ste ] \
-        || [ "$(cat styles/.sync-stamp 2>/dev/null || true)" != "$stamp" ]; then
-        vale sync
-        printf '%s\n' "$stamp" > styles/.sync-stamp
-    fi
-    # `quote()` joins the arguments into a single shell word, so the splits
-    # below are what separate them again; `set -f` keeps a path's glob
-    # characters literal. Repo paths carry no whitespace, so an argument
-    # holding a space is not supported.
-    set -f
-    if [ "$args" = "--all" ]; then
-        files="$(git ls-files '*.md')"
-    elif [ -n "$args" ]; then
-        files="$args"
-    else
-        base=main
-        git rev-parse -q --verify "$base" >/dev/null || base=origin/main
-        git rev-parse -q --verify "$base" >/dev/null || {
-            echo "lint-prose: no 'main' or 'origin/main' ref to diff against" >&2
-            exit 1
-        }
-        files="$(
-            { git diff --name-only "$base...HEAD" -- '*.md'
-              git diff --name-only --cached -- '*.md'
-              git diff --name-only -- '*.md'
-              git ls-files --others --exclude-standard -- '*.md'
-            } | sort -u
-        )"
-    fi
-    keep=""
-    for f in $files; do
-        if [ -f "$f" ]; then keep="$keep $f"; fi
-    done
-    [ -n "$keep" ] || { echo "lint-prose: no markdown to lint" >&2; exit 0; }
-    # `--` stops vale from parsing a leading-dash path as an option.
-    exec vale --no-global -- $keep
 
 # scripts/record-smoked.sh writes the smoke-provenance marker and
 # scripts/verify-smoked.sh reads it back, over a stubbed `gcloud` backed by a
@@ -838,11 +936,12 @@ test-promote-gate:
     bash scripts/smoked_test.sh
 
 # package.version must be the declared NEXT release: strictly above the newest
-# v* tag and at least what the Conventional Commits since the last release
-# require (feat -> minor, else patch; no major while 0.x). The workspace
-# `package_version` test (crates/common/tests/package_version.rs) runs the same
-# check but self-skips on the hosted lanes' shallow, tagless checkouts, so this
-# recipe (part of `just ci`) is the proof that actually runs. Needs the tags.
+# v* tag on its own X.Y line and at least what the Conventional Commits since
+# the last release require (feat -> minor, else patch; no major while 0.x). The
+# workspace `package_version` test (crates/common/tests/package_version.rs) runs
+# the same check but self-skips on the hosted lanes' shallow, tagless checkouts,
+# so this recipe (part of `just ci`) is the proof that actually runs. Needs the
+# tags.
 #
 # Assert Cargo.toml package.version against the commits since the last v* tag (scripts/next-version.sh --check).
 check-version:
@@ -960,7 +1059,7 @@ bulk-upload n="5": _kvm artifacts gvproxy initramfs minimal-cli minvmd-build
     {{e2e-env}} MINVMD_GVPROXY_BIN="{{gvproxy}}" ./scripts/bulk-upload-e2e.sh {{n}}
 
 # Mints N sessions CONCURRENTLY against one daemon (vs. the soak's N-serial reps),
-# then bulk-tears-down — the supervision-under-load surface of ci-strategy §6.
+# then bulk-tears-down, to test the daemon's supervision under load.
 #
 # Concurrency stress proof. CI: a non-fatal step in nightly-tests.yml `session-e2e-soak`.
 stress n="5": _kvm artifacts gvproxy initramfs minimal-cli minvmd-build

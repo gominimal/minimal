@@ -1,9 +1,7 @@
-//! Integration tests for flow 2 of session creation: receiving the
-//! daemon's [`ContributionResponse`] and emitting a
-//! [`ContributionVerdict`].
+//! Integration tests for turning a daemon [`ContributionResponse`] into a
+//! [`ContributionVerdict`], through the crate's public surface only.
 //!
-//! Same constraints as `client_flow1.rs` — exercises the crate's
-//! public surface only.
+//! [`ContributionVerdict`]: boxes::wire::request::ContributionVerdict
 
 use std::collections::HashMap;
 
@@ -12,18 +10,14 @@ use boxes::client::handler::handle_response;
 use boxes::core::compose::{ComposeError, ComposeOptions, SessionVar};
 use boxes::core::decision::ItemDecision;
 use boxes::core::hooks::{HookResult, PolicyHooks, Unapproved};
-use boxes::core::policy::{PatchesPolicy, UserPolicy, VarsPolicy};
-use boxes::wire::policy::{WirePatchVerdict, WireVarVerdict};
+use boxes::core::policy::{AttachmentsPolicy, UserPolicy, VarsPolicy};
+use boxes::wire::policy::{WireAttachmentVerdict, WireVarVerdict};
 use boxes::wire::primitives::{
-    PendingId, WirePendingPatch, WirePendingVar, WireResolvedVar, WireSessionVar, WireSource,
+    PendingId, WirePendingAttachment, WirePendingVar, WireResolvedVar, WireSessionVar, WireSource,
     WireVarSpec,
 };
 use boxes::wire::request::ContributionResponse;
 use camino::Utf8Path;
-
-// =====================================================================
-// Support
-// =====================================================================
 
 fn session_id() -> SessionId {
     SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap()
@@ -64,8 +58,6 @@ fn fixture_tree<'a>(root: &Utf8Path, files: impl IntoIterator<Item = (&'a str, &
     }
 }
 
-/// Pre-gated client var (as would be produced by Phase 1's
-/// `UserComposer`) for use as `gated_vars` context.
 fn gated_var(name: &str, value: &str, loadout: &str) -> SessionVar {
     let wire = WireSessionVar {
         var: WireResolvedVar {
@@ -89,11 +81,11 @@ impl PolicyHooks for PassThroughHooks {
     ) -> HookResult<VarsPolicy> {
         HookResult::decided(vec![ItemDecision::AllowOnce; items.len()])
     }
-    fn on_patch_unapproved(
+    fn on_attachment_unapproved(
         &self,
-        _: PatchesPolicy,
+        _: AttachmentsPolicy,
         items: &[Unapproved<'_, camino::Utf8Path>],
-    ) -> HookResult<PatchesPolicy> {
+    ) -> HookResult<AttachmentsPolicy> {
         HookResult::decided(vec![ItemDecision::AllowOnce; items.len()])
     }
 }
@@ -107,16 +99,15 @@ impl PolicyHooks for AbortHooks {
     ) -> HookResult<VarsPolicy> {
         HookResult::abort()
     }
-    fn on_patch_unapproved(
+    fn on_attachment_unapproved(
         &self,
-        _: PatchesPolicy,
+        _: AttachmentsPolicy,
         _: &[Unapproved<'_, camino::Utf8Path>],
-    ) -> HookResult<PatchesPolicy> {
+    ) -> HookResult<AttachmentsPolicy> {
         HookResult::abort()
     }
 }
 
-/// Hook that should never be reached.
 struct PanicHooks;
 impl PolicyHooks for PanicHooks {
     fn on_var_unapproved(
@@ -126,16 +117,15 @@ impl PolicyHooks for PanicHooks {
     ) -> HookResult<VarsPolicy> {
         panic!("var hook should not have been invoked")
     }
-    fn on_patch_unapproved(
+    fn on_attachment_unapproved(
         &self,
-        _: PatchesPolicy,
+        _: AttachmentsPolicy,
         _: &[Unapproved<'_, camino::Utf8Path>],
-    ) -> HookResult<PatchesPolicy> {
-        panic!("patch hook should not have been invoked")
+    ) -> HookResult<AttachmentsPolicy> {
+        panic!("attachment hook should not have been invoked")
     }
-    // Overridden rather than left to the trait's fail-closed default:
-    // the default aborts, which a test asserting "no prompt happened"
-    // could not distinguish from a policy that decided on its own.
+    // The trait's fail-closed default aborts, which a test asserting "no prompt happened" could
+    // not tell apart from a policy that decided on its own.
     fn on_hook_unapproved(
         &self,
         _: boxes::core::policy::HooksPolicy,
@@ -149,16 +139,11 @@ fn empty_response() -> ContributionResponse {
     ContributionResponse {
         session_id: session_id(),
         vars: vec![],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     }
 }
 
-// =====================================================================
-// Tests
-// =====================================================================
-
-/// Empty pending → empty verdict echoing the session id.
 #[test]
 fn empty_response_produces_empty_verdict() {
     let (verdict, _) = handle_response(
@@ -177,15 +162,12 @@ fn empty_response_produces_empty_verdict() {
         verdict.vars
     );
     assert!(
-        verdict.patches.is_empty(),
+        verdict.attachments.is_empty(),
         "expected empty, got {:?}",
-        verdict.patches
+        verdict.attachments
     );
 }
 
-/// A Specified pending var that matches the policy's `allow` rule
-/// is auto-approved; the verdict carries the value the daemon will
-/// see.
 #[test]
 fn specified_var_allow_listed_is_approved() {
     let response = ContributionResponse {
@@ -197,7 +179,7 @@ fn specified_var_allow_listed_is_approved() {
             source: package_source("helix"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let vars_policy = VarsPolicy::empty().try_with_allow(["EDITOR"]).unwrap();
@@ -223,7 +205,6 @@ fn specified_var_allow_listed_is_approved() {
     }
 }
 
-/// `Inherit`-shaped pending var resolves against the client's env.
 #[test]
 fn inherit_var_resolves_against_env() {
     let response = ContributionResponse {
@@ -235,7 +216,7 @@ fn inherit_var_resolves_against_env() {
             source: package_source("locales"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let policy =
@@ -257,7 +238,6 @@ fn inherit_var_resolves_against_env() {
     }
 }
 
-/// `InheritWithDefault` falls back when the env is missing.
 #[test]
 fn inherit_with_default_falls_back() {
     let response = ContributionResponse {
@@ -271,7 +251,7 @@ fn inherit_with_default_falls_back() {
             source: package_source("locales"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let policy =
@@ -292,7 +272,6 @@ fn inherit_with_default_falls_back() {
     }
 }
 
-/// `Inherit` with a missing env value → [`ComposeError::VarResolution`].
 #[test]
 fn inherit_var_missing_env_errors() {
     let response = ContributionResponse {
@@ -304,7 +283,7 @@ fn inherit_var_missing_env_errors() {
             source: package_source("strict"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let err = handle_response(
@@ -322,14 +301,10 @@ fn inherit_var_missing_env_errors() {
     );
 }
 
-/// A `deny` rule on a pending var produces a per-item Denied verdict
-/// but doesn't abort sibling items.
 #[test]
 fn policy_deny_per_item() {
-    // `Inherit` (not `Specified`) so the resolved vars have
-    // `carries_user_data = true` — the policy gate only fires on
-    // vars that move user env data into the sandbox; a hardcoded
-    // literal isn't a leak vector and would auto-approve.
+    // `Inherit` so the resolved vars carry user data. The policy gate skips a `Specified` literal,
+    // which would auto-approve.
     let response = ContributionResponse {
         session_id: session_id(),
         vars: vec![
@@ -348,7 +323,7 @@ fn policy_deny_per_item() {
                 carries_user_data: false,
             },
         ],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let vars_policy = VarsPolicy::empty()
@@ -380,8 +355,6 @@ fn policy_deny_per_item() {
     ));
 }
 
-/// `ignore` rule produces an Ignored verdict. `Inherit` (not
-/// `Specified`) so `carries_user_data` is true and the gate fires.
 #[test]
 fn policy_ignore_per_item() {
     let response = ContributionResponse {
@@ -393,7 +366,7 @@ fn policy_ignore_per_item() {
             source: package_source("noisy"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let vars_policy = VarsPolicy::empty().try_with_ignore(["_*"]).unwrap();
@@ -411,8 +384,6 @@ fn policy_ignore_per_item() {
     assert!(matches!(verdict.vars[0], WireVarVerdict::Ignored { .. }));
 }
 
-/// A pending var that policy can't auto-decide goes to the hook;
-/// `AllowOnce` produces an Approved verdict.
 #[test]
 fn hook_approves_unapproved() {
     // `Inherit` so the var carries user data and reaches the hook.
@@ -425,7 +396,7 @@ fn hook_approves_unapproved() {
             source: package_source("p"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let (verdict, _) = handle_response(
@@ -440,9 +411,6 @@ fn hook_approves_unapproved() {
     assert!(matches!(verdict.vars[0], WireVarVerdict::Approved { .. }));
 }
 
-/// Hook returns Abort → [`ComposeError::Aborted`]. `Inherit` so
-/// `carries_user_data` is true and the var reaches the hook (a
-/// hardcoded literal would auto-approve at the gate).
 #[test]
 fn hook_abort_propagates() {
     let response = ContributionResponse {
@@ -454,7 +422,7 @@ fn hook_abort_propagates() {
             source: package_source("p"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let err = handle_response(
@@ -469,11 +437,8 @@ fn hook_abort_propagates() {
     assert!(matches!(err, ComposeError::Aborted), "got: {err:?}");
 }
 
-/// A pending patch's source pattern references a `$VAR` defined in
-/// the gated client vars (from Phase 1). Expansion succeeds and the
-/// matched files emit verdicts.
 #[test]
-fn patch_source_uses_gated_vars() {
+fn attachment_source_uses_gated_vars() {
     let tmp = tempfile::tempdir().unwrap();
     let root = Utf8Path::from_path(tmp.path()).unwrap();
     fixture_tree(root, [("helix/themes/nord.toml", "# nord\n")]);
@@ -481,7 +446,7 @@ fn patch_source_uses_gated_vars() {
     let response = ContributionResponse {
         session_id: session_id(),
         vars: vec![],
-        patches: vec![WirePendingPatch {
+        attachments: vec![WirePendingAttachment {
             id: PendingId::new(1),
             source_pattern: "$HELIX_CONFIG/themes/*.toml".into(),
             destination: paths::SandboxRelPath::try_new(".config/helix/themes").unwrap(),
@@ -496,7 +461,7 @@ fn patch_source_uses_gated_vars() {
         "dev",
     )];
     let policy =
-        UserPolicy::empty().with_patches(PatchesPolicy::empty().with_allow(["/**/*.toml"]));
+        UserPolicy::empty().with_attachments(AttachmentsPolicy::empty().with_allow(["/**/*.toml"]));
 
     let (verdict, _) = handle_response(
         response,
@@ -507,9 +472,9 @@ fn patch_source_uses_gated_vars() {
         &pinned_env(&[]),
     )
     .unwrap();
-    assert_eq!(verdict.patches.len(), 1);
-    match &verdict.patches[0] {
-        WirePatchVerdict::Approved { id, host_path, .. } => {
+    assert_eq!(verdict.attachments.len(), 1);
+    match &verdict.attachments[0] {
+        WireAttachmentVerdict::Approved { id, host_path, .. } => {
             assert_eq!(*id, PendingId::new(1));
             assert!(host_path.as_str().ends_with("helix/themes/nord.toml"));
         }
@@ -517,10 +482,8 @@ fn patch_source_uses_gated_vars() {
     }
 }
 
-/// A pending var defined earlier in this response is visible to
-/// pending patches in the same response.
 #[test]
-fn patch_source_uses_batch_approved_vars() {
+fn attachment_source_uses_batch_approved_vars() {
     let tmp = tempfile::tempdir().unwrap();
     let root = Utf8Path::from_path(tmp.path()).unwrap();
     fixture_tree(root, [("helix/themes/nord.toml", "# nord\n")]);
@@ -536,7 +499,7 @@ fn patch_source_uses_batch_approved_vars() {
             source: package_source("helix"),
             carries_user_data: false,
         }],
-        patches: vec![WirePendingPatch {
+        attachments: vec![WirePendingAttachment {
             id: PendingId::new(2),
             source_pattern: "$HELIX_CONFIG/themes/*.toml".into(),
             destination: paths::SandboxRelPath::try_new(".config/helix/themes").unwrap(),
@@ -551,7 +514,7 @@ fn patch_source_uses_batch_approved_vars() {
                 .try_with_allow(["HELIX_CONFIG"])
                 .unwrap(),
         )
-        .with_patches(PatchesPolicy::empty().with_allow(["/**/*.toml"]));
+        .with_attachments(AttachmentsPolicy::empty().with_allow(["/**/*.toml"]));
 
     let (verdict, _) = handle_response(
         response,
@@ -564,21 +527,13 @@ fn patch_source_uses_batch_approved_vars() {
     .unwrap();
     assert!(matches!(verdict.vars[0], WireVarVerdict::Approved { .. }));
     assert!(matches!(
-        verdict.patches[0],
-        WirePatchVerdict::Approved { .. }
+        verdict.attachments[0],
+        WireAttachmentVerdict::Approved { .. }
     ));
 }
 
-/// Companion to `patch_source_uses_batch_approved_vars` that
-/// actually exercises the vars-allow-list path. The parent uses a
-/// `Specified` var with `carries_user_data: false`, which the
-/// classifier short-circuits before the allow list ever runs — so
-/// a regression that broke `try_with_allow` (e.g. inverting
-/// deny/allow precedence, or dropping the allow check entirely)
-/// would leave that test green. This one ships an `Inherit`-shaped
-/// var (`carries_user_data: true`), forcing the classifier to
-/// consult the policy — flipping the allow rule off (or off-by-
-/// one on the glob) has to break the assertion here.
+/// A `Specified` var skips the allow list, so `attachment_source_uses_batch_approved_vars` would stay
+/// green if the allow check broke. An `Inherit` var forces the classifier to consult the policy.
 #[test]
 fn allow_rule_gates_env_derived_var() {
     let response = ContributionResponse {
@@ -590,7 +545,7 @@ fn allow_rule_gates_env_derived_var() {
             source: package_source("helix"),
             carries_user_data: true,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let policy = UserPolicy::empty().with_vars(
@@ -605,9 +560,6 @@ fn allow_rule_gates_env_derived_var() {
         policy,
         &PanicHooks,
         ComposeOptions::default(),
-        // `Inherit` needs the env to actually resolve the value —
-        // pin it here so the test doesn't depend on the ambient
-        // shell.
         &pinned_env(&[("HELIX_CONFIG", "/etc/helix")]),
     )
     .unwrap();
@@ -624,10 +576,8 @@ fn allow_rule_gates_env_derived_var() {
     }
 }
 
-/// A multi-file glob fan-out yields one verdict per matched file;
-/// the deny pattern can reject one without aborting the others.
 #[test]
-fn multi_file_patch_yields_per_file_verdicts() {
+fn multi_file_attachment_yields_per_file_verdicts() {
     let tmp = tempfile::tempdir().unwrap();
     let root = Utf8Path::from_path(tmp.path()).unwrap();
     fixture_tree(
@@ -642,7 +592,7 @@ fn multi_file_patch_yields_per_file_verdicts() {
     let response = ContributionResponse {
         session_id: session_id(),
         vars: vec![],
-        patches: vec![WirePendingPatch {
+        attachments: vec![WirePendingAttachment {
             id: PendingId::new(1),
             source_pattern: format!("{root}/themes/*"),
             destination: paths::SandboxRelPath::try_new(".config/helix/themes").unwrap(),
@@ -651,8 +601,8 @@ fn multi_file_patch_yields_per_file_verdicts() {
         }],
         lifecycle_hooks: vec![],
     };
-    let policy = UserPolicy::empty().with_patches(
-        PatchesPolicy::empty()
+    let policy = UserPolicy::empty().with_attachments(
+        AttachmentsPolicy::empty()
             .with_allow(["/**/*.toml"])
             .with_deny(["/**/*.bak"]),
     );
@@ -667,25 +617,24 @@ fn multi_file_patch_yields_per_file_verdicts() {
     )
     .unwrap();
 
-    // Three matched files → three verdicts under the same pending id.
-    assert_eq!(verdict.patches.len(), 3);
+    assert_eq!(verdict.attachments.len(), 3);
     let id = PendingId::new(1);
-    for v in &verdict.patches {
-        assert_eq!(verdict_patch_id(v), id);
+    for v in &verdict.attachments {
+        assert_eq!(verdict_attachment_id(v), id);
     }
     let approved: Vec<&str> = verdict
-        .patches
+        .attachments
         .iter()
         .filter_map(|v| match v {
-            WirePatchVerdict::Approved { host_path, .. } => Some(host_path.as_str()),
+            WireAttachmentVerdict::Approved { host_path, .. } => Some(host_path.as_str()),
             _ => None,
         })
         .collect();
     let denied: Vec<&str> = verdict
-        .patches
+        .attachments
         .iter()
         .filter_map(|v| match v {
-            WirePatchVerdict::Denied { host_path, .. } => Some(host_path.as_str()),
+            WireAttachmentVerdict::Denied { host_path, .. } => Some(host_path.as_str()),
             _ => None,
         })
         .collect();
@@ -697,13 +646,12 @@ fn multi_file_patch_yields_per_file_verdicts() {
     );
 }
 
-/// Build a one-hook response from `source`.
 fn hook_response(source: WireSource) -> ContributionResponse {
     use boxes::wire::primitives::{PendingId, WireHookScript, WireLifecycleHook, WirePendingHook};
     ContributionResponse {
         session_id: session_id(),
         vars: vec![],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![WirePendingHook {
             id: PendingId::new(0),
             hook: WireLifecycleHook {
@@ -718,10 +666,7 @@ fn hook_response(source: WireSource) -> ContributionResponse {
     }
 }
 
-/// A hook tagged as coming from a **package** is denied outright,
-/// without consulting the prompt (`PanicHooks` would fire if it were
-/// consulted). Packages have no legitimate way to declare a hook, so
-/// one appearing here is a bug or a bypass attempt and must not run.
+/// Packages cannot declare hooks, so a package hook is denied without reaching the prompt.
 #[test]
 fn package_declared_hook_is_denied_without_prompting() {
     use boxes::wire::policy::WireHookVerdict;
@@ -741,9 +686,9 @@ fn package_declared_hook_is_denied_without_prompting() {
         verdict.vars
     );
     assert!(
-        verdict.patches.is_empty(),
+        verdict.attachments.is_empty(),
         "expected empty, got {:?}",
-        verdict.patches
+        verdict.attachments
     );
     assert!(
         matches!(
@@ -755,10 +700,7 @@ fn package_declared_hook_is_denied_without_prompting() {
     );
 }
 
-/// A project-declared hook with an empty policy has no rule to decide
-/// it, so it routes to the prompt rather than being auto-approved.
-/// `PanicHooks` panics when consulted, which is exactly the signal
-/// that the gate reached the prompt.
+/// `PanicHooks` panicking is the signal that the gate reached the prompt.
 #[test]
 #[should_panic(expected = "lifecycle-hook prompt should not have been invoked")]
 fn project_declared_hook_with_no_rule_reaches_the_prompt() {
@@ -772,8 +714,6 @@ fn project_declared_hook_with_no_rule_reaches_the_prompt() {
     );
 }
 
-/// An `allow` rule matching the project root approves its hooks
-/// without prompting.
 #[test]
 fn project_hook_allowed_by_policy_skips_the_prompt() {
     use boxes::core::policy::HooksPolicy;
@@ -799,9 +739,6 @@ fn project_hook_allowed_by_policy_skips_the_prompt() {
     );
 }
 
-/// A `deny` rule refuses the project's hooks without prompting, and
-/// beats an overlapping `allow` — the same emergency-stop precedence
-/// the other two domains use.
 #[test]
 fn project_hook_denied_by_policy_beats_allow() {
     use boxes::core::policy::HooksPolicy;
@@ -831,8 +768,6 @@ fn project_hook_denied_by_policy_beats_allow() {
     );
 }
 
-/// An `ignore` rule drops the project's hooks silently — no prompt,
-/// and no denial that would abort the activation.
 #[test]
 fn project_hook_ignored_by_policy_is_dropped_quietly() {
     use boxes::core::policy::HooksPolicy;
@@ -858,11 +793,8 @@ fn project_hook_ignored_by_policy_is_dropped_quietly() {
     );
 }
 
-/// Patch-side parity for `policy_ignore_per_item`: a file matched
-/// by the patch policy's `ignore` rule produces an `Ignored`
-/// verdict (not Approved, not Denied).
 #[test]
-fn patch_policy_ignore_produces_ignored_verdict() {
+fn attachment_policy_ignore_produces_ignored_verdict() {
     let tmp = tempfile::tempdir().unwrap();
     let root = Utf8Path::from_path(tmp.path()).unwrap();
     fixture_tree(root, [("themes/draft.toml", "stale\n")]);
@@ -870,7 +802,7 @@ fn patch_policy_ignore_produces_ignored_verdict() {
     let response = ContributionResponse {
         session_id: session_id(),
         vars: vec![],
-        patches: vec![WirePendingPatch {
+        attachments: vec![WirePendingAttachment {
             id: PendingId::new(1),
             source_pattern: format!("{root}/themes/*.toml"),
             destination: paths::SandboxRelPath::try_new(".config/helix/themes").unwrap(),
@@ -879,8 +811,8 @@ fn patch_policy_ignore_produces_ignored_verdict() {
         }],
         lifecycle_hooks: vec![],
     };
-    let policy = UserPolicy::empty().with_patches(
-        PatchesPolicy::empty()
+    let policy = UserPolicy::empty().with_attachments(
+        AttachmentsPolicy::empty()
             .with_ignore(["/**/draft.toml"])
             .with_allow(["/**/*.toml"]),
     );
@@ -894,16 +826,13 @@ fn patch_policy_ignore_produces_ignored_verdict() {
         &pinned_env(&[]),
     )
     .unwrap();
-    assert_eq!(verdict.patches.len(), 1);
+    assert_eq!(verdict.attachments.len(), 1);
     assert!(matches!(
-        verdict.patches[0],
-        WirePatchVerdict::Ignored { .. }
+        verdict.attachments[0],
+        WireAttachmentVerdict::Ignored { .. }
     ));
 }
 
-/// Var-side parity for `unapproved_files_batched_into_one_hook_call`:
-/// two unapproved pending vars produce a single hook invocation
-/// carrying both items, not one call per var.
 #[test]
 fn unapproved_vars_batched_into_one_hook_call() {
     use std::cell::RefCell;
@@ -922,17 +851,16 @@ fn unapproved_vars_batched_into_one_hook_call() {
             self.batch_sizes.borrow_mut().push(items.len());
             HookResult::decided(vec![ItemDecision::AllowOnce; items.len()])
         }
-        fn on_patch_unapproved(
+        fn on_attachment_unapproved(
             &self,
-            _: PatchesPolicy,
+            _: AttachmentsPolicy,
             _: &[Unapproved<'_, camino::Utf8Path>],
-        ) -> HookResult<PatchesPolicy> {
-            panic!("patch hook not expected")
+        ) -> HookResult<AttachmentsPolicy> {
+            panic!("attachment hook not expected")
         }
     }
 
-    // `Inherit` on both so `carries_user_data` is true and the
-    // gate routes them to the hook — literals would auto-approve.
+    // `Inherit` on both so the gate routes them to the hook.
     let response = ContributionResponse {
         session_id: session_id(),
         vars: vec![
@@ -951,7 +879,7 @@ fn unapproved_vars_batched_into_one_hook_call() {
                 carries_user_data: false,
             },
         ],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
 
@@ -978,13 +906,6 @@ fn unapproved_vars_batched_into_one_hook_call() {
     assert_eq!(verdict.vars.len(), 2);
 }
 
-// ---------------------------------------------------------------------
-// Error / edge-case coverage
-// ---------------------------------------------------------------------
-
-/// Hook returns `UseRule` along with an `updated_policy` that
-/// auto-approves the item via a new allow rule. Verdict is
-/// `Approved`.
 #[test]
 fn hook_use_rule_with_updated_policy_approves() {
     struct UseRuleHook;
@@ -997,11 +918,11 @@ fn hook_use_rule_with_updated_policy_approves() {
             let updated = policy.try_with_allow(["MY_*"]).unwrap();
             HookResult::decided_with_policy(vec![ItemDecision::UseRule; items.len()], updated)
         }
-        fn on_patch_unapproved(
+        fn on_attachment_unapproved(
             &self,
-            _: PatchesPolicy,
+            _: AttachmentsPolicy,
             _: &[Unapproved<'_, camino::Utf8Path>],
-        ) -> HookResult<PatchesPolicy> {
+        ) -> HookResult<AttachmentsPolicy> {
             panic!("not expected")
         }
     }
@@ -1016,7 +937,7 @@ fn hook_use_rule_with_updated_policy_approves() {
             source: package_source("p"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let (verdict, _) = handle_response(
@@ -1031,8 +952,6 @@ fn hook_use_rule_with_updated_policy_approves() {
     assert!(matches!(verdict.vars[0], WireVarVerdict::Approved { .. }));
 }
 
-/// Hook returns `UseRule` but the policy still can't decide the item
-/// (no `updated_policy` and no matching rule) → `HookContract`.
 #[test]
 fn hook_use_rule_without_decision_errors_as_hook_contract() {
     struct BadUseRuleHook;
@@ -1044,11 +963,11 @@ fn hook_use_rule_without_decision_errors_as_hook_contract() {
         ) -> HookResult<VarsPolicy> {
             HookResult::decided(vec![ItemDecision::UseRule; items.len()])
         }
-        fn on_patch_unapproved(
+        fn on_attachment_unapproved(
             &self,
-            _: PatchesPolicy,
+            _: AttachmentsPolicy,
             _: &[Unapproved<'_, camino::Utf8Path>],
-        ) -> HookResult<PatchesPolicy> {
+        ) -> HookResult<AttachmentsPolicy> {
             panic!("not expected")
         }
     }
@@ -1063,7 +982,7 @@ fn hook_use_rule_without_decision_errors_as_hook_contract() {
             source: package_source("p"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let err = handle_response(
@@ -1081,7 +1000,6 @@ fn hook_use_rule_without_decision_errors_as_hook_contract() {
     );
 }
 
-/// Hook returns the wrong number of decisions → `HookContract`.
 #[test]
 fn hook_wrong_decision_count_errors_as_hook_contract() {
     struct WrongCountHook;
@@ -1091,14 +1009,13 @@ fn hook_wrong_decision_count_errors_as_hook_contract() {
             _: VarsPolicy,
             _items: &[Unapproved<'_, str>],
         ) -> HookResult<VarsPolicy> {
-            // Always emit two, regardless of input length.
             HookResult::decided(vec![ItemDecision::AllowOnce, ItemDecision::AllowOnce])
         }
-        fn on_patch_unapproved(
+        fn on_attachment_unapproved(
             &self,
-            _: PatchesPolicy,
+            _: AttachmentsPolicy,
             _: &[Unapproved<'_, camino::Utf8Path>],
-        ) -> HookResult<PatchesPolicy> {
+        ) -> HookResult<AttachmentsPolicy> {
             panic!("not expected")
         }
     }
@@ -1113,7 +1030,7 @@ fn hook_wrong_decision_count_errors_as_hook_contract() {
             source: package_source("p"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let err = handle_response(
@@ -1131,20 +1048,18 @@ fn hook_wrong_decision_count_errors_as_hook_contract() {
     );
 }
 
-/// A pending patch whose destination violates `PatchDest` invariants
-/// surfaces as [`ComposeError::InvalidPendingPatchDest`].
 #[test]
-fn invalid_pending_patch_dest_errors() {
-    use boxes::core::primitives::PatchError;
+fn invalid_pending_attachment_dest_errors() {
+    use boxes::core::primitives::AttachmentError;
 
     let response = ContributionResponse {
         session_id: session_id(),
         vars: vec![],
-        patches: vec![WirePendingPatch {
+        attachments: vec![WirePendingAttachment {
             id: PendingId::new(1),
             source_pattern: "/tmp/nonexistent/*".into(),
             // Empty path passes `SandboxRelPath` validation but
-            // `PatchDest::try_new` rejects it.
+            // `AttachmentDest::try_new` rejects it.
             destination: paths::SandboxRelPath::try_new("").unwrap(),
             description: None,
             source: package_source("p"),
@@ -1163,18 +1078,14 @@ fn invalid_pending_patch_dest_errors() {
     assert!(
         matches!(
             err,
-            ComposeError::InvalidPendingPatchDest {
-                source: PatchError::EmptyDest
+            ComposeError::InvalidPendingAttachmentDest {
+                source: AttachmentError::EmptyDest
             }
         ),
         "got: {err:?}",
     );
 }
 
-/// Two pending patches whose source patterns each yield one
-/// unapproved file: the handler batches them into a *single* hook
-/// call so the user sees one prompt per response, not one per
-/// pending patch.
 #[test]
 fn unapproved_files_batched_into_one_hook_call() {
     use std::cell::RefCell;
@@ -1191,11 +1102,11 @@ fn unapproved_files_batched_into_one_hook_call() {
         ) -> HookResult<VarsPolicy> {
             panic!("var hook not expected")
         }
-        fn on_patch_unapproved(
+        fn on_attachment_unapproved(
             &self,
-            _: PatchesPolicy,
+            _: AttachmentsPolicy,
             items: &[Unapproved<'_, camino::Utf8Path>],
-        ) -> HookResult<PatchesPolicy> {
+        ) -> HookResult<AttachmentsPolicy> {
             *self.calls.borrow_mut() += 1;
             self.batch_sizes.borrow_mut().push(items.len());
             HookResult::decided(vec![ItemDecision::AllowOnce; items.len()])
@@ -1209,15 +1120,15 @@ fn unapproved_files_batched_into_one_hook_call() {
     let response = ContributionResponse {
         session_id: session_id(),
         vars: vec![],
-        patches: vec![
-            WirePendingPatch {
+        attachments: vec![
+            WirePendingAttachment {
                 id: PendingId::new(1),
                 source_pattern: format!("{root}/a/*.toml"),
                 destination: paths::SandboxRelPath::try_new(".config/a").unwrap(),
                 description: None,
                 source: package_source("a"),
             },
-            WirePendingPatch {
+            WirePendingAttachment {
                 id: PendingId::new(2),
                 source_pattern: format!("{root}/b/*.toml"),
                 destination: paths::SandboxRelPath::try_new(".config/b").unwrap(),
@@ -1248,15 +1159,15 @@ fn unapproved_files_batched_into_one_hook_call() {
         vec![2],
         "expected both files in the same batch",
     );
-    assert_eq!(verdict.patches.len(), 2);
-    let ids: Vec<_> = verdict.patches.iter().map(verdict_patch_id).collect();
+    assert_eq!(verdict.attachments.len(), 2);
+    let ids: Vec<_> = verdict
+        .attachments
+        .iter()
+        .map(verdict_attachment_id)
+        .collect();
     assert!(ids.contains(&PendingId::new(1)));
     assert!(ids.contains(&PendingId::new(2)));
 }
-
-// =====================================================================
-// Helpers for verdict introspection
-// =====================================================================
 
 fn verdict_var_id(v: &WireVarVerdict) -> u32 {
     let id = match v {
@@ -1267,10 +1178,10 @@ fn verdict_var_id(v: &WireVarVerdict) -> u32 {
     id.get()
 }
 
-fn verdict_patch_id(v: &WirePatchVerdict) -> PendingId {
+fn verdict_attachment_id(v: &WireAttachmentVerdict) -> PendingId {
     match v {
-        WirePatchVerdict::Approved { id, .. }
-        | WirePatchVerdict::Denied { id, .. }
-        | WirePatchVerdict::Ignored { id, .. } => *id,
+        WireAttachmentVerdict::Approved { id, .. }
+        | WireAttachmentVerdict::Denied { id, .. }
+        | WireAttachmentVerdict::Ignored { id, .. } => *id,
     }
 }

@@ -1,0 +1,3 @@
+{"schema":"min/v1/event","box":"0199e0a0-0000-7000-8000-000000000001","parent":null,"ts":"2025-12-09T22:03:03.000Z","type":"created","data":{}}
+{"schema":"min/v1/event","box":"0199e0a0-0000-7000-8000-000000000001","parent":null,"ts":"2025-12-09T22:03:10.250Z","type":"renamed","data":{"from":"web","new_name":"api"}}
+{"schema":"min/v1/event","box":"0199e0a0-0000-7000-8000-000000000001","parent":null,"ts":"2025-12-09T22:05:00.500Z","type":"exited","data":{"exit_code":0,"reason":"exit"}}

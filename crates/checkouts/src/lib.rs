@@ -112,7 +112,6 @@ struct ManagerState {
 }
 
 impl ManagerState {
-    /// attempts to read the state file if it exists, otherwise initializes an empty state.
     fn in_dir_or_default(dir: &Path) -> Result<Self, Error> {
         let path = dir.join("state.json");
         if path.exists() {
@@ -131,9 +130,7 @@ impl ManagerState {
             if &checkout.version == at {
                 return Some((dir.clone(), checkout.rev.clone()));
             }
-            // Its possible to have a checkout thats tracking a branch, but right now it points
-            // to a commit which was requested. We can just use that checkout rather than making
-            // one that points to just a commit in this case.
+            // A branch checkout whose recorded commit is the one requested serves it too.
             if let GitRef::Commit(rev) = at
                 && &checkout.rev == rev
             {
@@ -143,8 +140,6 @@ impl ManagerState {
         None
     }
 
-    /// serializes the state to the statefile in the given base directory.
-    ///
     /// The file is written beside `state.json` and renamed over it, so a
     /// reader that does not hold the cache lock (the [`Manager`] constructor)
     /// sees either the old registry or the new one, never a torn write.
@@ -168,10 +163,9 @@ impl ManagerState {
     }
 }
 
-/// How long [`lock_cache`] waits for another holder before giving up. A
-/// holder keeps the lock for a whole clone or fetch; a stuck one (a hung
-/// `git fetch`) must fail the waiter with a diagnostic, not hang it forever.
-/// `MINIMAL_VCS_LOCK_TIMEOUT_SECS` overrides the default for slow remotes.
+/// How long [`lock_cache`] waits for another holder before giving up. A holder keeps the lock for
+/// a whole clone or fetch, so a stuck one fails the waiter with a diagnostic. The default is
+/// overridden by `MINIMAL_VCS_LOCK_TIMEOUT_SECS` for slow remotes.
 fn lock_timeout() -> Duration {
     std::env::var("MINIMAL_VCS_LOCK_TIMEOUT_SECS")
         .ok()
@@ -185,11 +179,6 @@ fn lock_timeout() -> Duration {
 /// file releases the lock. The file is opened fresh on every call so two
 /// managers in a single process also exclude each other: `flock` is per open
 /// file description, not per inode.
-///
-/// A holder can sit on the lock for a whole network fetch, so a contended
-/// lock is reported before the wait starts, and a wait that outlasts
-/// `timeout` fails naming the lock file rather than hanging behind a stuck
-/// holder.
 fn lock_cache(base_dir: &Path, timeout: Duration) -> Result<File, Error> {
     let lock_path = base_dir.join(".lock");
     let file = OpenOptions::new()
@@ -237,13 +226,11 @@ fn create_unique_id_and_dir(base_dir: &Path, prefix: String) -> std::io::Result<
         return Ok((prefix, candidate));
     }
 
-    // If prefix exists, try adding random suffixes
     use rand::RngExt;
     let mut rng = rand::rng();
     const MAX_ATTEMPTS: u32 = 1000;
 
     for _ in 0..MAX_ATTEMPTS {
-        // Generate a random suffix (8 alphanumeric characters)
         let suffix: String = (0..8)
             .map(|_| {
                 let idx = rng.random_range(0..36);
@@ -309,10 +296,8 @@ pub struct Manager {
     base_dir: PathBuf,
     state: ManagerState,
     repos: HashMap<String, Repo>,
-    /// When true, [Manager::checkout_of] / [Manager::update] return
-    /// [Error::OfflineCacheMiss] for any remote that would require a clone or fetch
-    /// rather than performing the network operation. Mirrors the value of
-    /// `mctx::Config::is_offline` (i.e. `--offline`).
+    /// When true, a remote that would need a clone or fetch returns [Error::OfflineCacheMiss]
+    /// instead of touching the network.
     offline: bool,
 }
 
@@ -347,9 +332,8 @@ impl Manager {
             repos.insert(id.clone(), Repo::new(remote, db_path.join(id))?);
         }
 
-        // For now we depend on the git command line tool. Shelling out when git doesn't exist
-        // gives an incomprehensible NotFound error, so lets explicitly check that git is in PATH
-        // and give a reasonable error if it is not.
+        // Shelling out to a missing git gives a bare `NotFound` error, so check for git in PATH
+        // first.
         if !common::command_exists("git")? {
             return Err(Error::Other(
                 "The git command was not found in path - is it installed?".into(),
@@ -389,9 +373,8 @@ impl Manager {
     }
 
     /// Updates all repos to latest - does nothing for refs which arent symbolic (i.e. commits).
-    /// In offline mode, returns [Error::OfflineCacheMiss] — `update` is fundamentally
-    /// a network operation, and silently lameducking it would mask hard-to-debug bugs
-    /// for callers like `minimal update` that explicitly want fresh state.
+    /// In offline mode, returns [Error::OfflineCacheMiss], because `update` is a network operation
+    /// and a silent no-op would hide stale state from a caller that asked for fresh state.
     #[tracing::instrument(level = "info", name = "checkouts.update", skip_all)]
     pub fn update(&mut self) -> Result<(), Error> {
         // Serialize against every other manager over the same cache dir. Git
@@ -430,8 +413,7 @@ impl Manager {
         Ok(())
     }
 
-    /// Fetches a single known `remote` and re-checks-out its tracked worktrees,
-    /// mirroring the per-repo body of [`Self::update`] for just that remote.
+    /// Fetches a single known `remote` and re-checks-out its tracked worktrees.
     ///
     /// Unlike [`Self::update`], the remaining registered remotes are left
     /// untouched, so one unreachable remote cannot gate an operation that only
@@ -508,22 +490,17 @@ impl Manager {
         self.reload_state()?;
 
         let out = match self.state.git_remotes.get(remote) {
-            // This remote is already managed
             Some(id) => {
                 // See if theres already a checkout of this ref (another
                 // manager may have made it while this one waited).
                 if let Some((dir, rev)) = self.state.existing_checkout(remote, &at) {
                     return Ok((self.git_checkouts_dir().join(dir), rev));
                 }
-                // There's not a checkout of this ref, lets create it.
                 let checkout_dir = tempdir_in(self.git_checkouts_dir())?.keep();
                 let relative_dir = checkout_dir.strip_prefix(self.git_checkouts_dir()).unwrap();
                 let repo = self.repos.get_mut(id).unwrap();
-                // Offline: skip the fetch and try the worktree checkout against
-                // what's already in the bare repo. If the requested ref isn't
-                // there, `new_worktree` will surface a git error from below
-                // — which is the right outcome (caller gets to know the ref
-                // wasn't pre-populated).
+                // Offline, the checkout uses what is already in the bare repo, and a missing ref
+                // is git's error from `new_worktree`.
                 if !self.offline {
                     repo.fetch()?;
                 }
@@ -537,7 +514,6 @@ impl Manager {
 
                 Ok((checkout_dir, git_hash))
             }
-            // New remote, need to create
             None => {
                 if self.offline {
                     // Offline: cannot clone an unknown remote. Surface as cache miss
@@ -546,15 +522,12 @@ impl Manager {
                         remote: scrubbed_remote(remote).into_owned(),
                     });
                 }
-                // Make id/directory for bare repository
                 let prefix = match remote.to_lowercase().rsplit_once("/") {
                     None => "checkout".to_string(),
                     Some((_before, after)) => after.trim_end_matches(".git").to_string(),
                 };
-                // Make repo
                 let (id, dir) = create_unique_id_and_dir(&self.git_bares_dir(), prefix)?;
                 let mut repo = Repo::new(remote, dir.clone())?;
-                // Make checkout
                 let checkout_dir = tempdir_in(self.git_checkouts_dir())?.keep();
                 let relative_dir = checkout_dir.strip_prefix(self.git_checkouts_dir()).unwrap();
                 // Nothing about this remote is recorded until the checkout
@@ -715,11 +688,6 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
-    /// Spec 25 TEL-041: the `checkouts.*` spans carry the remote
-    /// without its userinfo or query, and so do the trace-level events
-    /// inside them, so a token in a remote URL never reaches the log, the
-    /// spool or a collector. Offline, so nothing is
-    /// fetched: the spans open, record and fail fast.
     #[test]
     fn a_checkout_span_never_carries_userinfo() {
         let remote = "https://u:ghp_t0ken@git.example/org/repo.git?private_token=q";
@@ -762,9 +730,6 @@ mod tests {
         );
     }
 
-    /// Spec 25 TEL-041: an error names the remote without its userinfo or
-    /// query, so a token in a remote URL never reaches an error message: the
-    /// offline miss, and a failed clone whose git stderr echoes the URL.
     #[test]
     fn an_error_never_carries_userinfo() {
         let remote = "https://u:ghp_t0ken@127.0.0.1:1/org/repo.git?private_token=q";
@@ -807,7 +772,6 @@ mod tests {
             .checkout_of(remote, GitRef::Branch("main".to_string()))
             .unwrap();
 
-        // Expect bare checkout to be at db/spoon-knife
         assert!(
             base_dir
                 .path()
@@ -817,9 +781,7 @@ mod tests {
                 .exists()
         );
         assert_eq!(hash, "d0dd1f61b33d64e29d8bc1372a94ef6a2fee76a9".to_string());
-        // Expect the README.md to exist from the checkout
         assert!(checkout.join("README.md").exists());
-        // Expect runtime to be updated
         assert!(
             manager
                 .0
@@ -829,7 +791,6 @@ mod tests {
                 .repos
                 .contains_key("spoon-knife")
         );
-        // Expect serialized state to be updated
         assert_eq!(
             manager
                 .0
@@ -874,9 +835,7 @@ mod tests {
                 rev: "d0dd1f61b33d64e29d8bc1372a94ef6a2fee76a9".to_string(),
             },
         );
-        // Make sure state-file was written to disk
         assert!(base_dir.path().join("state.json").exists());
-        // Make sure a fresh checkout request points to the same path.
         let (checkout2, hash2) = manager
             .checkout_of(remote, GitRef::Branch("main".to_string()))
             .unwrap();
@@ -885,7 +844,6 @@ mod tests {
             hash2,
             "d0dd1f61b33d64e29d8bc1372a94ef6a2fee76a9".to_string()
         );
-        // Make sure even a freshly-initialized manager does the same
         let (checkout3, hash3) = Manager::new_in_dir(base_dir.path())
             .unwrap()
             .checkout_of(remote, GitRef::Branch("main".to_string()))
@@ -897,8 +855,6 @@ mod tests {
         );
     }
 
-    /// In offline mode, asking for an unknown remote must surface as
-    /// OfflineCacheMiss without attempting any git operation.
     #[test]
     fn offline_unknown_remote_errors() {
         let base_dir = tempdir().unwrap();
@@ -916,9 +872,6 @@ mod tests {
         }
     }
 
-    /// A repository URL or a ref that starts with `-`, or is empty, is
-    /// refused before the lock, the bare directory and any git command; a
-    /// plain local repository still clones.
     #[test]
     fn an_option_like_repository_or_ref_is_refused_before_git_runs() {
         let base = tempfile::tempdir().unwrap();
@@ -985,8 +938,6 @@ mod tests {
         assert_eq!(bare_count(), 1);
     }
 
-    /// A refused option-like URL is named without its userinfo or query, as
-    /// every other error names a remote, in Display and Debug alike.
     #[test]
     fn an_option_like_url_is_refused_without_its_credentials() {
         let remote = "-https://u:ghp_t0ken@git.example/org/repo.git?private_token=q";
@@ -1025,9 +976,8 @@ mod tests {
         );
     }
 
-    /// Helper: initialise a local git repo with one commit on `branch` and
-    /// return (TempDir, commit-hash).  The TempDir must be kept alive for the
-    /// duration of the test so the path stays valid.
+    /// Initialises a local git repo with one commit on `branch` and returns the `TempDir`, which
+    /// must outlive the test, and the commit hash.
     fn make_local_repo(branch: &str) -> (tempfile::TempDir, String) {
         use std::process::Command;
         let src = tempfile::tempdir().unwrap();
@@ -1068,8 +1018,6 @@ mod tests {
         (src, hash)
     }
 
-    /// checkout_of with a previously-unseen local repo URL returns a valid
-    /// directory containing the committed file and the correct rev SHA.
     #[test]
     fn checkout_of_new_remote_returns_valid_path_and_rev() {
         let (src, expected_hash) = make_local_repo("main");
@@ -1090,8 +1038,6 @@ mod tests {
         assert_eq!(rev, expected_hash, "returned rev must match HEAD");
     }
 
-    /// A second checkout_of call for the same ref returns the cached path and
-    /// rev without creating a new worktree.
     #[test]
     fn checkout_of_same_branch_twice_uses_cache() {
         let (src, _) = make_local_repo("main");
@@ -1111,8 +1057,6 @@ mod tests {
         assert_eq!(hash1, hash2, "both calls must return the same rev");
     }
 
-    /// When a commit hash matching an existing branch checkout is requested,
-    /// checkout_of returns the same worktree instead of creating a second one.
     #[test]
     fn checkout_of_commit_ref_reuses_branch_worktree() {
         let (src, hash) = make_local_repo("main");
@@ -1121,13 +1065,11 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let mut handle = Manager::new_in_dir(base.path()).unwrap();
 
-        // First: checkout via branch.
         let (branch_path, branch_rev) = handle
             .checkout_of(&remote, GitRef::Branch("main".to_string()))
             .unwrap();
         assert_eq!(branch_rev, hash);
 
-        // Second: request the exact commit — must reuse the existing worktree.
         let (commit_path, commit_rev) = handle
             .checkout_of(&remote, GitRef::Commit(hash.clone()))
             .unwrap();
@@ -1139,20 +1081,12 @@ mod tests {
         assert_eq!(commit_rev, hash);
     }
 
-    /// Two managers over one cache dir, the second holding a registry snapshot
-    /// that predates the first's branch checkout — the shape of two daemon
-    /// contexts scaffolding against the same cache. Each must get a usable
-    /// checkout of `main`: a worktree *on* the branch would make git refuse
-    /// the second one (`cannot force update the branch 'main' used by
-    /// worktree at ...`).
     #[test]
     fn checkout_of_branch_from_a_stale_manager_does_not_collide() {
         let (src, hash) = make_local_repo("main");
         let remote = src.path().to_str().unwrap().to_string();
         let base = tempfile::tempdir().unwrap();
 
-        // Register the remote through a commit checkout, so a manager created
-        // now knows the repo but has no checkout of the branch to reuse.
         let mut first = Manager::new_in_dir(base.path()).unwrap();
         first
             .checkout_of(&remote, GitRef::Commit(hash.clone()))
@@ -1175,7 +1109,6 @@ mod tests {
         assert!(path2.join("hello.txt").exists());
     }
 
-    /// A refused worktree add leaves nothing behind under the checkouts dir.
     #[test]
     fn checkout_of_unknown_ref_leaves_no_checkout_dir() {
         let (src, _) = make_local_repo("main");
@@ -1183,7 +1116,6 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let mut handle = Manager::new_in_dir(base.path()).unwrap();
 
-        // Registers the remote; the next call takes the known-remote path.
         handle
             .checkout_of(&remote, GitRef::Branch("main".to_string()))
             .unwrap();
@@ -1203,9 +1135,6 @@ mod tests {
         assert_eq!(before, after, "the refused add must not leak a directory");
     }
 
-    /// A fresh branch checkout lands on the fetched tip, not the bare
-    /// clone's clone-time copy of the branch, and a branch that upstream
-    /// created after the clone resolves at all.
     #[test]
     fn checkout_of_branch_lands_on_the_fetched_tip() {
         use std::process::Command;
@@ -1214,13 +1143,11 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let mut handle = Manager::new_in_dir(base.path()).unwrap();
 
-        // Clone the bare repo at the first commit.
         let (_, rev) = handle
             .checkout_of(&remote, GitRef::Commit(first_hash.clone()))
             .unwrap();
         assert_eq!(rev, first_hash);
 
-        // Move `main` upstream and add a branch that postdates the clone.
         let git = |args: &[&str]| {
             let out = Command::new("git")
                 .args(args)
@@ -1256,9 +1183,6 @@ mod tests {
         );
     }
 
-    /// A cache whose bare clone carries only `refs/heads/<branch>` (cloned
-    /// before remote-tracking refs were fetched at clone time, never updated
-    /// since) still serves a branch checkout offline.
     #[test]
     fn offline_checkout_of_branch_from_a_legacy_cache_uses_the_local_ref() {
         use std::process::Command;
@@ -1266,8 +1190,6 @@ mod tests {
         let remote = src.path().to_str().unwrap().to_string();
         let base = tempfile::tempdir().unwrap();
 
-        // Register the remote online, then strip the remote-tracking refs the
-        // clone-time fetch wrote, leaving the legacy shape.
         let mut online = Manager::new_in_dir(base.path()).unwrap();
         online
             .checkout_of(&remote, GitRef::Commit(hash.clone()))
@@ -1297,10 +1219,6 @@ mod tests {
         assert!(path.join("hello.txt").exists());
     }
 
-    /// A refused ref on a remote the manager has never seen leaves no bare
-    /// clone behind either: the remote is not recorded, so a leftover
-    /// `git/db/<id>` would make the next request clone again under a
-    /// suffixed id.
     #[test]
     fn checkout_of_unknown_ref_on_new_remote_leaves_no_bare_repo() {
         let (src, hash) = make_local_repo("main");
@@ -1317,7 +1235,6 @@ mod tests {
         let leftover = std::fs::read_dir(&bares).map(|d| d.count()).unwrap_or(0);
         assert_eq!(leftover, 0, "the refused add must not leak the bare clone");
 
-        // The remote is still unknown, so a good ref clones once, unsuffixed.
         let (_, rev) = handle
             .checkout_of(&remote, GitRef::Commit(hash.clone()))
             .unwrap();
@@ -1325,9 +1242,6 @@ mod tests {
         assert_eq!(std::fs::read_dir(&bares).unwrap().count(), 1);
     }
 
-    /// A single unreachable remote must not gate `update_remote` for a
-    /// different, reachable remote — even though the global `update` errors on
-    /// the same registry.
     #[test]
     fn update_remote_ignores_other_unreachable_remotes() {
         let (reachable_src, _) = make_local_repo("main");
@@ -1338,7 +1252,6 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let mut handle = Manager::new_in_dir(base.path()).unwrap();
 
-        // Register both remotes by checking each out once.
         handle
             .checkout_of(&reachable, GitRef::Branch("main".to_string()))
             .unwrap();
@@ -1346,20 +1259,13 @@ mod tests {
             .checkout_of(&unreachable, GitRef::Branch("main".to_string()))
             .unwrap();
 
-        // Make the second remote unreachable by dropping its source directory.
         drop(unreachable_src);
 
-        // The global refresh touches every remote, so it fails on the dead one.
         assert!(handle.update().is_err());
 
-        // A targeted refresh of the reachable remote is unaffected.
         handle.update_remote(&reachable).unwrap();
     }
 
-    /// In offline mode, `update()` returns OfflineCacheMiss rather than
-    /// silently no-op'ing. Callers like `minimal update` ask explicitly for
-    /// fresh state, so noop-ing would mask hard-to-debug bugs (per review
-    /// from @twitchyliquid64).
     #[test]
     fn offline_update_errors() {
         let base_dir = tempdir().unwrap();
@@ -1370,8 +1276,6 @@ mod tests {
         }
     }
 
-    /// Default (online) Manager keeps its existing behavior — `offline` is
-    /// false unless explicitly requested.
     #[test]
     fn default_manager_is_online() {
         let base_dir = tempdir().unwrap();
@@ -1379,20 +1283,12 @@ mod tests {
         assert!(!manager.0.lock().unwrap().offline);
     }
 
-    /// Many managers converging on one cache dir — the exact shape of
-    /// concurrent `min session activate` invocations, each building its own
-    /// manager against the shared vcs cache — must not race each other's
-    /// git operations into `index.lock` and must all land a usable checkout.
     #[test]
     fn concurrent_checkout_of_managers_share_one_cache_dir() {
         let (src, hash) = make_local_repo("main");
         let remote = src.path().to_str().unwrap().to_string();
         let base = tempfile::tempdir().unwrap();
 
-        // The intended failure mode: every manager holds its own directory
-        // snapshot at construction. Two managers constructed together see the
-        // same (empty) state, so each tries an independent clone + worktree
-        // add for the same ref unless the lock serializes them.
         let n_threads = 8;
         let results: Vec<_> = (0..n_threads)
             .map(|_| {
@@ -1411,13 +1307,10 @@ mod tests {
             .map(|h| h.join().unwrap())
             .collect::<Vec<_>>();
 
-        // Every thread must succeed rather than trip over `index.lock`.
         for result in results {
             assert_eq!(result.unwrap(), hash, "manager checkout failed");
         }
 
-        // Each manager re-reads the registry under the lock, so the first
-        // clone is reused rather than duplicated under a suffixed id.
         let state = ManagerState::in_dir_or_default(base.path()).unwrap();
         assert_eq!(state.git_remotes.len(), 1, "one remote: {state:?}");
         let id = &state.git_remotes[&remote];
@@ -1427,9 +1320,8 @@ mod tests {
             "one checkout: {state:?}"
         );
 
-        // No `index.lock` may be left stranded in any worktree. A linked
-        // worktree's `.git` is a file pointing at its gitdir under the bare
-        // repo, which is where the index (and its lock) lives.
+        // A linked worktree's `.git` is a file pointing at its gitdir under the bare repo, which is
+        // where the index (and its lock) lives.
         let checkouts = base.path().join("git").join("checkouts");
         for entry in std::fs::read_dir(checkouts).unwrap().flatten() {
             let pointer = std::fs::read_to_string(entry.path().join(".git")).unwrap();
@@ -1443,16 +1335,12 @@ mod tests {
         }
     }
 
-    /// Concurrency over the same remote through separate `update_remote`
-    /// managers: one manager's worktree refresh must not see another's git
-    /// state mid-flux (the other half of the reported `index.lock` race).
     #[test]
     fn concurrent_update_remote_does_not_race() {
         let (src, _) = make_local_repo("main");
         let remote = src.path().to_str().unwrap().to_string();
         let base = tempfile::tempdir().unwrap();
 
-        // One manager registers the remote, so the others see it in state.json.
         let mut first = Manager::new_in_dir(base.path()).unwrap();
         first
             .checkout_of(&remote, GitRef::Branch("main".to_string()))
@@ -1475,9 +1363,6 @@ mod tests {
         }
     }
 
-    /// Two managers built before either records anything both register
-    /// their remote: the second re-reads `state.json` under the lock instead
-    /// of writing back its empty construction-time snapshot over the first.
     #[test]
     fn stale_manager_keeps_another_managers_remote() {
         let (src_a, _) = make_local_repo("main");
@@ -1500,9 +1385,6 @@ mod tests {
         assert!(state.git_remotes.contains_key(&remote_b), "{state:?}");
     }
 
-    /// A holder of `<base>/.lock` outside any manager (another process, in
-    /// the field) keeps `checkout_of` waiting until it lets go, and the
-    /// waiter then completes rather than failing.
     #[test]
     fn checkout_of_waits_for_an_external_lock_holder() {
         let (src, hash) = make_local_repo("main");
@@ -1540,8 +1422,6 @@ mod tests {
         waiter.join().unwrap();
     }
 
-    /// A holder that never lets go fails the waiter once the bound passes,
-    /// naming the lock file, instead of hanging it forever.
     #[test]
     fn lock_cache_times_out_on_a_stuck_holder() {
         let base = tempfile::tempdir().unwrap();
@@ -1557,8 +1437,6 @@ mod tests {
         lock_cache(base.path(), Duration::from_millis(200)).expect("free once released");
     }
 
-    /// The constructor reads `state.json` without the cache lock, so it
-    /// must not wait behind a holder.
     #[test]
     fn constructor_does_not_wait_for_the_cache_lock() {
         let base = tempfile::tempdir().unwrap();
@@ -1575,7 +1453,6 @@ mod tests {
     #[test]
     #[ignore]
     fn repo_integration_smoketest() {
-        // Fresh clone
         let clone_dir = tempdir().unwrap();
         let mut repo =
             Repo::new("https://github.com/octocat/Spoon-Knife", clone_dir.path()).unwrap();
@@ -1593,7 +1470,6 @@ mod tests {
         )
         .unwrap();
 
-        // Not fresh clone
         let mut repo =
             Repo::new("https://github.com/octocat/Spoon-Knife", clone_dir.path()).unwrap();
         repo.fetch().unwrap();
@@ -1604,9 +1480,8 @@ mod tests {
         );
     }
 
-    /// Writes `url.<base>.insteadOf = <instead_of>` into the bare clone's own
-    /// config. The rewrite can come from any config level; the clone's own
-    /// config is used so the test never touches the process environment.
+    /// Writes `url.<base>.insteadOf = <instead_of>` into the bare clone's own config, so the test
+    /// never touches the process environment.
     fn add_insteadof(cache: &std::path::Path, base: &str, instead_of: &str) {
         let output = std::process::Command::new("git")
             .arg("config")
@@ -1619,11 +1494,6 @@ mod tests {
         assert!(output.status.success(), "git config insteadOf failed");
     }
 
-    /// A `url.<base>.insteadOf` rewrite, at any config level, used to break
-    /// the cache validation in `Repo::new`: `git remote get-url` applies
-    /// rewrites, the clone stores the un-rewritten `remote.origin.url`, so
-    /// the second open of the same cache dir failed with
-    /// `Error::InvalidPath`.
     #[test]
     fn accepts_a_cached_clone_whose_origin_is_rewritten_by_insteadof() {
         let (src, _) = make_local_repo("main");
@@ -1634,18 +1504,10 @@ mod tests {
         // Rewrite the plain path to a `file://` URL, as a user's config might.
         add_insteadof(cache.path(), &format!("file://{src}"), &src);
 
-        // Second open revalidates the cached clone instead of cloning, and
-        // fetches still go through the rewrite.
         let mut repo = Repo::new(&src, cache.path()).expect("rewritten cache reopens");
         repo.fetch().expect("fetch through the rewrite succeeds");
     }
 
-    /// The cache identity check compares the url the caller asked for with
-    /// the url the cache was cloned from, both un-rewritten: an `insteadOf`
-    /// mapping the requested url onto the cached one does not make a cache
-    /// of another remote pass. The pre-fix code refused this too; the test
-    /// pins that refusal so a later loosening (for example comparing
-    /// rewritten urls on both sides) cannot slip through.
     #[test]
     fn refuses_a_cached_clone_of_another_remote_even_under_insteadof() {
         let (cached, _) = make_local_repo("main");

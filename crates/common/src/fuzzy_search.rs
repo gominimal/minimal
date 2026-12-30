@@ -160,17 +160,14 @@ mod tests {
         assert!(prefix > contains);
         assert!(contains > fuzzy);
 
-        // Within PrefixMatch: shorter haystack is better
         let short_prefix = SearchMatch::PrefixMatch { haystack_len: 4 };
         let long_prefix = SearchMatch::PrefixMatch { haystack_len: 10 };
         assert!(short_prefix > long_prefix);
 
-        // Within ContainsMatch: less extra is better
         let small_extra = SearchMatch::ContainsMatch { extra_len: 1 };
         let large_extra = SearchMatch::ContainsMatch { extra_len: 5 };
         assert!(small_extra > large_extra);
 
-        // Within Fuzzy: higher score is better
         let high_score = SearchMatch::Fuzzy { score: 80 };
         let low_score = SearchMatch::Fuzzy { score: 20 };
         assert!(high_score > low_score);

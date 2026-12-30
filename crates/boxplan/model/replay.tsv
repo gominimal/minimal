@@ -1,0 +1,49 @@
+# Which model must accept and which must reject each recorded run. crates/fv-boxplan runs every row.
+# The runs under axioms/proto/traces were recorded from axioms/proto/launch_proto.c on a real kernel, except
+# the two named synthetic-*, which are hand-made and only show the replay can refuse. outside-* are runs of
+# the design; lifeline-* and signal-* are runs with the supervisor inside the box's pid namespace.
+# at: for a rejected run, how many of its events the model takes before it can take no more (- for an
+#      accepted one). A pin, not a prediction: the model's own number, which must not move unless the
+#      model or the run does. A run rejected at another event is rejected for another reason.
+# trace	design	expect	at	why
+axioms/proto/traces/outside-ok.log	outside	accepted	-	the design's model has this run: a launch that reaches the exec
+axioms/proto/traces/outside-exec-fails.log	outside	accepted	-	the design's model has this run: a failed exec, reported under its own stage
+axioms/proto/traces/outside-fail-mapped.log	outside	accepted	-	the design's model has this run: a failure at the maps stage
+axioms/proto/traces/outside-fail-network.log	outside	accepted	-	the design's model has this run: a failure at the network stage, the first after the maps
+axioms/proto/traces/outside-fail-gate.log	outside	accepted	-	the design's model has this run: a failure at the gate stage
+axioms/proto/traces/outside-killed-before-exec.log	outside	accepted	-	the design's model has this run: the box killed between its last record and the exec
+axioms/proto/traces/outside-thread-exits.log	outside	accepted	-	the design's model has this run: the creating thread exits and the box lives on
+axioms/proto/traces/outside-daemon-ends.log	outside	accepted	-	the design's model has this run: the daemon ends the box
+axioms/proto/traces/outside-supervisor-killed.log	outside-quiet	accepted	-	the supervisor is killed while the program runs, and the program's own signal ends the box
+axioms/proto/traces/outside-supervisor-killed.log	outside-norearm-quiet	rejected	11	without the re-arm nothing ends a program whose supervisor is killed: the running code re-arms
+axioms/proto/traces/outside-supervisor-killed-disarmed.log	outside-quiet	accepted	-	a program that disarmed its signal outlives its killed supervisor, and the daemon ends it: the gap the model names
+axioms/proto/traces/outside-supervisor-killed-disarmed.log	inside	rejected	12	with the supervisor inside, its death is the box's death: nothing is left for the daemon to end
+axioms/proto/traces/outside-supervisor-killed-in-window.log	outside-quiet	accepted	-	the supervisor is killed during the launch, and the launch does not go on
+axioms/proto/traces/outside-autokill-ok.log	outside	accepted	-	with the kernel's auto-kill a launch records the same events
+axioms/proto/traces/outside-autokill-supervisor-killed-disarmed.log	outside-autokill-quiet	accepted	-	on a kernel that ends the box when its supervisor's descriptor closes, a disarmed program dies with its killed supervisor
+axioms/proto/traces/outside-autokill-supervisor-killed-disarmed.log	outside-quiet	rejected	12	without the kernel's help a program that disarmed its signal outlives its killed supervisor: this run needed the flag
+axioms/proto/traces/outside-supervisor-killed-disarmed.log	outside-autokill-quiet	rejected	12	with the kernel's help nothing would have been left for the daemon to end: this run was made without the flag
+axioms/proto/traces/lifeline-ok.log	inside	accepted	-	the model of the supervisor inside has this run: a launch that reaches the exec
+axioms/proto/traces/lifeline-exec-fails.log	inside	accepted	-	the model of the supervisor inside has this run: a failed exec, reported under its own stage
+axioms/proto/traces/lifeline-fail-mapped.log	inside	accepted	-	the model of the supervisor inside has this run: a failure at the maps stage
+axioms/proto/traces/lifeline-fail-network.log	inside	accepted	-	the model of the supervisor inside has this run: a failure at the network stage, the first after the maps
+axioms/proto/traces/lifeline-fail-gate.log	inside	accepted	-	the model of the supervisor inside has this run: a failure at the gate stage
+axioms/proto/traces/lifeline-killed-before-exec.log	inside	accepted	-	the model of the supervisor inside has this run: the box killed between its last record and the exec
+axioms/proto/traces/lifeline-thread-exits.log	inside	accepted	-	the model of the supervisor inside has this run: the creating thread exits and the box lives on
+axioms/proto/traces/lifeline-daemon-ends.log	inside	accepted	-	the model of the supervisor inside has this run: the daemon ends the box
+axioms/proto/traces/signal-ok.log	inside	accepted	-	the model of the supervisor inside has this run: the signal-tied design, when nothing goes wrong, records the same events
+axioms/proto/traces/signal-thread-exits.log	inside	accepted	-	the model of the supervisor inside has this run: the signal-tied design ends the box here; a lifeline design allows the same events only by an outside kill
+axioms/proto/traces/lifeline-thread-exits.log	inside-signal	rejected	3	a box that lives on after its creating thread exits is not a run of the signal-tied design
+axioms/proto/traces/signal-thread-exits.log	inside-signal	accepted	-	the signal-tied design ends the box when the creating thread exits
+axioms/proto/traces/lifeline-ok.log	inside-signal	accepted	-	with no thread exit the two designs record the same events
+axioms/proto/traces/lifeline-ok.log	drifted	rejected	3	a model that reports nothing for the network stage cannot produce a run that reads its record
+axioms/proto/traces/lifeline-exec-fails.log	drifted	rejected	3	a model that reports nothing for the network stage cannot produce a run that reads its record
+axioms/proto/traces/lifeline-fail-gate.log	drifted	rejected	3	a model that reports nothing for the network stage cannot produce a run that reads its record
+axioms/proto/traces/lifeline-killed-before-exec.log	drifted	rejected	3	a model that reports nothing for the network stage cannot produce a run that reads its record
+axioms/proto/traces/lifeline-thread-exits.log	drifted	rejected	4	a model that reports nothing for the network stage cannot produce a run that reads its record
+axioms/proto/traces/lifeline-daemon-ends.log	drifted	rejected	3	a model that reports nothing for the network stage cannot produce a run that reads its record
+axioms/proto/traces/signal-ok.log	drifted	rejected	3	a model that reports nothing for the network stage cannot produce a run that reads its record
+axioms/proto/traces/lifeline-fail-mapped.log	drifted	accepted	-	the run ends before the stage the drifted model changed
+axioms/proto/traces/lifeline-fail-network.log	drifted	accepted	-	a failure at the network stage, the first after the maps is still reported by the drifted model
+axioms/proto/traces/synthetic-gate-early.log	inside	rejected	5	hand-made: the daemon opens the gate only after it has read the pivot stage, the last before the gate
+axioms/proto/traces/synthetic-stage-skipped.log	inside	rejected	3	hand-made: the launch reports every stage in order

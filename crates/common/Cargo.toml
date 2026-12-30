@@ -15,7 +15,6 @@ test-util = []
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
-serde_json_lenient.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 
@@ -44,6 +43,7 @@ futures.workspace = true
 tokio.workspace = true
 url.workspace = true
 google-cloud-auth.workspace = true
+google-cloud-gax.workspace = true
 google-cloud-storage.workspace = true
 
 resolv-conf.workspace = true
@@ -55,7 +55,11 @@ codespan-reporting.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+nix.workspace = true
+
 [dev-dependencies]
+serde_json_lenient.workspace = true
 # `test-util` (not in tokio's `full`) for `#[tokio::test(start_paused = true)]`:
 # a stuck read-ahead test reaches its bound as soon as no task can run.
 tokio = { workspace = true, features = ["test-util"] }

@@ -1,10 +1,5 @@
-//! GCS-specific writer for the shared cache that uses optimistic concurrency
-//! to safely merge index updates from multiple concurrent writers.
-//!
-//! See the historical note at the top of `remote.rs` for why this is split
-//! off from [crate::RemoteCache]: the previous design did an unsynchronized
-//! read-modify-write on `index.shisha` which lost entries when two writers
-//! raced.
+//! The GCS writer for the shared cache. It merges index updates from concurrent writers with
+//! compare-and-swap on the index's generation.
 
 use crate::INDEX_FILENAME;
 use crate::index_file::IndexFile;
@@ -13,27 +8,22 @@ use common::SpecHash;
 use common::fetchers::{FetchUrl, GcsUrl};
 use google_cloud_storage::Error as GcsError;
 use google_cloud_storage::client::Storage;
-use google_cloud_storage::model_ext::ReadRange;
 use google_cloud_storage::stub::{DefaultStorage, Storage as StubStorage};
 use ot::OpTracker;
 use std::time::Duration;
 use tokio::time::sleep;
 
-/// Maximum retries on `if_generation_match` contention before giving up.
-/// With the backoff schedule below, 8 retries cap total contention-wait at
-/// ~508s (4+8+16+32+64+128+128+128 s). After that, the underlying GCS
-/// error is bubbled up and the run fails. Total writes attempted is
-/// `MAX_INDEX_WRITE_RETRIES + 1` (the initial attempt).
+/// Maximum retries on `if_generation_match` contention before the GCS error is returned. With
+/// the backoff schedule below, 8 retries cap the total wait at about 508 s
+/// (4+8+16+32+64+128+128+128 s). Total writes attempted is `MAX_INDEX_WRITE_RETRIES + 1`.
 const MAX_INDEX_WRITE_RETRIES: u32 = 8;
 
-/// Initial backoff between retries; doubled each attempt up to a cap.
-/// Set to span the index file's `Cache-Control: max-age=300` window so
-/// retries can wait out any HTTP cache layer that might serve a stale
-/// generation back during refetch.
+/// Initial backoff between retries, doubled each attempt up to a cap. The schedule outlasts the
+/// index file's `Cache-Control: max-age=300` window, so retries can wait out an HTTP cache that
+/// serves a stale generation on refetch.
 const INITIAL_RETRY_BACKOFF_MS: u64 = 2000;
 
-/// HTTP status returned by GCS when an `if_generation_match` precondition
-/// fails (i.e. the object's generation has changed since we read it).
+/// HTTP status GCS returns when an `if_generation_match` precondition fails.
 const PRECONDITION_FAILED: u16 = 412;
 /// GCS returns 429 when one object name is mutated more than about once a second.
 const TOO_MANY_REQUESTS: u16 = 429;
@@ -42,49 +32,29 @@ const TOO_MANY_REQUESTS: u16 = 429;
 const MAX_OBJECT_WRITE_RETRIES: u32 = 5;
 const OBJECT_WRITE_BACKOFF_MS: u64 = 600;
 
-/// HTTP status returned by GCS when reading a non-existent object.
 const NOT_FOUND: u16 = 404;
-/// HTTP status for a range no byte of the object falls in: for the one-byte
-/// read of [RemoteCacheWriter::object_present], an object with no bytes.
-const RANGE_NOT_SATISFIABLE: u16 = 416;
 
-/// A writer for the shared cache that uses optimistic concurrency on the
-/// index file's GCS generation.
+/// A writer for the shared cache that commits the index with compare-and-swap on its GCS
+/// generation.
 ///
-/// Construct with [Self::new], call [Self::upload] for each artifact, then
-/// [Self::finish_uploads] to commit the merged index. On contention with
-/// another writer (412 Precondition Failed), refetches the current index
-/// and retries with bounded exponential backoff, so the new write always
-/// includes both our pending entries AND any entries committed by the
-/// other writer in the meantime.
+/// Not `Clone`: cloning the pending list and committing twice would upload divergent state.
 ///
-/// Not `Clone` on purpose — cloning the pending list and committing twice
-/// would either redo work or upload divergent state. Construct one writer
-/// per upload session and consume it via [Self::finish_uploads].
+/// [Self::upload] takes `&self`, so one writer serves concurrent uploads: the blob writes run in
+/// parallel and each records its entry for the single index commit.
 ///
-/// [Self::upload] takes `&self`, so one writer serves concurrent uploads: the
-/// blob writes run in parallel and each records its entry for the single
-/// index commit.
-///
-/// Generic over the GCS backend stub so tests can inject a mock via
-/// [`google_cloud_storage::client::Storage::from_stub`] and exercise the
-/// CAS retry loop end-to-end through the public API. Production code
-/// uses the default ([`DefaultStorage`]) and never names the type
-/// parameter.
+/// Generic over the GCS backend stub so tests can inject a mock. Production code uses the default
+/// ([`DefaultStorage`]).
 #[derive(Debug)]
 pub struct RemoteCacheWriter<S: StubStorage + 'static = DefaultStorage> {
     backend: Storage<S>,
     base: GcsUrl,
 
-    /// The index as it was when we last fetched it from GCS. Used both as the
-    /// base to merge `pending` into, and as a dedup check in [Self::upload]
-    /// to skip uploads of artifacts already present.
+    /// The index as it was when last fetched from GCS. It is the base `pending` merges into, and
+    /// the dedup check in [Self::upload].
     fetched_index: IndexFile,
 
-    /// The GCS object generation that `fetched_index` was loaded from.
-    /// `0` means the index file did not exist at fetch time, which
-    /// also doubles as the "create-if-not-exists" precondition value
-    /// for `set_if_generation_match`.
+    /// The GCS object generation that `fetched_index` was loaded from. `0` means the index file
+    /// did not exist, which is also the create-if-not-exists value for `set_if_generation_match`.
     fetched_generation: i64,
 
     /// `(spec_hash, sha256)` entries to merge into the index on finish.
@@ -96,10 +66,14 @@ pub struct RemoteCacheWriter<S: StubStorage + 'static = DefaultStorage> {
 }
 
 impl RemoteCacheWriter<DefaultStorage> {
-    /// Initialize a writer against the given GCS bucket. Always fetches the
-    /// current index fresh from GCS — there's no local-cache fast path,
-    /// because the recorded generation must match the actual cloud state
-    /// for the compare-and-swap on commit to be meaningful.
+    /// Creates a writer for the bucket, fetching the current index from GCS.
+    ///
+    /// The fetch is never served from a local cache, because the recorded generation must match
+    /// the cloud state for the commit's compare-and-swap.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the index cannot be fetched or parsed.
     pub async fn new(
         storage: Storage,
         bucket_id: &str,
@@ -123,10 +97,6 @@ impl RemoteCacheWriter<DefaultStorage> {
 }
 
 impl<S: StubStorage + 'static> RemoteCacheWriter<S> {
-    /// Construct directly from already-fetched index + generation. Used by
-    /// [`crate::RemoteCache::into_writer`] to avoid a redundant fetch when
-    /// converting a freshly-loaded reader into a writer, and by tests to
-    /// inject a mock backend via [`Storage::from_stub`].
     pub(crate) fn from_parts(
         backend: Storage<S>,
         base: GcsUrl,
@@ -144,13 +114,15 @@ impl<S: StubStorage + 'static> RemoteCacheWriter<S> {
         }
     }
 
-    /// Upserts the given artifact to the GCS bucket, staging it for inclusion
-    /// in the index. Returns `false` if the given artifact's `(spec_hash, sha256)`
-    /// pair is already in the fetched index (and the upload was skipped).
+    /// Uploads the artifact to the bucket and stages its index entry for [Self::finish_uploads].
+    /// Returns `false` when the upload was skipped, because the fetched index already holds the
+    /// `(spec_hash, sha256)` pair or the object is already present.
     ///
-    /// The artifact blob upload is content-addressed, so concurrent uploads
-    /// of the same blob bytes are safe (last-writer-wins on identical content).
-    /// The index update is deferred to [Self::finish_uploads].
+    /// The blob upload is content-addressed, so concurrent uploads of the same bytes are safe.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the artifact cannot be read or the GCS write fails.
     #[tracing::instrument(skip_all, err)]
     pub async fn upload(
         &self,
@@ -178,13 +150,10 @@ impl<S: StubStorage + 'static> RemoteCacheWriter<S> {
                 .map_err(Error::IO)?
         };
         if self.object_present(&object, local_len, local_crc32c).await {
-            // The object is content-addressed, and GCS keeps a CRC32C of every
-            // object it stores: the same name at the same length with the same
-            // checksum is the same bytes, so nothing to write. (A partial earlier
-            // upload differs in length; an object someone else put under this
-            // name differs in checksum, and is written over as it always was.)
-            // Small identical outputs — several packages produce the same empty
-            // tarball — are the common case here, and rewriting them from
+            // GCS keeps a CRC32C of every object, so the same name at the same length with the same
+            // checksum is the same bytes and nothing needs writing. A partial earlier upload
+            // differs in length, and an object someone else put under this name differs in
+            // checksum. Several packages produce the same small tarball, and rewriting it from
             // parallel uploaders trips GCS's per-object mutation rate limit.
             // Still pending: the index may not map this spec hash to it yet.
             self.push_pending(spec_hash, sha256);
@@ -194,10 +163,8 @@ impl<S: StubStorage + 'static> RemoteCacheWriter<S> {
         let mut attempt = 0;
         loop {
             let mut f = tar_file.try_clone().map_err(Error::IO)?;
-            // The clones share one file offset, and an attempt that failed has
-            // usually read to the end (a small object is read whole before it is
-            // sent): every attempt starts from the first byte, or a retry would
-            // write an empty object under this content's name.
+            // The clones share one file offset, and a failed attempt has usually read to the end,
+            // so every attempt must start from the first byte or a retry writes an empty object.
             std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0)).map_err(Error::IO)?;
             match self
                 .backend
@@ -222,17 +189,15 @@ impl<S: StubStorage + 'static> RemoteCacheWriter<S> {
                         backoff_ms + jitter_ms(backoff_ms),
                     ))
                     .await;
-                    // That write was this same content: once it has landed there is
-                    // nothing left to write, and not writing spares the hot name
-                    // another mutation.
+                    // That write was this same content, so once it has landed there is nothing to
+                    // write, and skipping spares the hot name another mutation.
                     if self.object_present(&object, local_len, local_crc32c).await {
                         self.push_pending(spec_hash, sha256);
                         return Ok(false);
                     }
                 }
-                // Out of retries on a 429: the name was mutated within the last
-                // second, so the other uploader's object has very likely landed.
-                // One last look before giving up, as after every other 429.
+                // Out of retries on a 429: the name was mutated within the last second, so the
+                // other uploader's object has very likely landed. Look once more before giving up.
                 Err(e) if e.http_status_code() == Some(TOO_MANY_REQUESTS) => {
                     if self.object_present(&object, local_len, local_crc32c).await {
                         self.push_pending(spec_hash, sha256);
@@ -248,38 +213,30 @@ impl<S: StubStorage + 'static> RemoteCacheWriter<S> {
         Ok(true)
     }
 
-    /// Whether the content-addressed object `object` exists at `len` bytes
-    /// with the CRC32C `crc32c`, which GCS computes over every object it
-    /// stores: the name alone is only a claim about the bytes (anyone who can
-    /// write the bucket can put other bytes under it, at any length), and the
-    /// local artifact is the bytes the name was derived from. A read that
-    /// fails, or an object with no checksum, reads as absent, so the caller
-    /// writes.
+    /// Whether the content-addressed object `object` exists at `len` bytes with the CRC32C
+    /// `crc32c`, which GCS computes over every object it stores. The name alone is only a claim
+    /// about the bytes, because anyone who can write the bucket can put other bytes under it. A
+    /// failed read, or an object with no checksum, reads as absent, so the caller writes.
     ///
-    /// The look is a one-byte ranged read over the JSON API: GCS answers it
-    /// with the whole object's stored length and CRC32C in the headers, and
-    /// the byte itself is dropped unread. Not `open_object`: the bidi read API
-    /// under it is enabled only for some projects and buckets, and with it
-    /// every object was written again (gominimal/build-servers#581). A failed
-    /// call there is the suspected cause, not a confirmed one: that path
-    /// logged nothing, so which branch returned absent is unknown. The `warn`
-    /// below names the error of any failed look once this is deployed.
+    /// The look is a read of the whole object over the JSON API, dropped once its headers are in:
+    /// only a full (200) response carries the stored CRC32C in `x-goog-hash`. A ranged read is
+    /// answered 206 without that header, so it never matches and every upload would write again.
+    /// Dropping the response stops the body after what is already in flight. It is not
+    /// `open_object`, because the bidi read API under it is enabled only for some projects and
+    /// buckets.
     async fn object_present(&self, object: &str, len: u64, crc32c: u32) -> bool {
         match self
             .backend
             .read_object(self.base.bucket.clone(), object.to_string())
-            .set_read_range(ReadRange::head(1))
             .send()
             .await
         {
             Ok(response) => {
                 let found = response.object();
+                drop(response);
                 found.size as u64 == len
                     && found.checksums.as_ref().and_then(|c| c.crc32c) == Some(crc32c)
             }
-            // No byte to read: the object is there with no bytes, and no bytes
-            // have one CRC32C, so it is the artifact exactly when that is empty.
-            Err(e) if e.http_status_code() == Some(RANGE_NOT_SATISFIABLE) => len == 0,
             Err(e) if e.http_status_code() == Some(NOT_FOUND) => false,
             Err(e) => {
                 tracing::warn!(
@@ -299,18 +256,15 @@ impl<S: StubStorage + 'static> RemoteCacheWriter<S> {
             .push((spec_hash.clone(), sha256));
     }
 
-    /// Commit the merged index back to GCS with compare-and-swap semantics.
+    /// Commits the merged index with `if_generation_match` set to the fetched generation.
     ///
-    /// Writes `index.shisha` with `if_generation_match=fetched_generation`.
-    /// On 412 (another writer committed in between), refetches the current
-    /// index, re-merges our pending entries onto it, and retries with the
-    /// new generation. The merge is naturally idempotent because
-    /// `BTreeMap::extend` with the same `(spec_hash, sha256)` is a no-op,
-    /// so concurrent writers committing the same entries will both succeed
-    /// without producing inconsistent state.
+    /// On 412 it refetches the index, re-merges the pending entries and retries, up to
+    /// [MAX_INDEX_WRITE_RETRIES] times with exponential backoff and jitter. The merge is
+    /// idempotent, so concurrent writers committing the same entries both succeed.
     ///
-    /// Bounded by [MAX_INDEX_WRITE_RETRIES] attempts with exponential backoff
-    /// + jitter; after exhaustion the underlying GCS error is returned.
+    /// # Errors
+    ///
+    /// Returns the GCS error when the write fails with any other status or the retries run out.
     #[tracing::instrument(skip_all, err)]
     pub async fn finish_uploads(self) -> Result<(), Error<GcsError>> {
         let Self {
@@ -325,9 +279,8 @@ impl<S: StubStorage + 'static> RemoteCacheWriter<S> {
 
         let mut attempt: u32 = 0;
         loop {
-            // Build the merged index for this attempt. We rebuild from the
-            // freshly-fetched base each iteration so retries pick up any
-            // entries other writers committed in the meantime.
+            // Rebuilt from the freshly fetched base each attempt, so retries pick up entries
+            // other writers committed in the meantime.
             let merged = merge_for_commit(&fetched_index, &pending);
 
             let mut data = Vec::with_capacity(2048);
@@ -379,32 +332,19 @@ impl<S: StubStorage + 'static> RemoteCacheWriter<S> {
     }
 }
 
-/// Decision returned by [decide_retry_after_failure] for a single failed
-/// write attempt. Only consulted on `Err` — `Ok` returns are handled at the
-/// call site before reaching this. Modeling it this way prevents a class
-/// of bugs where a non-HTTP transport error (no status code) would be
-/// silently mapped to "success."
+/// The decision [decide_retry_after_failure] returns for a failed write attempt.
 #[derive(Debug, PartialEq, Eq)]
 enum RetryAfterFailure {
-    /// Schedule a retry after sleeping `backoff_ms` (plus jitter).
     Retry { backoff_ms: u64 },
-    /// Bubble up the underlying error.
     GiveUp,
 }
 
-/// Pure retry policy: given a failed write's HTTP status code (or `None` for
-/// non-HTTP errors like network timeouts) and the count of attempts already
-/// made, decide whether to retry or surface the error.
-///
-/// Retries only on 412 Precondition Failed (the contention signal). All
-/// other errors — including transport errors with no status code — are
-/// surfaced immediately, since they aren't transient in a way retrying
-/// could fix here.
+/// Retries only on 412 Precondition Failed, the contention signal. Every other error, including a
+/// transport error with no status code, is surfaced immediately.
 fn decide_retry_after_failure(status_code: Option<u16>, attempts_so_far: u32) -> RetryAfterFailure {
     if status_code == Some(PRECONDITION_FAILED) && attempts_so_far < MAX_INDEX_WRITE_RETRIES {
-        // Exponential backoff capped at 2^6 * INITIAL = ~6.4s. We index by
-        // `attempts_so_far + 1` so the first retry waits 2x INITIAL — there
-        // was already a round-trip's worth of contention before getting here.
+        // Exponential backoff capped at 2^6 * INITIAL. Indexing by `attempts_so_far + 1` makes the
+        // first retry wait 2x INITIAL.
         let exp = (attempts_so_far + 1).min(6);
         let backoff_ms = INITIAL_RETRY_BACKOFF_MS.saturating_mul(1u64 << exp);
         RetryAfterFailure::Retry { backoff_ms }
@@ -413,23 +353,15 @@ fn decide_retry_after_failure(status_code: Option<u16>, attempts_so_far: u32) ->
     }
 }
 
-/// Build the index that will be written for this attempt: fetched + pending.
-/// Extracted so the merge invariant ("no entries lost across retries") can
-/// be exercised at the data-structure level without going through GCS.
 fn merge_for_commit(fetched: &IndexFile, pending: &[(SpecHash, [u8; 32])]) -> IndexFile {
     let mut merged = fetched.clone();
     merged.extend(pending.iter().cloned());
     merged
 }
 
-/// Fetch the index file from GCS, returning both its parsed content and the
-/// GCS generation it was loaded from. Returns `(default, 0)` if the index
-/// doesn't exist yet — `0` doubles as the "create-if-not-exists" precondition
-/// value for subsequent `if_generation_match` writes.
-///
-/// Shared between [`RemoteCacheWriter::new`] and
-/// [`crate::RemoteCache::into_writer`] (the latter calls this only when
-/// the reader was loaded from local cache and lacks a recorded generation).
+/// Fetches the index file from GCS with the generation it was loaded from. Returns `(default, 0)`
+/// when the index does not exist, and `0` is the create-if-not-exists value for
+/// `if_generation_match`.
 pub(crate) async fn fetch_gcs_index<S: StubStorage + 'static>(
     backend: &Storage<S>,
     base: &GcsUrl,
@@ -477,9 +409,8 @@ fn file_crc32c(file: &std::fs::File) -> std::io::Result<u32> {
     }
 }
 
-/// Pseudo-random jitter in `0..backoff_ms` derived from the system clock.
-/// Avoids pulling in a real RNG dep for the modest amount of randomness
-/// needed to break synchronized retry storms across concurrent writers.
+/// Pseudo-random jitter in `0..backoff_ms` from the system clock, to break synchronized retries
+/// across concurrent writers without an RNG dependency.
 fn jitter_ms(backoff_ms: u64) -> u64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -504,13 +435,6 @@ mod tests {
     use google_cloud_storage::streaming_source::{BytesSource, Payload, Seek, StreamingSource};
     use mockall::Sequence;
 
-    // The mock backend implements the GCS stub trait so we can wrap it in a
-    // real `Storage<MockStorage>` client via `Storage::from_stub`. The writer
-    // is generic over the stub type, so the tests construct
-    // `RemoteCacheWriter<MockStorage>` and exercise `finish_uploads` through
-    // its public API. Asserting on `if_generation_match` in the recorded
-    // requests is how we prove the writer used the right generation on each
-    // retry — the actual contract under contention.
     mockall::mock! {
         #[derive(Debug)]
         Storage {}
@@ -562,8 +486,8 @@ mod tests {
         )
     }
 
-    /// Serialize a IndexFile to bytes and return as a ReadObjectResponse
-    /// with the given generation, the way GCS would return it on a fetch.
+    /// A ReadObjectResponse holding the serialized index at `generation`, as GCS returns it on a
+    /// fetch.
     fn read_response_for(index: &IndexFile, generation: i64) -> ReadObjectResponse {
         let mut bytes = Vec::with_capacity(2048);
         index.write_to(&mut bytes).unwrap();
@@ -589,19 +513,17 @@ mod tests {
         gcs::Error::http(404, HeaderMap::new(), bytes::Bytes::new())
     }
 
-    /// An object holding exactly `bytes`, as GCS answers a one-byte read of
-    /// it: the whole object's stored length and CRC32C, and the first byte.
+    /// An object holding exactly `bytes`, as GCS answers a full read of it: its stored length and
+    /// CRC32C, and its bytes.
     fn existing(bytes: &[u8]) -> GcsResult<ReadObjectResponse> {
         let mut highlights = ObjectHighlights::default();
         highlights.size = bytes.len() as i64;
         highlights.checksums =
             Some(gcs::model::ObjectChecksums::new().set_crc32c(crc32c::crc32c(bytes)));
-        let first = bytes::Bytes::copy_from_slice(&bytes[..bytes.len().min(1)]);
-        Ok(ReadObjectResponse::from_source(highlights, first))
-    }
-
-    fn http_416_error() -> gcs::Error {
-        gcs::Error::http(416, HeaderMap::new(), bytes::Bytes::new())
+        Ok(ReadObjectResponse::from_source(
+            highlights,
+            bytes::Bytes::copy_from_slice(bytes),
+        ))
     }
 
     /// An artifact file with these bytes, and a second handle on it that
@@ -624,17 +546,105 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn upload_skips_an_object_present_with_the_same_bytes() {
         let mut mock = MockStorage::new();
-        // One byte from the start: the headers carry the length and checksum,
-        // and the object is not downloaded to learn them.
         mock.expect_read_object()
             .times(1)
-            .withf(|req, _| req.read_offset == 0 && req.read_limit == 1)
+            .withf(|req, _| req.read_offset == 0 && req.read_limit == 0)
             .returning(|_, _| existing(&[7u8; 18]));
         let writer = writer_from_mock(mock, IndexFile::default(), 1);
         let (file, _shared) = artifact(&[7u8; 18]);
         let wrote = writer.upload(&spec(), (file, [1u8; 32])).await.unwrap();
         assert!(!wrote, "a present object is not written again");
         assert_eq!(writer.pending.lock().unwrap().len(), 1);
+    }
+
+    /// A stand-in for the GCS JSON API that answers object reads as GCS does: a ranged read gets
+    /// a 206 with the stored length but no `x-goog-hash`, a full read a 200 with both. Anything
+    /// else, a write included, gets a 400. Returns its address and the request lines it saw.
+    async fn gcs_like_server(
+        body: &'static [u8],
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use base64::Engine as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        let crc = base64::prelude::BASE64_STANDARD.encode(crc32c::crc32c(body).to_be_bytes());
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let request_line = head.lines().next().unwrap_or_default().to_string();
+                log.lock().unwrap().push(request_line.clone());
+                let len = body.len();
+                let (head_out, body_out): (String, &[u8]) = if !request_line.starts_with("get ") {
+                    (
+                        "HTTP/1.1 400 Bad Request\r\ncontent-length: 0".to_string(),
+                        &[],
+                    )
+                } else if head.contains("\r\nrange:") {
+                    let head_out = format!(
+                        "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-0/{len}\r\n\
+                         content-length: 1\r\nx-goog-stored-content-length: {len}\r\n\
+                         x-goog-generation: 1"
+                    );
+                    (head_out, &body[..1])
+                } else {
+                    let head_out = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {len}\r\n\
+                         x-goog-stored-content-length: {len}\r\nx-goog-hash: crc32c={crc}\r\n\
+                         x-goog-generation: 1"
+                    );
+                    (head_out, body)
+                };
+                let mut response = format!("{head_out}\r\nconnection: close\r\n\r\n").into_bytes();
+                response.extend_from_slice(body_out);
+                let _ = conn.write_all(&response).await;
+                let _ = conn.shutdown().await;
+            }
+        });
+        (addr, seen)
+    }
+
+    /// Through the real client against GCS's header behaviour, an object already holding the
+    /// artifact's bytes is found and not written again. A presence check that reads a range gets
+    /// no checksum back, finds nothing, and writes, which the stand-in refuses.
+    #[tokio::test]
+    async fn upload_skips_a_present_object_as_gcs_answers_the_read() {
+        static BYTES: [u8; 18] = [7u8; 18];
+        let (addr, seen) = gcs_like_server(&BYTES).await;
+        let storage = Storage::builder()
+            .with_endpoint(format!("http://{addr}"))
+            .with_credentials(google_cloud_auth::credentials::anonymous::Builder::new().build())
+            .build()
+            .await
+            .unwrap();
+        let writer =
+            RemoteCacheWriter::from_parts(storage, test_base(), IndexFile::default(), 1, None);
+        let (file, _shared) = artifact(&BYTES);
+        let wrote = writer
+            .upload(&spec(), (file, [1u8; 32]))
+            .await
+            .expect("the present object is found, so nothing is written");
+        assert!(!wrote, "a present object is not written again");
+        assert_eq!(writer.pending.lock().unwrap().len(), 1);
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().all(|line| line.starts_with("get ")),
+            "only reads reach GCS: {seen:?}"
+        );
     }
 
     /// A read that fails for any reason but the object's absence (a denied
@@ -661,14 +671,13 @@ mod tests {
         assert_eq!(writer.pending.lock().unwrap().len(), 1);
     }
 
-    /// GCS cannot serve the first byte of an object with none, and answers
-    /// 416: the object is there and empty, which an empty artifact is.
+    /// An empty object is the empty artifact: same length, and no bytes have one CRC32C.
     #[tokio::test(start_paused = true)]
     async fn upload_skips_an_empty_object_for_an_empty_artifact() {
         let mut mock = MockStorage::new();
         mock.expect_read_object()
             .times(1)
-            .returning(|_, _| Err(http_416_error()));
+            .returning(|_, _| existing(&[]));
         let writer = writer_from_mock(mock, IndexFile::default(), 1);
         let (file, _shared) = artifact(&[]);
         let wrote = writer.upload(&spec(), (file, [1u8; 32])).await.unwrap();
@@ -677,7 +686,7 @@ mod tests {
     }
 
     /// An empty object under the name of an artifact with bytes is a partial
-    /// earlier upload: the 416 that marks it empty means write.
+    /// earlier upload, and is written over.
     #[tokio::test(start_paused = true)]
     async fn upload_writes_over_an_empty_object() {
         let mut mock = MockStorage::new();
@@ -685,7 +694,7 @@ mod tests {
         mock.expect_read_object()
             .times(1)
             .in_sequence(&mut seq)
-            .returning(|_, _| Err(http_416_error()));
+            .returning(|_, _| existing(&[]));
         mock.expect_write_object_buffered()
             .times(1)
             .in_sequence(&mut seq)
@@ -699,10 +708,9 @@ mod tests {
         assert_eq!(writer.pending.lock().unwrap().len(), 1);
     }
 
-    /// An object under this name at the artifact's length but with other
-    /// bytes is not the artifact, whoever put it there: it is written over,
-    /// as every object under a name used to be. The length alone would have
-    /// let a small planted object stand for good.
+    /// An object under this name at the artifact's length but with other bytes is not the
+    /// artifact, whoever put it there, so it is written over. The length alone would let a small
+    /// planted object stand.
     #[tokio::test(start_paused = true)]
     async fn upload_writes_over_an_object_of_the_same_length_but_other_bytes() {
         let mut mock = MockStorage::new();
@@ -724,9 +732,9 @@ mod tests {
         assert_eq!(writer.pending.lock().unwrap().len(), 1);
     }
 
-    /// A 429 retried writes the whole file again, even when the failed attempt
-    /// read it to the end first: the clones share one offset. Without the
-    /// rewind the retry sent zero bytes and wrote an empty object.
+    /// A 429 retried writes the whole file again, even when the failed attempt read it to the end
+    /// first, because the clones share one offset. Without the rewind the retry would send zero
+    /// bytes and write an empty object.
     #[tokio::test(start_paused = true)]
     async fn upload_retry_after_429_sends_the_whole_file() {
         let bytes = b"eighteen byte blob".to_vec();
@@ -794,7 +802,6 @@ mod tests {
                 .in_sequence(&mut seq)
                 .returning(|_, _| Err(http_404_error()));
         }
-        // The last attempt, past the retry budget, and the look after it.
         mock.expect_write_object_buffered()
             .times(1)
             .in_sequence(&mut seq)
@@ -824,8 +831,6 @@ mod tests {
             .times(1)
             .in_sequence(&mut seq)
             .returning(|_, _| Err(http_404_error()));
-        // Every attempt, the one past the retry budget included, and the
-        // look after each: the object never appears.
         for _ in 0..=MAX_OBJECT_WRITE_RETRIES {
             mock.expect_write_object_buffered()
                 .times(1)
@@ -881,9 +886,8 @@ mod tests {
         assert_eq!(writer.pending.lock().unwrap().len(), 1);
     }
 
-    /// Single attempt with no contention writes once and is done.
-    /// Verifies the writer issues exactly one write with the observed
-    /// generation as the precondition, and returns Ok.
+    /// With no contention the writer issues one write with the fetched generation as the
+    /// precondition.
     #[tokio::test(start_paused = true)]
     async fn finish_uploads_no_contention_writes_once() {
         let mut mock = MockStorage::new();
@@ -896,28 +900,24 @@ mod tests {
         writer.finish_uploads().await.expect("expected Ok");
     }
 
-    /// 412 on first attempt should refetch the index and retry the write
-    /// with the refetched generation. Verifies both the call ordering and
-    /// that the second write uses the new generation.
+    /// A 412 on the first attempt refetches the index and retries the write with the refetched
+    /// generation.
     #[tokio::test(start_paused = true)]
     async fn finish_uploads_retries_on_412_then_succeeds() {
         let mut mock = MockStorage::new();
         let mut seq = Sequence::new();
 
-        // First write: contention signal.
         mock.expect_write_object_buffered()
             .times(1)
             .in_sequence(&mut seq)
             .withf(|_p: &Payload<BytesSource>, req, _| req.spec.if_generation_match == Some(50))
             .return_once(|_p: Payload<BytesSource>, _, _| Err(http_412_error()));
 
-        // Refetch returns the new state at generation 100.
         mock.expect_read_object()
             .times(1)
             .in_sequence(&mut seq)
             .return_once(|_, _| Ok(read_response_for(&IndexFile::default(), 100)));
 
-        // Second write uses the refetched generation, succeeds.
         mock.expect_write_object_buffered()
             .times(1)
             .in_sequence(&mut seq)
@@ -931,21 +931,16 @@ mod tests {
             .expect("expected Ok after retry");
     }
 
-    /// 412 forever exhausts the retry budget and surfaces the underlying
-    /// error rather than looping indefinitely. The writer makes
-    /// `MAX_INDEX_WRITE_RETRIES + 1` write attempts (initial + retries),
-    /// each interleaved with a refetch except the first.
+    /// A 412 on every write exhausts the retry budget and surfaces the error. The writer makes
+    /// `MAX_INDEX_WRITE_RETRIES + 1` write attempts, each preceded by a refetch except the first.
     #[tokio::test(start_paused = true)]
     async fn finish_uploads_exhausts_retries_and_surfaces_error() {
         let mut mock = MockStorage::new();
 
-        // Every write returns 412.
         mock.expect_write_object_buffered()
             .times((MAX_INDEX_WRITE_RETRIES + 1) as usize)
             .returning(|_p: Payload<BytesSource>, _, _| Err(http_412_error()));
 
-        // Each retry refetches (`MAX_INDEX_WRITE_RETRIES` times, since the
-        // initial attempt skips the refetch).
         mock.expect_read_object()
             .times(MAX_INDEX_WRITE_RETRIES as usize)
             .returning(|_, _| Ok(read_response_for(&IndexFile::default(), 0)));
@@ -961,8 +956,7 @@ mod tests {
         }
     }
 
-    /// Non-412 errors are not retried. They surface to the caller after a
-    /// single write attempt.
+    /// Non-412 errors are not retried.
     #[tokio::test(start_paused = true)]
     async fn finish_uploads_does_not_retry_on_non_412() {
         let mut mock = MockStorage::new();

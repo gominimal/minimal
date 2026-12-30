@@ -3,31 +3,12 @@
 
 use super::*;
 
-/// What the launch's leaf placement means for the box's egress record: the
-/// placement is the outcome the launch records — `per_box` when this launch
-/// placed this host-address box in a classifier leaf of the host's tree,
-/// `none` when it did not — never the node fact re-read beside it, because
-/// the record is the box's own launch outcome, not the host's state as it
-/// stands now. A leaf placed over a table that is not refusing still carries
-/// the leaf: the reads lower it to the state the host can currently honour
-/// ([`displayed_host_ip_enforcement`]), and when the table comes back the
-/// box is in the leaf its launch placed it in, so the record says so without
-/// a relaunch. A host-address box without a leaf ran with the host's address
-/// and no verdict of its own, and any other network mode has no host address
-/// to decide on at all.
-///
-/// The box's declaration is the placement's other half (NET-079): a leaf
-/// is only an enforcement while the declaration is one the classifier can
-/// enforce, so the record is derived from the placement *plus*
-/// [`classifier::unenforceable_rules`] — never from the placement or the
-/// node fact alone — and a placed box whose declaration names a rule the
-/// loaded table cannot enforce is recorded `none`, the state it ran in, on
-/// whatever host it ran on. That is the shape the launch gate above refuses
-/// when the host decides per box; this derivation is what keeps the record
-/// honest for the one host that cannot decide, where the box still runs and
-/// the record must not promise a verdict its rules never had.
-///
-/// Pure over its inputs, so the mapping is pinned where it is written.
+/// The egress record of a launch: `per_box` when this launch placed a host-address box in a
+/// classifier leaf and the box's declaration holds no rule the loaded table cannot enforce
+/// ([`classifier::unenforceable_rules`]), `none` otherwise, and no record for any other network
+/// mode. It is the box's own launch outcome, never the node fact re-read beside it. A leaf placed
+/// over a table that is not refusing still records the leaf, and the reads lower it
+/// ([`displayed_host_ip_enforcement`]).
 pub(super) fn host_ip_enforcement(
     network_mode: NetworkMode,
     leaf: Option<&sandbox::config::ClassifierLeaf>,
@@ -44,155 +25,24 @@ pub(super) fn host_ip_enforcement(
     }
 }
 
-/// The daemon's one node fact about per-box egress enforcement (NET-079):
-/// whether this host can decide a host-address box's egress verdict per box,
-/// and — while it cannot — the cause it cannot. One fact for the whole node,
-/// because nothing it rests on is a session's: the decision reads the host's
-/// own cgroup tree, its mount table, and the loaded table's effect, and the
-/// cause names a state of the host, not of any box on it. The daemon's
-/// start-up read seeds it ([`set_host_ip_enforcement_fact`]'s caller in
-/// `main`) and every host-address launch's [`re_read_classifier_fact`]
-/// refreshes it, because the fact it rests on is the table's *effect*
-/// (design §7.4) — a marker survives whatever emptied the table and the
-/// refusal does not.
-///
-/// Held as a process-global rather than a field on the server's state for
-/// the same reason: the start-up read that seeds it runs before any server
-/// exists. It is the node's half of every surface that shows a session: the
-/// create reply states it outright (no box has launched yet to have its own
-/// outcome), each read surface's refusal gate answers over its cause, and
-/// the listing and the runtime-facts reply lower a box's own launch record
-/// by its state — never raise one to it.
-///
-/// `cause` rides beside the state because the two are one fact: the state a
-/// display shows and the advice the create reply carries both come from the
-/// one decision the probe read — the cause is `None` only while the host
-/// decides — and a fact that held the state alone could not say why.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct HostIpEnforcementFact {
-    /// The state itself, in the enum the listing's entries carry.
-    pub(crate) enforcement: minimald_rpc::HostIpEnforcement,
-    /// Why the host cannot decide per box; `None` while it can, and on a
-    /// fact no read has set yet (the cell's default, below), where the
-    /// cause is as unread as the state.
-    pub(crate) cause: Option<crate::net::classifier::Cause>,
-}
-
-impl HostIpEnforcementFact {
-    /// The fact as a [`classifier::Decision`], for the gate that refuses a
-    /// box over a cause. Lossless in the one direction that matters: a
-    /// `per_box` state is a decided verdict with no cause, and a cause
-    /// carries its own state — while a cause-less `none` state (the cell's
-    /// default, before any read has set it) is not a decision at all, so it
-    /// is `None`: a daemon that has not read its host refuses nothing over
-    /// it, and its displays show the state without claiming a cause.
-    fn decision(&self) -> Option<crate::net::classifier::Decision> {
-        match (self.enforcement, self.cause) {
-            (minimald_rpc::HostIpEnforcement::PerBox, _) => {
-                Some(crate::net::classifier::Decision::decided())
-            }
-            (_, Some(cause)) => Some(crate::net::classifier::Decision::undecidable(cause)),
-            (_, None) => None,
-        }
-    }
-
-    /// Whether the host this fact stands for can decide a host-address
-    /// box's egress verdict per box (NET-079) — the one bit of the node
-    /// fact the create path reads, taking the fact exactly as the create
-    /// response does rather than re-probing the host itself: a create is
-    /// not a place that decides a box, and the launch that follows reads
-    /// the host again for its own gate. A fact no read has set yet — the
-    /// cell's default — answers `false`, so a daemon that has not read its
-    /// host creates what it is handed and leaves the verdicts to its
-    /// launches.
-    pub(crate) fn can_decide_per_box(&self) -> bool {
-        self.enforcement == minimald_rpc::HostIpEnforcement::PerBox
-    }
-}
-
-/// The fact itself: the cell every surface that shows a session reads, in
-/// the state the daemon's start-up read left it — `none`, with no cause, the
-/// state of a daemon that has not read its host yet. Const-initializable,
-/// so the one lock it sits behind is taken only by the reads and writes
-/// that swap or copy a fact two machine words wide.
-pub(super) static HOST_IP_ENFORCEMENT_FACT: std::sync::Mutex<HostIpEnforcementFact> =
-    std::sync::Mutex::new(HostIpEnforcementFact {
-        enforcement: minimald_rpc::HostIpEnforcement::None,
-        cause: None,
-    });
-
-/// Sets the fact from a decision the classifier read — the one write path
-/// both its writers go through: the daemon's start-up read, which owns the
-/// host before any session exists, and each host-address launch's
-/// [`re_read_classifier_fact`], whose re-read keeps the fact current in the
-/// face of the table's own effect changing under it. `pub` because the
-/// start-up read is the daemon binary's (`main`), which owns the fact before
-/// any of this crate's servers exist.
-pub fn set_host_ip_enforcement_fact(decision: &crate::net::classifier::Decision) {
-    let mut fact = HOST_IP_ENFORCEMENT_FACT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    fact.enforcement = if decision.can_decide_per_box() {
-        minimald_rpc::HostIpEnforcement::PerBox
-    } else {
-        minimald_rpc::HostIpEnforcement::None
-    };
-    fact.cause = decision.cause();
-}
-
-/// The fact as it stands, copied out for a surface that shows a session —
-/// the copy is two machine words, so the lock is held for the copy alone and
-/// never across a decision a re-read is making.
-pub(crate) fn host_ip_enforcement_fact() -> HostIpEnforcementFact {
-    *HOST_IP_ENFORCEMENT_FACT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Puts the fact back to its start-up default — no read, no cause — so a
-/// test that set a fact of its own leaves the daemon it shares a process
-/// with as it found it.
+// The node's fact and its writer live with networking, which reads them
+// without importing the part of the daemon that runs boxes.
 #[cfg(test)]
-pub(crate) fn clear_host_ip_enforcement_fact() {
-    let mut fact = HOST_IP_ENFORCEMENT_FACT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    fact.enforcement = minimald_rpc::HostIpEnforcement::None;
-    fact.cause = None;
-}
+pub(crate) use crate::net::clear_host_ip_enforcement_fact;
+pub use crate::net::set_host_ip_enforcement_fact;
+pub(crate) use crate::net::{HostIpEnforcementFact, host_ip_enforcement_fact};
 
-/// The per-box egress enforcement a session's display surfaces show
-/// (NET-079): the box's own launch record — what the launch that produced
-/// this box decided about it, `per_box` if it placed the box in a classifier
-/// leaf and `none` if it did not — for a host-address box the classifier did
-/// not refuse, and nothing for any other box. An own-address or none box's
-/// verdict is decided on address leases, never on the host's cgroup tree, and
-/// a box the classifier refused at placement has no state to show, because
-/// the refusal is what its launch said.
+/// The per-box egress enforcement a session's display surfaces show.
 ///
-/// The record is lowered by the daemon's one node fact, never raised above
-/// either half: a box whose launch placed it shows `per_box` only while
-/// this host can decide per box, and `none` whenever it cannot — whether
-/// the table stopped deciding after the placement or had not decided when
-/// the placement was made, because a leaf over a table that is not
-/// refusing decides nothing until it refuses again. A box its launch left
-/// unplaced stays `none` for its life, whatever a later launch of another
-/// box decided, because the outcome belongs to the launch that produced
-/// it, not to the node as it stands now. Only a host-address box that has
-/// not launched yet — a created session, or one whose launch never minted
-/// a host — shows the fact alone.
+/// A host-address box the classifier did not refuse shows its launch record, lowered to `none`
+/// whenever the node fact says the host cannot decide per box and never raised above either. A box
+/// its launch left unplaced stays `none` for its life, because the outcome belongs to its launch.
+/// A host-address box that has not launched yet shows the node fact alone. Any other network mode
+/// shows nothing, and so does a box the classifier refused.
 ///
-/// The refusal half is the launch's own gate —
-/// [`refused_unenforced_host_address_box`] — so a display cannot disagree
-/// with a launch over which box is refused: the gate's `placed` fact, which a
-/// launch knows from its own placement, is inferred here from the fact's
-/// cause ([`fact_places_a_leaf`]), because the causes are what place or
-/// refuse the box natively and in the guest. A cause-less fact — the cell's
-/// default — places, and its gate refuses nothing, so the state shows as it
-/// stands.
-///
-/// Pure over its inputs, so the gate and its lowering are pinned where they
-/// are written.
+/// The refusal is the launch's own gate, [`refused_unenforced_host_address_box`], so a display
+/// cannot disagree with a launch. The gate's `placed` input is inferred from the fact's cause
+/// ([`fact_places_a_leaf`]).
 pub(crate) fn displayed_host_ip_enforcement(
     guest: bool,
     network_mode: NetworkMode,
@@ -213,35 +63,22 @@ pub(crate) fn displayed_host_ip_enforcement(
     }
     match network_mode {
         NetworkMode::HostNet => Some(match launch_record {
-            // The box's own launch outcome: shown as recorded while the host
-            // can still decide per box, lowered to the undecidable state the
-            // host is in when it cannot — never raised above either.
             Some(recorded) => match (recorded, fact.enforcement) {
                 (HostIpEnforcement::PerBox, HostIpEnforcement::PerBox) => HostIpEnforcement::PerBox,
                 _ => HostIpEnforcement::None,
             },
-            // No box of this session has launched yet, so there is no
-            // outcome to show: the node's state is the best either half of
-            // the daemon knows about a box that does not exist yet.
             None => fact.enforcement,
         }),
         _ => None,
     }
 }
 
-/// Whether a fact's cause says the step's tree is there to place a leaf in:
-/// the causes that imply a box nothing places are the step's absence, the
-/// mount that cannot confine and the daemon outside its own leaf, and every
-/// other cause — the two probe causes,
-/// the guest's unloaded table — arises only over a tree the step already
-/// installed (the marker and the delegated subtrees gate the probe), which is
-/// also where a decided fact's box goes. `None` — a decided fact, or the
-/// cell's default — places, so a display's refusal inference reads a decided
-/// host as the placement its launches make.
+/// Whether a fact's cause says the tree is there to place a leaf in. `StepNotInstalled`,
+/// `CannotConfine` and `DaemonNotPlaced` imply a box nothing places. Every other cause arises only
+/// over a tree the step already installed, because the marker and the delegated subtrees gate the
+/// probe. `None` places.
 ///
-/// `pub(crate)`: the test launcher's mock models its placement's outcome
-/// from the same cause the displays infer a launch's placement over, so
-/// the two never disagree about which causes place.
+/// `pub(crate)` because the test launcher's mock models its placement from the same cause.
 pub(crate) fn fact_places_a_leaf(cause: Option<crate::net::classifier::Cause>) -> bool {
     !matches!(
         cause,
@@ -253,39 +90,21 @@ pub(crate) fn fact_places_a_leaf(cause: Option<crate::net::classifier::Cause>) -
     )
 }
 
-/// Serializes the window in which a process-global test stand-in is
-/// installed, or the enforcement fact a test sets: a loopback-probe one
-/// (`net::loopback`), the classifier reading's (below), or the fact a launch
-/// or a test wrote — under libtest, where every test in this binary shares
-/// one process, a create, launch, or listing driven by another test would
-/// answer over it too. Nextest runs each test in its own process; the mutex
-/// keeps the in-process runner as safe.
-///
-/// Lives here — the module that owns the fact and the reading stand-in — so
-/// the launch tests that write the fact and the RPC tests that read it share
-/// one guard.
+/// Serializes the tests that install a process-global stand-in or set the enforcement fact. Under
+/// libtest every test of the binary shares one process, so a create, launch or listing driven by
+/// another test would answer over it. Nextest runs each test in its own process.
 #[cfg(test)]
 pub(crate) static PROBE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The test stand-in for the probe's reading: a `Reading` a test hands the
-/// decision in place of the live probe's, so the decision logic itself still
-/// runs over the facts a test laid out — the tree and mount table a test
-/// spells — and the one thing a stand-in tree cannot model, a table whose
-/// effect the probe reads, is the one thing a test injects. The same
-/// stand-in discipline the session-host knobs use: a fact in, never an
-/// answer.
+/// The test stand-in for the probe's reading, so the decision logic still runs over the tree and
+/// mount table a test lays out.
 #[cfg(test)]
 pub(super) static CLASSIFIER_READING_STANDIN: std::sync::Mutex<
     Option<crate::net::classifier::Reading>,
 > = std::sync::Mutex::new(None);
 
-/// Points the decision's probe at `reading` for the rest of this process —
-/// the stand-in state a test built. See [`CLASSIFIER_READING_STANDIN`].
-///
-/// The tests that use this take the probe-test mutex in this module for the
-/// whole install→read→assert→clear window: the stand-in is process-global,
-/// so under libtest — where the tests of one binary share a process — a
-/// launch driven by another test would read it too.
+/// Points the decision's probe at `reading` for the rest of this process. Callers hold
+/// [`PROBE_TEST_MUTEX`] from install to clear.
 #[cfg(test)]
 pub(crate) fn install_classifier_reading_standin(reading: crate::net::classifier::Reading) {
     *CLASSIFIER_READING_STANDIN
@@ -302,9 +121,8 @@ pub(crate) fn clear_classifier_reading_standin() {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
-/// The probe's reading the decision answers over: the live probe, except
-/// under test, where a stand-in reading may be installed over the same tree
-/// facts the test laid out.
+/// The probe's reading the decision answers over: the live probe, or under test an installed
+/// stand-in.
 #[cfg(test)]
 pub(super) fn classifier_reading(
     root: &std::path::Path,
@@ -317,10 +135,8 @@ pub(super) fn classifier_reading(
     standin.unwrap_or_else(|| live_classifier_reading(root, guest))
 }
 
-/// The probe's reading the decision answers over: the live probe, always —
-/// the non-test twin of [`classifier_reading`], spelled separately so the
-/// test arm's lock is never compiled into a daemon that cannot install a
-/// stand-in.
+/// The live probe, always. It is separate from the test arm so that arm's lock is not compiled
+/// into the daemon.
 #[cfg(not(test))]
 pub(super) fn classifier_reading(
     root: &std::path::Path,
@@ -329,10 +145,9 @@ pub(super) fn classifier_reading(
     live_classifier_reading(root, guest)
 }
 
-/// The live probe a launch reads: a guest connects to the listener its boot
-/// holds, so the port the probe is refused at is one the daemon held all
-/// along, never one bound for this reading (NET-079, design §7.4); a native
-/// host binds a listener per reading.
+/// The live probe a launch reads. A guest connects to the listener its boot holds, so the port
+/// the probe is refused at is one the daemon held all along. A native host binds a listener per
+/// reading.
 pub(super) fn live_classifier_reading(
     root: &std::path::Path,
     guest: bool,
@@ -344,31 +159,12 @@ pub(super) fn live_classifier_reading(
     }
 }
 
-/// The classifier fact every host-address launch reads the host for,
-/// freshly, on the blocking pool: the mount table the tree answers over —
-/// the knob's when one was set, the daemon's own, read live, when none was
-/// ([`launch_mountinfo`]) — and the decision over the tree and that one
-/// table (NET-079), returned together because the two are one fact: a
-/// launch that decides a box over a table and then places it over another
-/// has read nothing.
+/// Reads the classifier fact for a host-address launch, freshly, on the blocking pool, and writes
+/// it to [`host_ip_enforcement_fact`]. The read is fresh because the fact rests on the table's
+/// effect, which a kept start-time reading would miss.
 ///
-/// The launch's read — the decision the placement and the refusal answer
-/// over — and the write that keeps the daemon's
-/// one node fact ([`HOST_IP_ENFORCEMENT_FACT`]) current, in one move: the
-/// read is fresh rather than a kept start-time reading, because the fact
-/// the decision rests on is the table's *effect* (design §7.4) — a marker
-/// survives whatever emptied the table and the refusal does not, and a
-/// kept reading would survive it the same way — and the surfaces that show
-/// a session read the fact, so they show this read's state and not one a
-/// re-read has replaced.
-///
-/// The mount table rides back out beside the decision because the launch
-/// answers its placement over the same one table the decision just read —
-/// one blocking hop, so the live mount-table read never runs on the async
-/// worker a session is being created on. `Err` says the read did not run
-/// at all — the blocking task was lost or panicked — which is the launch's
-/// own cause to name: a launch that cannot read the fact cannot place a
-/// box.
+/// The mount table ([`launch_mountinfo`]) comes back beside the decision, so the launch places
+/// over the same table the decision read. `Err` means the blocking task was lost or panicked.
 pub(crate) async fn re_read_classifier_fact(
     root: std::path::PathBuf,
     mountinfo_knob: Option<String>,
@@ -376,14 +172,17 @@ pub(crate) async fn re_read_classifier_fact(
 ) -> std::io::Result<(Option<String>, crate::net::classifier::Decision)> {
     crate::traced::spawn_blocking(move || {
         let mountinfo = launch_mountinfo(mountinfo_knob);
-        // An unplaced native daemon places no box and so refuses none: its
-        // unreadable probe is re-spelled as its placement, so the fact and the
-        // advisory say the box runs unenforced (gominimal/minimal#3067). The
-        // placement is read once, before the probe whose reading it re-spells.
+        // An unplaced native daemon places no box and so refuses none, so its unreadable probe is
+        // re-spelled as its placement. The placement is read once, before the probe.
         let unplaced = !guest && crate::net::classifier::daemon_unplaced(&root);
-        let decision = crate::net::classifier::decide(&root, mountinfo.as_deref(), guest, || {
-            classifier_reading(&root, guest)
-        })
+        let resolv_conf = crate::net::classifier::host_resolv_conf();
+        let decision = crate::net::classifier::decide(
+            &root,
+            mountinfo.as_deref(),
+            guest,
+            &resolv_conf,
+            || classifier_reading(&root, guest),
+        )
         .over_daemon_placement(guest, unplaced);
         set_host_ip_enforcement_fact(&decision);
         (mountinfo, decision)
@@ -396,31 +195,23 @@ pub(crate) async fn re_read_classifier_fact(
 /// procfs read a second.
 pub const OWN_CGROUP_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// gominimal/inbox#1054: the cgroup the node fact was last read in. `None`
-/// until a native daemon's start-up reading records one
-/// ([`read_fact_and_watch_placement`]), and always in a guest daemon, which
-/// is never moved: with nothing recorded, no cgroup is a move. An async lock
-/// held across a move's re-read, so a create that arrives while the watch
-/// re-reads waits for that read and answers over it.
+/// The cgroup the node fact was last read in. `None` until a native daemon's start-up reading
+/// records one, and always in a guest daemon, which is never moved. An async lock held across a
+/// re-read, so a create that arrives meanwhile waits and answers over it.
 static FACT_CGROUP: tokio::sync::Mutex<Option<String>> = tokio::sync::Mutex::const_new(None);
 
-/// Records `cgroup` as the one the node fact was read in, as a test's
-/// daemon start-up would.
 #[cfg(test)]
 pub(crate) async fn set_fact_cgroup(cgroup: Option<String>) {
     *FACT_CGROUP.lock().await = cgroup;
 }
 
-/// The cgroup the node fact was last read in, as recorded.
 #[cfg(test)]
 pub(crate) async fn fact_cgroup() -> Option<String> {
     FACT_CGROUP.lock().await.clone()
 }
 
-/// Forgets the recorded cgroup, so a test that recorded one leaves the
-/// daemon it shares a process with as it found it. Synchronous, for a
-/// test's drop guard: a watch the test aborted may still be dropping its
-/// guard on another worker, so it waits up to a second for the lock.
+/// Synchronous, for a test's drop guard: a watch the test aborted may still be dropping its guard
+/// on another worker, so it waits up to a second for the lock.
 #[cfg(test)]
 pub(crate) fn clear_fact_cgroup() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -436,24 +227,15 @@ pub(crate) fn clear_fact_cgroup() {
     }
 }
 
-/// gominimal/inbox#1054: the daemon's start-up reading of the node fact
-/// (`read`), and the watch that keeps it current when the daemon is moved
-/// after it. `min finalize-install` run under a running daemon installs the
-/// tree and moves that daemon into its leaf, and a placement can land after
-/// the start-up reading. Without a re-read, the creates that follow answer
-/// with the cause read before the move, such as "the classifier's
-/// privileged step is not installed".
+/// The daemon's start-up reading of the node fact (`read`), and the watch that keeps it current
+/// when the daemon is moved after it. `min finalize-install` under a running daemon installs the
+/// tree and moves the daemon into its leaf, so without a re-read the creates that follow answer
+/// with the cause read before the move.
 ///
-/// `own_cgroup` reads the daemon's cgroup now (`/proc/self/cgroup`'s
-/// unified line in the daemon). It is read before `read` runs and recorded
-/// as the cgroup the fact was read in, so a placement that lands while the
-/// reading runs is still a move. A native daemon then reads its cgroup
-/// every `poll` for its whole life and re-reads the fact on each move
-/// ([`re_read_when_moved`]); a host-address create compares the same
-/// recorded cgroup itself, so it never waits a poll for a move. A guest
-/// daemon (`in_guest`) mounts its own tree and is never moved, and a host
-/// whose cgroup has no unified line has nothing to compare: neither records
-/// a cgroup nor starts a watch, and `None` is returned.
+/// `own_cgroup` is read before `read` runs and recorded as the cgroup the fact was read in, so a
+/// placement that lands during the reading is still a move. A guest daemon is never moved, and a
+/// host whose cgroup has no unified line has nothing to compare. Neither records a cgroup or
+/// starts a watch, and `None` is returned.
 pub async fn read_fact_and_watch_placement(
     root: std::path::PathBuf,
     mountinfo_knob: Option<String>,
@@ -463,6 +245,12 @@ pub async fn read_fact_and_watch_placement(
     read: impl FnOnce(),
 ) -> Option<tokio::task::JoinHandle<()>> {
     let at_reading = if in_guest { None } else { own_cgroup() };
+    // A guest table records no DNS servers, so comparing it with the guest's resolv.conf says nothing.
+    // A native table records the host's DNS servers, so it is compared with the host's resolv.conf.
+    if !in_guest {
+        let resolv_conf = crate::net::classifier::host_resolv_conf();
+        crate::net::classifier::log_installed_rules(&root, &resolv_conf);
+    }
     read();
     let at_reading = at_reading?;
     *FACT_CGROUP.lock().await = Some(at_reading);
@@ -496,14 +284,11 @@ pub async fn re_read_when_moved(
     }
 }
 
-/// Re-reads the node fact when `now` is a cgroup other than the one the
-/// fact was last read in, records `now`, and says whether the re-read ran
-/// and succeeded. An unreadable cgroup (`None`), or no recorded one, is no
-/// move. Each move is one line naming both cgroups, what noticed the move
-/// (`by`), and what the re-read found. A re-read that fails keeps the stored
-/// fact and answers `false`, so a caller with a retry of its own (a create
-/// whose stored fact says the probe could not read the table) still takes
-/// it; the move is still recorded, so a lost read is not retried every poll.
+/// Re-reads the node fact when `now` is a cgroup other than the one the fact was last read in,
+/// records `now`, and says whether the re-read ran and succeeded. An unreadable `now`, or no
+/// recorded cgroup, is no move. A failed re-read keeps the stored fact and answers `false`, so a
+/// caller with a retry of its own still takes it. The move is recorded anyway, so a lost read is
+/// not retried every poll.
 pub(crate) async fn re_read_if_moved(
     root: std::path::PathBuf,
     mountinfo_knob: Option<String>,
@@ -546,49 +331,38 @@ pub(crate) async fn re_read_if_moved(
     reread
 }
 
-/// Creates the classifier leaf this session's host-address box is placed in
-/// (NET-079), under the tree the privileged step installs on a native host
-/// (`scripts/install-host-classifier.sh`) and the guest daemon mounts for
-/// itself, named by the session's id: the leaf belongs to a session, not to
-/// a display name a person can type twice.
+/// Creates the classifier leaf this session's host-address box is placed in, named by the
+/// box's id, under the tree the privileged step installs on a native host
+/// (`scripts/install-host-classifier.sh`) and the guest daemon mounts for itself.
 ///
-/// The tree has to be *real* first — on this host's cgroup2, and in the
-/// guest with `nsdelegate` — or the leaf this function would create decides
-/// nothing while looking placed; see [`refused_unenforced_host_address_box`]
-/// for the guest, where that state refuses a host-address launch instead of
-/// running it unenforced.
+/// The tree has to be real first, on the host's cgroup2 and in the guest with `nsdelegate`, or the
+/// leaf decides nothing while looking placed. See [`refused_unenforced_host_address_box`] for the
+/// guest.
 ///
-/// And the daemon has to be able to *place a process* in a leaf of it: a
-/// real tree the daemon is not inside decides its verdicts on a join the box
-/// dies making, because the kernel gates a `cgroup.procs` write on write
-/// permission to the common ancestor of source and destination — the
+/// The daemon also has to be able to place a process in a leaf. The kernel gates a `cgroup.procs`
+/// write on write permission to the common ancestor of source and destination, which is the
 /// root-owned mount root above the tree for a daemon still in `user.slice`.
-/// [`sandbox::classifier::probe_child_placement`] performs the migration
-/// with a throwaway child first, so the box's own join never runs where it
-/// cannot succeed: an unplaceable session is decided here, at the launch,
-/// not by a box that dies with `127` in a closure whose stderr reaches no
-/// log.
+/// [`sandbox::classifier::probe_child_placement`] performs the migration with a throwaway child
+/// first, so an unplaceable box is decided at the launch and not by a box that dies with `127`
+/// in a closure whose stderr reaches no log.
 ///
-/// `Ok(None)` means this host places no box: the tree is absent, or the
-/// daemon cannot place a child in it. The session still launches, and its
-/// box runs unenforced — NET-079's exception, that a host which cannot
-/// decide per box never refuses the box or its connections on that ground.
+/// `Ok(None)` means this host places no box: the tree is absent, or the daemon cannot place a
+/// child in it. The box then runs unenforced.
 ///
-/// `Err` means the leaf exists but cannot be this session's: another session
-/// holds it, which a fresh launch of the same id cannot tolerate — two
-/// sessions in one leaf would decide both their verdicts together.
+/// `Err` means the leaf exists but is another box's, because two boxes in one leaf would
+/// decide both their verdicts together.
 pub(super) async fn create_session_leaf(
     root: &std::path::Path,
     mountinfo: Option<&str>,
     guest: bool,
-    session_id: &boxes::SessionId,
-    session_name: &str,
+    box_id: &boxes::BoxId,
+    box_name: &str,
     verdict: sandbox::config::Verdict,
     can_decide_per_box: bool,
 ) -> io::Result<Option<sandbox::config::ClassifierLeaf>> {
     if !sandbox::classifier::tree_is_real(root, mountinfo, guest) {
         tracing::info!(
-            session = session_name,
+            session = box_name,
             tree = sandbox::classifier::TREE_ROOT,
             install = %sandbox::classifier::install_hint(),
             "this host has no classifier tree to place a box in; the session's \
@@ -596,12 +370,10 @@ pub(super) async fn create_session_leaf(
         );
         return Ok(None);
     }
-    // The placement the box's own join performs, tried first by a throwaway
-    // child of this daemon: the proof is a migration the kernel accepted, not
-    // the tree's existence. On the blocking pool, because a fork and its reap
-    // do not belong on an executor thread. The probe makes its leaf in the
-    // subtree this box's verdict picked, the same one its own leaf will
-    // live in.
+    // The box's own join performs this placement, so a throwaway child proves it: the proof is a
+    // migration the kernel accepted, not the tree's existence. It runs on the blocking pool
+    // because a fork and its reap do not belong on an executor thread, in the subtree this box's
+    // verdict picked.
     let placement = match crate::traced::spawn_blocking({
         let root = root.to_path_buf();
         move || sandbox::classifier::probe_child_placement(&root, verdict)
@@ -612,12 +384,9 @@ pub(super) async fn create_session_leaf(
         Err(join) => Err(io::Error::other(join)),
     };
     if let Err(e) = placement {
-        // Which step is missing decides what a person is told to do next: a
-        // tree that is not there is the installer's to install, and a tree
-        // that is there but refuses this daemon means the daemon is not
-        // inside the delegated slice — the state the installer's `--pid`
-        // step exists for, effective on the very next launch because the
-        // probe is per-launch.
+        // A missing tree is the installer's to install. A tree that refuses this daemon means the
+        // daemon is not inside the delegated slice, which the installer's `--pid` step fixes on
+        // the very next launch because the probe is per-launch.
         let (what, hint) = match e.kind() {
             std::io::ErrorKind::NotFound => (
                 "the classifier tree is not installed on this host — the \
@@ -635,7 +404,7 @@ pub(super) async fn create_session_leaf(
             ),
         };
         tracing::info!(
-            session = session_name,
+            session = box_name,
             error = %e,
             daemon_cgroup = ?sandbox::classifier::own_cgroup_path(),
             install = %sandbox::classifier::install_hint(),
@@ -644,27 +413,22 @@ pub(super) async fn create_session_leaf(
         );
         return Ok(None);
     }
-    match create_or_reclaim_box_leaf(root, session_id, verdict) {
+    match create_or_reclaim_box_leaf(root, box_id, verdict) {
         Ok((leaf, reclaimed)) => {
             if reclaimed {
                 tracing::info!(
-                    session = session_name,
+                    session = box_name,
                     leaf = %leaf.display(),
                     "reclaimed this session's empty classifier leaf — a leftover a \
                      daemon death left behind; the kernel's rmdir emptiness test \
                      let it go, and the launch created it again for this box",
                 );
             }
-            // One info line per host-address box launch naming its classifier
-            // identity (NET-079's observability): the subtree its declaration
-            // picked, the leaf that verdict placed it in, and whether this
-            // host can decide per box — the fresh fact this launch's probe
-            // just read from the table's effect. A leaf placed on a host
-            // whose table is not loaded decides nothing while looking
-            // decided, so the line never says `per_box` for one.
+            // A leaf on a host whose table is not loaded decides nothing, so the line says
+            // `per_box` only when the host can decide per box.
             if can_decide_per_box {
                 tracing::info!(
-                    session = session_name,
+                    session = box_name,
                     classifier = verdict.dir_name(),
                     leaf = %leaf.display(),
                     host_ip_enforcement = %HostIpEnforcement::PerBox.machine_str(),
@@ -674,7 +438,7 @@ pub(super) async fn create_session_leaf(
                 );
             } else {
                 tracing::info!(
-                    session = session_name,
+                    session = box_name,
                     classifier = verdict.dir_name(),
                     leaf = %leaf.display(),
                     host_ip_enforcement = %HostIpEnforcement::None.machine_str(),
@@ -686,26 +450,22 @@ pub(super) async fn create_session_leaf(
             }
             Ok(Some(sandbox::config::ClassifierLeaf::new(leaf)))
         }
-        // `NotFound` is the ordinary shape of "no tree on this host": the
-        // privileged step has not run. Info, not warn — it is a deployment
-        // state, not a fault, and the next step on this host is to run the
-        // installer, not to debug one launch.
+        // `NotFound` means no tree on this host because the privileged step has not run. That is a
+        // deployment state, not a fault, so it logs at info.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::info!(
-                session = session_name,
+                session = box_name,
                 install = %sandbox::classifier::install_hint(),
                 "the classifier tree is not installed on this host; \
                  the session's box runs unenforced",
             );
             Ok(None)
         }
-        // A leaf named by this session's id that survives the reclaim is
-        // another session's, and the refusal below says so: two sessions in
-        // one leaf would decide both their verdicts together.
+        // A leaf named by this box's id that survives the reclaim is another box's.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
         Err(e) => {
             tracing::warn!(
-                session = session_name,
+                session = box_name,
                 error = %e,
                 "creating the session's classifier leaf; the box runs unenforced",
             );
@@ -714,32 +474,21 @@ pub(super) async fn create_session_leaf(
     }
 }
 
-/// Creates the session's classifier leaf, reclaiming a leftover empty one.
+/// Creates the box's classifier leaf, reclaiming a leftover empty one.
 ///
-/// The sweep at daemon start takes the empty leaves a daemon death leaves
-/// behind, but it cannot take one made after it ran: a daemon that died
-/// between creating the leaf and spawning the box into it leaves a leaf a
-/// fresh launch of the same session id then finds. Whether that leaf is a
-/// leftover or another session's is not for this code to guess — the
-/// kernel's own emptiness test tells them apart, and it is the same
-/// primitive [`sandbox::classifier::remove_box_leaf`] runs: an `rmdir`,
-/// which the kernel refuses while the cgroup holds a process. A leftover
-/// goes and the leaf is created again for this launch; a leaf that stays
-/// belongs to a live session, and the refusal names the `rmdir` that
-/// refused, so what a person reads is what would have had to be true for
-/// the leaf to have been reclaimable.
+/// The sweep at daemon start cannot take a leaf made after it ran, such as one left by a daemon
+/// that died between creating it and spawning the box into it. The kernel's emptiness test tells a
+/// leftover from another box's leaf: the `rmdir` in [`sandbox::classifier::remove_box_leaf`]
+/// is refused while the cgroup holds a process.
 ///
-/// Returns the leaf and whether it is a reclaimed leftover, so the launch
-/// can say so. Split out of [`create_session_leaf`] so the two halves can
-/// be driven over a stand-in tree: the real tree's emptiness test is the
-/// kernel's, but the reclaims over a plain directory are the same code
-/// paths.
+/// Returns the leaf and whether it was a reclaimed leftover. Split out of [`create_session_leaf`]
+/// so tests can drive it over a stand-in tree.
 pub(super) fn create_or_reclaim_box_leaf(
     root: &std::path::Path,
-    session_id: &boxes::SessionId,
+    box_id: &boxes::BoxId,
     verdict: sandbox::config::Verdict,
 ) -> io::Result<(std::path::PathBuf, bool)> {
-    let id = session_id.to_string();
+    let id = box_id.to_string();
     match sandbox::classifier::create_box_leaf(root, &id, verdict) {
         Ok(leaf) => Ok((leaf, false)),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -752,7 +501,7 @@ pub(super) fn create_or_reclaim_box_leaf(
                         std::io::ErrorKind::AlreadyExists,
                         format!(
                             "another session holds this one's classifier leaf \
-                             ({session_id}): the leaf this launch found still exists \
+                             ({box_id}): the leaf this launch found still exists \
                              and its rmdir — the kernel's own test that a cgroup \
                              holds no process — refused ({refused}), so the launch \
                              is refused rather than placing this box in another \
@@ -765,42 +514,20 @@ pub(super) fn create_or_reclaim_box_leaf(
     }
 }
 
-/// Whether a host-address box this host cannot give a verdict of its own
-/// must be refused rather than launched unenforced, and with what words:
-/// the gate and the refusal are decided in one place, because the one
-/// thing worse than either alone is a gate that said "refused" for words
-/// that spell what the box did instead.
+/// Whether a host-address box this host cannot give a verdict of its own must be refused rather
+/// than launched unenforced, and with what words.
 ///
-/// In the guest — this daemon being the microVM's pid 1 — the tree and the
-/// table were this daemon's own boot's work, so there is no privileged step
-/// a person could run to fix either half: a box that cannot be placed in a
-/// leaf has no leaf to decide on at all, and a deny-all box whose table is
-/// not loaded would run placed while nothing refuses its connections — a
-/// verdict that looks decided and is not. The first is a broken guest
-/// image; the second is the interim, guest-side classifier enforcement not
-/// being available yet. Both are refused, each with the error that says
-/// which it is (design §7.1). An allow box needs no verdict enforced, so a
-/// guest that places it runs it.
+/// In the guest the tree and the table are this daemon's own boot's work, so no privileged step
+/// can fix either half. A box that cannot be placed in a leaf has no leaf to decide on, and a
+/// deny-all box whose table is not loaded would run placed while nothing refuses its connections.
+/// Both are refused. An allow box needs no verdict enforced, so a guest that places it runs it.
 ///
-/// Natively, NET-079's exception stands for every state this host can still
-/// fix from itself: the step not installed, a tree no cgroup2 with
-/// `nsdelegate` confines, a box that declares no verdict to enforce. Those
-/// run unenforced, and the record and notice below say so. The exception
-/// stops where the box's own declaration becomes the thing this host cannot
-/// honour — a *placed* deny-all box over one of the two probe causes: a
-/// table whose marker vouches for a refusal the probe did not read
-/// (`TableNotEffective`), and a table whose effect could not be read at all
-/// (`ProbeUnreadable`). Running that box would promise a refusal nothing
-/// here is making, so the launch refuses it and names the cause, because
-/// natively both halves are this host's to fix and the words are what tell
-/// a person which one. Both causes arise only over a tree the step already
-/// installed — the marker and the delegated subtrees gate the probe — so
-/// the refusal is a placed box's, never an unplaced one's: a host that
-/// cannot place a box has nothing decided-looking to refuse, and it keeps
-/// the advisory.
-///
-/// Pure over its inputs, so the gate and its words are pinned where they
-/// are written.
+/// Natively, a box runs unenforced in every state this host can still fix from itself: the step
+/// not installed, a tree no cgroup2 with `nsdelegate` confines, a box that declares no verdict to
+/// enforce. The exception stops at a placed deny-all box over one of the two probe causes:
+/// `TableNotEffective` (the marker vouches for a refusal the probe did not read) and
+/// `ProbeUnreadable` (the table's effect could not be read). Both causes arise only over a tree
+/// the step already installed, so the refusal is a placed box's, never an unplaced one's.
 pub(super) fn refused_unenforced_host_address_box(
     guest: bool,
     network_mode: NetworkMode,
@@ -808,15 +535,13 @@ pub(super) fn refused_unenforced_host_address_box(
     placed: bool,
     decision: Option<&crate::net::classifier::Decision>,
 ) -> Option<String> {
-    // Only a host-address box has a verdict the classifier could decide, and
-    // only its launch reads a decision — the two facts are one, so the mode
-    // check and the read are the same check, and a launch that read nothing
-    // refuses nothing here.
+    // Only a host-address box has a verdict the classifier could decide, and only its launch
+    // reads a decision. A launch that read nothing refuses nothing here.
     if !matches!(network_mode, NetworkMode::HostNet) {
         return None;
     }
-    // The guest's unplaced box needs no decision read to refuse: there is no
-    // tree to decide anything in, and that is the ground itself.
+    // The guest's unplaced box is refused without a decision read, because there is no tree to
+    // decide in.
     if guest && !placed {
         return Some(
             "this guest has no classifier tree to place a host-address \
@@ -861,11 +586,10 @@ pub(super) fn refused_unenforced_host_address_box(
                  daemon's log carries the probe's own failure)"
                     .to_string(),
             ),
-            // A daemon outside its own leaf places no box, so this cause
-            // should never meet a placed one. If it does, the probe cause
-            // it was re-spelled from still stands, and the box is refused:
-            // the re-spelling may change an unplaced box's words, never let
-            // a placed deny-all box run where it was refused before.
+            // A daemon outside its own leaf places no box, so this cause should not meet a
+            // placed one. If it does, the box is refused: the re-spelling may change an unplaced
+            // box's words, but must never let a placed deny-all box run where the probe cause
+            // refused it.
             Some(crate::net::classifier::Cause::DaemonNotPlaced) => Some(format!(
                 "this daemon is not in its classifier leaf, yet it placed a \
                  deny-all box over a table it could not prove in force, so the \
@@ -873,45 +597,24 @@ pub(super) fn refused_unenforced_host_address_box(
                  rather than run unenforced (place the daemon: {install})",
                 install = sandbox::classifier::install_hint()
             )),
-            // Everything else natively is the state this host can still fix
-            // from itself — the step not installed, a tree that cannot
-            // confine — or a host that decides, whose refusal no gate makes.
-            // Those keep NET-079's exception, and the record and notice
-            // below say what they run instead.
+            // Every other cause is a state this host can fix from itself, or a host that
+            // decides, whose refusal no gate makes. The record and notice say what those boxes
+            // run instead.
             _ => None,
         };
     }
     None
 }
 
-/// Whether a launch whose host-address box was not placed in a classifier
-/// leaf, or was placed on a host that cannot decide per box, advises about
-/// that state.
+/// Whether a launch whose host-address box was not placed in a classifier leaf, or was placed on
+/// a host that cannot decide per box, advises about that state.
 ///
-/// The counterpart of [`refused_unenforced_host_address_box`]: an unenforced
-/// host-address box is the advisory posture on *either* kind of host —
-/// natively NET-079's exception, in the guest the interim's own state — so
-/// every *session* launch whose box runs without a verdict of its own says
-/// so, once per launch like the resolver advisory it is modelled on
-/// (design §7.1), never once per daemon. The refusals stand untouched
-/// beside it: a box the guest cannot place is refused and advises nothing
-/// (the refusal is that state's surface), and so is a deny-all box on a
-/// table the guest has not loaded, and natively a deny-all box over either
-/// probe cause — the advisory is the *other* host-address boxes' state, the
-/// ones that need no verdict enforced to run, and the ruling's ask is that
-/// their state be said at every session start, not left as a daemon log
-/// line alone.
-///
-/// The state is read from the placement and the decision, not from the
-/// launch's record: the record carries the placement — `per_box` for a
-/// placed box, whatever the table decides — while the advisory is the box's
-/// *current* state, the one the notice names, so a leaf placed over a table
-/// that is not deciding advises exactly like a box nothing placed. What
-/// this predicate does not carry is the launch's audience — a launch
-/// minted for lifecycle hooks advises nobody (a hook run is not a session
-/// start), which the launch itself folds in over
-/// [`SandboxLauncher::for_hooks`]. Pure over its inputs, so the gate is
-/// pinned where it is written.
+/// It is the counterpart of [`refused_unenforced_host_address_box`]: a box that gate refuses
+/// advises nothing, and every other unenforced host-address box advises once per launch. The state
+/// is read from the placement and the decision, not from the launch's record, because the record
+/// says `per_box` for any placed box while the advisory names the box's current state. A launch
+/// minted for lifecycle hooks advises nobody, which the launch folds in over
+/// [`SandboxLauncher::for_hooks`].
 pub(super) fn advises_unenforced_placement(
     network_mode: NetworkMode,
     leaf: Option<&sandbox::config::ClassifierLeaf>,
@@ -921,12 +624,9 @@ pub(super) fn advises_unenforced_placement(
         && !(leaf.is_some() && decision.is_some_and(|d| d.can_decide_per_box()))
 }
 
-/// The advisory text for a launch whose host-address box runs unenforced:
-/// what the state is, and what would change it — spelled for the host and
-/// the state that produced it, so a person reading the log is told which
-/// half of the step this host owes. The guest names no install command:
-/// no privileged step exists inside a microVM, so the person to tell is the
-/// image's builder, and the interim's words are all the guest has to say.
+/// The advisory text for a launch whose host-address box runs unenforced, spelled for the host and
+/// the state that produced it. The guest names no install command, because no privileged step
+/// exists inside a microVM.
 pub(super) fn unenforced_placement_notice(
     guest: bool,
     leaf: Option<&sandbox::config::ClassifierLeaf>,
@@ -952,24 +652,16 @@ pub(super) fn unenforced_placement_notice(
     }
 }
 
-/// Moves the box's container supervisor into its classifier leaf, now that
-/// it exists.
+/// Moves the box's container supervisor into its classifier leaf.
 ///
-/// The supervisor is the one process of the box that never passes through the
-/// sandbox's pre-exec closure: hakoniwa forks it inside `spawn()`, before the
-/// program's own child runs the closure that joins the leaf and unshares the
-/// cgroup namespace onto it. It is written in by the daemon, from its own
-/// namespaces where the leaf is reachable — the same place the shim later
-/// writes an injected process. Everything the program forks later takes the
-/// leaf from its parent, so the box is in its leaf from its first process to
-/// its last.
+/// The supervisor never passes through the sandbox's pre-exec closure: hakoniwa forks it inside
+/// `spawn()`, before the program's child runs the closure that joins the leaf. The daemon writes
+/// it in from its own namespaces, where the leaf is reachable, and everything the program forks
+/// later takes the leaf from its parent.
 ///
-/// The placement is confirmed, not assumed, by the one function every
-/// launch in a box's leaf uses — this one, a sandbox run's and a task's:
-/// [`sandbox::classifier::place_supervisor`] writes the supervisor in and
-/// reads the leaf's own `cgroup.procs` back, which must list it. The program
-/// is still held at its start gate here, so the supervisor is alive for the
-/// read. An `Err` means the supervisor is not in the leaf.
+/// [`sandbox::classifier::place_supervisor`] reads the leaf's own `cgroup.procs` back, which must
+/// list the supervisor. The program is still held at its start gate, so the supervisor is alive
+/// for the read. An `Err` means the supervisor is not in the leaf.
 pub(super) fn place_box_processes(
     leaf: &sandbox::config::ClassifierLeaf,
     supervisor: u32,
@@ -981,14 +673,10 @@ pub(super) fn place_box_processes(
 #[cfg(test)]
 pub(super) use sandbox::classifier::leaf_lists_pid;
 
-/// The error a launch fails with when the box's supervisor could not be
-/// placed in its classifier leaf (NET-079: every process of a host-address
-/// box stays in the cgroup its verdict is decided on). `cause` is
-/// [`place_box_processes`]'s error: a leaf that is gone reads `NotFound`, a
-/// move the kernel refused reads `PermissionDenied`, and anything else,
-/// such as a leaf that does not list the supervisor after the move, says
-/// itself. The daemon logs the full error with the leaf and the pid, which
-/// a `min bug` bundle carries.
+/// The error a launch fails with when the box's supervisor could not be placed in its classifier
+/// leaf. Every process of a host-address box must stay in the cgroup its verdict is decided on, so
+/// the launch fails. `cause` is [`place_box_processes`]'s error. The daemon logs the full error with the leaf
+/// and the pid, which a `min bug` bundle carries.
 pub(super) fn supervisor_placement_refusal(cause: &std::io::Error) -> std::io::Error {
     let cause = match cause.kind() {
         std::io::ErrorKind::NotFound => "The cgroup no longer exists.".to_string(),
@@ -1002,7 +690,7 @@ pub(super) fn supervisor_placement_refusal(cause: &std::io::Error) -> std::io::E
     ))
 }
 
-/// Every process of one box, as a stop signals them (BOX-013): the
+/// Every process of one box, as a stop signals them: the
 /// entrypoint and its descendants, every exec and its descendants, and every
 /// process any of them moved to its own session with `setsid`.
 ///
@@ -1026,12 +714,46 @@ pub(super) fn supervisor_placement_refusal(cause: &std::io::Error) -> std::io::E
 /// an unrelated process by now, so the box has no processes and a stop
 /// signals nothing. The daemon spawns every supervisor itself, so a process
 /// with another parent is never the box's supervisor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoxProcesses {
     /// The box's container supervisor.
     root: u32,
     /// Where the box's processes are.
     scope: ProcessScope,
+    /// The box's PID namespace, held open, where the box has one.
+    held: Option<HeldNamespace>,
+}
+
+/// A PID namespace, held open. The kernel gives the inode number of a
+/// namespace that is gone to the next one made, and gives it to none while
+/// the namespace is held: the `(device, inode)` read from this file names
+/// this namespace alone for as long as the file is open.
+#[derive(Debug, Clone)]
+struct HeldNamespace {
+    _file: std::sync::Arc<std::fs::File>,
+}
+
+impl PartialEq for HeldNamespace {
+    /// The `(device, inode)` beside it names the namespace.
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for HeldNamespace {}
+
+/// Opens the namespace `link` points at: its `(device, inode)`, read from
+/// the open file, and the file that holds it.
+fn hold_namespace(link: &std::path::Path) -> Option<((u64, u64), HeldNamespace)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let file = std::fs::File::open(link).ok()?;
+    let metadata = file.metadata().ok()?;
+    Some((
+        (metadata.dev(), metadata.ino()),
+        HeldNamespace {
+            _file: std::sync::Arc::new(file),
+        },
+    ))
 }
 
 /// Where a box's processes are, as `BoxProcesses::of_container` found them.
@@ -1041,6 +763,9 @@ enum ProcessScope {
     Namespace((u64, u64)),
     /// The supervisor and its descendants, in the daemon's own namespace.
     Tree,
+    /// The one process `root`: the shim of an in-box task run. Its command
+    /// is a process of the box, which the shim ends when it is signalled.
+    Alone,
     /// No process: the supervisor is not this daemon's child, or its
     /// namespace could not be read.
     Gone,
@@ -1049,8 +774,8 @@ enum ProcessScope {
 impl BoxProcesses {
     /// The processes of the box whose container supervisor is `root`.
     pub(crate) fn of_container(root: u32) -> Self {
-        // BOX-013: a reaped supervisor's pid can be reused. Only a child of
-        // this daemon can still be the supervisor it spawned.
+        // A reaped supervisor's pid can be reused. Only a child of this daemon can still be the
+        // supervisor it spawned.
         if parent_of(root) != Some(std::process::id()) {
             tracing::debug!(
                 container_pid = root,
@@ -1059,15 +784,18 @@ impl BoxProcesses {
             return Self {
                 root,
                 scope: ProcessScope::Gone,
+                held: None,
             };
         }
         let own = namespace_id(std::path::Path::new("/proc/self/ns/pid"));
-        let boxed = namespace_id(std::path::Path::new(&format!(
+        let boxed = hold_namespace(std::path::Path::new(&format!(
             "/proc/{root}/ns/pid_for_children"
         )));
-        let scope = match (boxed, own) {
-            (Some(boxed), Some(own)) if boxed != own => ProcessScope::Namespace(boxed),
-            (Some(_), Some(_)) => ProcessScope::Tree,
+        let (scope, held) = match (boxed, own) {
+            (Some((boxed, held)), Some(own)) if boxed != own => {
+                (ProcessScope::Namespace(boxed), Some(held))
+            }
+            (Some(_), Some(_)) => (ProcessScope::Tree, None),
             _ => {
                 // A pid whose namespace is not confirmed is never signalled:
                 // the kernel can reuse a reaped supervisor's pid.
@@ -1075,10 +803,27 @@ impl BoxProcesses {
                     container_pid = root,
                     "stop: the container supervisor was already reaped; no process to signal"
                 );
-                ProcessScope::Gone
+                (ProcessScope::Gone, None)
             }
         };
-        Self { root, scope }
+        Self { root, scope, held }
+    }
+
+    /// The one process `root`, a child of this daemon: the shim of an in-box
+    /// task run. `/proc/<root>/ns/pid_for_children` names the box's PID
+    /// namespace once the shim has joined it, so [`Self::of_container`]
+    /// would take every process of the box for the shim's.
+    pub(crate) fn of_shim(root: u32) -> Self {
+        let scope = if parent_of(root) == Some(std::process::id()) {
+            ProcessScope::Alone
+        } else {
+            ProcessScope::Gone
+        };
+        Self {
+            root,
+            scope,
+            held: None,
+        }
     }
 
     /// Whether `pid` is still one of the box's processes, read again from
@@ -1087,7 +832,7 @@ impl BoxProcesses {
     /// `scanned`, the processes that scan found.
     fn still_holds(&self, pid: i32, scanned: &[i32]) -> bool {
         match self.scope {
-            ProcessScope::Gone => false,
+            ProcessScope::Gone | ProcessScope::Alone => false,
             ProcessScope::Namespace(namespace) => {
                 namespace_id(std::path::Path::new(&format!("/proc/{pid}/ns/pid")))
                     == Some(namespace)
@@ -1097,6 +842,45 @@ impl BoxProcesses {
                 .and_then(parent_of)
                 .and_then(|parent| i32::try_from(parent).ok())
                 .is_some_and(|parent| parent != pid && scanned.contains(&parent)),
+        }
+    }
+
+    /// The processes of a box launched by the box launcher: the PID
+    /// namespace its first process `first` runs in, as long as `first` is
+    /// still the child of its supervisor `supervisor` (a pid the kernel gave
+    /// to another process fails that check). The supervisor stays outside
+    /// the namespace, so it is not one of them, and a command that joined
+    /// the box from outside is. Where `first` is gone, no longer the
+    /// supervisor's child, or shares this daemon's namespace, the box is
+    /// what [`Self::of_container`] finds from the supervisor.
+    ///
+    /// The namespace is read from the first process's `ns/pid`, the one it
+    /// runs in, which never changes. Its `pid_for_children` names the same
+    /// namespace only until the process unshares a PID namespace for its own
+    /// children, as a program that makes a nested sandbox may; from then on
+    /// a stop read through it would signal what is inside the nested one and
+    /// miss the rest of the box.
+    pub(crate) fn of_box(first: u32, supervisor: u32) -> Self {
+        let own = namespace_id(std::path::Path::new("/proc/self/ns/pid"));
+        // Held first, then read as the supervisor's child: a process that
+        // took a reaped first process's pid is not the supervisor's child.
+        let boxed = hold_namespace(std::path::Path::new(&format!("/proc/{first}/ns/pid")))
+            .filter(|_| parent_of(first) == Some(supervisor));
+        match (boxed, own) {
+            (Some((boxed, held)), Some(own)) if boxed != own => Self {
+                root: first,
+                scope: ProcessScope::Namespace(boxed),
+                held: Some(held),
+            },
+            _ => {
+                tracing::debug!(
+                    first,
+                    supervisor,
+                    "stop: the box's first process is gone or not its supervisor's child; \
+                     the box is read from its supervisor"
+                );
+                Self::of_container(supervisor)
+            }
         }
     }
 
@@ -1113,6 +897,11 @@ impl BoxProcesses {
                 .filter(|pid| is_live(*pid))
                 .collect(),
             ProcessScope::Tree => tree_pids_reading(self.root, children_of),
+            ProcessScope::Alone => i32::try_from(self.root)
+                .ok()
+                .filter(|root| is_live(*root))
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -1222,68 +1011,104 @@ fn is_live(pid: i32) -> bool {
         .is_some_and(|state| !matches!(state, 'Z' | 'X' | 'x'))
 }
 
+/// Which of a process's PID namespace links names its box's namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamespaceLink {
+    /// `ns/pid_for_children`: the namespace the process's children run in.
+    /// hakoniwa's supervisor stays outside the box's namespace and makes its
+    /// children in it, so this link of the supervisor is the box's.
+    ForChildren,
+    /// `ns/pid`: the namespace the process itself runs in. The box
+    /// launcher's first process is pid 1 of the box's namespace, so this link
+    /// of it is the box's, and it never changes. Its `pid_for_children`
+    /// would be the box's too only until the process unshared a PID
+    /// namespace for its own children, as a program that makes a nested
+    /// sandbox may; from then on it names that nested namespace.
+    Own,
+}
+
+impl NamespaceLink {
+    fn of(self, pid: u32) -> Option<(u64, u64)> {
+        let link = match self {
+            Self::ForChildren => "pid_for_children",
+            Self::Own => "pid",
+        };
+        namespace_id(std::path::Path::new(&format!("/proc/{pid}/ns/{link}")))
+    }
+}
+
 /// One host-address box's PID namespace, as its launch recorded it for the
-/// hostname proxy's owner lookup (NET-070).
+/// hostname proxy's owner lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BoxNamespace {
-    /// The box's container supervisor, a child of this daemon.
-    supervisor: u32,
-    /// The `(device, inode)` of the PID namespace the supervisor's children
-    /// run in: every process of the box.
+    /// The process the namespace was read from: hakoniwa's container
+    /// supervisor, whose children run in the box's namespace, or the box
+    /// launcher's first process of the box, which runs in it.
+    process: u32,
+    /// The parent `process` had when the box was launched, and must still
+    /// have: this daemon for hakoniwa's supervisor, the box launcher's
+    /// supervisor for the box's first process.
+    parent: u32,
+    /// Which of `process`'s namespace links the box's namespace was read
+    /// from, and is read from again at each lookup.
+    link: NamespaceLink,
+    /// The `(device, inode)` of the box's PID namespace: every process of the
+    /// box runs in it.
     namespace: (u64, u64),
 }
 
 impl BoxNamespace {
-    /// Whether the box still runs: its supervisor is still this daemon's
-    /// child, and its children's PID namespace is still the recorded one.
-    /// A supervisor that exited, or a pid the kernel gave to another
-    /// process, fails one of the two checks.
+    /// Whether the box still runs: `process` still has the parent it had,
+    /// and its namespace link still names the recorded namespace. A process
+    /// that exited, or a pid the kernel gave to another process, fails one
+    /// of the two checks.
     fn runs(&self) -> bool {
-        parent_of(self.supervisor) == Some(std::process::id())
-            && namespace_id(std::path::Path::new(&format!(
-                "/proc/{}/ns/pid_for_children",
-                self.supervisor
-            ))) == Some(self.namespace)
+        parent_of(self.process) == Some(self.parent)
+            && self.link.of(self.process) == Some(self.namespace)
     }
 }
 
-/// The PID namespaces of the running host-address boxes, by box (NET-070).
-///
-/// A host-address box shares the node's network namespace, so the hostname
-/// proxy names the box behind a connection from the processes that hold its
-/// socket. On a host with the classifier, a holder's classifier leaf names
-/// the box. On a host without it, no box has a leaf, and the holder's PID
-/// namespace is the one fact that names its box: every process of a box runs
-/// in the namespace its supervisor made for it ([`BoxProcesses`]).
+/// The PID namespaces of the running host-address boxes, by box. A host-address box shares the
+/// node's network namespace, so on a host without the classifier, where no box has a leaf, the
+/// holder of a connection's socket is named by its PID namespace ([`BoxProcesses`]).
 #[derive(Debug, Default)]
 pub(crate) struct BoxNamespaces {
-    by_box: BTreeMap<boxes::SessionId, BoxNamespace>,
+    by_box: BTreeMap<boxes::BoxId, BoxNamespace>,
 }
 
 impl BoxNamespaces {
-    /// Records `namespace` as the PID namespace of box `id`, whose
-    /// supervisor is `supervisor`. A later launch of the same box replaces
-    /// the record.
-    fn record(&mut self, id: boxes::SessionId, supervisor: u32, namespace: (u64, u64)) {
+    /// Records `namespace` as the PID namespace of box `id`, read from
+    /// `process`'s `link`, `process` being the child of `parent`. A later
+    /// launch of the same box replaces the record.
+    fn record(
+        &mut self,
+        id: boxes::BoxId,
+        process: u32,
+        parent: u32,
+        link: NamespaceLink,
+        namespace: (u64, u64),
+    ) {
         self.by_box.retain(|_, recorded| recorded.runs());
         self.by_box.insert(
             id,
             BoxNamespace {
-                supervisor,
+                process,
+                parent,
+                link,
                 namespace,
             },
         );
     }
 
     /// Drops the record of box `id`.
-    fn forget(&mut self, id: boxes::SessionId) {
+    fn forget(&mut self, id: boxes::BoxId) {
         self.by_box.remove(&id);
     }
 
     /// The running box whose PID namespace is `namespace`, if one is. Each
     /// record of a box that stopped is dropped first, so a namespace the
     /// kernel freed and gave to another process names no box.
-    fn owner(&mut self, namespace: (u64, u64)) -> Option<boxes::SessionId> {
+    fn owner(&mut self, namespace: (u64, u64)) -> Option<boxes::BoxId> {
         self.by_box.retain(|_, recorded| recorded.runs());
         self.by_box
             .iter()
@@ -1305,7 +1130,7 @@ fn host_address_namespaces() -> std::sync::MutexGuard<'static, BoxNamespaces> {
 }
 
 /// Records the PID namespace of the host-address box `id`, whose container
-/// supervisor `supervisor` this daemon just spawned (NET-070). The hostname
+/// supervisor `supervisor` this daemon just spawned. The hostname
 /// proxy names the box by it when no holder of a connection runs in a
 /// classifier leaf. The record drops when the box stops: a lookup checks that
 /// the supervisor still runs first.
@@ -1314,17 +1139,34 @@ fn host_address_namespaces() -> std::sync::MutexGuard<'static, BoxNamespaces> {
 /// daemon's PID namespace (the test launcher's plain process) records
 /// nothing, because that namespace holds every process of the host. A
 /// namespace that cannot be read records nothing too.
-pub(crate) fn record_host_address_box_namespace(id: boxes::SessionId, supervisor: u32) -> bool {
+#[cfg(test)]
+pub(crate) fn record_host_address_box_namespace(id: boxes::BoxId, supervisor: u32) -> bool {
+    record_host_address_box_namespace_with(
+        id,
+        supervisor,
+        std::process::id(),
+        NamespaceLink::ForChildren,
+    )
+}
+
+/// Records box `id`'s namespace as `process`'s `link` names it, `process`
+/// being the child of `parent`; see [`record_host_address_box_namespace`].
+fn record_host_address_box_namespace_with(
+    id: boxes::BoxId,
+    process: u32,
+    parent: u32,
+    link: NamespaceLink,
+) -> bool {
     let own = namespace_id(std::path::Path::new("/proc/self/ns/pid"));
-    let boxed = namespace_id(std::path::Path::new(&format!(
-        "/proc/{supervisor}/ns/pid_for_children"
-    )));
+    let boxed = link.of(process);
     match (boxed, own) {
         (Some(boxed), Some(own)) if boxed != own => {
-            host_address_namespaces().record(id, supervisor, boxed);
+            host_address_namespaces().record(id, process, parent, link, boxed);
+            crate::net::set_box_in_namespace(host_address_box_in_namespace);
             tracing::debug!(
                 session = %id,
-                supervisor,
+                process,
+                parent,
                 "recorded the host-address box's PID namespace for the hostname proxy's owner lookup"
             );
             true
@@ -1333,7 +1175,8 @@ pub(crate) fn record_host_address_box_namespace(id: boxes::SessionId, supervisor
             host_address_namespaces().forget(id);
             tracing::debug!(
                 session = %id,
-                supervisor,
+                process,
+                parent,
                 "the host-address box has no PID namespace of its own to record"
             );
             false
@@ -1342,19 +1185,51 @@ pub(crate) fn record_host_address_box_namespace(id: boxes::SessionId, supervisor
 }
 
 /// Records the host-address box's PID namespace, or refuses the launch
-/// when there is none to record (NET-070). A box the launch cannot record
+/// when there is none to record. A box the launch cannot record
 /// is one the hostname proxy cannot tell from a process outside every box,
 /// so the launch fails closed rather than run it unattributed.
 pub(crate) fn require_host_address_box_namespace(
-    id: boxes::SessionId,
+    id: boxes::BoxId,
     supervisor: u32,
 ) -> std::io::Result<()> {
-    if record_host_address_box_namespace(id, supervisor) {
+    require_host_address_box_namespace_with(
+        id,
+        supervisor,
+        std::process::id(),
+        NamespaceLink::ForChildren,
+    )
+}
+
+/// [`require_host_address_box_namespace`], for a box launched by the box
+/// launcher: its namespace is read from its first process `first`, which
+/// must still be the child of its supervisor `supervisor` at each lookup.
+/// The supervisor stays outside the box's PID namespace, so none of its own
+/// links is the box's. The first process is pid 1 of the box's namespace,
+/// and the link read is its `ns/pid`, never its `pid_for_children`, which
+/// names a nested namespace once the process unshares one for its children.
+pub(crate) fn require_host_address_box_namespace_of(
+    id: boxes::BoxId,
+    first: u32,
+    supervisor: u32,
+) -> std::io::Result<()> {
+    require_host_address_box_namespace_with(id, first, supervisor, NamespaceLink::Own)
+}
+
+/// Records box `id`'s namespace as `process`'s `link` names it, or refuses
+/// the launch; see [`require_host_address_box_namespace`].
+fn require_host_address_box_namespace_with(
+    id: boxes::BoxId,
+    process: u32,
+    parent: u32,
+    link: NamespaceLink,
+) -> std::io::Result<()> {
+    if record_host_address_box_namespace_with(id, process, parent, link) {
         return Ok(());
     }
     tracing::warn!(
         session = %id,
-        supervisor,
+        process,
+        parent,
         "refused the host-address box: no PID namespace of its own to record for the hostname proxy's owner lookup"
     );
     Err(std::io::Error::other(
@@ -1364,43 +1239,35 @@ pub(crate) fn require_host_address_box_namespace(
 }
 
 /// The running host-address box whose PID namespace is `namespace`, the
-/// `(device, inode)` of a process's `/proc/<pid>/ns/pid` (NET-070). `None`
+/// `(device, inode)` of a process's `/proc/<pid>/ns/pid`. `None`
 /// when no running host-address box runs in it.
-pub(crate) fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<boxes::SessionId> {
+fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<boxes::BoxId> {
     host_address_namespaces().owner(namespace)
 }
 
-/// The task containers of the running boxes, by box: the container a
-/// `min task run` invocation runs in, spawned by this daemon beside the
-/// invocation's box (BOX-013). Each entry is the box and the container's
-/// supervisor pid.
+/// The task containers of the running boxes, by box: the container a `min task run` invocation
+/// runs in, spawned by this daemon beside the invocation's box. Each entry is the box and the
+/// container's supervisor pid.
 ///
-/// A box's own PID namespace ends with the box, but a task invocation runs
-/// in a container of its own, and a stop that signals only the box leaves
-/// the task running. The stop takes these records so it can end the task
-/// containers first. Each record holds a pidfd opened while the supervisor
-/// is still this daemon's unreaped child, so a stop signals through it and
-/// never reaches a process that took a reaped supervisor's pid
-/// ([`TaskContainer`]).
+/// A task invocation runs in a container of its own, so a stop that signals only the box leaves
+/// the task running. The stop takes these records to end the task containers first. Each record
+/// holds a pidfd opened while the supervisor is still this daemon's unreaped child, so a stop
+/// never reaches a process that took a reaped supervisor's pid ([`TaskContainer`]).
 ///
-/// A box in `stopping` records no new container: from the moment its stop
-/// starts until that stop ends, a record is refused, and the run kills the
-/// container it just spawned. So the stop's one take sees every container
-/// that can run, and a multi-invocation task starts no invocation after it.
-/// A task run under way when the stop starts records no container after the
-/// stop ends either: its spawn may still be in flight when the stop ends,
-/// and nothing would stop the container it records then.
+/// From the moment a box's stop starts until it ends, a record is refused and the run kills the
+/// container it just spawned, so the stop's one take sees every container that can run. A run
+/// under way when the stop starts records no container after the stop ends either, because its
+/// spawn may still be in flight and nothing would stop that container.
 ///
-/// A task run that spawned a container delivers an exit: after the
-/// container is reaped, the run still tears its network down and then
-/// sends the exit code to the in-box helper. `exits_pending` holds those
-/// runs, from the first record until the run ends ([`TaskRun`]), so a stop
-/// waits for that delivery before it signals the box's own processes, even
-/// a stop that starts after the container was reaped.
+/// After its container is reaped, a run still tears its network down and sends the exit code to
+/// the in-box helper. `exits_pending` holds those runs from the first record until the run ends
+/// ([`TaskRun`]), so a stop waits for that delivery before it signals the box's own processes.
 #[derive(Debug, Default)]
 pub(crate) struct TaskContainers {
-    by_box: BTreeMap<(boxes::SessionId, u32), std::sync::Arc<std::os::fd::OwnedFd>>,
-    stopping: BTreeMap<boxes::SessionId, usize>,
+    /// By run and supervisor pid. A reaped supervisor's pid can go to a process of another run while
+    /// the first run still holds its record, so the pid alone names no record.
+    by_run: BTreeMap<(TaskRunId, u32), (std::sync::Arc<std::os::fd::OwnedFd>, Recorded)>,
+    stopping: BTreeMap<boxes::BoxId, usize>,
     /// The task runs under way, by box and run number. `true` for a run
     /// that a stop of its box overtook: it records no container again.
     runs: BTreeMap<TaskRunId, bool>,
@@ -1411,8 +1278,22 @@ pub(crate) struct TaskContainers {
 /// One task run of a box ([`begin_task_run`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TaskRunId {
-    id: boxes::SessionId,
+    id: boxes::BoxId,
     run: u64,
+}
+
+/// What a record of [`TaskContainers`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recorded {
+    /// The supervisor of a container of its own.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no run starts a task container")
+    )]
+    Container,
+    /// The shim of a task that runs as a process of its box. A stop signals
+    /// the shim alone, and the shim ends its command's process group.
+    Shim,
 }
 
 impl TaskContainers {
@@ -1424,6 +1305,7 @@ impl TaskContainers {
         run: TaskRunId,
         supervisor: u32,
         pidfd: std::sync::Arc<std::os::fd::OwnedFd>,
+        recorded: Recorded,
     ) -> Result<(), TaskContainerRefused> {
         if self.stopping.contains_key(&run.id) {
             return Err(TaskContainerRefused::BoxStopping);
@@ -1431,7 +1313,7 @@ impl TaskContainers {
         if self.runs.get(&run) == Some(&true) {
             return Err(TaskContainerRefused::BoxStopped);
         }
-        self.by_box.insert((run.id, supervisor), pidfd);
+        self.by_run.insert((run, supervisor), (pidfd, recorded));
         // The run delivers an exit from now on, even once a stop has taken
         // this record: the stop waits for it.
         if self.runs.contains_key(&run) {
@@ -1443,7 +1325,7 @@ impl TaskContainers {
     /// Drops the record of task run `run`'s container `supervisor`, which
     /// was reaped. The run's exit stays pending until the run ends.
     fn forget(&mut self, run: TaskRunId, supervisor: u32) {
-        self.by_box.remove(&(run.id, supervisor));
+        self.by_run.remove(&(run, supervisor));
     }
 
     /// Ends task run `run`: its exit was delivered, or the run is gone.
@@ -1454,17 +1336,20 @@ impl TaskContainers {
 
     /// Whether a task run of box `id` spawned a container and has not
     /// delivered its exit yet.
-    fn exit_pending(&self, id: boxes::SessionId) -> bool {
+    fn exit_pending(&self, id: boxes::BoxId) -> bool {
         self.exits_pending.keys().any(|run| run.id == id)
     }
 
     /// Takes every task container record of box `id`, so the stop that
     /// signals them cannot race a second take.
-    fn take(&mut self, id: boxes::SessionId) -> Vec<(u32, std::sync::Arc<std::os::fd::OwnedFd>)> {
+    fn take(
+        &mut self,
+        id: boxes::BoxId,
+    ) -> Vec<(u32, std::sync::Arc<std::os::fd::OwnedFd>, Recorded)> {
         let mut supervisors = Vec::new();
-        self.by_box.retain(|(boxed, supervisor), pidfd| {
-            if *boxed == id {
-                supervisors.push((*supervisor, std::sync::Arc::clone(pidfd)));
+        self.by_run.retain(|(run, supervisor), (pidfd, recorded)| {
+            if run.id == id {
+                supervisors.push((*supervisor, std::sync::Arc::clone(pidfd), *recorded));
                 false
             } else {
                 true
@@ -1475,7 +1360,7 @@ impl TaskContainers {
 
     /// Marks a stop of box `id` as under way. It overtakes every task run
     /// of the box under way now.
-    fn begin_stop(&mut self, id: boxes::SessionId) {
+    fn begin_stop(&mut self, id: boxes::BoxId) {
         *self.stopping.entry(id).or_default() += 1;
         for (_, overtaken) in self.runs.iter_mut().filter(|(run, _)| run.id == id) {
             *overtaken = true;
@@ -1483,7 +1368,7 @@ impl TaskContainers {
     }
 
     /// Marks a stop of box `id` as over.
-    fn end_stop(&mut self, id: boxes::SessionId) {
+    fn end_stop(&mut self, id: boxes::BoxId) {
         if let std::collections::btree_map::Entry::Occupied(mut stops) = self.stopping.entry(id) {
             *stops.get_mut() -= 1;
             if *stops.get() == 0 {
@@ -1495,7 +1380,7 @@ impl TaskContainers {
 
 /// The running boxes' task containers ([`TaskContainers`]).
 static TASK_CONTAINERS: std::sync::Mutex<TaskContainers> = std::sync::Mutex::new(TaskContainers {
-    by_box: BTreeMap::new(),
+    by_run: BTreeMap::new(),
     stopping: BTreeMap::new(),
     runs: BTreeMap::new(),
     exits_pending: BTreeMap::new(),
@@ -1523,7 +1408,7 @@ impl Drop for TaskContainerRecord {
     }
 }
 
-/// A task run of a box under way (BOX-013), from before its first
+/// A task run of a box under way, from before its first
 /// invocation until its exit is delivered to the in-box helper. Dropping it
 /// ends the run. The run's containers are recorded against it
 /// ([`record_task_container`]).
@@ -1549,14 +1434,14 @@ impl Drop for TaskRun {
 /// A run of box `id` that no stop waits on: no [`TaskRun`] holds it, so
 /// its records mark no exit as pending. For tests of the signalling alone.
 #[cfg(test)]
-pub(crate) fn untracked_task_run(id: boxes::SessionId) -> TaskRunId {
+pub(crate) fn untracked_task_run(id: boxes::BoxId) -> TaskRunId {
     TaskRunId { id, run: u64::MAX }
 }
 
 /// Starts a task run of box `id`. Drop it once the run's exit is delivered.
 /// A run started while a stop of the box is under way records no container,
 /// during that stop or after it.
-pub(crate) fn begin_task_run(id: boxes::SessionId) -> TaskRun {
+pub(crate) fn begin_task_run(id: boxes::BoxId) -> TaskRun {
     static NEXT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let key = TaskRunId {
         id,
@@ -1573,17 +1458,17 @@ pub(crate) fn begin_task_run(id: boxes::SessionId) -> TaskRun {
 
 /// How many task containers box `id` has recorded and no stop has taken.
 #[cfg(test)]
-pub(crate) fn task_containers_recorded(id: boxes::SessionId) -> usize {
+pub(crate) fn task_containers_recorded(id: boxes::BoxId) -> usize {
     task_containers()
-        .by_box
+        .by_run
         .keys()
-        .filter(|(boxed, _)| *boxed == id)
+        .filter(|(run, _)| run.id == id)
         .count()
 }
 
 /// Whether a task run of box `id` spawned a container and has not
 /// delivered its exit yet ([`TaskRun`]).
-pub(crate) fn task_exit_pending(id: boxes::SessionId) -> bool {
+pub(crate) fn task_exit_pending(id: boxes::BoxId) -> bool {
     task_containers().exit_pending(id)
 }
 
@@ -1592,7 +1477,7 @@ pub(crate) fn task_exit_pending(id: boxes::SessionId) -> bool {
 #[derive(Debug)]
 #[must_use = "dropping the stop lets the box record task containers again at once"]
 pub(crate) struct TaskStop {
-    id: boxes::SessionId,
+    id: boxes::BoxId,
 }
 
 impl Drop for TaskStop {
@@ -1620,7 +1505,7 @@ pub(crate) enum TaskContainerRefused {
 }
 
 /// Records the task container `supervisor` that task run `run` just
-/// spawned (BOX-013), so `min box stop` can end it with the box. Refused
+/// spawned, so `min box stop` can end it with the box. Refused
 /// while a stop of the box is under way ([`begin_task_stop`]).
 ///
 /// The caller has not reaped `supervisor` yet, so the pidfd opened here
@@ -1628,6 +1513,7 @@ pub(crate) enum TaskContainerRefused {
 /// kernel gives its pid to another process. A container with no pidfd is
 /// refused: a stop could only signal it by pid, which a reaped container
 /// may have left to another process.
+#[cfg(test)]
 pub(crate) fn record_task_container(
     run: TaskRunId,
     supervisor: u32,
@@ -1635,14 +1521,41 @@ pub(crate) fn record_task_container(
     record_task_container_opening(run, supervisor, pidfd_open)
 }
 
+/// Records `shim`, the shim of a command that task run `run` just started
+/// as a process of its box, so `min box stop` ends that command
+/// before the box's other processes. Refused as [`record_task_container`]
+/// is.
+///
+/// A stop signals the shim alone, through the pidfd opened here. The shim
+/// forwards the signal to its command's process group and ends that group
+/// after its grace period. No other process of the box is signalled at this
+/// step.
+pub(crate) fn record_task_shim(
+    run: TaskRunId,
+    shim: u32,
+) -> Result<TaskContainerRecord, TaskContainerRefused> {
+    let pidfd = pidfd_open(shim).map_err(TaskContainerRefused::Unpinned)?;
+    task_containers().record(run, shim, std::sync::Arc::new(pidfd), Recorded::Shim)?;
+    Ok(TaskContainerRecord {
+        run,
+        supervisor: shim,
+    })
+}
+
 /// [`record_task_container`], pinning `supervisor` with `open`.
+#[cfg(test)]
 pub(crate) fn record_task_container_opening(
     run: TaskRunId,
     supervisor: u32,
     open: impl FnOnce(u32) -> std::io::Result<std::os::fd::OwnedFd>,
 ) -> Result<TaskContainerRecord, TaskContainerRefused> {
     let pidfd = open(supervisor).map_err(TaskContainerRefused::Unpinned)?;
-    task_containers().record(run, supervisor, std::sync::Arc::new(pidfd))?;
+    task_containers().record(
+        run,
+        supervisor,
+        std::sync::Arc::new(pidfd),
+        Recorded::Container,
+    )?;
     Ok(TaskContainerRecord { run, supervisor })
 }
 
@@ -1775,22 +1688,25 @@ impl TaskContainer {
     }
 }
 
-/// Starts a stop of box `id` (BOX-013): until the returned [`TaskStop`] is
+/// Starts a stop of box `id`: until the returned [`TaskStop`] is
 /// dropped, [`record_task_container`] refuses the box.
-pub(crate) fn begin_task_stop(id: boxes::SessionId) -> TaskStop {
+pub(crate) fn begin_task_stop(id: boxes::BoxId) -> TaskStop {
     task_containers().begin_stop(id);
     TaskStop { id }
 }
 
-/// Takes every task container of box `id` (BOX-013): the containers
+/// Takes every task container of box `id`: the containers
 /// `min box stop` signals before the box's own processes, so the task's
 /// TERM trap runs and its exit code reaches the box's record.
-pub(crate) fn take_task_containers(id: boxes::SessionId) -> Vec<TaskContainer> {
+pub(crate) fn take_task_containers(id: boxes::BoxId) -> Vec<TaskContainer> {
     let taken = task_containers().take(id);
     taken
         .into_iter()
-        .map(|(supervisor, pidfd)| TaskContainer {
-            processes: BoxProcesses::of_container(supervisor),
+        .map(|(supervisor, pidfd, recorded)| TaskContainer {
+            processes: match recorded {
+                Recorded::Container => BoxProcesses::of_container(supervisor),
+                Recorded::Shim => BoxProcesses::of_shim(supervisor),
+            },
             pidfd,
         })
         .collect()
@@ -1803,53 +1719,13 @@ pub(crate) fn pid_namespace_of(pid: u32) -> Option<(u64, u64)> {
     namespace_id(std::path::Path::new(&format!("/proc/{pid}/ns/pid")))
 }
 
-/// The deepest PID namespace nesting the kernel allows, plus the daemon's own.
-const MAX_PID_NAMESPACE_DEPTH: usize = 33;
-
-/// The `(device, inode)` of process `pid`'s PID namespace and of each of its
-/// parents, innermost first, up to the daemon's own (NET-070). A process in a
-/// box that makes a nested PID namespace (`unshare -p`, a container in the
-/// box) runs in a namespace no box recorded. Its box's namespace is one of
-/// the parents, so the owner lookup checks each of them. `None` when `/proc`
-/// does not show the namespace or the kernel refuses to name a parent.
-pub(crate) fn pid_namespaces_of(pid: u32) -> Option<Vec<(u64, u64)>> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
-    use std::os::unix::fs::MetadataExt as _;
-    // `_IO(0xb7, 0x2)` from `<linux/nsfs.h>`.
-    const NS_GET_PARENT: u32 = 0xb702;
-    let mut current = std::fs::File::open(format!("/proc/{pid}/ns/pid")).ok()?;
-    let mut lineage = Vec::new();
-    loop {
-        let meta = current.metadata().ok()?;
-        lineage.push((meta.dev(), meta.ino()));
-        if lineage.len() > MAX_PID_NAMESPACE_DEPTH {
-            return None;
-        }
-        // SAFETY: `current` is an open namespace file for the whole call,
-        // and `NS_GET_PARENT` takes no argument.
-        // The request is `c_ulong` on glibc and `c_int` on musl.
-        let parent = unsafe { libc::ioctl(current.as_raw_fd(), NS_GET_PARENT as _) };
-        if parent < 0 {
-            // EPERM: the parent lies outside the daemon's own namespace, or
-            // there is none. The walk is complete.
-            return (std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
-                .then_some(lineage);
-        }
-        // SAFETY: the ioctl returned a new descriptor that nothing else owns.
-        current = unsafe { std::fs::File::from_raw_fd(parent) };
-    }
-}
-
 #[cfg(test)]
 mod namespace_tests {
     use super::*;
 
-    /// NET-070: a record names its box while the supervisor runs, and drops
-    /// when the supervisor stops. A supervisor that is not this process's
-    /// child names no box.
     #[test]
     fn owner_by_pid_namespace_without_classifier_leaf_drops_at_stop() {
-        let id = boxes::SessionId::parse_str("00000000-0000-0000-0000-0000000000c1").unwrap();
+        let id = boxes::BoxId::parse_str("00000000-0000-0000-0000-0000000000c1").unwrap();
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
@@ -1860,7 +1736,13 @@ mod namespace_tests {
         )))
         .expect("the child's namespace is readable");
         let mut namespaces = BoxNamespaces::default();
-        namespaces.record(id, child.id(), namespace);
+        namespaces.record(
+            id,
+            child.id(),
+            std::process::id(),
+            NamespaceLink::ForChildren,
+            namespace,
+        );
         assert_eq!(namespaces.owner(namespace), Some(id));
         assert_eq!(namespaces.owner((0, 0)), None, "another namespace");
 
@@ -1870,7 +1752,13 @@ mod namespace_tests {
         assert!(namespaces.by_box.is_empty(), "the record dropped");
 
         // pid 1 is never this process's child.
-        namespaces.record(id, 1, namespace);
+        namespaces.record(
+            id,
+            1,
+            std::process::id(),
+            NamespaceLink::ForChildren,
+            namespace,
+        );
         assert_eq!(namespaces.owner(namespace), None);
 
         // A supervisor whose children share this process's namespace records
@@ -1884,12 +1772,98 @@ mod namespace_tests {
         child.wait().unwrap();
     }
 
-    /// NET-070: a launch whose box has no PID namespace of its own to record
-    /// fails, so the box never runs unattributed. A plain child shares this
-    /// process's namespace, which is the case the launcher must refuse.
+    /// For the box launcher's boxes: a namespace read from a
+    /// process that is not this process's child, but its child's (the box's
+    /// first process, a child of the launcher's supervisor), names its box
+    /// while that process keeps its parent, and drops once it is gone.
+    #[test]
+    fn owner_by_pid_namespace_read_from_a_grandchild_drops_at_stop() {
+        use std::io::BufRead as _;
+
+        let id = boxes::BoxId::parse_str("00000000-0000-0000-0000-0000000000c3").unwrap();
+        // A stand-in supervisor whose one child stands in for the box's
+        // first process; it says the child's pid and waits for it.
+        let mut supervisor = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn a stand-in supervisor");
+        let mut line = String::new();
+        std::io::BufReader::new(supervisor.stdout.take().expect("its stdout"))
+            .read_line(&mut line)
+            .expect("the grandchild's pid");
+        let first: u32 = line.trim().parse().expect("a pid");
+        let namespace = namespace_id(std::path::Path::new(&format!("/proc/{first}/ns/pid")))
+            .expect("the grandchild's namespace is readable");
+        let mut namespaces = BoxNamespaces::default();
+        namespaces.record(id, first, supervisor.id(), NamespaceLink::Own, namespace);
+        assert_eq!(
+            namespaces.owner(namespace),
+            Some(id),
+            "a grandchild of this process still names its box"
+        );
+        assert_eq!(
+            namespaces.owner(namespace),
+            Some(id),
+            "and at the next lookup"
+        );
+
+        // The first process ends, and its supervisor with it.
+        // SAFETY: kill(2) with a pid this test spawned and SIGKILL.
+        unsafe { libc::kill(first.cast_signed(), libc::SIGKILL) };
+        supervisor.wait().unwrap();
+        assert_eq!(namespaces.owner(namespace), None, "the box stopped");
+        assert!(namespaces.by_box.is_empty(), "the record dropped");
+    }
+
+    /// A box launcher's box whose first process is gone, or is not its
+    /// supervisor's child, is read from the supervisor, as a hakoniwa box is.
+    #[test]
+    fn of_box_falls_back_to_the_supervisor_when_the_first_process_is_not_its_child() {
+        let mut supervisor = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut stranger = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        // Not the supervisor's child: the fallback.
+        assert_eq!(
+            BoxProcesses::of_box(stranger.id(), supervisor.id()),
+            BoxProcesses::of_container(supervisor.id())
+        );
+        stranger.kill().unwrap();
+        stranger.wait().unwrap();
+        // Gone: the fallback too.
+        assert_eq!(
+            BoxProcesses::of_box(stranger.id(), supervisor.id()),
+            BoxProcesses::of_container(supervisor.id())
+        );
+        supervisor.kill().unwrap();
+        supervisor.wait().unwrap();
+    }
+
+    // A reaped supervisor's pid can go to another run of the box while the first run still holds its
+    // record.
+    #[test]
+    fn a_task_record_drops_only_its_own_runs_entry() {
+        let id = boxes::BoxId::mint();
+        let (first, second) = (TaskRunId { id, run: 1 }, TaskRunId { id, run: 2 });
+        let pid = std::process::id();
+        let mut containers = TaskContainers::default();
+        for run in [first, second] {
+            let pidfd = std::sync::Arc::new(pidfd_open(pid).unwrap());
+            containers.record(run, pid, pidfd, Recorded::Shim).unwrap();
+        }
+        containers.forget(first, pid);
+        assert_eq!(containers.take(id).len(), 1, "the second run's shim");
+    }
+
+    /// A plain child shares this process's namespace, which is the case the launcher must refuse.
     #[test]
     fn owner_by_pid_namespace_without_classifier_leaf_refuses_unrecorded_launch() {
-        let id = boxes::SessionId::parse_str("00000000-0000-0000-0000-0000000000c2").unwrap();
+        let id = boxes::BoxId::parse_str("00000000-0000-0000-0000-0000000000c2").unwrap();
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
@@ -1906,6 +1880,191 @@ mod namespace_tests {
         assert!(
             !host_address_namespaces().by_box.contains_key(&id),
             "no record"
+        );
+    }
+}
+
+#[cfg(test)]
+mod rules_version_tests {
+    use super::refused_unenforced_host_address_box;
+    use crate::net::classifier::{
+        Cause, Decision, InstalledRules, Reading, advisory_text, decide_over, installed_rules,
+    };
+    use boxes::NetworkMode;
+    use sandbox::config::Verdict;
+
+    /// A stand-in cgroup2 mount with the tree's two subtrees delegated, and its mount table line.
+    fn delegated_tree() -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let scratch = tempfile::tempdir().expect("a temp dir standing in for the cgroup2 mount");
+        let mountpoint = scratch.path().join("cgroup");
+        let root = mountpoint.join("minimald.slice");
+        for verdict in [Verdict::Deny, Verdict::Allow] {
+            let subtree = root
+                .join(sandbox::classifier::BOXES_DIR)
+                .join(verdict.dir_name());
+            std::fs::create_dir_all(&subtree).expect("the step makes the subtree");
+            for file in ["cgroup.procs", "cgroup.threads", "cgroup.subtree_control"] {
+                std::fs::write(subtree.join(file), "").expect("the step delegates the subtree");
+            }
+        }
+        let mountinfo = format!(
+            "35 30 0:26 / {} rw,relatime shared:2 - cgroup2 cgroup2 rw,nsdelegate\n",
+            mountpoint.display()
+        );
+        (scratch, root, mountinfo)
+    }
+
+    fn launch_refusal(
+        decision: &crate::net::classifier::Decision,
+        verdict: Verdict,
+        placed: bool,
+    ) -> Option<String> {
+        refused_unenforced_host_address_box(
+            false,
+            NetworkMode::HostNet,
+            verdict,
+            placed,
+            Some(decision),
+        )
+    }
+
+    #[test]
+    fn host_address_box_starts_where_host_cannot_decide() {
+        let (_scratch, root, mountinfo) = delegated_tree();
+
+        // No table: the host cannot decide per box, and a host-address box of
+        // either verdict starts unplaced, as it did before the table existed.
+        assert_eq!(installed_rules(&root, ""), InstalledRules::Absent);
+        let undecided = decide_over(
+            &root,
+            Some(&mountinfo),
+            false,
+            "",
+            || panic!("a host without the table runs no probe"),
+            || unreachable!("a native host lists no table"),
+        );
+        assert_eq!(undecided.cause(), Some(Cause::StepNotInstalled));
+        for verdict in [Verdict::Deny, Verdict::Allow] {
+            assert_eq!(
+                launch_refusal(&undecided, verdict, false),
+                None,
+                "a host that cannot decide per box starts the {verdict:?} box"
+            );
+        }
+
+        // A table installed before the rules carried a version: it still
+        // decides per box, and every box starts as it did over it.
+        std::fs::create_dir(root.join(sandbox::classifier::TABLE_MARKER)).expect("the marker");
+        std::fs::create_dir(root.join("ct-mark-mask-0x30000000")).expect("the mask record");
+        assert_eq!(
+            installed_rules(&root, ""),
+            InstalledRules::OutOfDate { recorded: None }
+        );
+        let older = decide_over(
+            &root,
+            Some(&mountinfo),
+            false,
+            "",
+            || Reading::Refused(Vec::new()),
+            || unreachable!("a native host lists no table"),
+        );
+        assert!(
+            older.can_decide_per_box(),
+            "an older table decides per box: {older:?}"
+        );
+        assert_eq!(older.cause(), Some(Cause::RulesOutOfDate));
+        for verdict in [Verdict::Deny, Verdict::Allow] {
+            assert_eq!(
+                launch_refusal(&older, verdict, true),
+                None,
+                "an older table starts the placed {verdict:?} box"
+            );
+        }
+
+        std::fs::create_dir(root.join(format!(
+            "rules-version-{}",
+            crate::net::classifier::RULES_VERSION
+        )))
+        .expect("the version record");
+        assert_eq!(installed_rules(&root, ""), InstalledRules::Current);
+    }
+
+    #[test]
+    fn older_table_is_named_at_box_create() {
+        let _fact_window = crate::box_runtime::PROBE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ClearFact;
+        impl Drop for ClearFact {
+            fn drop(&mut self) {
+                crate::net::clear_host_ip_enforcement_fact();
+            }
+        }
+        let _clear = ClearFact;
+        let (_scratch, root, mountinfo) = delegated_tree();
+        std::fs::create_dir(root.join(sandbox::classifier::TABLE_MARKER)).expect("the marker");
+        std::fs::create_dir(root.join("ct-mark-mask-0x30000000")).expect("the mask record");
+        let older = decide_over(
+            &root,
+            Some(&mountinfo),
+            false,
+            "",
+            || Reading::Refused(Vec::new()),
+            || unreachable!("a native host lists no table"),
+        );
+        crate::net::set_host_ip_enforcement_fact(&older);
+        let fact = crate::net::host_ip_enforcement_fact();
+
+        // The create reply's advisory is built from the fact's cause, and the box still starts
+        // decided per box.
+        assert_eq!(fact.cause, Some(Cause::RulesOutOfDate));
+        assert!(fact.can_decide_per_box());
+        assert_eq!(
+            super::displayed_host_ip_enforcement(
+                false,
+                NetworkMode::HostNet,
+                Verdict::Allow,
+                &fact,
+                None,
+            ),
+            Some(minimald_rpc::HostIpEnforcement::PerBox)
+        );
+        let cause = fact.cause.expect("the fact carries the cause");
+        assert_eq!(
+            cause.install_command().as_deref(),
+            Some("min finalize-install")
+        );
+        let allow = boxes::EgressPolicy {
+            allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
+            ..boxes::EgressPolicy::deny_all()
+        };
+        assert_eq!(
+            advisory_text(cause, &allow),
+            "note: the box network rules on this machine are out of date, so this box can still \
+             reach link-local addresses, such as 169.254.169.254, and 100.64.0.0/10.\n  \
+             Update them: min finalize-install"
+        );
+        assert_eq!(
+            advisory_text(cause, &boxes::EgressPolicy::deny_all()),
+            "note: the box network rules on this machine are out of date.\n  \
+             Update them: min finalize-install"
+        );
+        assert_eq!(launch_refusal(&older, Verdict::Deny, true), None);
+
+        // A table at the current version whose recorded DNS servers no longer match is named
+        // the same way, with its own reason.
+        std::fs::create_dir(root.join(format!(
+            "rules-version-{}",
+            crate::net::classifier::RULES_VERSION
+        )))
+        .expect("the version record");
+        let moved = Decision::decided()
+            .over_installed_rules(&installed_rules(&root, "nameserver 169.254.169.253\n"));
+        assert!(moved.can_decide_per_box());
+        assert_eq!(moved.cause(), Some(Cause::DnsServersChanged));
+        assert!(
+            advisory_text(Cause::DnsServersChanged, &allow)
+                .contains("Update them: min finalize-install"),
         );
     }
 }

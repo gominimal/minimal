@@ -10,8 +10,6 @@
 # Installs nothing. Exits 1 when a required check fails. A check marked `warn`
 # covers a tool only some recipes need, and never fails the run.
 #
-# The list mirrors AGENTS.md §System dependencies; change both together.
-#
 # Why the cross checks exist: the cross-rs images are x86_64 Linux, and `cross`
 # runs the compiler from the HOST's rustup toolchain for that platform
 # (<channel>-x86_64-unknown-linux-gnu). On any host that is not x86_64 Linux,

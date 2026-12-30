@@ -67,7 +67,6 @@ impl BuildRef {
     ) -> Result<Self, Error> {
         let rt = eval_if_closure(rt, program)?;
 
-        // The type hint ty identifies which variant this term represents
         let ty = read_ty(&rt, program)?;
         match ty {
             ObjTy::Upstream => {
@@ -422,7 +421,6 @@ impl BuildDep {
     ) -> Result<Self, Error> {
         let rt = eval_if_closure(rt, program)?;
 
-        // The type hint ty identifies which input variant this term represents
         let ty = read_ty(&rt, program)?;
         match ty {
             ObjTy::Builder | ObjTy::Upstream => {
@@ -495,19 +493,13 @@ impl BuildDep {
     }
 }
 
-/// Reads a file that package content names relative to its package directory.
+/// Reads `file` from the package directory (the directory of the `.ncl` file holding the string
+/// at `pos`) and returns its canonical path and content hash.
 ///
-/// The package directory is the directory of the `.ncl` file holding the
-/// string at `pos`. `file` must be a plain relative path: names and
-/// subdirectories only, no `..`, no root and no prefix. Once symlinks are
-/// resolved it must still lie inside the package directory, and it must be a
-/// regular file that can be read. Every failure is an [Error::LocalInput]
-/// naming the path and the reason, never the content.
-///
-/// Returns the resolved (canonical) path of the file that was checked and
-/// read, and the hash of its content. The resolved path is only where the
-/// bytes are read from: the file keeps the name `file` declares, which the
-/// caller stores alongside it (`link.patch -> files/a.patch` is staged as
+/// `file` must be a plain relative path that, with symlinks resolved, stays inside the package
+/// directory and names a readable regular file. Every failure is an [Error::LocalInput] that names
+/// the path and the reason, never the content. The canonical path is only where the bytes are read
+/// from: the file keeps the name `file` declares (`link.patch -> files/a.patch` is staged as
 /// `link.patch`).
 fn read_package_file(
     program: &Program<CacheImpl>,
@@ -536,7 +528,6 @@ fn read_package_file(
     if !plain {
         return Err(refuse(rel.to_path_buf(), LocalInputWhy::Outside));
     }
-    // A string with no source file has no package directory to sit in.
     let root = pos.src_id().and_then(|src_id| {
         Path::new(program.files().name(src_id))
             .parent()
@@ -547,8 +538,6 @@ fn read_package_file(
     };
     let full_path = root.join(rel);
 
-    // Canonicalizing both sides resolves symlinks, so a link inside the
-    // package that points out of it is refused like an explicit path would be.
     let canon_root = root
         .canonicalize()
         .map_err(|e| refuse(full_path.clone(), why_io(&e)))?;
@@ -565,8 +554,8 @@ fn read_package_file(
     }
     let content = std::fs::read(&canon).map_err(|e| refuse(full_path.clone(), why_io(&e)))?;
 
-    // The resolved path, so a later read opens the file that was checked even
-    // if a link on the way is pointed elsewhere afterwards.
+    // Return the canonical path so a later read opens the file that was checked, even if a link
+    // on the way is repointed afterwards.
     Ok((canon, blake3::hash(&content)))
 }
 
@@ -611,7 +600,6 @@ impl BuildOutput {
     fn from_term(rt: &NickelValue, program: &mut Program<CacheImpl>) -> Result<Self, Error> {
         let rt = eval_if_closure(rt, program)?;
 
-        // The type hint ty identifies which output variant this term represents
         let ty = read_ty(&rt, program)?;
         let mut glob: Option<String> = None;
         let mut allow_executable: Option<bool> = None;
@@ -733,7 +721,6 @@ impl RuntimeDep {
     ) -> Result<RuntimeDep, Error> {
         let rt = eval_if_closure(rt, program)?;
 
-        // The type hint ty identifies which input variant this term represents
         let ty = read_ty(&rt, program)?;
         match ty {
             ObjTy::Builder | ObjTy::Upstream => {
@@ -755,42 +742,31 @@ impl RuntimeDep {
 /// Some task or build in the dependency graph.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BuildDecl {
-    /// The human-readable name declared on the build decl.
     pub name: String,
     /// The system this build-decl is meant to run on.
-    ///
-    /// `None` means the build-decl did not explicitly declare a target and should
-    /// be hydrated with the target of whatever graph is being constructed from it.
-    /// This happens at the decode→graph seam in `graph::BuildSpec::from_decoded`,
-    /// which consults `Loader::for_target`. Moved from eager to deferred to fix
-    /// an arm64 dispatch bug where the target was resolved before it was known.
+    /// `None` means the decl declared no target. It takes the target of the graph built from it.
     pub target: Option<Target>,
-    /// Any attributes explicitly set on this build-decl.
     pub attrs: Option<IndexMap<String, AttrValue>>,
     /// Marker that this build-spec is a prebuilt, meaning:
     ///  - No cmds may be defined.
     ///  - build_deps must consist of a single source input.
     pub prebuilt: bool,
 
-    /// The build commands declared on the build spec.
     pub cmds: Vec<Vec<String>>,
     /// Any arguments to the build command, ultimately passed as environment variables.
     pub build_args: Option<IndexMap<String, String>>,
 
-    /// The dependencies needed to execute the build spec.
     pub build_deps: SmallVec<[BuildDep; 10]>,
     /// The dependencies needed to run outputs of this build spec, as well as possibly needed
     /// during the build.
     pub runtime_deps: SmallVec<[RuntimeDep; 8]>,
     /// Any needs explicitly set on this build-decl.
     pub abstract_deps: Option<IndexMap<String, AttrValue>>,
-    /// The named outputs (and match patterns) produced by executing this build spec.
     pub outputs: OutputMap,
 
     /// An alternative build spec to use to break cycles in resolving dependencies on this build spec.
     pub replace_on_cycle: Option<BuildRef>,
 
-    /// Unit tests declared on this build spec.
     pub tests: Option<IndexMap<String, crate::Test>>,
 }
 
@@ -810,7 +786,6 @@ impl BuildDecl {
     ) -> Result<Self, Error> {
         let rt = eval_if_closure(rt, program)?;
 
-        // Read out the attributes
         let mut name: Option<String> = None;
         let mut cmds: Option<Vec<Vec<String>>> = None;
         let mut ty: Option<ObjTy> = None;
@@ -1017,7 +992,6 @@ impl BuildDecl {
                                         .collect::<Result<_, Error>>()?,
                                 );
                             } else if crate::is_record(&outputs_rt) {
-                                // Empty record - no outputs
                                 outputs = Some(Default::default());
                             } else {
                                 return Err(Error::unexpected_type(
@@ -1158,7 +1132,6 @@ impl BuildDecl {
                                                 .collect::<Result<_, Error>>()?,
                                         );
                                     } else if crate::is_record(&tests_rt) {
-                                        // Empty record - no tests
                                         tests = Some(Default::default());
                                     } else {
                                         return Err(Error::unexpected_type(
@@ -1233,7 +1206,6 @@ impl BuildDecl {
         };
         let runtime_deps = runtime_deps.unwrap_or_default();
 
-        // Validate our magic prebuilt-marked decls
         if prebuilt {
             if let [BuildDep::Source(_)] = build_deps.as_slice() {
                 if !cmds.is_empty() {
@@ -1340,8 +1312,8 @@ mod tests {
         ));
     }
 
-    /// Writes `<dir>/pkg/input.ncl` declaring `decl` (a `Local` or `Source`
-    /// record whose `file` is `file`), loads it and decodes the input.
+    /// Writes `<dir>/pkg/input.ncl` declaring a `ty` record whose `file` is `file`, loads it and
+    /// decodes the input.
     fn decode_file_input(dir: &Path, ty: &str, file: &str) -> Result<BuildDep, Error> {
         let pkg = dir.join("pkg");
         std::fs::create_dir_all(&pkg).unwrap();
@@ -1795,7 +1767,6 @@ mod tests {
             unreachable!()
         };
 
-        // We expect that buildspec to have one Library output
         assert_eq!(
             o_lib,
             BuildOutput::Library {
@@ -1803,7 +1774,6 @@ mod tests {
                 allow_data: true,
             },
         );
-        // We expect that buildspec to have one Binary output
         assert_eq!(
             o_bin,
             BuildOutput::Binary {
@@ -1811,7 +1781,6 @@ mod tests {
                 allow_missing_interpreter: false,
             },
         );
-        // We expect that buildspec to have one Data output
         assert_eq!(
             o_data,
             BuildOutput::Data {

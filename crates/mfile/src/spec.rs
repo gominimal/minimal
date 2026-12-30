@@ -1,39 +1,20 @@
-//! The Box Spec: the settings a box is created from. The client builds it,
-//! sends it to the daemon on the create request, and the daemon stores it
-//! beside the box's record (BOX-068).
+//! The Box Spec: the settings a box is created from. The client builds it and the daemon stores it
+//! beside the box's record. It serializes under the `box.toml` tables.
 //!
-//! This is the first version, `v = 0`. It is built from the project's
-//! `[session]` table or a declared `[tasks.<name>]` entry, and from the
-//! command-line flags of the creating command. It serializes under the
-//! `box.toml` tables: `box.type`, `box.lifetime`, `io.pty_enabled`,
-//! `execution.exec`, `install.packages`, `network.mode` and
-//! `network.egress.*`.
+//! The v0 bytes differ from `box.toml` in these ways:
 //!
-//! The v0 bytes also carry keys that `box.toml` does not have. #2410 ends
-//! each of these exceptions when it bumps [`BOX_SPEC_VERSION`]:
-//!
-//! - The top-level keys `v`, `entry` and `hooks_enabled`. #2410 removes them
-//!   or maps them to `box.toml` tables.
-//! - `execution.exec` is an argv array, not the `box.toml` string. A shell
-//!   entrypoint leaves the key out.
-//! - `execution.timeout` is a whole number of seconds, not the `box.toml`
-//!   duration string, and a spec with no timeout leaves the key out in place
-//!   of `"0"`.
-//! - `network.ingress` keeps the [`boxes::IngressPolicy`] shape
-//!   (`port_mappings`, `dynamic_allowed_range`, `dynamic_ingress`), not the
-//!   `box.toml` `[{proto, port}]` list.
-//! - A declared `credentialed_upstream` writes under `[network]`. In
-//!   `box.toml` that set comes from `[secrets]` and is never declared.
+//! - The top-level keys `v`, `entry` and `hooks_enabled` exist only here.
+//! - `execution.exec` is an argv array, not a string, and a shell entrypoint leaves the key out.
+//! - `execution.timeout` is a whole number of seconds, not a duration string, and a spec with no
+//!   timeout leaves the key out in place of `"0"`.
+//! - `network.ingress` keeps the [`boxtypes::network::IngressPolicy`] shape (`port_mappings`,
+//!   `dynamic_allowed_range`, `dynamic_ingress`), not a `[{proto, port}]` list.
+//! - A declared `credentialed_upstream` writes under `[network]`. In `box.toml` that set comes
+//!   from `[secrets]` and is never declared.
 //!
 //! A reader of a stored spec branches on `v` before it reads anything else.
-//!
-//! [`BoxSpec::for_session`] and [`BoxSpec::for_task`] are an interim
-//! builder. #2410 (T16, BOX-064) replaces them with the expansion over the
-//! Box Type, `[defaults]`, `[upstream]` and loadouts. The interim ends when
-//! that expander lands, writes this file, and bumps [`BOX_SPEC_VERSION`].
 
 use crate::expand::{ExpansionReport, Layer, Origin};
-use crate::{Session, Task};
 
 /// The version of the Box Spec shape that [`BoxSpec`] serializes.
 pub const BOX_SPEC_VERSION: u32 = 0;
@@ -49,89 +30,56 @@ pub const DEFAULT_SESSION_ENTRY: &str = "default";
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(into = "SpecDoc", from = "SpecDoc")]
 pub struct BoxSpec {
-    /// The spec shape's version, [`BOX_SPEC_VERSION`].
     pub v: u32,
-    /// The Box Type's name: `session`, `task`, or the project type of the
-    /// entry the box comes from, such as one that extends `session`
-    /// (BOX-001). Serialized as `box.type`.
+    /// The Box Type's name: `session`, `task`, or a project type.
     pub box_type: String,
-    /// The built-in type that [`Self::box_type`] is built on, when it is
-    /// a project type (BOX-059). Serialized as `type.root`, the
-    /// projection's `type.root` (BOX-071), which the daemon's admission
-    /// reads (BOX-160). `None` for a built-in type, which is its own root,
-    /// and the key is then left out. [`Self::root`] reads it.
+    /// The built-in type that [`Self::box_type`] is built on, when it is a project type. `None` for
+    /// a built-in type, which is its own root. [`Self::root`] reads it.
     pub type_root: Option<String>,
-    /// The box's own name, when the spec sets one. Serialized as
-    /// `box.name`, and left out when unset. [`Self::box_name`] reads it.
     pub name: Option<String>,
     /// The entry the box comes from: a task's name, or
     /// [`DEFAULT_SESSION_ENTRY`] for a session.
     pub entry: String,
     /// The packages the entry asks for, in declaration order, each once.
-    /// Serialized as `install.packages`.
     pub packages: Vec<String>,
-    /// Whether the box runs with a terminal. Serialized as `io.pty_enabled`.
     pub pty_enabled: bool,
-    /// What the box runs as its first process. Serialized as
-    /// `execution.exec`, and left out for [`Entrypoint::Shell`].
     pub entrypoint: Entrypoint,
-    /// When the box's run is over. Serialized as `box.lifetime`.
-    ///
-    /// `minimald` reads it: an `until_complete` box ends when its
-    /// entrypoint returns (`ends_with_entrypoint`), and only an
-    /// `until_stopped` box can restart (`stored_spec_runs_until_stopped`,
-    /// BOX-176).
+    /// `minimald` reads the lifetime: an `until_complete` box ends when its entrypoint returns, and
+    /// only an `until_stopped` box can restart.
     pub lifetime: Lifetime,
-    /// Whether the box runs its lifecycle hooks.
     pub hooks_enabled: bool,
-    /// Whether a resume of the box runs its `on_activate` hooks again
-    /// (BOX-028). Serialized as `execution.hooks_on_resume`, and left out
-    /// when `false`.
-    ///
-    /// `minimald` reads this key at resume (`BoxActor::resume_ended`), and
-    /// when it is `true` it runs the box's `on_activate` hooks again.
+    /// Whether a resume of the box runs its `on_activate` hooks again.
     pub hooks_on_resume: bool,
-    /// How long the box may run, in whole seconds, when its entry sets a
-    /// `timeout` other than zero (BOX-049). Serialized as
-    /// `execution.timeout`, and left out when `None`.
+    /// How long the box may run, in whole seconds, when its entry sets a nonzero `timeout`.
     ///
-    /// `minimald` reads it: an `until_complete` box that runs past its
-    /// timeout ends with `reason = "timeout"` (`timeout_of`,
-    /// `BoxActor::end_on_timeout`, BOX-037). An `until_stopped` box runs
-    /// past it.
+    /// `minimald` ends an `until_complete` box that runs past it with `reason = "timeout"`. An
+    /// `until_stopped` box runs past it.
     pub timeout: Option<u64>,
-    /// The box's network settings.
+    /// The key naming the durable directory that backs the box's `/state`, when it is non-empty.
+    /// With none, `/state` is the box's own directory.
+    pub state_key: Option<String>,
     pub network: SpecNetwork,
-    /// The expanded spec's `lifecycle_hooks`, each with the `declared_by`
-    /// table that names its declarer (BOX-068, BOX-179). Serialized as the
-    /// top-level `lifecycle_hooks` list, and left out when `None`.
+    /// The expanded spec's `lifecycle_hooks`, each with the `declared_by` table that names its
+    /// declarer.
     ///
-    /// `None` when the client sent no hook list: a task create, a create
-    /// with no `minimal.toml`, or a spec stored before the key existed. The
-    /// daemon then composes the project's hooks as before.
+    /// `None` when the client sent no hook list, such as a task create or a create with no
+    /// `minimal.toml`. The daemon then composes the project's hooks.
     pub lifecycle_hooks: Option<Vec<SpecHook>>,
-    /// The expanded spec's `[[file_exports]]` items, as the client stored
-    /// them (BOX-203, BOX-204). Serialized as the top-level `file_exports`
-    /// list, and left out when `None`.
+    /// The expanded spec's `[[file_exports]]` items, as the client stored them.
     ///
-    /// The client reads these items and copies the exports when the box
-    /// ends. The daemon only keeps them, so a box that declares exports
-    /// can resume from its stored spec.
+    /// The client copies the exports when the box ends. The daemon only keeps them, so a box that
+    /// declares exports can resume from its stored spec.
     pub file_exports: Option<Vec<StoredExport>>,
-    /// The CAs the box trusts beside the roots its packages install, one
-    /// item for each certificate, in canonical PEM. Serialized as the
-    /// top-level `trusted_cas` list, and left out when `None`.
+    /// The CAs the box trusts beside the roots its packages install, one item for each
+    /// certificate, in canonical PEM.
     pub trusted_cas: Option<Vec<SpecCa>>,
-    /// The CAs the box's provider adds, in the same form. Only the provider
-    /// writes it, never a client. Serialized as the top-level
-    /// `infrastructure_cas` list, and left out when `None`.
+    /// The CAs the box's provider adds, in the same form. Only the provider writes it, never a
+    /// client.
     pub infrastructure_cas: Option<Vec<SpecCa>>,
-    /// The keys of a stored spec that the schema of a spec names, but that
-    /// no field above types, such as `io.exec_enabled` or
-    /// `network.dynamic_ingress`. Each value is kept as it was written,
-    /// by its dotted path, and a section with no typed keys, such as
-    /// `nesting`, `secrets`, `env_vars` or `patches`, is kept whole. A newer client can store such a key, and
-    /// the box still resumes from its stored spec.
+    /// Keys of a stored spec that the schema names but no field above types, such as
+    /// `io.exec_enabled`, by dotted path, each kept as written. A section with no typed keys, such
+    /// as `nesting` or `secrets`, is kept whole. A newer client can store such a key, and the box
+    /// still resumes from its stored spec.
     pub kept_keys: std::collections::BTreeMap<String, StoredExport>,
 }
 
@@ -140,7 +88,6 @@ pub struct BoxSpec {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpecCa {
-    /// The certificate.
     pub pem: String,
 }
 
@@ -183,42 +130,32 @@ fn toml_value_eq(a: &toml::Value, b: &toml::Value) -> bool {
 /// What a box runs as its first process: the program its launch starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entrypoint {
-    /// The box's login shell: the one its composed `SHELL` names, or the
-    /// daemon's fallback shell. A session's entrypoint.
+    /// The login shell named by the box's composed `SHELL`, else the daemon's fallback shell.
     Shell,
     /// A program and its arguments. The first word is the program, and a
     /// word with no `/` names a program under `/usr/bin` in the box.
     Exec(Vec<String>),
+    /// No program this release can start: a box with no terminal whose spec
+    /// was stored before 0.7.0, when `execution.exec` did not exist. Such a
+    /// box ran an in-box helper this release no longer has. Serialized
+    /// without an `execution` table, as it was stored.
+    Unstartable,
 }
 
 impl Entrypoint {
-    /// The entrypoint of a task box: the in-box command that runs the task
-    /// named `task`, `min task run <task>`.
-    #[must_use]
-    pub fn for_task(task: &str) -> Self {
-        Self::Exec(vec![
-            "min".to_string(),
-            "task".to_string(),
-            "run".to_string(),
-            task.to_string(),
-        ])
-    }
-
-    /// The entrypoint a box whose type's built-in root is `root`, from
-    /// `entry`, gets when its spec names none: a spec stored before `execution.exec` existed.
-    fn implied(root: &str, entry: &str) -> Self {
-        if root == boxes::TASK_BOX_TYPE {
-            Self::for_task(entry)
-        } else {
+    /// The entrypoint a stored spec with no `execution` table reads as: a
+    /// spec stored before 0.7.0. A box with a terminal ran its shell. A box
+    /// with none is [`Self::Unstartable`].
+    fn implied(pty_enabled: bool) -> Self {
+        if pty_enabled {
             Self::Shell
+        } else {
+            Self::Unstartable
         }
     }
 }
 
 /// When a box's run is over. Serialized as its spec word.
-///
-/// Nothing enforces this yet: the daemon does not read it at launch, so
-/// [`Lifetime::UntilStopped`] has no effect today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Lifetime {
@@ -233,45 +170,106 @@ impl Lifetime {
     pub const ACCEPTED: &'static [&'static str] = &["until_complete", "until_stopped"];
 }
 
+/// The verb that creates a box: a start or a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateVerb {
+    /// `min box start` and `min session start`: a box with a terminal. It
+    /// runs its login shell, or the entry's run command on the terminal.
+    Start,
+    /// `min box run` and `min task run`: a box with no terminal that runs a
+    /// command until it completes.
+    Run,
+}
+
+/// The attributes of a box that a [`CreateVerb`] admits or refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerbAttributes {
+    /// `pty_enabled`, `None` when it is not stated.
+    pub pty_enabled: Option<bool>,
+    pub runs_command: bool,
+    pub lifetime: Lifetime,
+}
+
+/// The first attribute that a [`CreateVerb`] does not admit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerbMismatch {
+    /// A start of a box that runs a command and does not state
+    /// `pty_enabled = true`.
+    RunCommand,
+    /// A start of a box with `pty_enabled = false`.
+    NoTerminal,
+    /// A run of a box with `pty_enabled = true`.
+    Terminal,
+    /// A run of a box that runs no command.
+    NoRunCommand,
+    /// A run of a box whose lifetime is `until_stopped`.
+    UntilStopped,
+}
+
+impl CreateVerb {
+    /// The other verb.
+    #[must_use]
+    pub fn other(self) -> Self {
+        match self {
+            Self::Start => Self::Run,
+            Self::Run => Self::Start,
+        }
+    }
+
+    /// The first of `attributes` that this verb does not admit, `None`
+    /// when it admits them all. An unstated `pty_enabled` is not checked,
+    /// except that a start admits a box that runs a command only when it
+    /// states `pty_enabled = true`: the command then runs on the terminal.
+    #[must_use]
+    pub fn mismatch(self, attributes: &VerbAttributes) -> Option<VerbMismatch> {
+        let VerbAttributes {
+            pty_enabled,
+            runs_command,
+            lifetime,
+        } = *attributes;
+        match self {
+            Self::Start if runs_command && pty_enabled != Some(true) => {
+                Some(VerbMismatch::RunCommand)
+            }
+            Self::Start if pty_enabled == Some(false) => Some(VerbMismatch::NoTerminal),
+            Self::Start => None,
+            Self::Run if pty_enabled == Some(true) => Some(VerbMismatch::Terminal),
+            Self::Run if !runs_command => Some(VerbMismatch::NoRunCommand),
+            Self::Run if lifetime == Lifetime::UntilStopped => Some(VerbMismatch::UntilStopped),
+            Self::Run => None,
+        }
+    }
+}
+
 /// The lifetime a v0 spec stored without `box.lifetime` reads as.
 fn until_complete() -> Lifetime {
     Lifetime::UntilComplete
 }
 
+fn untyped_box_type() -> String {
+    boxtypes::UNTYPED_BOX_TYPE.to_owned()
+}
+
 /// The network half of a [`BoxSpec`]. It serializes as the `[network]`
 /// table: `mode`, then the policy's `egress` and `ingress` tables, and its
 /// `credentialed_upstream` and `quic443` when it sets them.
-///
-/// This is a v0 exception to `box.toml`, which #2410 ends. `ingress` keeps
-/// the [`boxes::IngressPolicy`] shape (`port_mappings`,
-/// `dynamic_allowed_range`, `dynamic_ingress`), not the `box.toml` shape.
-/// A declared `credentialed_upstream` writes under `[network]`, but
-/// `box.toml` derives that set from `[secrets]` and never declares it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecNetwork {
-    /// The network isolation mode. Serialized as its spec word: `none`,
-    /// `host_ip` or `own_ip`.
-    pub mode: boxes::NetworkMode,
-    /// The egress and ingress policy the creating command resolved.
-    pub policy: boxes::BoxPolicy,
-    /// The entry's `network.vpn_network_names`, in the order it lists
-    /// them, then each name a `--vpn-network-names` flag adds (BCLI-024).
-    /// Serialized as `vpn_network_names`, and left out when empty. The
-    /// daemon keeps the list and does not enforce it (BOX-076).
+    pub mode: boxtypes::NetworkMode,
+    pub policy: boxtypes::network::BoxPolicy,
+    /// The entry's `network.vpn_network_names` in listed order, then each name a
+    /// `--vpn-network-names` flag adds. The daemon keeps the list and does not enforce it.
     pub vpn_network_names: Vec<String>,
 }
 
 /// What the creating command's flags set on the spec. This is the last
 /// layer, so each value here replaces the one an entry sets.
-///
-/// The default has hooks on, as a plain create request does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecFlags {
-    /// The network mode, from `--network`.
-    pub network: boxes::NetworkMode,
+    pub network: boxtypes::NetworkMode,
     /// The policy that the egress and ingress flags and the project's
     /// `[session]` table resolve to.
-    pub policy: boxes::BoxPolicy,
+    pub policy: boxtypes::network::BoxPolicy,
     /// Cleared by `--no-hooks`.
     pub hooks_enabled: bool,
 }
@@ -279,85 +277,103 @@ pub struct SpecFlags {
 impl Default for SpecFlags {
     fn default() -> Self {
         Self {
-            network: boxes::NetworkMode::default(),
-            policy: boxes::BoxPolicy::default(),
+            network: boxtypes::NetworkMode::default(),
+            policy: boxtypes::network::BoxPolicy::default(),
             hooks_enabled: true,
         }
     }
 }
 
-impl BoxSpec {
-    /// The spec of a session box, from the project's `[session]` table
-    /// (`None` when the project has none) and the flags.
-    #[must_use]
-    pub fn for_session(session: Option<&Session>, flags: SpecFlags) -> Self {
-        let packages = session.map_or(&[][..], |s| s.packages.as_slice());
-        let extra = session.map(|s| settings_of(&s.extra));
-        Self::build(
-            boxes::SESSION_BOX_TYPE,
-            DEFAULT_SESSION_ENTRY,
-            packages,
-            true,
-            Entrypoint::Shell,
-            extra.as_ref().map(|t| (t, None)),
-            flags,
-        )
-    }
+/// The settings an entry's spec is built from.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum EntrySettings<'a> {
+    /// No settings: the implicit entry of a project with no `minimal.toml`.
+    #[default]
+    None,
+    /// An entry expanded over its layers. `report` is the
+    /// expansion's record of the layer that set each key, and `type_chain`
+    /// names the types of the entry's type chain, the root first, as
+    /// [`crate::expand::Layers::type_defaults`] orders them.
+    Expanded {
+        spec: &'a toml::Table,
+        report: &'a ExpansionReport,
+        type_chain: &'a [String],
+    },
+}
 
-    /// The spec of a session box from the session entry `entry`, expanded
-    /// over its layers into `expanded` (BOX-064). The spec takes the
-    /// entry's packages, lifetime, timeout and `hooks_on_resume` from the
-    /// expansion, and each value the flags set from `flags`.
-    ///
-    /// `report` is the expansion's record of the layer that set each key.
-    /// `type_chain` names the types of the entry's type chain, the root
-    /// first, as [`crate::expand::Layers::type_defaults`] orders them.
-    /// A setting that the expansion keeps both flat and under its section
-    /// takes the form that the later layer set. Within the type chain's
-    /// defaults, the more derived type is the later layer. The packages
-    /// are the expanded `packages`, each once.
-    #[must_use]
-    pub fn for_session_entry(
-        entry: &str,
-        expanded: &toml::Table,
-        report: &ExpansionReport,
-        type_chain: &[String],
-        flags: SpecFlags,
-    ) -> Self {
-        let ranking = Ranking { report, type_chain };
-        let packages = expanded_packages(expanded);
-        let mut spec = Self::build(
-            boxes::SESSION_BOX_TYPE,
-            entry,
-            &packages,
-            true,
-            Entrypoint::Shell,
-            Some((expanded, Some(ranking))),
-            flags,
-        );
-        spec.take_entry_type(expanded);
-        spec
-    }
+/// What a box's spec is built from: the entry, its settings and the
+/// command its box runs as its first process.
+#[derive(Debug, Clone)]
+pub struct EntrySource<'a> {
+    /// The built-in type the entry's type is built on.
+    pub root: &'a str,
+    pub entry: &'a str,
+    pub settings: EntrySettings<'a>,
+    /// The argv the box runs as its first process. `None` runs the box's
+    /// login shell.
+    pub run: Option<Vec<String>>,
+    /// Whether a box with a run command runs it on a terminal: a start of an entry with
+    /// `pty_enabled = true`. A run's box runs its command on pipes. A box with no run command
+    /// always has a terminal.
+    pub terminal: bool,
+}
 
-    /// The spec of a task box, from the `[tasks.<name>]` entry and the
-    /// flags. A task's spec carries the request's box policy.
-    ///
-    /// `None` for an interactive task. The `task` Box Type denies a
-    /// terminal, so no `task` spec has `pty_enabled = true`.
-    #[must_use]
-    pub fn for_task(name: &str, task: &Task, flags: SpecFlags) -> Option<Self> {
-        if task.interactive {
-            return None;
+impl Default for EntrySource<'_> {
+    /// The implicit `default` session entry, with no settings.
+    fn default() -> Self {
+        Self {
+            root: boxtypes::SESSION_BOX_TYPE,
+            entry: DEFAULT_SESSION_ENTRY,
+            settings: EntrySettings::None,
+            run: None,
+            terminal: false,
         }
-        Some(Self::build(
-            boxes::TASK_BOX_TYPE,
-            name,
-            &task.packages,
-            false,
-            Entrypoint::for_task(name),
-            Some((&settings_of(&task.extra), None)),
-            flags,
-        ))
+    }
+}
+
+impl BoxSpec {
+    /// The spec of a box from the entry `source`, with each value the flags set from `flags`.
+    ///
+    /// A box with a run command runs it on pipes with no terminal, unless the source says it has a
+    /// terminal. A box with none runs its login shell on a terminal. An expanded entry gives its
+    /// packages, lifetime, timeout, `hooks_on_resume` and Box Type. A setting that the expansion
+    /// keeps both flat and under its section takes the form that the later layer set, and within
+    /// the type chain's defaults the more derived type is the later layer.
+    #[must_use]
+    pub fn from_entry(source: EntrySource<'_>, flags: SpecFlags) -> Self {
+        let (pty_enabled, entrypoint) = match source.run {
+            Some(argv) => (source.terminal, Entrypoint::Exec(argv)),
+            None => (true, Entrypoint::Shell),
+        };
+        match source.settings {
+            EntrySettings::None => Self::build(
+                source.root,
+                source.entry,
+                &[],
+                pty_enabled,
+                entrypoint,
+                None,
+                flags,
+            ),
+            EntrySettings::Expanded {
+                spec: expanded,
+                report,
+                type_chain,
+            } => {
+                let ranking = Ranking { report, type_chain };
+                let mut spec = Self::build(
+                    source.root,
+                    source.entry,
+                    &expanded_packages(expanded),
+                    pty_enabled,
+                    entrypoint,
+                    Some((expanded, Some(ranking))),
+                    flags,
+                );
+                spec.take_entry_type_in(expanded, type_chain);
+                spec
+            }
+        }
     }
 
     fn build(
@@ -371,29 +387,21 @@ impl BoxSpec {
         extra: Option<(&toml::Table, Option<Ranking<'_>>)>,
         flags: SpecFlags,
     ) -> Self {
-        // The entry's own keys that its table keeps among the ones it does
-        // not read itself.
         let hooks_on_resume = extra.is_some_and(|(t, ranking)| hooks_on_resume(t, ranking));
         let timeout = extra.and_then(|(t, ranking)| entry_timeout(t, ranking));
-        // Only an expanded entry carries a ranking, and only the expansion
-        // refuses a bad lifetime. A task or a `[session]` table keeps the
-        // `until_complete` that the shipped `session` and `task` types
-        // declare, as does a spec that sets no lifetime.
+        // A spec that sets no lifetime keeps the `until_complete` that the
+        // shipped `session` and `task` types declare.
         let lifetime = extra
             .and_then(|(t, ranking)| ranking.map(|r| (t, r)))
             .and_then(|(t, ranking)| entry_lifetime(t, ranking))
             .unwrap_or(Lifetime::UntilComplete);
-        // BOX-203: the entry's exports, for the command that waits for the
-        // box to copy them when it ends.
         let file_exports = extra.and_then(|(t, _)| crate::expand::stored_file_exports(t));
-        // Only an expanded entry has its `trusted_cas` read into `pem`
-        // items.
         let trusted_cas = extra
             .filter(|(_, ranking)| ranking.is_some())
             .and_then(|(t, _)| crate::expand::trusted_ca_pems(t))
             .map(|pems| pems.into_iter().map(|pem| SpecCa { pem }).collect());
-        // #4036: `exec_enabled`, written flat or under `[io]`, for
-        // minimald's exec gate (BOX-153).
+        // `exec_enabled`, written flat or under `[io]`, for
+        // minimald's exec gate.
         let mut kept_keys = std::collections::BTreeMap::new();
         if let Some(value) = extra.and_then(|(t, ranking)| entry_exec_enabled(t, ranking)) {
             kept_keys.insert("io.exec_enabled".to_owned(), StoredExport(value));
@@ -417,6 +425,12 @@ impl BoxSpec {
             hooks_enabled: flags.hooks_enabled,
             hooks_on_resume,
             timeout,
+            // Any entry may name a state key, whatever its type.
+            state_key: extra
+                .and_then(|(t, _)| t.get("state_key"))
+                .and_then(toml::Value::as_str)
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned),
             network: SpecNetwork {
                 mode: flags.network,
                 policy: flags.policy,
@@ -432,31 +446,36 @@ impl BoxSpec {
         }
     }
 
-    /// The built-in type the box's type is built on (BOX-059): `type.root`
+    /// The built-in type the box's type is built on: `type.root`
     /// for a project type, else the box's own built-in type.
     #[must_use]
     pub fn root(&self) -> &str {
         self.type_root.as_deref().unwrap_or(&self.box_type)
     }
 
-    /// Names on the spec the Box Type of the entry the box comes from,
-    /// the expanded entry's `type`, built on the spec's built-in type
-    /// (BOX-001, BOX-059). A project type sets `box.type` to its own name
-    /// and `type.root` to the built-in. A built-in type, or an expansion
-    /// that names no type, leaves the spec as it is.
-    pub fn take_entry_type(&mut self, expanded: &toml::Table) {
+    /// Names on the spec the Box Type of the entry's `type` in `expanded`. A built-in type sets
+    /// `box.type` and no `type.root`. A project type sets `box.type` to its own name and
+    /// `type.root` to the built-in that `type_chain` names first, else to the spec's own built-in
+    /// type. An expansion that names no type leaves the spec as it is.
+    pub fn take_entry_type_in(&mut self, expanded: &toml::Table, type_chain: &[String]) {
         let Some(entry_type) = expanded.get("type").and_then(toml::Value::as_str) else {
             return;
         };
-        if crate::box_types::builtin(entry_type).is_some() {
+        if let Some(builtin) = crate::box_types::builtin(entry_type) {
+            self.box_type = builtin.to_owned();
+            self.type_root = None;
             return;
         }
-        let root = self.root().to_owned();
+        let root = type_chain
+            .first()
+            .and_then(|t| crate::box_types::builtin(t))
+            .unwrap_or_else(|| self.root())
+            .to_owned();
         self.box_type = entry_type.to_owned();
         self.type_root = Some(root);
     }
 
-    /// The name a box created from this spec takes (BOX-163): the spec's
+    /// The name a box created from this spec takes: the spec's
     /// `[box] name`, else the entry's name.
     #[must_use]
     pub fn box_name(&self) -> &str {
@@ -464,8 +483,8 @@ impl BoxSpec {
     }
 }
 
-/// The names an entry's `[network]` table lists in `vpn_network_names`
-/// (BCLI-024), each once, in the order the entry lists them. Empty when the
+/// The names an entry's `[network]` table lists in `vpn_network_names`,
+/// each once, in the order the entry lists them. Empty when the
 /// entry sets none. The expansion refuses a value that is not a list of
 /// strings (see [`check_section`]), and a value that is not a string is
 /// left out here.
@@ -484,7 +503,7 @@ pub fn entry_vpn_network_names(extra: &toml::Table) -> Vec<String> {
     names
 }
 
-/// Whether an entry's own table sets `hooks_on_resume = true` (BOX-028).
+/// Whether an entry's own table sets `hooks_on_resume = true`.
 /// The entry tables keep the key among the ones they do not read
 /// themselves, so it is read from there.
 fn hooks_on_resume(extra: &toml::Table, ranking: Option<Ranking<'_>>) -> bool {
@@ -503,7 +522,7 @@ fn entry_lifetime(extra: &toml::Table, ranking: Ranking<'_>) -> Option<Lifetime>
         .and_then(|value| value.clone().try_into().ok())
 }
 
-/// The entry's `exec_enabled`, written flat or under `[io]` (#4036). The
+/// The entry's `exec_enabled`, written flat or under `[io]`. The
 /// form the later layer set wins, so an entry's `[io] exec_enabled = false`
 /// holds over a `[defaults] exec_enabled = true`. When the two forms
 /// disagree and no layer is later, as when one table sets both or a task
@@ -599,15 +618,6 @@ fn expanded_packages(expanded: &toml::Table) -> Vec<String> {
         .collect()
 }
 
-/// The keys an entry table keeps among the ones it does not read itself,
-/// as one table.
-fn settings_of(extra: &std::collections::HashMap<String, toml::Value>) -> toml::Table {
-    extra
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
-}
-
 /// The entry's own `timeout` in whole seconds, read through
 /// [`crate::duration::spec_timeout`]: `None` when the entry sets none or
 /// sets zero. [`crate::File::validate`] refuses a bad value before a spec
@@ -617,25 +627,21 @@ fn entry_timeout(extra: &toml::Table, ranking: Option<Ranking<'_>>) -> Option<u6
         .and_then(|value| crate::duration::spec_timeout(value).ok().flatten())
 }
 
-/// Whether a flag is unset: the test that leaves `hooks_on_resume` out of
-/// the bytes of a spec that does not set it.
 fn is_false(value: &bool) -> bool {
     !*value
 }
 
 /// The serialized shape of a [`BoxSpec`], under the `box.toml` tables.
 /// Plain values come before tables, so the shape also writes as TOML.
-///
-/// `v`, `entry` and `hooks_enabled` are v0 keys that `box.toml` does not
-/// have. #2410 removes or maps them when it bumps [`BOX_SPEC_VERSION`], so
-/// a reader of a stored spec branches on `v`.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SpecDoc {
     v: u32,
     entry: String,
     hooks_enabled: bool,
-    #[serde(rename = "box")]
+    /// Absent from a spec that names no type: the table then has its
+    /// defaults.
+    #[serde(rename = "box", default)]
     box_table: DocBox,
     io: DocIo,
     /// Absent from a v0 spec stored before the table existed. A read then
@@ -644,41 +650,33 @@ struct SpecDoc {
     execution: Option<DocExecution>,
     install: DocInstall,
     network: DocNetwork,
-    /// The `[type]` table: the built-in root of a project type (BOX-059,
-    /// BOX-071). Absent for a built-in type, and from a spec stored before
+    /// The `[type]` table: the built-in root of a project type.
+    /// Absent for a built-in type, and from a spec stored before
     /// the key existed.
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     type_table: Option<DocType>,
-    /// Absent from a spec that carries no hook list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lifecycle_hooks: Option<Vec<SpecHook>>,
-    /// Absent from a spec that declares no exports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file_exports: Option<Vec<StoredExport>>,
-    /// Absent from a spec that trusts no CA of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trusted_cas: Option<Vec<SpecCa>>,
-    /// Absent from a spec the provider added no CA to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     infrastructure_cas: Option<Vec<SpecCa>>,
-    /// The `[nesting]` section, kept whole. Absent when the spec sets none.
+    /// The `[nesting]` section, kept whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nesting: Option<StoredExport>,
-    /// The `[secrets]` section of the expanded spec, kept whole, with the
-    /// `authorities` and `inject` the client's store rules wrote (BOX-071).
-    /// Absent when the spec sets none.
+    /// The `[secrets]` section of the expanded spec, kept whole, with the `authorities` and
+    /// `inject` the client's store rules wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secrets: Option<StoredExport>,
-    /// The `env_vars` table of the expanded spec, kept whole, the selected
-    /// loadouts' variables included (BOX-064, BOX-068). Absent when the
-    /// spec sets none, and from a spec stored before the key existed.
+    /// The `env_vars` table of the expanded spec, kept whole, the selected loadouts' variables
+    /// included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     env_vars: Option<StoredExport>,
-    /// The `patches` list of the expanded spec, kept whole (BOX-064,
-    /// BOX-068). Absent when the spec sets none, and from a spec stored
-    /// before the key existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    patches: Option<StoredExport>,
+    /// The `attachments` list of the expanded spec, kept whole.
+    #[serde(default, alias = "patches", skip_serializing_if = "Option::is_none")]
+    attachments: Option<StoredExport>,
 }
 
 /// Declares the fields of a `Doc*` table that keep a schema key as it was
@@ -687,7 +685,6 @@ struct SpecDoc {
 macro_rules! kept_fields {
     ($doc:ident, $section:literal, [$($key:ident),* $(,)?]) => {
         impl $doc {
-            /// Moves each kept key of this table into `kept`.
             fn put_kept(
                 &mut self,
                 kept: &mut std::collections::BTreeMap<String, StoredExport>,
@@ -699,7 +696,6 @@ macro_rules! kept_fields {
                 )*
             }
 
-            /// Takes each kept key of this table out of `kept`.
             fn take_kept(
                 &mut self,
                 kept: &mut std::collections::BTreeMap<String, StoredExport>,
@@ -715,18 +711,30 @@ macro_rules! kept_fields {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DocBox {
-    #[serde(rename = "type")]
+    /// Absent from a spec that names no type, which reads as the built-in
+    /// type `box`, as the daemon admits it.
+    #[serde(rename = "type", default = "untyped_box_type")]
     box_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
-    /// Absent from a v0 spec stored before the key existed, which reads as
-    /// `until_complete`.
     #[serde(default = "until_complete")]
     lifetime: Lifetime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     loadout_mode: Option<StoredExport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volumes: Option<StoredExport>,
+}
+
+impl Default for DocBox {
+    fn default() -> Self {
+        Self {
+            box_type: untyped_box_type(),
+            name: None,
+            lifetime: until_complete(),
+            loadout_mode: None,
+            volumes: None,
+        }
+    }
 }
 
 kept_fields!(DocBox, "box", [loadout_mode, volumes]);
@@ -769,17 +777,17 @@ kept_fields!(
 struct DocExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exec: Option<Vec<String>>,
-    /// Absent from a spec that does not set it, which reads as `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     hooks_on_resume: bool,
-    /// Absent from a spec that sets no timeout. A read also takes a
-    /// duration string, as the schema of a spec allows.
+    /// A read also takes a duration string, as the schema of a spec allows.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "stored_timeout"
     )]
     timeout: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     on_oom: Option<StoredExport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -811,11 +819,6 @@ kept_fields!(DocInstall, "install", [raw_packages]);
 /// and `credentialed_upstream` and `quic443` when it sets them, so it is
 /// flattened in beside `mode`. The policy refuses an unknown key.
 ///
-/// The flatten puts every [`boxes::BoxPolicy`] key beside `mode`. This is
-/// the same v0 exception as on [`SpecNetwork`]: `ingress` keeps the
-/// [`boxes::IngressPolicy`] shape, and `credentialed_upstream` is declared
-/// here. #2410 ends the interim.
-///
 /// The other keys of [`NETWORK_KEYS`] are kept as they were written,
 /// except the flat egress keys. Canonicalisation moves each one to its
 /// nested `egress.*` key before a spec is stored, and a resume reads only
@@ -824,7 +827,7 @@ kept_fields!(DocInstall, "install", [raw_packages]);
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DocNetwork {
     #[serde(with = "mode_word")]
-    mode: boxes::NetworkMode,
+    mode: boxtypes::NetworkMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dynamic_ingress: Option<StoredExport>,
     #[serde(default, skip_serializing, deserialize_with = "refuse_flat_allow_dns")]
@@ -851,7 +854,7 @@ struct DocNetwork {
     )]
     vpn_network_names: Vec<String>,
     #[serde(flatten)]
-    policy: boxes::BoxPolicy,
+    policy: boxtypes::network::BoxPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bep: Option<StoredExport>,
 }
@@ -909,7 +912,7 @@ fn refuse_flat_deny_subnets<'de, D: serde::Deserializer<'de>>(
     Err(refuse_flat_egress("egress_deny_subnets"))
 }
 
-/// The `mode` key in its spec word, [`boxes::NetworkMode::word`], not the
+/// The `mode` key in its spec word, [`boxtypes::NetworkMode::word`], not the
 /// mode's serde form. `NetworkMode` is `#[non_exhaustive]`, so a match on it
 /// here needs a wildcard. Writing through `word`, whose match in `boxes` is
 /// exhaustive, stores a new mode under its own word, never as `host_ip`.
@@ -917,7 +920,7 @@ mod mode_word {
     const WORDS: &[&str] = &["none", "host_ip", "own_ip"];
 
     pub(super) fn serialize<S: serde::Serializer>(
-        mode: &boxes::NetworkMode,
+        mode: &boxtypes::NetworkMode,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(mode.word())
@@ -925,12 +928,12 @@ mod mode_word {
 
     pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<boxes::NetworkMode, D::Error> {
+    ) -> Result<boxtypes::NetworkMode, D::Error> {
         let word = <String as serde::Deserialize>::deserialize(deserializer)?;
         match word.as_str() {
-            "none" => Ok(boxes::NetworkMode::NoNet),
-            "host_ip" => Ok(boxes::NetworkMode::HostNet),
-            "own_ip" => Ok(boxes::NetworkMode::OwnIp),
+            "none" => Ok(boxtypes::NetworkMode::NoNet),
+            "host_ip" => Ok(boxtypes::NetworkMode::HostNet),
+            "own_ip" => Ok(boxtypes::NetworkMode::OwnIp),
             other => Err(serde::de::Error::unknown_variant(other, WORDS)),
         }
     }
@@ -955,13 +958,15 @@ impl From<BoxSpec> for SpecDoc {
             stdout_mimetype: None,
         };
         io.take_kept(&mut kept);
+        let unstartable = spec.entrypoint == Entrypoint::Unstartable;
         let mut execution = DocExecution {
             exec: match spec.entrypoint {
-                Entrypoint::Shell => None,
+                Entrypoint::Shell | Entrypoint::Unstartable => None,
                 Entrypoint::Exec(argv) => Some(argv),
             },
             hooks_on_resume: spec.hooks_on_resume,
             timeout: spec.timeout,
+            state_key: spec.state_key,
             on_oom: None,
             restart: None,
         };
@@ -988,7 +993,7 @@ impl From<BoxSpec> for SpecDoc {
             hooks_enabled: spec.hooks_enabled,
             box_table,
             io,
-            execution: Some(execution),
+            execution: (!unstartable).then_some(execution),
             install,
             network,
             type_table: spec.type_root.map(|root| DocType { root }),
@@ -999,7 +1004,7 @@ impl From<BoxSpec> for SpecDoc {
             nesting: kept.remove("nesting"),
             secrets: kept.remove("secrets"),
             env_vars: kept.remove("env_vars"),
-            patches: kept.remove("patches"),
+            attachments: kept.remove("attachments"),
         }
     }
 }
@@ -1020,7 +1025,7 @@ impl From<SpecDoc> for BoxSpec {
         for (key, section) in [
             ("secrets", doc.secrets),
             ("env_vars", doc.env_vars),
-            ("patches", doc.patches),
+            ("attachments", doc.attachments),
         ] {
             if let Some(section) = section {
                 kept.insert(key.to_owned(), section);
@@ -1028,14 +1033,14 @@ impl From<SpecDoc> for BoxSpec {
         }
         let hooks_on_resume = doc.execution.as_ref().is_some_and(|e| e.hooks_on_resume);
         let timeout = doc.execution.as_ref().and_then(|e| e.timeout);
+        let state_key = doc
+            .execution
+            .as_mut()
+            .and_then(|e| e.state_key.take())
+            .filter(|key| !key.is_empty());
         let entrypoint = match doc.execution {
             Some(execution) => execution.exec.map_or(Entrypoint::Shell, Entrypoint::Exec),
-            None => Entrypoint::implied(
-                doc.type_table
-                    .as_ref()
-                    .map_or(doc.box_table.box_type.as_str(), |t| t.root.as_str()),
-                &doc.entry,
-            ),
+            None => Entrypoint::implied(doc.io.pty_enabled),
         };
         let lifetime = doc.box_table.lifetime;
         Self {
@@ -1051,6 +1056,7 @@ impl From<SpecDoc> for BoxSpec {
             hooks_enabled: doc.hooks_enabled,
             hooks_on_resume,
             timeout,
+            state_key,
             network: SpecNetwork {
                 mode: doc.network.mode,
                 policy: doc.network.policy,
@@ -1064,10 +1070,6 @@ impl From<SpecDoc> for BoxSpec {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// The Box Spec sections of an expanded spec (BOX-076).
-// ---------------------------------------------------------------------------
 
 /// The shape of a value inside a Box Spec section.
 #[derive(Debug, Clone, Copy)]
@@ -1142,8 +1144,7 @@ const fn value_words(value: &toml::Value) -> &'static str {
 }
 
 /// `[box]`: the box's name, lifetime, loadout mode and volumes. The
-/// entry's own `type` names its Box Type, so `[box]` has no `type`
-/// (#4038).
+/// entry's own `type` names its Box Type, so `[box]` has no `type`.
 const BOX_KEYS: &[SectionKey] = &[
     ("lifetime", KeyShape::Word(Lifetime::ACCEPTED)),
     ("loadout_mode", KeyShape::Str),
@@ -1160,9 +1161,8 @@ const IO_KEYS: &[SectionKey] = &[
     ("stdout_mimetype", KeyShape::Str),
 ];
 
-/// `[execution]`: how the box's run ends. `on_oom` is as the resources
-/// spec (BRES) defines it, a string. The entry's own `exec` names what a
-/// task runs, so `[execution]` has no `exec` (#4038).
+/// `[execution]`: how the box's run ends. The entry's own `exec` names what a task runs, so
+/// `[execution]` has no `exec`.
 const EXECUTION_KEYS: &[SectionKey] = &[
     ("hooks_on_resume", KeyShape::Bool),
     ("on_oom", KeyShape::Str),
@@ -1176,8 +1176,7 @@ const INSTALL_KEYS: &[SectionKey] = &[
     ("raw_packages", KeyShape::StrList),
 ];
 
-/// `[network.egress]`: the nested egress keys that the networking and
-/// egress-proxy specs bind.
+/// `[network.egress]`: the nested egress keys.
 const EGRESS_KEYS: &[SectionKey] = &[
     ("allow_dns_hosts", KeyShape::StrList),
     ("allow_protocols", KeyShape::StrList),
@@ -1186,7 +1185,7 @@ const EGRESS_KEYS: &[SectionKey] = &[
 ];
 
 /// `[network.bep]`: the egress proxy's settings, the fields of
-/// [`boxes::core::bep::BepSettings`].
+/// [`boxtypes::core::bep::BepSettings`].
 const BEP_KEYS: &[SectionKey] = &[
     ("no_proxy", KeyShape::StrList),
     ("proxy_env", KeyShape::Bool),
@@ -1196,11 +1195,10 @@ const BEP_KEYS: &[SectionKey] = &[
 /// No keys inside it are named here.
 const ANY: KeyShape = KeyShape::Owned(&[]);
 
-/// `[network]`. The flat egress keys of BOX-157 are accepted here for one
-/// release. [`crate::network::canonicalize`] then moves each one to its
-/// nested `egress.*` key, and it checks the shape of `mode`, `egress`,
-/// `ingress`, `bep` and the flat keys, so this schema checks only their
-/// names, and the names and shapes of the keys inside `egress` and `bep`.
+/// `[network]`. The flat egress keys are accepted here. [`crate::network::canonicalize`] then
+/// moves each one to its nested `egress.*` key, and it checks the shape of `mode`, `egress`,
+/// `ingress`, `bep` and the flat keys, so this schema checks only their names, and the names and
+/// shapes of the keys inside `egress` and `bep`.
 const NETWORK_KEYS: &[SectionKey] = &[
     ("bep", KeyShape::Owned(BEP_KEYS)),
     ("dynamic_ingress", KeyShape::Str),
@@ -1211,10 +1209,9 @@ const NETWORK_KEYS: &[SectionKey] = &[
     ("ingress", ANY),
     ("mode", ANY),
     ("quic443", KeyShape::Str),
-    // gominimal/arch#209 (Named services): the Service Library names a box
-    // uses. `min` resolves them on the client and removes the key, so no
-    // stored spec carries it. `crate::network::canonicalize` checks each
-    // name against the library.
+    // The Service Library names a box uses. `min` resolves them on the client and removes the key,
+    // so no stored spec carries it. `crate::network::canonicalize` checks each name against the
+    // library.
     ("uses", KeyShape::StrList),
     ("vpn_network_names", KeyShape::StrList),
 ];
@@ -1230,15 +1227,12 @@ const NESTING_KEYS: &[SectionKey] = &[
 
 /// The Box Spec sections whose keys this schema names, by top-level key.
 ///
-/// The other sections are tables whose keys belong to the part of the
-/// product that reads them. `[machine]` and `on_oom` belong to the
-/// resources spec (BRES). `[params]`, `[env_vars]` and `[args]` carry the
-/// project's own names. `[secrets]` and `[otel]` are read by their own
-/// components.
+/// The other sections are tables whose keys belong to the part of the product that reads them, or
+/// carry the project's own names, such as `[machine]`, `[params]`, `[env_vars]` and `[args]`.
+/// `[secrets]` and `[otel]` are read by their own components.
 ///
-/// The keys of [`crate::expand::NOT_SUPPORTED_YET`] are named here as the
-/// architecture's `box.toml` defines them, and the expansion refuses each
-/// one until it ships (#4038).
+/// The keys of [`crate::expand::NOT_SUPPORTED_YET`] are named here, and the expansion refuses each
+/// one.
 const SECTIONS: &[SectionKey] = &[
     ("box", KeyShape::Keys(BOX_KEYS)),
     ("execution", KeyShape::Keys(EXECUTION_KEYS)),
@@ -1267,12 +1261,11 @@ pub struct SectionProblem {
     /// The key's dotted path from the top of the spec, such as
     /// `network.egress.allow_hosts`.
     pub key: String,
-    /// What is wrong with it.
     pub problem: crate::SpecKeyProblem,
 }
 
-/// Checks the keys inside the top-level section `key` of an expanded spec
-/// (BOX-076), at every depth this schema names, in key order. A key that
+/// Checks the keys inside the top-level section `key` of an expanded spec,
+/// at every depth this schema names, in key order. A key that
 /// is not a section, or a section whose keys the schema leaves to another
 /// component, passes.
 ///
@@ -1362,16 +1355,12 @@ fn check_word(key: &str, shape: KeyShape, value: &toml::Value) -> Result<(), Sec
     }
 }
 
-// ---------------------------------------------------------------------------
-// The declarer of a lifecycle hook (BOX-179).
-// ---------------------------------------------------------------------------
-
 /// The key of a lifecycle hook table that names who declared the hook.
 /// The expansion writes it into each hook of the spec's `lifecycle_hooks`.
 pub const DECLARED_BY: &str = "declared_by";
 
 /// Who declared one lifecycle hook of an expanded spec: the `declared_by`
-/// table of the hook (BOX-179).
+/// table of the hook.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum HookDeclarer {
@@ -1379,10 +1368,7 @@ pub enum HookDeclarer {
     /// host path.
     Project,
     /// The selected loadout `name`.
-    Loadout {
-        /// The loadout's name.
-        name: String,
-    },
+    Loadout { name: String },
 }
 
 impl HookDeclarer {
@@ -1411,14 +1397,13 @@ impl HookDeclarer {
     }
 }
 
-/// One lifecycle hook of a stored spec, with its declarer (BOX-179). It
+/// One lifecycle hook of a stored spec, with its declarer. It
 /// serializes as the hook's own table with a `declared_by` table beside
 /// its keys, the shape the expansion writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecHook {
     /// The hook as the project or the loadout wrote it.
-    pub hook: boxes::core::lifecyclehook::LifecycleHook,
-    /// Who declared the hook.
+    pub hook: boxtypes::core::lifecyclehook::LifecycleHook,
     pub declared_by: HookDeclarer,
 }
 
@@ -1438,7 +1423,6 @@ impl SpecHook {
         Ok(Self { hook, declared_by })
     }
 
-    /// The hook's table with its `declared_by` table.
     fn to_table<E: serde::ser::Error>(&self) -> Result<toml::Table, E> {
         let mut table = toml::Table::try_from(&self.hook).map_err(E::custom)?;
         table.insert(DECLARED_BY.to_owned(), self.declared_by.to_value());
@@ -1473,17 +1457,16 @@ pub fn hook_without_declarer(hook: &toml::Value) -> toml::Value {
     }
 }
 
-/// The warning for a project section that the expansion leaves out of the
-/// spec ([`crate::expand::IGNORED_SECTIONS`]). Each of these sections is
-/// client configuration, which only the user's own `config.toml` sets.
-/// The `[secret-store-rules]` warning is the one BEP-037 gives.
+/// The warning for a project section that the expansion leaves out of the spec
+/// ([`crate::expand::IGNORED_SECTIONS`]). Each of these sections is client configuration, which
+/// only the user's own `config.toml` sets.
 #[must_use]
 pub fn ignored_section_warning(section: &str) -> String {
-    if section == boxes::core::bep::STORE_RULES_TABLE {
-        return boxes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned();
+    if section == boxtypes::core::bep::STORE_RULES_TABLE {
+        return boxtypes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned();
     }
-    if section == boxes::credential_rules::CREDENTIAL_RULES_TABLE {
-        return boxes::credential_rules::PROJECT_CREDENTIAL_RULES_IGNORED.to_owned();
+    if section == client_config::credential_rules::CREDENTIAL_RULES_TABLE {
+        return client_config::credential_rules::PROJECT_CREDENTIAL_RULES_IGNORED.to_owned();
     }
     format!(
         "minimal.toml has a [{section}] table. A project cannot set {section}, \
@@ -1508,12 +1491,86 @@ pub fn ignored_section_warnings(expansion: &crate::expand::Expansion) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Session, Task};
 
-    // BOX-068, BOX-179: the stored spec keeps each hook with its declarer,
-    // and a spec with no hook list writes no key.
+    fn task_spec(name: &str, task: &Task, flags: SpecFlags) -> Option<BoxSpec> {
+        if task.interactive {
+            return None;
+        }
+        let argv = vec![name.to_owned()];
+        let settings = settings_of(&task.extra, &task.packages);
+        Some(BoxSpec::from_entry(
+            EntrySource {
+                root: boxtypes::TASK_BOX_TYPE,
+                entry: name,
+                settings: EntrySettings::Expanded {
+                    spec: &settings,
+                    report: &ExpansionReport::default(),
+                    type_chain: &[],
+                },
+                run: Some(argv),
+                terminal: false,
+            },
+            flags,
+        ))
+    }
+
+    /// The keys an entry table keeps among the ones it does not read
+    /// itself, with its packages, as the table an expansion gives.
+    fn settings_of(
+        extra: &std::collections::HashMap<String, toml::Value>,
+        packages: &[String],
+    ) -> toml::Table {
+        let mut settings: toml::Table = extra
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        settings.insert("packages".to_owned(), packages.to_vec().into());
+        settings
+    }
+
+    fn session_spec(session: Option<&Session>, flags: SpecFlags) -> BoxSpec {
+        let settings = session.map(|session| settings_of(&session.extra, &session.packages));
+        let report = ExpansionReport::default();
+        BoxSpec::from_entry(
+            EntrySource {
+                settings: settings.as_ref().map_or(EntrySettings::None, |spec| {
+                    EntrySettings::Expanded {
+                        spec,
+                        report: &report,
+                        type_chain: &[],
+                    }
+                }),
+                ..EntrySource::default()
+            },
+            flags,
+        )
+    }
+
+    fn entry_spec(
+        entry: &str,
+        expanded: &toml::Table,
+        report: &ExpansionReport,
+        type_chain: &[String],
+        flags: SpecFlags,
+    ) -> BoxSpec {
+        BoxSpec::from_entry(
+            EntrySource {
+                entry,
+                settings: EntrySettings::Expanded {
+                    spec: expanded,
+                    report,
+                    type_chain,
+                },
+                ..EntrySource::default()
+            },
+            flags,
+        )
+    }
+
     #[test]
     fn spec_lifecycle_hooks_round_trip_with_declared_by() {
-        let mut spec = BoxSpec::for_session(None, SpecFlags::default());
+        let mut spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         let table = toml::Table::try_from(&spec).unwrap();
         assert!(!table.contains_key("lifecycle_hooks"));
 
@@ -1534,18 +1591,14 @@ mod tests {
         let back: BoxSpec = table.try_into().unwrap();
         assert_eq!(back, spec);
 
-        // A hook with no declarer is refused.
         let bare: toml::Value =
             toml::from_str(r#"on_activate = { type = "inline", value = "echo hi" }"#).unwrap();
         assert!(SpecHook::from_value(&bare).is_err());
     }
 
-    // BOX-203, BOX-204: a stored spec that declares exports reads back,
-    // so a box with exports can resume. Its items stay as they were
-    // written, and every other unknown key is still refused.
     #[test]
     fn stored_spec_with_file_exports_round_trips() {
-        let spec = BoxSpec::for_session(None, SpecFlags::default());
+        let spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         let table = toml::Table::try_from(&spec).unwrap();
         assert!(!table.contains_key("file_exports"));
 
@@ -1584,12 +1637,9 @@ mod tests {
         assert!(refused.to_string().contains("file_imports"), "{refused}");
     }
 
-    // A stored spec keeps its `trusted_cas` and `infrastructure_cas`, each
-    // a list of `{ pem }` items, and a spec without them writes neither
-    // key, so its bytes are as before.
     #[test]
     fn stored_spec_with_cas_round_trips() {
-        let spec = BoxSpec::for_session(None, SpecFlags::default());
+        let spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         let table = toml::Table::try_from(&spec).unwrap();
         assert!(!table.contains_key("trusted_cas"));
         assert!(!table.contains_key("infrastructure_cas"));
@@ -1611,7 +1661,6 @@ mod tests {
         let read: BoxSpec = written.clone().try_into().unwrap();
         assert_eq!(read, with);
 
-        // An item with another key is refused.
         let mut bad = written;
         bad.get_mut("trusted_cas")
             .and_then(toml::Value::as_array_mut)
@@ -1622,23 +1671,38 @@ mod tests {
         assert!(bad.try_into::<BoxSpec>().is_err());
     }
 
-    // #3257: a spec stored before `env_vars` and `patches` existed reads
-    // back without them, and a spec that carries them keeps each whole
-    // through a read and a write.
+    /// A spec written before the rename keeps its mounts under `patches`. It reads as
+    /// `attachments`, and the next write uses the new name.
     #[test]
-    fn stored_spec_with_env_vars_and_patches_round_trips() {
-        let spec = BoxSpec::for_session(None, SpecFlags::default());
+    fn store_reads_old_patches_field() {
+        let spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
+        let mut stored = toml::Table::try_from(&spec).unwrap();
+        let rows: toml::Table =
+            toml::from_str(r#"patches = [{ dest = "a", source = "/s" }]"#).unwrap();
+        stored.extend(rows.clone());
+        let read: BoxSpec = stored.try_into().unwrap();
+        assert_eq!(
+            read.kept_keys.get("attachments"),
+            Some(&StoredExport(rows["patches"].clone()))
+        );
+        let written = toml::Table::try_from(&read).unwrap();
+        assert!(written.contains_key("attachments") && !written.contains_key("patches"));
+    }
+
+    #[test]
+    fn stored_spec_with_env_vars_and_attachments_round_trips() {
+        let spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         let old = toml::Table::try_from(&spec).unwrap();
-        assert!(!old.contains_key("env_vars") && !old.contains_key("patches"));
+        assert!(!old.contains_key("env_vars") && !old.contains_key("attachments"));
         let read: BoxSpec = old.clone().try_into().unwrap();
         assert!(!read.kept_keys.contains_key("env_vars"));
-        assert!(!read.kept_keys.contains_key("patches"));
+        assert!(!read.kept_keys.contains_key("attachments"));
 
         let mut stored = old;
         let extra: toml::Table = toml::from_str(
             r#"
             env_vars = { EDITOR = "hx", HOME_DIR = { inherit = "HOME", default = "/root" } }
-            patches = [{ package = "git", file = "fix.patch" }]
+            attachments = [{ package = "git", file = "fix.patch" }]
             "#,
         )
         .unwrap();
@@ -1649,14 +1713,13 @@ mod tests {
             Some(&StoredExport(extra["env_vars"].clone()))
         );
         assert_eq!(
-            read.kept_keys.get("patches"),
-            Some(&StoredExport(extra["patches"].clone()))
+            read.kept_keys.get("attachments"),
+            Some(&StoredExport(extra["attachments"].clone()))
         );
         let written = toml::Table::try_from(&read).unwrap();
         assert_eq!(written, stored, "a read and a write keep the stored spec");
     }
 
-    /// A value that fits `shape`, for a key the stored spec does not set.
     fn sample(shape: KeyShape) -> toml::Value {
         match shape {
             KeyShape::Str => "corp".into(),
@@ -1672,12 +1735,9 @@ mod tests {
         }
     }
 
-    // A stored spec that carries every key the schema of a spec names reads
-    // back, so a box whose spec a newer client wrote can resume. A read and
-    // a write keep each key the typed spec does not read.
     #[test]
     fn stored_spec_with_every_expansion_key_reads_back() {
-        let spec = BoxSpec::for_session(None, SpecFlags::default());
+        let spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         let mut stored = toml::Table::try_from(&spec).unwrap();
         for (section, shape) in SECTIONS {
             let KeyShape::Keys(keys) = shape else {
@@ -1689,10 +1749,8 @@ mod tests {
                 .as_table_mut()
                 .unwrap();
             for (key, shape) in *keys {
-                // A stored spec never carries a flat egress key. The test
-                // below checks that a read refuses one. Nor does it carry
-                // `uses`: min resolves it into `egress` before the create
-                // (gominimal/arch#209).
+                // A stored spec never carries a flat egress key, or `uses`: min resolves it into
+                // `egress` before the create.
                 if *section == "network"
                     && (*key == "uses"
                         || crate::network::FLAT_EGRESS_KEYS
@@ -1708,9 +1766,7 @@ mod tests {
                     .or_insert_with(|| sample(*shape));
             }
         }
-        // The keys a stored spec keeps that the schema of a spec no longer
-        // names (#4038): a spec stored before then still reads back, so its
-        // box can resume.
+        // Keys the typed spec does not read, kept as written.
         let mut set = |path: &[&str], value: toml::Value| {
             let (last, sections) = path.split_last().unwrap();
             let mut table = &mut stored;
@@ -1738,8 +1794,7 @@ mod tests {
                 true.into(),
             )])),
         );
-        // The typed keys that `for_session` leaves out, in a shape that
-        // the typed spec reads.
+        // The typed keys the session spec leaves unset, in a shape the typed spec reads.
         set(
             &["execution", "exec"],
             vec![toml::Value::from("make")].into(),
@@ -1769,17 +1824,14 @@ mod tests {
         let again: BoxSpec = written.try_into().unwrap();
         assert_eq!(again, read);
 
-        // The stored spec also reads back from its text.
         let text = toml::to_string(&stored).unwrap();
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), read);
 
-        // A duration string is a timeout that the schema allows.
         let mut duration = stored.clone();
         duration["execution"]["timeout"] = "2m".into();
         let read: BoxSpec = duration.try_into().unwrap();
         assert_eq!(read.timeout, Some(120));
 
-        // A flat egress key is refused, and the error names its nested key.
         for (flat, nested) in crate::network::FLAT_EGRESS_KEYS {
             let mut legacy = stored.clone();
             legacy["network"].as_table_mut().unwrap().insert(
@@ -1793,9 +1845,8 @@ mod tests {
             );
         }
 
-        // A key that no schema of a spec names is still refused. The
-        // `[network]` table flattens the policy in, so it does not refuse
-        // a key, as before.
+        // A key that no schema of a spec names is refused. `[network]` is left out because it
+        // flattens the policy in, so the table does not refuse a key.
         for section in ["box", "io", "execution", "install"] {
             let mut unknown = stored.clone();
             unknown[section]
@@ -1810,8 +1861,6 @@ mod tests {
         }
     }
 
-    // BOX-068: the first spec comes from the `[session]` table or a task,
-    // with the flags as the last layer.
     #[test]
     fn spec_v0_from_session_table_task_and_flags() {
         let file: crate::File = toml::from_str(
@@ -1829,17 +1878,17 @@ mod tests {
             "#,
         )
         .unwrap();
-        let policy = boxes::BoxPolicy {
-            egress: Some(boxes::EgressPolicy::deny_all()),
+        let policy = boxtypes::network::BoxPolicy {
+            egress: Some(boxtypes::EgressPolicy::deny_all()),
             ..Default::default()
         };
         let flags = SpecFlags {
-            network: boxes::NetworkMode::OwnIp,
+            network: boxtypes::NetworkMode::OwnIp,
             policy: policy.clone(),
             hooks_enabled: false,
         };
 
-        let session = BoxSpec::for_session(file.session.as_ref(), flags.clone());
+        let session = session_spec(file.session.as_ref(), flags.clone());
         assert_eq!(
             session,
             BoxSpec {
@@ -1855,8 +1904,9 @@ mod tests {
                 hooks_enabled: false,
                 hooks_on_resume: false,
                 timeout: None,
+                state_key: None,
                 network: SpecNetwork {
-                    mode: boxes::NetworkMode::OwnIp,
+                    mode: boxtypes::NetworkMode::OwnIp,
                     policy: policy.clone(),
                     vpn_network_names: Vec::new(),
                 },
@@ -1868,12 +1918,12 @@ mod tests {
             }
         );
 
-        let empty = BoxSpec::for_session(None, SpecFlags::default());
+        let empty = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         assert!(empty.packages.is_empty());
-        assert_eq!(empty.network.mode, boxes::NetworkMode::default());
+        assert_eq!(empty.network.mode, boxtypes::NetworkMode::default());
         assert!(empty.hooks_enabled, "the default flags leave hooks on");
 
-        let lint = BoxSpec::for_task("lint", &file.tasks["lint"], flags.clone())
+        let lint = task_spec("lint", &file.tasks["lint"], flags.clone())
             .expect("a task that is not interactive has a spec");
         assert_eq!(lint.box_type, "task");
         assert_eq!(lint.entry, "lint");
@@ -1885,10 +1935,8 @@ mod tests {
         assert_eq!(lint.network.policy, policy);
 
         // The task type denies a terminal, so an interactive task has no spec.
-        assert_eq!(BoxSpec::for_task("tui", &file.tasks["tui"], flags), None);
+        assert_eq!(task_spec("tui", &file.tasks["tui"], flags), None);
 
-        // The spec writes the `box.toml` tables and the mode's spec word,
-        // and round-trips.
         let text = toml::to_string(&session).unwrap();
         let value: toml::Value = toml::from_str(&text).unwrap();
         assert_eq!(value["v"].as_integer(), Some(0), "{text}");
@@ -1912,11 +1960,11 @@ mod tests {
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), session);
 
         for (mode, word) in [
-            (boxes::NetworkMode::NoNet, "none"),
-            (boxes::NetworkMode::HostNet, "host_ip"),
-            (boxes::NetworkMode::OwnIp, "own_ip"),
+            (boxtypes::NetworkMode::NoNet, "none"),
+            (boxtypes::NetworkMode::HostNet, "host_ip"),
+            (boxtypes::NetworkMode::OwnIp, "own_ip"),
         ] {
-            let spec = BoxSpec::for_session(
+            let spec = session_spec(
                 None,
                 SpecFlags {
                     network: mode,
@@ -1930,42 +1978,25 @@ mod tests {
         }
     }
 
-    // T42: the spec carries what the box runs first, when its run is over,
-    // and whether it has a terminal, and a launch reads all three from it.
     #[test]
     fn spec_carries_entrypoint_lifetime_and_terminal_flag() {
         let task: crate::Task = toml::from_str(r#"exec = ["cargo", "test"]"#).unwrap();
-        let lint = BoxSpec::for_task("lint", &task, SpecFlags::default())
+        let lint = task_spec("lint", &task, SpecFlags::default())
             .expect("a task that is not interactive has a spec");
-        assert_eq!(
-            lint.entrypoint,
-            Entrypoint::Exec(vec![
-                "min".to_string(),
-                "task".to_string(),
-                "run".to_string(),
-                "lint".to_string()
-            ])
-        );
+        assert_eq!(lint.entrypoint, Entrypoint::Exec(vec!["lint".to_string()]));
         assert_eq!(lint.lifetime, Lifetime::UntilComplete);
         assert!(!lint.pty_enabled);
 
-        let session = BoxSpec::for_session(None, SpecFlags::default());
+        let session = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         assert_eq!(session.entrypoint, Entrypoint::Shell);
         assert_eq!(session.lifetime, Lifetime::UntilComplete);
         assert!(session.pty_enabled);
 
-        // The task's entrypoint writes as `execution.exec`, and the lifetime
-        // as `box.lifetime`.
         let text = toml::to_string(&lint).unwrap();
         let value: toml::Value = toml::from_str(&text).unwrap();
         assert_eq!(
             value["execution"]["exec"],
-            toml::Value::Array(vec![
-                "min".into(),
-                "task".into(),
-                "run".into(),
-                "lint".into()
-            ]),
+            toml::Value::Array(vec!["lint".into()]),
             "{text}"
         );
         assert_eq!(
@@ -1976,7 +2007,6 @@ mod tests {
         assert_eq!(value["io"]["pty_enabled"].as_bool(), Some(false), "{text}");
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), lint);
 
-        // A shell entrypoint leaves the key out, and reads back as the shell.
         let mut until_stopped = session.clone();
         until_stopped.lifetime = Lifetime::UntilStopped;
         let text = toml::to_string(&until_stopped).unwrap();
@@ -1989,19 +2019,24 @@ mod tests {
         );
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), until_stopped);
 
-        // A v0 spec stored before `[execution]` and `box.lifetime` existed
-        // reads with the entrypoint its type implies and `until_complete`,
-        // so a resume starts the same program.
-        for spec in [&session, &lint] {
+        for (spec, entrypoint) in [
+            (&session, Entrypoint::Shell),
+            (&lint, Entrypoint::Unstartable),
+        ] {
             let mut value: toml::Value = toml::from_str(&toml::to_string(spec).unwrap()).unwrap();
             value.as_table_mut().unwrap().remove("execution");
             value["box"].as_table_mut().unwrap().remove("lifetime");
             let text = toml::to_string(&value).unwrap();
-            assert_eq!(&toml::from_str::<BoxSpec>(&text).unwrap(), spec, "{text}");
+            let mut expected = spec.clone();
+            expected.entrypoint = entrypoint;
+            assert_eq!(
+                toml::from_str::<BoxSpec>(&text).unwrap(),
+                expected,
+                "{text}"
+            );
         }
 
-        // An `[execution]` key that no schema of a spec names is refused,
-        // as in every other table. `restart` is a schema key, so it is kept.
+        // A key that no schema of a spec names is refused.
         let mut value: toml::Value = toml::from_str(&toml::to_string(&lint).unwrap()).unwrap();
         value["execution"]
             .as_table_mut()
@@ -2011,10 +2046,6 @@ mod tests {
         assert!(refused.to_string().contains("retries"), "{refused}");
     }
 
-    // #4036: a task box's spec carries `[tasks.x]`'s `exec_enabled`, flat
-    // or under `[io]`, as `io.exec_enabled`, for minimald's exec gate. A
-    // task that sets neither carries none. A task has no ranking, so when
-    // the two forms disagree the gate fails closed.
     #[test]
     fn task_spec_carries_exec_enabled_and_fails_closed_on_a_tie() {
         let file: crate::File = toml::from_str(
@@ -2048,7 +2079,7 @@ mod tests {
             ("plain", None),
             ("both", Some(false)),
         ] {
-            let spec = BoxSpec::for_task(task, &file.tasks[task], SpecFlags::default()).unwrap();
+            let spec = task_spec(task, &file.tasks[task], SpecFlags::default()).unwrap();
             assert_eq!(
                 spec.kept_keys
                     .get("io.exec_enabled")
@@ -2056,7 +2087,6 @@ mod tests {
                 stored,
                 "{task}"
             );
-            // The stored form is the `[io]` key minimald reads.
             let value: toml::Value = toml::from_str(&toml::to_string(&spec).unwrap()).unwrap();
             assert_eq!(
                 value
@@ -2069,8 +2099,6 @@ mod tests {
         }
     }
 
-    // BOX-028: an entry that sets `hooks_on_resume = true` carries the key
-    // in its spec, as `execution.hooks_on_resume`.
     #[test]
     fn spec_carries_hooks_on_resume() {
         let file: crate::File = toml::from_str(
@@ -2088,15 +2116,14 @@ mod tests {
         )
         .unwrap();
 
-        let session = BoxSpec::for_session(file.session.as_ref(), SpecFlags::default());
+        let session = session_spec(file.session.as_ref(), SpecFlags::default());
         assert!(session.hooks_on_resume);
-        let lint = BoxSpec::for_task("lint", &file.tasks["lint"], SpecFlags::default()).unwrap();
+        let lint = task_spec("lint", &file.tasks["lint"], SpecFlags::default()).unwrap();
         assert!(lint.hooks_on_resume);
-        let plain = BoxSpec::for_task("plain", &file.tasks["plain"], SpecFlags::default()).unwrap();
+        let plain = task_spec("plain", &file.tasks["plain"], SpecFlags::default()).unwrap();
         assert!(!plain.hooks_on_resume);
-        assert!(!BoxSpec::for_session(None, SpecFlags::default()).hooks_on_resume);
+        assert!(!BoxSpec::from_entry(EntrySource::default(), SpecFlags::default()).hooks_on_resume);
 
-        // The key writes as `execution.hooks_on_resume` and reads back.
         for spec in [&session, &lint] {
             let text = toml::to_string(spec).unwrap();
             let value: toml::Value = toml::from_str(&text).unwrap();
@@ -2108,8 +2135,6 @@ mod tests {
             assert_eq!(&toml::from_str::<BoxSpec>(&text).unwrap(), spec, "{text}");
         }
 
-        // A spec that does not set it leaves the key out, so the bytes of a
-        // spec stored before the key existed stay the same and read as unset.
         let text = toml::to_string(&plain).unwrap();
         let value: toml::Value = toml::from_str(&text).unwrap();
         assert!(
@@ -2120,8 +2145,6 @@ mod tests {
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), plain);
     }
 
-    // BOX-049: an entry's `timeout` reaches its spec in whole seconds, as
-    // `execution.timeout`. No timeout, or a zero one, leaves the key out.
     #[test]
     fn spec_carries_timeout_under_execution() {
         let file: crate::File = toml::from_str(
@@ -2143,9 +2166,9 @@ mod tests {
         )
         .unwrap();
 
-        let session = BoxSpec::for_session(file.session.as_ref(), SpecFlags::default());
+        let session = session_spec(file.session.as_ref(), SpecFlags::default());
         assert_eq!(session.timeout, Some(8 * 3600));
-        let lint = BoxSpec::for_task("lint", &file.tasks["lint"], SpecFlags::default()).unwrap();
+        let lint = task_spec("lint", &file.tasks["lint"], SpecFlags::default()).unwrap();
         assert_eq!(lint.timeout, Some(90));
         for spec in [&session, &lint] {
             let text = toml::to_string(spec).unwrap();
@@ -2160,7 +2183,7 @@ mod tests {
         }
 
         for name in ["zero", "plain"] {
-            let spec = BoxSpec::for_task(name, &file.tasks[name], SpecFlags::default()).unwrap();
+            let spec = task_spec(name, &file.tasks[name], SpecFlags::default()).unwrap();
             assert_eq!(spec.timeout, None, "{name}");
             let text = toml::to_string(&spec).unwrap();
             let value: toml::Value = toml::from_str(&text).unwrap();
@@ -2168,25 +2191,22 @@ mod tests {
             assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), spec);
         }
         assert_eq!(
-            BoxSpec::for_session(None, SpecFlags::default()).timeout,
+            BoxSpec::from_entry(EntrySource::default(), SpecFlags::default()).timeout,
             None
         );
     }
 
-    // BOX-163: a box takes the spec's `[box] name`, else the entry's name.
     #[test]
     fn spec_names_box_from_box_name_else_entry() {
         let task: crate::Task = toml::from_str(r#"exec = ["cargo", "test"]"#).unwrap();
-        let mut spec = BoxSpec::for_task("lint", &task, SpecFlags::default())
+        let mut spec = task_spec("lint", &task, SpecFlags::default())
             .expect("a task that is not interactive has a spec");
         assert_eq!(spec.name, None, "the interim builder sets no name");
         assert_eq!(spec.box_name(), "lint", "no `[box] name`: the entry's name");
 
-        let session = BoxSpec::for_session(None, SpecFlags::default());
+        let session = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         assert_eq!(session.box_name(), DEFAULT_SESSION_ENTRY);
 
-        // An unset name is left out of the bytes, so a v0 spec stored
-        // before the key existed reads back the same.
         let text = toml::to_string(&spec).unwrap();
         let value: toml::Value = toml::from_str(&text).unwrap();
         assert!(value["box"].get("name").is_none(), "{text}");
@@ -2201,10 +2221,6 @@ mod tests {
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), spec);
     }
 
-    // BCLI-029: a session entry's spec takes its lifetime from the
-    // expansion, so `until_stopped` reaches the stored spec, and an entry
-    // BOX-203: a session entry's `[[file_exports]]` items, its own and the
-    // ones `[defaults]` declares, reach the stored spec as written.
     #[test]
     fn for_session_entry_stores_file_exports() {
         let file = r#"
@@ -2220,8 +2236,7 @@ mod tests {
             [sessions.plain]
         "#;
         let dev = expand_in(file, "dev").expect("dev expands");
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
         let paths: Vec<_> = spec
             .file_exports
             .as_ref()
@@ -2233,7 +2248,6 @@ mod tests {
         assert!(paths.contains(&"notes.md"), "{paths:?}");
         assert!(paths.contains(&"shared.txt"), "{paths:?}");
 
-        // The stored bytes carry the list as the top-level `file_exports`.
         let stored = toml::Table::try_from(&spec).unwrap();
         assert_eq!(
             stored["file_exports"].as_array().map(Vec::len),
@@ -2241,11 +2255,10 @@ mod tests {
             "{stored:?}"
         );
 
-        // An entry with no exports stores no list.
         let plain = expand_in(file, "plain").expect("plain expands");
         let mut plain_spec = plain.spec.clone();
         plain_spec.remove("file_exports");
-        let spec = BoxSpec::for_session_entry(
+        let spec = entry_spec(
             "plain",
             &plain_spec,
             &plain.report,
@@ -2255,8 +2268,6 @@ mod tests {
         assert_eq!(spec.file_exports, None);
     }
 
-    // BOX-203: a task's `[[file_exports]]` items reach its stored spec, and
-    // a task with none stores no list.
     #[test]
     fn for_task_stores_file_exports() {
         let file: crate::File = toml::from_str(
@@ -2272,18 +2283,17 @@ mod tests {
             "#,
         )
         .unwrap();
-        let build = BoxSpec::for_task("build", &file.tasks["build"], SpecFlags::default()).unwrap();
+        let build = task_spec("build", &file.tasks["build"], SpecFlags::default()).unwrap();
         let exports = build.file_exports.as_ref().expect("the spec stores them");
         assert_eq!(exports.len(), 1, "{exports:?}");
         assert_eq!(
             crate::expand::file_export_path(&exports[0].0),
             Some("dist/out.txt")
         );
-        let plain = BoxSpec::for_task("plain", &file.tasks["plain"], SpecFlags::default()).unwrap();
+        let plain = task_spec("plain", &file.tasks["plain"], SpecFlags::default()).unwrap();
         assert_eq!(plain.file_exports, None);
     }
 
-    // that sets none keeps `until_complete`.
     #[test]
     fn box_spec_takes_lifetime_from_expansion() {
         let file = r#"
@@ -2297,12 +2307,11 @@ mod tests {
             packages = ["ripgrep"]
         "#;
         let dev = expand_in(file, "dev").expect("dev expands");
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
         assert_eq!(spec.lifetime, Lifetime::UntilStopped, "{:?}", dev.spec);
         assert_eq!(spec.entry, "dev");
         assert_eq!(spec.packages, vec!["git".to_string()]);
-        assert_eq!(spec.box_type, boxes::SESSION_BOX_TYPE);
+        assert_eq!(spec.box_type, boxtypes::SESSION_BOX_TYPE);
         assert!(spec.pty_enabled);
         let text = toml::to_string(&spec).unwrap();
         let value: toml::Value = toml::from_str(&text).unwrap();
@@ -2313,7 +2322,7 @@ mod tests {
         );
 
         let plain = expand_in(file, "plain").expect("plain expands");
-        let spec = BoxSpec::for_session_entry(
+        let spec = entry_spec(
             "plain",
             &plain.spec,
             &plain.report,
@@ -2323,9 +2332,8 @@ mod tests {
         assert_eq!(spec.lifetime, Lifetime::UntilComplete, "{:?}", plain.spec);
         assert_eq!(spec.packages, vec!["ripgrep".to_string()]);
 
-        // The flat key reads the same as the `box` table's.
         let flat: toml::Table = toml::from_str(r#"lifetime = "until_stopped""#).unwrap();
-        let spec = BoxSpec::for_session_entry(
+        let spec = entry_spec(
             "dev",
             &flat,
             &ExpansionReport::default(),
@@ -2333,29 +2341,8 @@ mod tests {
             SpecFlags::default(),
         );
         assert_eq!(spec.lifetime, Lifetime::UntilStopped);
-
-        // A task and a `[session]` table are not expanded, so no check
-        // refuses their lifetime. Their spec keeps `until_complete`.
-        let file: crate::File = toml::from_str(
-            r#"
-            [session]
-            lifetime = "until_stopped"
-
-            [tasks.lint]
-            exec = ["true"]
-            lifetime = "until_stopped"
-            "#,
-        )
-        .unwrap();
-        let session = BoxSpec::for_session(file.session.as_ref(), SpecFlags::default());
-        assert_eq!(session.lifetime, Lifetime::UntilComplete);
-        let lint = BoxSpec::for_task("lint", &file.tasks["lint"], SpecFlags::default()).unwrap();
-        assert_eq!(lint.lifetime, Lifetime::UntilComplete);
     }
 
-    // BCLI-029: within one type chain, a derived type's `[box] lifetime`
-    // beats the flat `lifetime` of the type it extends. Both are type
-    // defaults, so the type's position in the chain breaks the tie.
     #[test]
     fn box_spec_takes_lifetime_from_expansion_derived_type_wins() {
         let file = r#"
@@ -2372,13 +2359,10 @@ mod tests {
         "#;
         let (dev, chain) = expand_typed(file, "dev");
         assert_eq!(chain, ["session", "a", "b"]);
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &chain, SpecFlags::default());
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &chain, SpecFlags::default());
         assert_eq!(spec.lifetime, Lifetime::UntilStopped, "{:?}", dev.spec);
     }
 
-    // BCLI-029: the entry's `[box] lifetime` beats a flat `lifetime` that
-    // a default sets. The later layer wins, whichever form each one uses.
     #[test]
     fn box_spec_takes_lifetime_from_expansion_later_layer_wins() {
         let file = r#"
@@ -2389,12 +2373,9 @@ mod tests {
             lifetime = "until_stopped"
         "#;
         let dev = expand_in(file, "dev").expect("dev expands");
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
         assert_eq!(spec.lifetime, Lifetime::UntilStopped, "{:?}", dev.spec);
 
-        // The other way round: the entry's flat key beats a default's
-        // `[box]` key.
         let file = r#"
             [defaults.session.box]
             lifetime = "until_stopped"
@@ -2403,13 +2384,10 @@ mod tests {
             lifetime = "until_complete"
         "#;
         let dev = expand_in(file, "dev").expect("dev expands");
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
         assert_eq!(spec.lifetime, Lifetime::UntilComplete, "{:?}", dev.spec);
     }
 
-    // BCLI-029: the stored packages union the `packages` of every layer,
-    // in layer order, once each.
     #[test]
     fn box_spec_takes_lifetime_from_expansion_unions_packages() {
         let file = r#"
@@ -2420,14 +2398,10 @@ mod tests {
             packages = ["b", "a"]
         "#;
         let dev = expand_in(file, "dev").expect("dev expands");
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
         assert_eq!(spec.packages, ["a", "c", "b"], "{:?}", dev.spec);
     }
 
-    // BCLI-029: the expansion refuses a lifetime that is not one of the
-    // accepted values, flat or under `[box]`, so no box silently stores
-    // `until_complete` for a typo.
     #[test]
     fn box_spec_takes_lifetime_from_expansion_refuses_unknown_value() {
         for (file, key) in [
@@ -2488,7 +2462,6 @@ mod tests {
         (expansion, chain)
     }
 
-    /// Expands the entry `name` of `file`, with the file's `[defaults]`.
     fn expand_in(file: &str, name: &str) -> Result<crate::expand::Expansion, crate::Error> {
         let entries = crate::entry::read_entries(file.as_bytes()).expect("entries read");
         let entry = entries
@@ -2509,10 +2482,6 @@ mod tests {
         crate::expand::expand(entry, &layers)
     }
 
-    // BCLI-024: an entry's `network.vpn_network_names` reach the typed spec
-    // and its stored bytes, on a session entry and on a task. A stored spec
-    // reads the list back into the typed field, and an entry that sets none
-    // stores no key.
     #[test]
     fn spec_keeps_vpn_network_names() {
         let file = r#"
@@ -2522,8 +2491,7 @@ mod tests {
             [sessions.plain]
         "#;
         let dev = expand_in(file, "dev").expect("dev expands");
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
         assert_eq!(spec.network.vpn_network_names, ["corp", "lab"]);
 
         let stored = toml::Table::try_from(&spec).unwrap();
@@ -2537,7 +2505,7 @@ mod tests {
         assert!(read.kept_keys.is_empty(), "{:?}", read.kept_keys);
 
         let plain = expand_in(file, "plain").expect("plain expands");
-        let spec = BoxSpec::for_session_entry(
+        let spec = entry_spec(
             "plain",
             &plain.spec,
             &plain.report,
@@ -2551,8 +2519,6 @@ mod tests {
             "{stored:?}"
         );
 
-        // A hand-edited stored spec with another shape still reads: the
-        // string items of a list are kept, and any other value is no names.
         let mut odd = toml::Table::try_from(&spec).unwrap();
         odd["network"].as_table_mut().unwrap().insert(
             "vpn_network_names".to_owned(),
@@ -2574,14 +2540,10 @@ mod tests {
             "#,
         )
         .unwrap();
-        let build =
-            BoxSpec::for_task("build", &task_file.tasks["build"], SpecFlags::default()).unwrap();
+        let build = task_spec("build", &task_file.tasks["build"], SpecFlags::default()).unwrap();
         assert_eq!(build.network.vpn_network_names, ["corp"]);
     }
 
-    // BOX-076: every Box Spec section expands with its keys, and
-    // `[network]` takes the nested `egress.*` shape. The flat egress keys
-    // of BOX-157 are accepted, and canonicalisation nests them.
     #[test]
     fn sections_follow_box_toml_with_nested_egress() {
         let file = r#"
@@ -2651,7 +2613,7 @@ mod tests {
         }
 
         let mut lint = expand_in(file, "lint").expect("a flat egress key is accepted");
-        crate::network::canonicalize(&mut lint.spec).expect("canonicalises");
+        crate::network::canonicalize_at(&mut lint.spec, "0.8.0").expect("canonicalises");
         let net = lint.spec["network"].as_table().expect("a table");
         assert!(!net.contains_key("egress_allow_dns"), "{net:?}");
         assert_eq!(
@@ -2660,8 +2622,6 @@ mod tests {
         );
     }
 
-    // BOX-076: an unknown key or a value of the wrong shape, at any depth
-    // of a section, fails with exit 3 and names the key.
     #[test]
     fn unknown_key_or_shape_exit3() {
         let cases = [
@@ -2745,8 +2705,6 @@ mod tests {
         }
     }
 
-    // BOX-076, BEP-037: a project's client sections stay out of the
-    // expanded spec, and each one gets one warning that names it.
     #[test]
     fn project_secret_store_and_file_rules_left_out_of_spec_with_warning() {
         let file = r#"
@@ -2779,15 +2737,12 @@ mod tests {
                  loadout-file-rules, so the table is ignored. Put the rules in your own \
                  config.toml instead. Run `min dirs` to find that file."
                     .to_owned(),
-                boxes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned(),
+                boxtypes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned(),
             ],
             "one warning per section, each naming it"
         );
     }
 
-    // BOX-085: an entry's `[params]` is a key of the architecture's
-    // `box.toml` that no box reads yet, so the expansion refuses it as not
-    // supported yet in every layer, whatever its shape (#4038).
     #[test]
     fn entry_params_refused_exit3() {
         for (file, layer) in [
@@ -2813,20 +2768,15 @@ mod tests {
         }
     }
 
-    // BOX-001, BOX-059: the spec of a session entry whose project Box Type
-    // extends `session` names that type in `box.type` and its built-in root
-    // in `type.root`, and reads back the same. The projection names the
-    // same type and root. An entry of the built-in type writes no `[type]`.
     #[test]
     fn spec_names_project_box_type_and_root() {
         let file = "[box_types.netsess]\nextends = \"session\"\n\n\
                     [boxes.net]\ntype = \"netsess\"\n\n[sessions.dev]\n";
         let (net, chain) = expand_typed(file, "net");
-        let spec =
-            BoxSpec::for_session_entry("net", &net.spec, &net.report, &chain, SpecFlags::default());
+        let spec = entry_spec("net", &net.spec, &net.report, &chain, SpecFlags::default());
         assert_eq!(spec.box_type, "netsess");
-        assert_eq!(spec.type_root.as_deref(), Some(boxes::SESSION_BOX_TYPE));
-        assert_eq!(spec.root(), boxes::SESSION_BOX_TYPE);
+        assert_eq!(spec.type_root.as_deref(), Some(boxtypes::SESSION_BOX_TYPE));
+        assert_eq!(spec.root(), boxtypes::SESSION_BOX_TYPE);
         assert_eq!(spec.entrypoint, Entrypoint::Shell);
         let stored = toml::Table::try_from(&spec).unwrap();
         assert_eq!(
@@ -2841,34 +2791,287 @@ mod tests {
         );
         let text = toml::to_string(&spec).unwrap();
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), spec);
-        let facts = crate::projection::TypeFacts::of_spec(&stored, boxes::SESSION_BOX_TYPE)
-            .expect("the spec names its root");
+        let facts =
+            crate::projection::TypeFacts::of_spec(&stored).expect("the spec names its root");
         assert_eq!(facts.name, "netsess");
         assert_eq!(facts.root, "session");
 
         let dev = expand_in(file, "dev").expect("dev expands");
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
-        assert_eq!(spec.box_type, boxes::SESSION_BOX_TYPE);
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        assert_eq!(spec.box_type, boxtypes::SESSION_BOX_TYPE);
         assert_eq!(spec.type_root, None);
         let stored = toml::Table::try_from(&spec).unwrap();
         assert!(stored.get("type").is_none(), "{stored:?}");
 
-        // A task spec takes its entry's project type the same way, and a
-        // stored task spec with no `execution` implies the task's
-        // entrypoint from its root.
         let file: crate::File = toml::from_str("[tasks.check]\nexec = [\"true\"]\n").unwrap();
-        let mut task =
-            BoxSpec::for_task("check", &file.tasks["check"], SpecFlags::default()).unwrap();
+        let mut task = task_spec("check", &file.tasks["check"], SpecFlags::default()).unwrap();
         let mut expanded = toml::Table::new();
         expanded.insert("type".to_owned(), toml::Value::String("ci".to_owned()));
-        task.take_entry_type(&expanded);
+        task.take_entry_type_in(&expanded, &[]);
         assert_eq!(task.box_type, "ci");
-        assert_eq!(task.root(), boxes::TASK_BOX_TYPE);
+        assert_eq!(task.root(), boxtypes::TASK_BOX_TYPE);
         let mut stored = toml::Table::try_from(&task).unwrap();
         stored.remove("execution");
         let read: BoxSpec = stored.try_into().unwrap();
-        assert_eq!(read.entrypoint, Entrypoint::for_task("check"));
-        assert_eq!(read.type_root.as_deref(), Some(boxes::TASK_BOX_TYPE));
+        assert_eq!(read.entrypoint, Entrypoint::Unstartable);
+        assert_eq!(read.type_root.as_deref(), Some(boxtypes::TASK_BOX_TYPE));
+        let written = toml::Table::try_from(&read).unwrap();
+        assert!(written.get("execution").is_none(), "{written:?}");
+        let again: BoxSpec = written.try_into().unwrap();
+        assert_eq!(again, read);
+
+        let mut stored = toml::Table::try_from(&spec).unwrap();
+        stored.remove("execution");
+        let read: BoxSpec = stored.try_into().unwrap();
+        assert_eq!(read.entrypoint, Entrypoint::Shell);
+    }
+
+    fn typed_expansion(box_type: &str) -> toml::Table {
+        toml::Table::from_iter([("type".to_owned(), toml::Value::String(box_type.to_owned()))])
+    }
+
+    #[test]
+    fn typeless_entry_spec_names_box_type_and_root() {
+        let report = crate::expand::ExpansionReport::default();
+        let chain = [boxtypes::UNTYPED_BOX_TYPE.to_owned()];
+        let spec = entry_spec(
+            "bare",
+            &typed_expansion(boxtypes::UNTYPED_BOX_TYPE),
+            &report,
+            &chain,
+            SpecFlags::default(),
+        );
+        assert_eq!(spec.box_type, boxtypes::UNTYPED_BOX_TYPE);
+        assert_eq!(spec.type_root, None);
+        assert_eq!(spec.root(), boxtypes::UNTYPED_BOX_TYPE);
+        let stored = toml::Table::try_from(&spec).unwrap();
+        assert_eq!(stored["box"]["type"].as_str(), Some("box"), "{stored:?}");
+        assert!(stored.get("type").is_none(), "{stored:?}");
+        let text = toml::to_string(&spec).unwrap();
+        assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), spec);
+        // A stored spec that names no type reads as the type `box`.
+        let mut untyped = stored.clone();
+        untyped["box"].as_table_mut().unwrap().remove("type");
+        assert_eq!(untyped.clone().try_into::<BoxSpec>().unwrap(), spec);
+        // So does a stored spec with no `box` table.
+        untyped.remove("box");
+        let read = untyped.try_into::<BoxSpec>().unwrap();
+        assert_eq!(read.box_type, boxtypes::UNTYPED_BOX_TYPE);
+        let facts =
+            crate::projection::TypeFacts::of_spec(&stored).expect("the spec names its root");
+        assert_eq!(facts.name, "box");
+        assert_eq!(facts.root, "box");
+        assert_eq!(facts.source, crate::projection::TypeSource::Builtin);
+
+        let file: crate::File = toml::from_str("[tasks.check]\nexec = [\"true\"]\n").unwrap();
+        let mut task = task_spec("check", &file.tasks["check"], SpecFlags::default()).unwrap();
+        task.take_entry_type_in(&typed_expansion(boxtypes::UNTYPED_BOX_TYPE), &chain);
+        assert_eq!(task.box_type, boxtypes::UNTYPED_BOX_TYPE);
+        assert_eq!(task.type_root, None);
+    }
+
+    #[test]
+    fn project_type_extending_box_stores_box_root() {
+        let report = crate::expand::ExpansionReport::default();
+        let chain = [boxtypes::UNTYPED_BOX_TYPE.to_owned(), "shell".to_owned()];
+        let spec = entry_spec(
+            "dev",
+            &typed_expansion("shell"),
+            &report,
+            &chain,
+            SpecFlags::default(),
+        );
+        assert_eq!(spec.box_type, "shell");
+        assert_eq!(spec.type_root.as_deref(), Some(boxtypes::UNTYPED_BOX_TYPE));
+        let stored = toml::Table::try_from(&spec).unwrap();
+        assert_eq!(stored["type"]["root"].as_str(), Some("box"), "{stored:?}");
+        let facts =
+            crate::projection::TypeFacts::of_spec(&stored).expect("the spec names its root");
+        assert_eq!(facts.root, "box");
+        assert_eq!(facts.source, crate::projection::TypeSource::Project);
+
+        let file: crate::File = toml::from_str("[tasks.check]\nexec = [\"true\"]\n").unwrap();
+        let mut task = task_spec("check", &file.tasks["check"], SpecFlags::default()).unwrap();
+        task.take_entry_type_in(&typed_expansion("shell"), &chain);
+        assert_eq!(task.box_type, "shell");
+        assert_eq!(task.root(), boxtypes::UNTYPED_BOX_TYPE);
+    }
+
+    #[test]
+    fn create_verb_mismatch_order() {
+        let a = |pty_enabled, runs_command, lifetime| VerbAttributes {
+            pty_enabled,
+            runs_command,
+            lifetime,
+        };
+        let (done, stopped) = (Lifetime::UntilComplete, Lifetime::UntilStopped);
+        for (verb, attributes, expected) in [
+            (
+                CreateVerb::Start,
+                a(Some(false), true, done),
+                Some(VerbMismatch::RunCommand),
+            ),
+            (
+                CreateVerb::Start,
+                a(Some(false), false, done),
+                Some(VerbMismatch::NoTerminal),
+            ),
+            (CreateVerb::Start, a(Some(true), false, stopped), None),
+            (CreateVerb::Start, a(None, false, done), None),
+            (CreateVerb::Start, a(Some(true), true, done), None),
+            (CreateVerb::Start, a(Some(true), true, stopped), None),
+            (
+                CreateVerb::Start,
+                a(None, true, done),
+                Some(VerbMismatch::RunCommand),
+            ),
+            (
+                CreateVerb::Run,
+                a(Some(true), true, done),
+                Some(VerbMismatch::Terminal),
+            ),
+            (
+                CreateVerb::Run,
+                a(Some(true), false, stopped),
+                Some(VerbMismatch::Terminal),
+            ),
+            (
+                CreateVerb::Run,
+                a(Some(false), false, stopped),
+                Some(VerbMismatch::NoRunCommand),
+            ),
+            (
+                CreateVerb::Run,
+                a(Some(false), true, stopped),
+                Some(VerbMismatch::UntilStopped),
+            ),
+            (CreateVerb::Run, a(Some(false), true, done), None),
+            (CreateVerb::Run, a(None, true, done), None),
+        ] {
+            assert_eq!(
+                verb.mismatch(&attributes),
+                expected,
+                "{verb:?} {attributes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_entry_puts_a_run_command_on_a_terminal_only_when_asked() {
+        let argv = vec!["bash".to_owned(), "--noprofile".to_owned(), "-l".to_owned()];
+        let built = |run: Option<Vec<String>>, terminal| {
+            let spec = BoxSpec::from_entry(
+                EntrySource {
+                    entry: "dev",
+                    run,
+                    terminal,
+                    ..EntrySource::default()
+                },
+                SpecFlags::default(),
+            );
+            (spec.pty_enabled, spec.entrypoint)
+        };
+        assert_eq!(
+            built(Some(argv.clone()), true),
+            (true, Entrypoint::Exec(argv.clone()))
+        );
+        assert_eq!(
+            built(Some(argv.clone()), false),
+            (false, Entrypoint::Exec(argv))
+        );
+        assert_eq!(built(None, true), (true, Entrypoint::Shell));
+        assert_eq!(built(None, false), (true, Entrypoint::Shell));
+        assert!(!EntrySource::default().terminal);
+    }
+
+    /// A `minimal.toml` holding `body`, loaded by the real load.
+    fn load_dir(body: &str) -> Result<crate::File, crate::Error> {
+        let dir = tempfile::tempdir().expect("a project dir");
+        std::fs::write(dir.path().join(crate::MFILE_NAME), body).expect("write minimal.toml");
+        crate::File::from_dir(dir.path())
+    }
+
+    // `[defaults.session]` merges into every session entry,
+    // so its `network` takes each key of an entry's `[network]`. Each one
+    // loads, and the table stays raw for the expansion to read.
+    #[test]
+    fn defaults_session_network_takes_every_entry_network_key() {
+        for (key, shape) in NETWORK_KEYS {
+            // The load reads these two values into the types the box reads,
+            // so each takes a word the box knows. Every other key takes a
+            // value that fits its shape.
+            let value = match *key {
+                "quic443" => toml::Value::from("block"),
+                "bep" => toml::Value::Table(toml::from_str("steering = \"dns\"").unwrap()),
+                _ => sample(*shape),
+            };
+            let network = toml::Table::from_iter([((*key).to_owned(), value)]);
+            let session = toml::Table::from_iter([("network".to_owned(), network.into())]);
+            let defaults = toml::Table::from_iter([("session".to_owned(), session.into())]);
+            let doc = toml::Table::from_iter([("defaults".to_owned(), defaults.into())]);
+            let body = toml::to_string(&doc).expect("the file writes");
+            let file = load_dir(&body).unwrap_or_else(|e| panic!("{body}: {e}"));
+            let session = file.session.unwrap_or_else(|| panic!("{body}: no session"));
+            let network = session.extra.get("network").and_then(toml::Value::as_table);
+            assert!(
+                network.is_some_and(|network| network.contains_key(*key)),
+                "{body}: {network:?}"
+            );
+        }
+    }
+
+    // The load refuses a `[defaults.session]` network key
+    // that is not a `[network]` key, or a value of the wrong shape, with the
+    // error the expansion gives for the same table. A `quic443` value that
+    // the box cannot read is refused at load too.
+    #[test]
+    fn defaults_session_network_unknown_key_is_refused() {
+        for body in [
+            "[defaults.session.network]\nbogus = 1\n",
+            "[defaults.session.network.egress]\ndeny = [\"x\"]\n",
+            "[defaults.session]\nnetwork = 5\n",
+        ] {
+            let err = load_dir(body).expect_err(body);
+            assert!(
+                matches!(err, crate::Error::InvalidSpecKey { .. }),
+                "{body}: {err:?}"
+            );
+            let file = format!("{body}[sessions.dev]\n");
+            let expanded = expand_in(&file, "dev").expect_err(body);
+            assert_eq!(err.to_string(), expanded.to_string(), "{body}");
+        }
+        let err = load_dir("[defaults.session.network]\nbogus = 1\n").expect_err("bogus");
+        assert_eq!(
+            err.to_string(),
+            "`[defaults.session]` in minimal.toml sets `network.bogus`, which is not a box \
+             setting. Remove the key or correct its name."
+        );
+
+        let err = load_dir("[defaults.session.network]\nquic443 = \"sometimes\"\n")
+            .expect_err("a quic443 the box cannot read");
+        assert!(matches!(err, crate::Error::Format(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(
+            text.contains("`[defaults.session]` in minimal.toml sets `network.quic443`"),
+            "{text}"
+        );
+    }
+
+    // `[defaults.task]` has a `network` too, a layer of every task.
+    // The load leaves it to the expansion, which refuses a bad key in it with
+    // the words the load uses for `[defaults.session]`: one key list, one
+    // refusal text.
+    #[test]
+    fn defaults_task_and_session_network_share_the_refusal() {
+        let task = "[defaults.task.network]\nbogus = 1\n\n[tasks.lint]\nexec = [\"true\"]\n";
+        load_dir(task).expect("the load leaves a task layer's network to the expansion");
+        let task = expand_in(task, "lint").expect_err("the expansion refuses it");
+        let session = load_dir("[defaults.session.network]\nbogus = 1\n").expect_err("bogus");
+        assert_eq!(
+            task.to_string(),
+            session
+                .to_string()
+                .replace("[defaults.session]", "[defaults.task]"),
+        );
     }
 }

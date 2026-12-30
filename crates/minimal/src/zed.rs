@@ -1,39 +1,23 @@
-//! Registering a session as a Zed SSH remote (`min session setup-zed <session>`).
+//! Registers a session as a Zed SSH remote (`min session setup-zed <session>`).
 //!
-//! Zed opens a remote project by shelling out to `ssh` with the `args` recorded
-//! in its `ssh_connections` settings array. A session is reachable the same way
-//! `min session attach` reaches it — over the daemon's UDS via our own `proxy`
-//! subcommand as an SSH `ProxyCommand`, with the session selected by the
-//! `MINIMAL_SESSION_ID` env var. Zed spawns ssh itself, so we cannot put that
-//! var in ssh's environment the way [`minimal_client::attach`] does; the
-//! equivalent over an argv is `-o SetEnv MINIMAL_SESSION_ID=<id>`.
-//!
-//! The pieces of the ssh invocation are deliberately built from the same
-//! helpers `attach` uses ([`minimal_client::attach::shell_quote`],
-//! [`minimal_client::attach::host_key_opts`]) so a Zed remote and a
-//! `min session attach` agree on transport, host identity, and quoting.
+//! Zed spawns `ssh` itself, so the session id cannot go in ssh's environment. It travels as
+//! `-o SetEnv MINIMAL_SESSION_ID=<id>`, and the connection goes through our `proxy` subcommand as
+//! a `ProxyCommand`.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use serde_json_lenient::{Value, json};
 
-/// The env var the daemon reads off the SSH channel to pick the session
-/// (mirrors `minimald::MINIMAL_SESSION_ID_ENV`).
+/// Mirrors `minimald::MINIMAL_SESSION_ID_ENV`.
 pub const SESSION_ID_ENV: &str = "MINIMAL_SESSION_ID";
 
-/// The session's project root inside the box. Mirrors minimald's
-/// `env::WORKSPACE_ROOT` (itself `/` + `sandbox::SESSION_DEFAULT_WD`), which
-/// the CLI cannot reference directly: `sandbox` is Linux-only and `min` builds
-/// on macOS.
+/// Mirrors minimald's `env::WORKSPACE_ROOT`, which the CLI cannot reference because `sandbox` is
+/// Linux-only and `min` builds on macOS.
 pub const WORKSPACE_ROOT: &str = "/workbench";
 
-/// Zed's user settings file.
-///
-/// Zed reads `~/.config/zed/settings.json` on macOS as well as Linux — it does
-/// not use `~/Library/Application Support` for the settings file — so this is
-/// the same path on both platforms, with `$XDG_CONFIG_HOME` honoured only where
-/// Zed itself honours it.
+/// Zed reads `~/.config/zed/settings.json` on macOS as well as Linux, and honours
+/// `$XDG_CONFIG_HOME` only on Linux.
 pub fn default_settings_path() -> Result<PathBuf, anyhow::Error> {
     #[cfg(target_os = "linux")]
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
@@ -43,7 +27,6 @@ pub fn default_settings_path() -> Result<PathBuf, anyhow::Error> {
     Ok(home.join(".config").join("zed").join("settings.json"))
 }
 
-/// Everything needed to render one `ssh_connections` entry.
 pub struct Connection {
     /// SSH host identity. Must be the host alias, because that is
     /// what the daemon keys its `known_hosts` entry on.
@@ -51,12 +34,8 @@ pub struct Connection {
     /// Local login name. The daemon authenticates the *session* from
     /// `MINIMAL_SESSION_ID`, so this is only the local user ssh presents.
     pub username: String,
-    /// Session UUID, carried in `SetEnv`.
     pub session_id: String,
-    /// Full `min proxy --socket <sock>` command line, already shell-quoted.
     pub proxy_command: String,
-    /// `StrictHostKeyChecking` / `UserKnownHostsFile` pair from
-    /// [`minimal_client::attach::host_key_opts`].
     pub host_key_opts: [String; 2],
 }
 
@@ -67,16 +46,9 @@ impl Connection {
         format!("SetEnv {SESSION_ID_ENV}={}", self.session_id)
     }
 
-    /// Render the entry as Zed sees it.
-    ///
-    /// The host-key options ride along because Zed spawns a bare `ssh` with no
-    /// access to our config: without them ssh consults the user's own
-    /// `known_hosts`, does not find the host alias, and the connection dies
-    /// on an interactive host-key prompt Zed cannot answer.
-    ///
-    /// `projects` is always the single [`WORKSPACE_ROOT`] entry — the session's
-    /// project root is where a box's work happens, and it is the same path for
-    /// every session.
+    /// The host-key options ride along because Zed spawns a bare `ssh` with no access to our
+    /// config. Without them ssh consults the user's `known_hosts`, does not find the host alias,
+    /// and the connection dies on an interactive host-key prompt Zed cannot answer.
     pub fn entry(&self) -> Value {
         let [strict, known_hosts] = &self.host_key_opts;
         json!({
@@ -93,26 +65,16 @@ impl Connection {
     }
 }
 
-/// What [`upsert`] did, for reporting.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// No entry for this session existed; one was appended.
     Inserted,
-    /// An entry for this session existed and its transport was rewritten.
     Updated,
-    /// An entry for this session existed and already matched exactly.
     Unchanged,
 }
 
-/// Insert or refresh this session's entry in `settings["ssh_connections"]`.
-///
-/// Identity is the `SetEnv MINIMAL_SESSION_ID=<id>` argument, not the host:
-/// every session on a host shares that host's alias, so the host
-/// alone would collapse them all onto one entry.
-///
-/// An existing entry is replaced outright, so a re-run restores the canonical
-/// single-[`WORKSPACE_ROOT`] `projects` list: any extra project directories Zed
-/// itself appended as the user opened them are dropped.
+/// Identity is the `SetEnv MINIMAL_SESSION_ID=<id>` argument, not the host, because every session
+/// on a host shares that host's alias. An existing entry is replaced outright, so any extra project
+/// directories Zed appended are dropped.
 pub fn upsert(settings: &mut Value, conn: &Connection) -> Result<Outcome, anyhow::Error> {
     let obj = match settings {
         Value::Object(o) => o,
@@ -156,7 +118,6 @@ pub fn upsert(settings: &mut Value, conn: &Connection) -> Result<Outcome, anyhow
     }
 }
 
-/// Does this entry carry `arg` in its `args` array?
 fn has_arg(entry: &Value, arg: &str) -> bool {
     entry
         .get("args")
@@ -164,7 +125,6 @@ fn has_arg(entry: &Value, arg: &str) -> bool {
         .is_some_and(|args| args.iter().any(|a| a.as_str() == Some(arg)))
 }
 
-/// Human-readable JSON type name, for error messages.
 fn kind_of(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
@@ -176,8 +136,8 @@ fn kind_of(v: &Value) -> &'static str {
     }
 }
 
-/// Read Zed's settings file, tolerating the JSONC Zed ships (`//` comments and
-/// trailing commas) and treating an absent or empty file as `{}`.
+/// Zed's settings are JSONC, so comments and trailing commas are accepted. An absent or empty file
+/// is `{}`.
 pub fn read_settings(path: &Path) -> Result<Value, anyhow::Error> {
     let raw = match std::fs::read_to_string(path) {
         Ok(s) => s,
@@ -190,12 +150,8 @@ pub fn read_settings(path: &Path) -> Result<Value, anyhow::Error> {
     serde_json_lenient::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
 }
 
-/// Write `settings` back, leaving a `<name>.bak` copy of whatever was there.
-///
-/// Round-tripping through [`Value`] renders a *canonical* document: comments do
-/// not survive, and object keys come back in the sort order [`Value`]'s map
-/// imposes rather than the order the user wrote them. That is why the previous
-/// contents are preserved next to the file rather than simply overwritten.
+/// Round-tripping through [`Value`] drops comments and reorders object keys, so the previous
+/// contents are kept in a `<name>.bak` copy.
 pub fn write_settings(path: &Path, settings: &Value) -> Result<Option<PathBuf>, anyhow::Error> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -254,7 +210,6 @@ mod tests {
         let e = conn().entry();
         assert_eq!(e["host"], "local-minimald0");
         assert_eq!(e["username"], "tom");
-        // Exactly one project, exactly one path — not configurable.
         assert_eq!(e["projects"], json!([{"paths": ["/workbench"]}]));
 
         let args: Vec<&str> = e["args"]
@@ -268,21 +223,17 @@ mod tests {
             args.iter()
                 .any(|a| a.starts_with("ProxyCommand=") && a.contains("proxy --socket"))
         );
-        // Every option must be introduced by its own `-o`.
         assert_eq!(args.iter().filter(|a| **a == "-o").count(), args.len() / 2);
     }
 
-    /// A first run on a machine with no `ssh_connections` key at all.
     #[test]
     fn upsert_creates_the_array() {
         let mut settings = json!({"theme": "One Dark"});
         assert_eq!(upsert(&mut settings, &conn()).unwrap(), Outcome::Inserted);
         assert_eq!(settings["ssh_connections"].as_array().unwrap().len(), 1);
-        // Unrelated settings survive.
         assert_eq!(settings["theme"], "One Dark");
     }
 
-    /// Re-running the command must refresh in place, not append a duplicate.
     #[test]
     fn upsert_is_idempotent_for_the_same_session() {
         let mut settings = json!({});
@@ -291,8 +242,6 @@ mod tests {
         assert_eq!(settings["ssh_connections"].as_array().unwrap().len(), 1);
     }
 
-    /// A moved socket (daemon reinstalled, host dir changed) rewrites the
-    /// existing entry rather than leaving a stale one behind.
     #[test]
     fn upsert_rewrites_a_stale_proxy_command() {
         let mut settings = json!({});
@@ -310,8 +259,6 @@ mod tests {
         ));
     }
 
-    /// Two sessions on the same host share a host alias, so they must be
-    /// told apart by their session id — not collapsed onto one entry.
     #[test]
     fn upsert_keeps_sessions_on_one_host_distinct() {
         let mut settings = json!({});
@@ -324,9 +271,6 @@ mod tests {
         assert_eq!(settings["ssh_connections"].as_array().unwrap().len(), 2);
     }
 
-    /// Zed appends to `projects` as the user opens directories over the
-    /// connection. `projects` is ours to define, so a re-run resets it to the
-    /// single workspace root rather than accumulating those.
     #[test]
     fn upsert_resets_projects_to_the_workspace_root() {
         let mut settings = json!({});
@@ -346,7 +290,6 @@ mod tests {
         );
     }
 
-    /// Entries for *other* hosts must be left exactly as they were.
     #[test]
     fn upsert_leaves_foreign_connections_alone() {
         let foreign = json!({"host": "build-box", "username": "ci", "projects": []});
@@ -365,9 +308,6 @@ mod tests {
         assert!(err.contains("array"), "unhelpful error: {err}");
     }
 
-    /// The reason this reads through serde_json_lenient: Zed ships a settings
-    /// file full of `//` commentary and trailing commas, and strict serde_json
-    /// rejects both.
     #[test]
     fn read_settings_accepts_the_jsonc_zed_ships() {
         let tmp = tempfile::tempdir().unwrap();
@@ -415,9 +355,6 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("\"a\": 2"));
     }
 
-    /// `--settings` takes an arbitrary path, so the backup suffixes the whole
-    /// file name — replacing the extension would name a `.jsonc` backup as if
-    /// it were the `.json` one, and let the two collide.
     #[test]
     fn write_settings_backs_up_beside_a_non_json_name() {
         let tmp = tempfile::tempdir().unwrap();
@@ -434,8 +371,6 @@ mod tests {
         );
     }
 
-    /// The round trip a real run performs: parse a commented file, upsert, and
-    /// write it back as something Zed can still read.
     #[test]
     fn round_trip_through_a_commented_file_stays_parseable() {
         let tmp = tempfile::tempdir().unwrap();

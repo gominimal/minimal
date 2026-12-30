@@ -6,8 +6,7 @@ use super::{SharedHandle, StateHandle};
 use crate::Error;
 use crate::ids::DeliverableRef;
 
-/// A structure describing a constructed deliverable. For instance, this might
-/// be a PendingDir for local builds.
+/// A structure describing a constructed deliverable.
 pub trait Artifact: std::fmt::Debug + Send {}
 
 impl<A: Artifact, B: Artifact> Artifact for either::Either<A, B> {}

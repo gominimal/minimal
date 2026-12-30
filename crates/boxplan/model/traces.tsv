@@ -1,0 +1,20 @@
+# Runs of the protocol model, as the daemon reads them. Held to the model by crates/fv-boxplan; replayed by src/status.rs.
+# origin<TAB>steps, each <event>><reading after it>
+launchOutside/step/seed1	C>BROKEN C>BROKEN
+launchOutside/step/seed1	R1:0>E2
+launchOutside/step/seed2	R1:0>E2 C>BROKEN
+launchOutside/step/seed4	R1:0>E2 C>BROKEN C>BROKEN
+launchOutside/stepDaemonDiesLate/seed6	R1:0>E2 R2:0>E3 R3:0>E4 R4:0>E5 R5:0>E6
+launchOutside/stepDaemonDiesLate/seed1	R1:0>E2 R2:0>E3 R3:0>E4 R4:0>E5 R5:0>E6 R6:0>E7
+launchOutside/stepDaemonDiesLate/seed3	R1:0>E2 R2:0>E3 R3:0>E4 R4:0>E5 R5:0>E6 R6:0>E7 R7:0>READY
+launchOutside/stepDaemonDiesLate/seed2	R1:0>E2 R2:0>E3 R3:0>E4 R4:0>E5 R5:0>E6 R6:0>E7 R7:0>READY C>STARTED
+launchOutside/stepExecFails/seed1	R1:0>E2 R2:0>E3 R3:0>E4 R4:0>E5 R5:0>E6 R6:0>E7 R7:0>READY C>STARTED C>STARTED
+launchOutside/stepExecFails/seed1	R1:0>E2 R2:0>E3 R3:0>E4 R4:0>E5 R5:0>E6 R6:0>E7 R7:0>READY R8:5>F8:5 C>F8:5 C>F8:5
+launchOutside/stepFailsLate/seed5	R1:0>E2 R2:0>E3 R3:0>E4 R4:0>E5 R5:0>E6 R6:0>E7 R7:5>F7:5 C>F7:5 C>F7:5
+launchOutside/stepFailsLate/seed4	R1:0>E2 R2:0>E3 R3:0>E4 R4:0>E5 R5:0>E6 R6:5>F6:5 C>F6:5 C>F6:5
+launchOutside/stepFailsLate/seed2	R1:0>E2 R2:0>E3 R3:0>E4 R4:0>E5 R5:5>F5:5 C>F5:5 C>F5:5
+launchOutside/stepFailsLate/seed1	R1:0>E2 R2:0>E3 R3:0>E4 R4:5>F4:5 C>F4:5 C>F4:5
+launchOutside/stepFailsLate/seed1	R1:0>E2 R2:0>E3 R3:5>F3:5 C>F3:5 C>F3:5
+launchOutside/step/seed3	R1:0>E2 R2:5>F2:5
+launchOutside/step/seed1	R1:5>F1:5 C>F1:5
+launchOutside/step/seed2	R1:5>F1:5 C>F1:5 C>F1:5

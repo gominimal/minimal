@@ -14,10 +14,8 @@ use crate::{
 pub struct Test {
     /// The test needs to run in the build sandbox, rather than standalone.
     pub build_test: bool,
-    /// Additional dependencies needed for the test.
     pub deps: Option<SmallVec<[BuildRef; 6]>>,
 
-    /// The tests commands.
     pub cmds: Vec<Vec<String>>,
 }
 
@@ -29,7 +27,6 @@ impl Test {
     ) -> Result<Self, Error> {
         let rt = eval_if_closure(rt, program)?;
 
-        // The type hint ty identifies which input variant this term represents
         let ty = read_ty(&rt, program)?;
         match ty {
             ObjTy::Test => {

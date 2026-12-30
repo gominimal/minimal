@@ -3,7 +3,6 @@
 use super::BoxMessage;
 
 impl BoxMessage {
-    /// The variant's name, for the actor's per-message span.
     pub(super) fn kind(&self) -> &'static str {
         match self {
             Self::GetPaths { .. } => "GetPaths",
@@ -23,13 +22,15 @@ impl BoxMessage {
             Self::Stop { .. } => "Stop",
             Self::StopBox { .. } => "StopBox",
             Self::RestartBox { .. } => "RestartBox",
+            Self::ResumeDetached { .. } => "ResumeDetached",
             Self::Destroy { .. } => "Destroy",
             Self::DestroyIfUnfinalized(_) => "DestroyIfUnfinalized",
             Self::GetRecord { .. } => "GetRecord",
+            Self::GetRecordHandle(_) => "GetRecordHandle",
+            #[cfg(test)]
             Self::GetNetSwitch { .. } => "GetNetSwitch",
-            Self::GetDenyAllOptOut(_) => "GetDenyAllOptOut",
             Self::GetComposition { .. } => "GetComposition",
-            Self::GetPatchesUploadLock { .. } => "GetPatchesUploadLock",
+            Self::GetAttachmentsUploadLock { .. } => "GetAttachmentsUploadLock",
             Self::GetHookScriptsUploadLock { .. } => "GetHookScriptsUploadLock",
             Self::TrackForward { .. } => "TrackForward",
             Self::StartBuild { .. } => "StartBuild",

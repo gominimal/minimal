@@ -11,13 +11,6 @@ use shlex::Shlex;
 use crate::{Error, Options, Runnable};
 
 /// Resolves the commands to run for a task within an existing sandbox.
-///
-/// When [Runnable::run] is called, this computes invocations from the task's
-/// action. For [TaskAction::Exec] and [TaskAction::Bash], invocations are
-/// derived directly. For [TaskAction::CmdCmd], the meta-command is executed
-/// in the sandbox and its stdout parsed into the final command list.
-///
-/// The caller receives `Vec<Invocation>` and can execute them on the sandbox.
 pub struct TaskEnv<'a, C: sandbox::Channel> {
     /// The task definition.
     pub task: &'a Task,
@@ -28,10 +21,12 @@ pub struct TaskEnv<'a, C: sandbox::Channel> {
 impl<C: sandbox::Channel> TaskEnv<'_, C> {
     /// Resolves the invocations to run for this task.
     ///
-    /// For [TaskAction::Exec] and [TaskAction::Bash], invocations are derived
-    /// directly from the task definition. For [TaskAction::CmdCmd], the
-    /// meta-command is executed in the sandbox and its stdout parsed into the
-    /// final command list.
+    /// For [TaskAction::CmdCmd], the meta-command runs in the sandbox and its stdout is parsed
+    /// into the command list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the task has no executable action or the meta-command fails.
     pub async fn resolve(&mut self) -> Result<Vec<Invocation>, Error> {
         if let Some((command, args)) = self.task.exec_and_args() {
             Ok(vec![Invocation {
@@ -58,8 +53,7 @@ impl<C: sandbox::Channel> Runnable for TaskEnv<'_, C> {
 }
 
 impl<C: sandbox::Channel> TaskEnv<'_, C> {
-    /// Runs the meta-command in the sandbox and parses its stdout into
-    /// invocations.
+    /// Runs the meta-command in the sandbox and parses each stdout line into an invocation.
     #[cfg(target_os = "linux")]
     async fn resolve_cmdcmd(&mut self, argv: &[String]) -> Result<Vec<Invocation>, Error> {
         let (capture, buf) = CaptureWriter::new();
@@ -99,9 +93,7 @@ impl<C: sandbox::Channel> TaskEnv<'_, C> {
     }
 }
 
-/// An [`tokio::io::AsyncWrite`] adapter that captures all written bytes into a
-/// shared buffer, allowing the caller to read back the data after the writer
-/// has been consumed.
+/// An [`tokio::io::AsyncWrite`] that captures written bytes into a shared buffer.
 pub struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
 
 impl CaptureWriter {

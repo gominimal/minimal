@@ -1,0 +1,11 @@
+# hand-made, not recorded: the gate opened before the pivot stage, the last before it, was read. Diagnostic only.
+read 1 0
+maps
+read 2 0
+read 3 0
+read 4 0
+gate
+read 5 0
+read 6 0
+read 7 0
+closed

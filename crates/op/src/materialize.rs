@@ -1,10 +1,5 @@
-//! Materializing a declared output — an OCI image, or a single file lifted out
-//! of the built package closure — into a sink.
-//!
-//! [`Materialize`] requires [`Options::graph`]'s top levels to be built and in
-//! [`Options::cache`] already, and takes the target architecture from the
-//! graph. [`OutputSpec`] is self-contained, so a caller with no `minimal.toml`
-//! can build one directly.
+//! Writes a declared output (an OCI image, or one file from the built package closure) into a
+//! sink. The top levels of [`Options::graph`] must already be built in [`Options::cache`].
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -39,8 +34,7 @@ pub enum OutputSpec {
 impl TryFrom<mfile::OutputKind> for OutputSpec {
     type Error = Error;
 
-    /// Word-splits the shell-string forms `minimal.toml` permits, so an
-    /// unbalanced quote errors here rather than reaching the image config.
+    /// Word-splits shell-string forms, so an unbalanced quote errors here.
     fn try_from(kind: mfile::OutputKind) -> Result<Self, Error> {
         fn argv(field: &str, v: mfile::StrOrList) -> Result<Vec<String>, Error> {
             match v {
@@ -70,9 +64,7 @@ impl TryFrom<mfile::OutputKind> for OutputSpec {
 pub enum Sink {
     /// Create (or truncate) this file and write into it.
     Path(PathBuf),
-    /// Stream into a writer the caller owns. Carries no unix mode, so a
-    /// [`OutputSpec::RawFile`] arrives without its executable bit — see
-    /// [`Report::mode`].
+    /// Stream into a writer the caller owns. Carries no unix mode, see [`Report::mode`].
     Writer(Box<dyn Write + Send>),
 }
 
@@ -99,11 +91,10 @@ pub struct Materialize {
 impl Runnable for Materialize {
     type Result = Report;
 
-    /// Archives and gzips the whole closure on the calling thread (via
-    /// `rayon`): an async caller should `spawn_blocking` this.
+    /// Blocks the calling thread while it archives the closure, so an async caller should
+    /// `spawn_blocking` it.
     #[tracing::instrument(skip_all, fields(output = %self.name), err)]
     async fn run(&mut self, opts: &Options<'_>) -> Result<Report, Error> {
-        // Destructured for disjoint field borrows.
         let Materialize {
             name,
             spec,
@@ -135,8 +126,8 @@ impl Runnable for Materialize {
                     cmd: cmd.as_deref(),
                     vars,
                 };
-                // Flushed explicitly: dropping a buffered sink would swallow
-                // the error and truncate the artifact silently.
+                // Flushed explicitly: dropping a buffered sink swallows the error and truncates
+                // the artifact.
                 let bytes = match sink {
                     Sink::Path(path) => {
                         let file = std::fs::File::create(&path).map_err(|e| {
@@ -165,8 +156,8 @@ impl Runnable for Materialize {
 }
 
 /// Finds `path` in the closure of the graph's top levels and delivers it to
-/// `sink`. Probed in package-name order: a path shipped by more than one
-/// package must resolve the same way on every run.
+/// `sink`. Probed in package-name order, so a path shipped by more than one package resolves the
+/// same way on every run.
 fn extract_raw_file(
     opts: &Options<'_>,
     path: &str,
@@ -175,10 +166,9 @@ fn extract_raw_file(
 ) -> Result<Report, Error> {
     let rel_path = path.strip_prefix('/').unwrap_or(path);
 
-    // `strip_prefix('/')` removes one leading slash and nothing else, so `..`
-    // survives it untouched — and joining that onto a package directory walks
-    // straight out of the cache. Reject lexical escapes before any filesystem
-    // access: both `../../etc/shadow` and `/../../etc/shadow` land here.
+    // `path` comes from `minimal.toml`, which the daemon reads from a client-uploaded workspace.
+    // `strip_prefix('/')` removes one leading slash only, so `..` survives and would walk out of
+    // the cache. Reject lexical escapes before any filesystem access.
     let Some(rel_path) = common::archive::normalize_within_root(Path::new(rel_path)) else {
         return Err(Error::Other(anyhow!(
             "raw-file output {path:?} escapes the package directory"
@@ -202,13 +192,8 @@ fn extract_raw_file(
             continue;
         }
 
-        // The lexical check above cannot see symlinks: a package shipping
-        // `escape -> /etc` makes `<pkg>/escape/passwd` lexically contained
-        // while resolving outside. Decide on the *real* path.
-        //
-        // A containment violation is an error, not a cache miss: `continue`ing
-        // would silently fall through to the next package and hide the fact
-        // that a package tried to serve a file it does not own.
+        // The lexical check cannot see symlinks, so decide on the real path. A violation is an
+        // error and not a `continue`, which would fall through to the next package.
         let root = dir.path().canonicalize().map_err(|e| {
             Error::Other(anyhow!(
                 "resolving package dir {}: {e}",
@@ -308,9 +293,7 @@ mod tests {
     use lcache::{Cache, EntryMeta, LocalDir, MetaInner};
     use tempfile::TempDir;
 
-    /// A closure of two packages that both ship `bin/tool`: `zzz` is the top
-    /// level and `aaa` its runtime dependency. Name order therefore disagrees
-    /// with dependency order, which is what makes it a useful collision case.
+    /// Two packages that both ship `bin/tool`. Name order disagrees with dependency order.
     const COLLIDING: &str = indoc! {r#"
         let {BuildSpec, OutputData, ..} = import "minimal.ncl" in
         let aaa = {
@@ -329,7 +312,6 @@ mod tests {
         } | BuildSpec
     "#};
 
-    /// Ingests `ncl` and makes `top_level` the graph's sole top level.
     fn graph_from(ncl: &str, top_level: &str) -> Graph {
         let mut g = Graph::new()
             .ingest(Layer::new_for_test(ncl.to_string()).unwrap())
@@ -338,8 +320,6 @@ mod tests {
         g
     }
 
-    /// Fakes a completed build of `package` whose only file is `path`, holding
-    /// `content` and carrying `mode`.
     fn fake_build(
         cache: &Cache<LocalDir>,
         graph: &Graph,
@@ -367,8 +347,6 @@ mod tests {
         materialize_path(graph, cache, sink, "/bin/tool")
     }
 
-    /// As [`materialize`], for a caller that needs to choose the requested
-    /// raw-file path (the containment tests below).
     fn materialize_path(
         graph: &Graph,
         cache: Cache<LocalDir>,
@@ -395,9 +373,6 @@ mod tests {
         )
     }
 
-    /// A raw-file output is copied out of the package that ships it, and a
-    /// path sink preserves the source's mode — an extracted binary that lost
-    /// its executable bit would be useless.
     #[test]
     fn raw_file_copies_to_a_path_preserving_mode() {
         let tmp = TempDir::new().unwrap();
@@ -428,8 +403,6 @@ mod tests {
         );
     }
 
-    /// A writer sink gets the bytes, but cannot carry a unix mode — so the
-    /// report has to hand the mode back for the caller to reapply.
     #[test]
     fn raw_file_streams_to_a_writer_and_reports_the_mode() {
         let tmp = TempDir::new().unwrap();
@@ -448,8 +421,6 @@ mod tests {
         );
         fake_build(&cache, &graph, "only", "bin/tool", b"streamed", 0o755);
 
-        // A file stands in for any writer the caller owns; the point is that
-        // `Materialize` never learns where the bytes are going.
         let dest = tmp.path().join("streamed");
         let sink = Sink::Writer(Box::new(std::fs::File::create(&dest).unwrap()));
         let report = materialize(&graph, cache, sink).expect("materialize");
@@ -462,9 +433,6 @@ mod tests {
         );
     }
 
-    /// When two packages in the closure ship the same path, the winner is
-    /// decided by package name — not by `HashMap` iteration order, which would
-    /// vary from run to run.
     #[test]
     fn raw_file_resolves_collisions_deterministically() {
         for _ in 0..8 {
@@ -485,8 +453,6 @@ mod tests {
         }
     }
 
-    /// A path no package ships is a user-facing mistake, so the error has to
-    /// name it rather than reporting an empty search.
     #[test]
     fn raw_file_missing_from_the_closure_is_an_error() {
         let tmp = TempDir::new().unwrap();
@@ -513,9 +479,6 @@ mod tests {
         );
     }
 
-    /// Every event renders to a line, and the ones carrying sizes render them
-    /// for humans rather than as raw byte counts. Any caller can produce the
-    /// CLI's output without reimplementing the wording.
     #[test]
     fn events_render_as_log_lines() {
         assert_eq!(
@@ -549,8 +512,6 @@ mod tests {
         );
     }
 
-    /// `minimal.toml` lets `entrypoint`/`cmd` be a shell string or an argv
-    /// list. Both must reach the image config as argv.
     #[test]
     fn output_spec_splits_shell_strings_into_argv() {
         let spec: OutputSpec = mfile::OutputKind::OciImage {
@@ -575,8 +536,6 @@ mod tests {
         );
     }
 
-    /// An unbalanced quote used to panic inside the image writer. Converting up
-    /// front turns it into an error naming the field at fault.
     #[test]
     fn output_spec_rejects_an_unparseable_entrypoint() {
         let err: Error = mfile::OutputKind::OciImage {
@@ -596,15 +555,6 @@ mod tests {
         );
     }
 
-    /// A `raw-file` output path is attacker-influenceable: it comes from
-    /// `minimal.toml`, and the daemon reads that out of a client-uploaded
-    /// workspace. `strip_prefix('/')` removes one leading slash and nothing
-    /// else, so `..` used to survive into `dir.path().join(..)` and stream a
-    /// daemon-side file straight back to the caller.
-    ///
-    /// Both spellings must be refused, and refused *distinguishably* from
-    /// "no package ships this path" — a containment violation is an error,
-    /// not a cache miss.
     #[test]
     fn raw_file_output_cannot_escape_the_package() {
         for path in ["../../../../etc/passwd", "/../../etc/passwd"] {
@@ -624,17 +574,12 @@ mod tests {
         }
     }
 
-    /// The lexical check cannot see symlinks. A package that ships
-    /// `escape -> /etc` makes `<pkg>/escape/passwd` lexically contained while
-    /// resolving outside it, so containment has to be decided on the resolved
-    /// path as well.
     #[test]
     fn raw_file_output_cannot_escape_through_a_symlink() {
         let tmp = TempDir::new().unwrap();
         let cache = Cache::at_dir(tmp.path()).unwrap();
-        // Single-package closure: `COLLIDING` ships two, and an unbuilt
-        // second package makes the probe loop fall through to "not found"
-        // before it ever reaches the link.
+        // `COLLIDING` has two packages, and an unbuilt second one makes the probe fall through
+        // to "not found" before it reaches the link.
         let graph = graph_from(
             indoc! {r#"
                 let {BuildSpec, OutputData, ..} = import "minimal.ncl" in
@@ -648,7 +593,6 @@ mod tests {
             "only",
         );
 
-        // Build a package whose tree contains a link pointing out of it.
         let outside = TempDir::new().unwrap();
         std::fs::write(outside.path().join("passwd"), b"root:x:0:0").unwrap();
         let hash = graph.spec_hash(graph.by_name("only").expect("package in graph"));

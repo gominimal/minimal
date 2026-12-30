@@ -7,15 +7,12 @@ use super::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// A never-firing client-loss signal for tests that exercise the
-/// bridge without modelling a disconnect.
 fn client_lost() -> tokio::sync::watch::Receiver<Option<super::ExecEnd>> {
     tokio::sync::watch::channel(None).1
 }
 
-/// `start_kill` asks the shim to exit with SIGTERM, not SIGKILL: SIGTERM
-/// is what runs the shim's handler, which kills the injected process's
-/// whole group. A SIGKILL here would leave the grandchildren running.
+/// SIGTERM runs the shim's handler, which kills the injected process's whole group. SIGKILL
+/// would leave the grandchildren running.
 #[tokio::test]
 async fn start_kill_sends_sigterm() {
     use std::os::unix::process::ExitStatusExt as _;
@@ -56,14 +53,11 @@ async fn start_kill_sigkills_a_plain_child() {
     assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
 }
 
-/// A child that ignores SIGTERM is not waited on forever: after the grace
-/// period, `wait` escalates to SIGKILL.
 #[tokio::test]
 async fn wait_escalates_to_sigkill_when_sigterm_is_ignored() {
     use super::{Process as _, TokioProcess};
 
-    // The ignored disposition survives the `exec`, so `sleep` itself
-    // ignores SIGTERM. The marker line says the trap is installed.
+    // The ignored disposition survives the `exec`, so `sleep` itself ignores SIGTERM.
     let child = tokio::process::Command::new("/bin/sh")
         .args(["-c", "trap '' TERM; echo ready; exec sleep 600"])
         .stdout(std::process::Stdio::piped())
@@ -85,10 +79,6 @@ async fn wait_escalates_to_sigkill_when_sigterm_is_ignored() {
     assert_eq!(code, None, "a signalled child has no exit code");
 }
 
-/// `inherit_cwd` on the daemon side: a task that declares it starts at
-/// `/workbench/<cwd>` when that directory is in the uploaded tree, and
-/// falls back to `/workbench` with a stderr notice when it is not. A task
-/// without `inherit_cwd`, or a run from the root, keeps `/workbench`.
 #[test]
 fn task_start_dir_honours_inherit_cwd() {
     use super::task_start_dir;
@@ -109,144 +99,10 @@ fn task_start_dir_honours_inherit_cwd() {
     assert_eq!(notice.lines().count(), 1, "one line: {notice:?}");
 }
 
-/// A task run carrying the client's resolution of its `env_vars`.
-fn task_exec_with(env: &[(&str, &str)], drop_env: &[&str], client_resolved: bool) -> TaskExec {
-    TaskExec {
-        task: "t778".to_string(),
-        args: Vec::new(),
-        env: env
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect(),
-        drop_env: drop_env.iter().map(|n| n.to_string()).collect(),
-        client_resolved,
-        cwd: String::new(),
-    }
-}
-
-/// A task's declared `env_vars`, as the session's copy of the project has
-/// them.
-fn declared_vars(
-    vars: &[(&str, Option<&str>)],
-) -> std::collections::BTreeMap<String, mfile::EnvVarValue> {
-    vars.iter()
-        .map(|(name, value)| {
-            let value = match value {
-                Some(v) => mfile::EnvVarValue::Value(v.to_string()),
-                None => mfile::EnvVarValue::Inherit,
-            };
-            (name.to_string(), value)
-        })
-        .collect()
-}
-
-/// The client's values replace the task's `inherit` declarations, and the
-/// names it dropped are gone, whether or not it marked the run resolved.
-#[test]
-fn the_client_env_answers_inherit_and_drops_names() {
-    use super::overlay_client_env;
-
-    for client_resolved in [false, true] {
-        let exec = task_exec_with(&[("X778", "from-client")], &["IGNORED"], client_resolved);
-        let mut vars =
-            declared_vars(&[("X778", None), ("IGNORED", None), ("LITERAL", Some("lit"))]);
-        overlay_client_env(&exec, &mut vars).expect("every inherit is answered");
-        assert_eq!(
-            vars,
-            declared_vars(&[("X778", Some("from-client")), ("LITERAL", Some("lit"))]),
-        );
-    }
-}
-
-/// inbox#778: a client that resolved the task itself (`min session run`)
-/// read the project on its own host. An `inherit` only the session's copy
-/// declares never passed the user's `[vars]` policy there, so the run is
-/// refused, naming the task and the variable, and the daemon's own
-/// environment is never read for it.
-#[test]
-fn a_resolved_run_refuses_an_inherit_the_client_did_not_answer() {
-    use super::{UnansweredInherit, overlay_client_env};
-
-    let exec = task_exec_with(&[("X778", "from-client")], &[], true);
-    let mut vars = declared_vars(&[("X778", None), ("ONLY_IN_SESSION", None)]);
-    let err = overlay_client_env(&exec, &mut vars)
-        .expect_err("an unanswered inherit must refuse the run");
-    assert_eq!(
-        err,
-        UnansweredInherit {
-            task: "t778".to_string(),
-            var: "ONLY_IN_SESSION".to_string(),
-        }
-    );
-}
-
-/// The refusal says what was refused and both causes, without asserting
-/// one, and names the commands that work: destroy this session, then
-/// activate the project again under the same name. It never offers a bare
-/// "re-activate", which would leave this session in place (PR #3128).
-#[test]
-fn the_unanswered_inherit_refusal_names_both_causes_and_the_commands() {
-    let refused = super::UnansweredInherit {
-        task: "t778".to_string(),
-        var: "ONLY_IN_SESSION".to_string(),
-    };
-
-    let msg = refused.refusal(Some("dev"), "0b5e", "/home/me/proj");
-    assert!(msg.starts_with("refused to run task 't778': "), "{msg}");
-    assert!(
-        msg.contains("`env_vars.ONLY_IN_SESSION = { inherit = true }`"),
-        "names the declaration: {msg}"
-    );
-    assert!(
-        msg.contains("the minimal.toml of /home/me/proj on the host"),
-        "{msg}"
-    );
-    assert!(
-        msg.contains("changed after the session was activated"),
-        "{msg}"
-    );
-    assert!(msg.contains("a stack provides the task"), "{msg}");
-    assert!(
-        msg.ends_with(
-            "run `min box rm --force dev`, then `min -C /home/me/proj session start --name dev`."
-        ),
-        "names the commands: {msg}"
-    );
-    assert!(!msg.contains("re-activate"), "{msg}");
-    assert!(!msg.contains("where `min` ran"), "{msg}");
-    assert_eq!(msg.lines().count(), 1, "one line: {msg:?}");
-
-    // An unnamed session is destroyed by id, and a path a shell would split
-    // is quoted so both commands paste as they are.
-    let msg = refused.refusal(None, "0b5e", "/home/me/it's mine");
-    assert!(
-        msg.contains("run `min box rm --force 0b5e`, then "),
-        "{msg}"
-    );
-    assert!(
-        msg.ends_with(r#"`min -C '/home/me/it'\''s mine' session start`."#),
-        "{msg}"
-    );
-}
-
-/// A client that did not mark the run resolved, as every caller but
-/// `min session run`, keeps the older behaviour: an inherit it did not
-/// answer stays for the sandbox to resolve.
-#[test]
-fn an_unmarked_run_leaves_an_unanswered_inherit_as_before() {
-    use super::overlay_client_env;
-
-    let exec = task_exec_with(&[], &[], false);
-    let mut vars = declared_vars(&[("ONLY_IN_SESSION", None)]);
-    overlay_client_env(&exec, &mut vars).expect("no refusal without the marker");
-    assert_eq!(vars, declared_vars(&[("ONLY_IN_SESSION", None)]));
-}
-
-/// A session record carrying `mode`, with everything else at its default.
 #[cfg(target_os = "linux")]
 fn record_with(mode: boxes::NetworkMode) -> boxes::Record {
     boxes::Record {
-        id: boxes::SessionId::nil(),
+        id: boxes::BoxId::nil(),
         name: None,
         username: None,
         project_path: paths::HostAbsPath::try_new("/tmp/project").unwrap(),
@@ -259,15 +115,13 @@ fn record_with(mode: boxes::NetworkMode) -> boxes::Record {
         exit_code: None,
         signal: None,
         hooks_enabled: true,
-        // No launch ever minted these records, so none has recorded its
-        // outcome on one.
         host_ip_enforcement: None,
         box_id: None,
         host_row_bound: false,
         bound_ports: std::collections::BTreeSet::new(),
-        // No run ever minted these records, so none ends with one.
         ends_with_run: false,
         sealed_deliveries: Vec::new(),
+        host_task_attachments: Vec::new(),
         infrastructure_cas: Vec::new(),
         host_trusted_cas: Vec::new(),
         box_type: None,
@@ -281,13 +135,9 @@ fn record_with(mode: boxes::NetworkMode) -> boxes::Record {
     }
 }
 
-/// NET-138: a task run of a registered box whose record names no box
-/// id is refused before anything attaches — the host cannot be asked
-/// for that box's row, and an address-only answer could be another
-/// box's — while a box the host registered nothing for asks nothing.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_task_run_of_a_registered_box_with_no_box_id_is_refused() {
+async fn a_build_of_a_registered_box_with_no_box_id_is_refused() {
     let switch = tokio::sync::Mutex::new(
         crate::net::SwitchClient::new("/usr/bin/gvproxy", "/run/minimal/gvproxy").with_transport(
             crate::net::SwitchTransport::HostShuttle {
@@ -315,511 +165,12 @@ async fn a_task_run_of_a_registered_box_with_no_box_id_is_refused() {
         refused.to_string().contains("could not confirm session"),
         "{refused}"
     );
-    // The command names the box it removes, so it pastes as it is.
     assert!(
         refused.to_string().contains("`min box rm --force <box>`"),
         "{refused}"
     );
 }
 
-/// 017-005. A task's sandbox is planned for its session's mode; `OwnIp`
-/// is the case that matters, as it used to arrive as `HostNet`. The switch
-/// is `HostShuttle`, so an own-IP plan is pure bookkeeping.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_task_takes_the_network_of_its_session() {
-    use std::sync::Arc;
-
-    let switch = Arc::new(tokio::sync::Mutex::new(
-        crate::net::SwitchClient::new("/usr/bin/gvproxy", "/run/minimal/gvproxy").with_transport(
-            crate::net::SwitchTransport::HostShuttle {
-                cid: crate::net::VSOCK_HOST_CID,
-                port: crate::net::VSOCK_GVPROXY_SHUTTLE_PORT,
-            },
-        ),
-    ));
-
-    let host = super::task_network(
-        &record_with(boxes::NetworkMode::HostNet),
-        &switch,
-        boxes::EGRESS_DEFAULT_PHASE,
-        false,
-    );
-    assert!(!host.plan().await.unwrap().isolates_netns());
-
-    let no_net = super::task_network(
-        &record_with(boxes::NetworkMode::NoNet),
-        &switch,
-        boxes::EGRESS_DEFAULT_PHASE,
-        false,
-    );
-    let plan = no_net.plan().await.unwrap();
-    assert!(plan.isolates_netns() && plan.tap().is_none());
-
-    let mut record = record_with(boxes::NetworkMode::OwnIp);
-    record.name = Some("web".to_string());
-    record.policy.ingress = Some(boxes::IngressPolicy::default());
-    // A VM host's switch draws nothing (NET-138): the task attaches at a
-    // task address its box's registration filed.
-    record.task_addresses = vec![std::net::Ipv4Addr::new(100, 64, 128, 2)];
-    let own_ip = super::task_network(&record, &switch, boxes::EGRESS_DEFAULT_PHASE, false);
-    let plan = own_ip.plan().await.unwrap();
-    assert!(
-        plan.isolates_netns(),
-        "an own-IP task gets its own namespace"
-    );
-    assert!(matches!(plan.resolver(), sandbox::Resolver::Nameservers(_)));
-    // Its own identity on the switch, and the session's *effective*
-    // egress (NET-074) — resolved under the phase this build ships, so
-    // the same rules the session's own gate enforces, whatever the
-    // rollout leaves in force — but none of its ingress, because the
-    // session's PTask is attached at the same time. The gate exists only
-    // where that egress has rules, so the answer follows the shipped
-    // phase rather than a literal a cutover would invalidate.
-    let gated = crate::box_actor::effective_egress_section(
-        &record.policy,
-        record.network,
-        boxes::EGRESS_DEFAULT_PHASE,
-        false,
-    )
-    .is_some();
-    let described = format!("{own_ip:?}");
-    assert!(
-        described.contains("\"web-task\"") && described.contains(&format!("has_policy: {gated}")),
-        "got {described}"
-    );
-    own_ip.abandon().await;
-
-    // No name: the session id, rather than an empty hostname.
-    let unnamed = super::task_network(
-        &record_with(boxes::NetworkMode::OwnIp),
-        &switch,
-        boxes::EGRESS_DEFAULT_PHASE,
-        false,
-    );
-    assert!(format!("{unnamed:?}").contains(&boxes::SessionId::nil().to_string()));
-}
-
-/// A VM host's switch, which hands every address and draws none
-/// (NET-138).
-#[cfg(target_os = "linux")]
-fn vm_host_switch() -> std::sync::Arc<tokio::sync::Mutex<crate::net::SwitchClient>> {
-    std::sync::Arc::new(tokio::sync::Mutex::new(
-        crate::net::SwitchClient::new("/usr/bin/gvproxy", "/run/minimal/gvproxy").with_transport(
-            crate::net::SwitchTransport::HostShuttle {
-                cid: crate::net::VSOCK_HOST_CID,
-                port: crate::net::VSOCK_GVPROXY_SHUTTLE_PORT,
-            },
-        ),
-    ))
-}
-
-/// NET-138 for a task run, whichever door started it — `min run` from
-/// inside the box and a task run over exec both plan through
-/// [`super::task_network`]: the task's sandbox attaches at a task
-/// address its box's registration filed, the first one no run holds,
-/// and never draws one of its own.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn in_box_run_task_draws_a_task_slot() {
-    let switch = vm_host_switch();
-    let mut record = record_with(boxes::NetworkMode::OwnIp);
-    record.task_addresses = vec![
-        std::net::Ipv4Addr::new(100, 64, 128, 2),
-        std::net::Ipv4Addr::new(100, 64, 128, 3),
-    ];
-    let first = super::task_network(&record, &switch, boxes::EGRESS_DEFAULT_PHASE, false);
-    first.plan().await.expect("a free task address");
-    let second = super::task_network(&record, &switch, boxes::EGRESS_DEFAULT_PHASE, false);
-    second.plan().await.expect("a second free task address");
-    let held: Vec<_> = switch
-        .lock()
-        .await
-        .leases()
-        .iter()
-        .map(|lease| lease.ip)
-        .collect();
-    assert_eq!(
-        held, record.task_addresses,
-        "each run holds one task address"
-    );
-
-    let third = super::task_network(&record, &switch, boxes::EGRESS_DEFAULT_PHASE, false);
-    let err = third.plan().await.expect_err("every task address is held");
-    assert!(
-        err.to_string()
-            .contains("2 task runs already in progress for this session"),
-        "{err}"
-    );
-    first.abandon().await;
-    third
-        .plan()
-        .await
-        .expect("the address the first run held is free again");
-}
-
-/// A VM session record from before task addresses were registered
-/// carries none: its task run is refused, naming the remedy, rather
-/// than drawn an address no host row is keyed by.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn legacy_unregistered_vm_record_refused_with_reactivate_message() {
-    let switch = vm_host_switch();
-    let record = record_with(boxes::NetworkMode::OwnIp);
-    let task = super::task_network(&record, &switch, boxes::EGRESS_DEFAULT_PHASE, false);
-    let err = task.plan().await.expect_err("nothing is drawn");
-    assert!(
-        err.to_string()
-            .contains("destroy the session and re-activate it"),
-        "{err}"
-    );
-    assert!(switch.lock().await.leases().is_empty());
-}
-
-/// NET-074/NET-076/NET-077 for the task path: a task runs under the same
-/// egress default its session does, and nothing else changes with it. A
-/// gate is attached only where the effective egress has rules to enforce,
-/// because a gate with no ingress declaration blocks a task's *inbound*
-/// too. Under InForce, the shipped phase, a bare own-address task with no
-/// opt-out carries the deny-all gate. The retired announced arm, pinned
-/// here by name, attaches the same task ungated, as every task did before
-/// the deny-all default.
-///
-/// The phase decides only the *default* for a box that declared nothing.
-/// A box that declared an `egress` section is enforced on its session's
-/// own PTask in every phase, so a task in such a session carries that
-/// declaration's gate under either phase — the same inbound posture the
-/// in-force case below accepts: a task PTask holds no ingress of its own,
-/// so its gate default-blocks unsolicited inbound.
-///
-/// The phase is passed by name, not read from the shipped constant, so
-/// both arms stay proven whichever one ships. `own_ip_default_deny_all`
-/// proves what the deny-all section itself enforces.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_task_gate_follows_the_egress_default() {
-    use std::sync::Arc;
-
-    let switch = Arc::new(tokio::sync::Mutex::new(
-        crate::net::SwitchClient::new("/usr/bin/gvproxy", "/run/minimal/gvproxy").with_transport(
-            crate::net::SwitchTransport::HostShuttle {
-                cid: crate::net::VSOCK_HOST_CID,
-                port: crate::net::VSOCK_GVPROXY_SHUTTLE_PORT,
-            },
-        ),
-    ));
-    // A bare own-address box: no egress declaration, so its egress is
-    // whatever the default resolves for an absent one.
-    let record = record_with(boxes::NetworkMode::OwnIp);
-
-    // Announced, no opt-out: an absent section still allows all, so the
-    // task gets no gate at all — its inbound stays as open as it was
-    // before the default was announced.
-    assert_eq!(
-        crate::box_actor::effective_egress_section(
-            &record.policy,
-            record.network,
-            boxes::EgressDefaultPhase::Announced,
-            false,
-        ),
-        None,
-        "an announced default resolves an absent section to allow-all"
-    );
-    let announced = super::task_network(
-        &record,
-        &switch,
-        boxes::EgressDefaultPhase::Announced,
-        false,
-    );
-    assert!(
-        format!("{announced:?}").contains("has_policy: false"),
-        "an announced default gates nothing: {announced:?}"
-    );
-
-    // In force, no opt-out: the same absent section is the deny-all one,
-    // and the task carries the gate built from it.
-    assert_eq!(
-        crate::box_actor::effective_egress_section(
-            &record.policy,
-            record.network,
-            boxes::EgressDefaultPhase::InForce,
-            false,
-        ),
-        Some(boxes::EgressPolicy::deny_all()),
-        "the in-force default resolves an absent section to deny-all"
-    );
-    let in_force = super::task_network(&record, &switch, boxes::EgressDefaultPhase::InForce, false);
-    assert!(
-        format!("{in_force:?}").contains("has_policy: true"),
-        "the in-force default gates a bare box's task: {in_force:?}"
-    );
-
-    // A box that *declared* an egress section is the other case where
-    // the task path attaches a gate, and the announcement does not defer
-    // it: the declaration is enforced on the session's own PTask in every
-    // phase, so a task in that session resolves the same section its
-    // session's gate did — the declaration, not the deny-all section and
-    // not nothing — under either phase. In force, the default also
-    // decides the destination list the declaration left absent
-    // (`allow_dns_hosts`): present and empty, granting nothing
-    // (NET-074); announced, the section is carried as declared.
-    let section = boxes::EgressPolicy {
-        allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
-        ..boxes::EgressPolicy::default()
-    };
-    let mut declared_record = record_with(boxes::NetworkMode::OwnIp);
-    declared_record.policy.egress = Some(section.clone());
-    for (phase, expected) in [
-        (boxes::EgressDefaultPhase::Announced, section.clone()),
-        (
-            boxes::EgressDefaultPhase::InForce,
-            boxes::EgressPolicy {
-                allow_dns_hosts: Some(Vec::new()),
-                ..section.clone()
-            },
-        ),
-    ] {
-        assert_eq!(
-            crate::box_actor::effective_egress_section(
-                &declared_record.policy,
-                declared_record.network,
-                phase,
-                false,
-            ),
-            Some(expected),
-            "a declared egress section reaches the task's gate as the \
-             default resolves it while the default is {phase:?}",
-        );
-    }
-    let declared = super::task_network(
-        &declared_record,
-        &switch,
-        boxes::EGRESS_DEFAULT_PHASE,
-        false,
-    );
-    assert!(
-        format!("{declared:?}").contains("has_policy: true"),
-        "a declared egress section gates the task under the shipped \
-         phase too: {declared:?}"
-    );
-}
-
-/// 017-005. An own-IP task whose attach is refused stops with the
-/// provider's error: the process is killed and reaped, and the plan it was
-/// built from was the provider's, never the host's.
-#[tokio::test]
-async fn a_refused_task_attach_stops_the_task() {
-    use std::sync::Arc;
-
-    #[derive(Debug)]
-    struct Refuses;
-    impl sandbox::Network for Refuses {
-        fn plan(&self) -> sandbox::PlanFuture<'_> {
-            Box::pin(std::future::ready(Ok(sandbox::NetPlan::isolated())))
-        }
-        fn attach(&self, _: sandbox::Spawned) -> sandbox::AttachFuture<'_> {
-            Box::pin(std::future::ready(Err(sandbox::NetworkError::new(
-                std::io::Error::other("switch refused the client"),
-            ))))
-        }
-    }
-
-    struct Child {
-        reaped: bool,
-    }
-    impl super::Reapable for Child {
-        fn kill_and_reap(&mut self) {
-            self.reaped = true;
-        }
-    }
-
-    let planned = sandbox::PlannedLaunch::begin(Arc::new(Refuses))
-        .await
-        .expect("planning succeeds; it is the attach that fails");
-    assert!(planned.plan().isolates_netns());
-
-    let mut child = Child { reaped: false };
-    let err = super::attach_or_reap(planned, sandbox::Spawned::new(1), &mut child)
-        .await
-        .err()
-        .expect("a refused attach must surface as an error");
-    assert!(child.reaped, "the task must not run on");
-    assert!(
-        err.to_string().contains("switch refused the client"),
-        "the provider's reason must reach the caller, got: {err}",
-    );
-}
-
-/// NET-079. A task in a box's leaf whose supervisor the leaf refuses stops
-/// with the cause: the process is killed and reaped, and the task fails
-/// rather than run with its supervisor outside the leaf. The stand-in leaf
-/// has no `cgroup.procs`, so it is not a cgroup at all.
-#[test]
-fn a_task_supervisor_the_leaf_refuses_stops_the_task() {
-    struct Child {
-        reaped: bool,
-    }
-    impl super::Reapable for Child {
-        fn kill_and_reap(&mut self) {
-            self.reaped = true;
-        }
-    }
-
-    let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
-    let leaf = sandbox::config::ClassifierLeaf::new(tree.path().join("box-leaf"));
-    std::fs::create_dir(leaf.dir()).expect("creating the stand-in leaf");
-
-    let mut child = Child { reaped: false };
-    let err =
-        super::place_supervisor_or_reap(Some(&leaf), std::process::id(), &mut child, None::<()>)
-            .expect_err("a leaf with no cgroup.procs must refuse the supervisor");
-    assert!(child.reaped, "the task must not run on");
-    assert_eq!(
-        err.to_string(),
-        "the task did not start: Minimal could not move the task's supervisor process \
-         into the cgroup that decides the box's network access. The cgroup no longer \
-         exists. If it keeps failing, run `min bug` to collect a diagnostic bundle.",
-    );
-    assert!(!leaf.procs().exists(), "the move creates no cgroup.procs");
-
-    // A box with no leaf places nothing and leaves the process alone.
-    let mut unplaced = Child { reaped: false };
-    super::place_supervisor_or_reap(None, std::process::id(), &mut unplaced, None::<()>)
-        .expect("a box with no leaf has nothing to place");
-    assert!(!unplaced.reaped);
-}
-
-/// NET-079. A task in a box's leaf holds its program at a start gate until
-/// its supervisor is in the leaf, as a box launch and a sandbox run do.
-/// The gate goes only after the placement: on success it releases the
-/// program, and on a refusal it goes after the process is reaped, so a
-/// refused task never runs its program.
-#[test]
-fn a_task_program_waits_at_its_gate_until_the_supervisor_is_placed() {
-    use std::sync::{Arc, Mutex};
-
-    type Log = Arc<Mutex<Vec<&'static str>>>;
-    struct Child(Log);
-    impl super::Reapable for Child {
-        fn kill_and_reap(&mut self) {
-            self.0.lock().unwrap().push("reaped");
-        }
-    }
-    struct Gate(Log);
-    impl Drop for Gate {
-        fn drop(&mut self) {
-            self.0.lock().unwrap().push("released");
-        }
-    }
-
-    let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
-    let supervisor = std::process::id();
-
-    // A leaf that takes the supervisor: the gate is held through the
-    // placement and released once the leaf lists the supervisor.
-    let placed = sandbox::config::ClassifierLeaf::new(tree.path().join("placed"));
-    std::fs::create_dir(placed.dir()).expect("creating the stand-in leaf");
-    std::fs::write(placed.procs(), "").expect("a cgroup.procs that keeps what is written");
-    let log = Log::default();
-    super::place_supervisor_or_reap(
-        Some(&placed),
-        supervisor,
-        &mut Child(log.clone()),
-        Some(Gate(log.clone())),
-    )
-    .expect("a leaf that takes the supervisor");
-    assert_eq!(
-        std::fs::read_to_string(placed.procs()).expect("reading the leaf's procs"),
-        format!("{supervisor}\n"),
-        "the supervisor is in the leaf before the program starts",
-    );
-    assert_eq!(
-        *log.lock().unwrap(),
-        ["released"],
-        "the program starts once"
-    );
-
-    // A leaf that refuses the supervisor: the process is reaped while the
-    // program still waits at its gate.
-    let refused = sandbox::config::ClassifierLeaf::new(tree.path().join("refused"));
-    std::fs::create_dir(refused.dir()).expect("creating a leaf with no cgroup.procs");
-    let log = Log::default();
-    super::place_supervisor_or_reap(
-        Some(&refused),
-        supervisor,
-        &mut Child(log.clone()),
-        Some(Gate(log.clone())),
-    )
-    .expect_err("a leaf with no cgroup.procs must refuse the supervisor");
-    assert_eq!(
-        *log.lock().unwrap(),
-        ["reaped", "released"],
-        "a refused task is reaped before its gate goes, so its program never runs",
-    );
-}
-
-/// A guard whose teardown blocks until told to finish, then counts.
-struct SlowGuard {
-    go: std::sync::Arc<tokio::sync::Notify>,
-    done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-}
-impl sandbox::NetGuard for SlowGuard {
-    fn teardown(
-        self: Box<Self>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-        Box::pin(async move {
-            self.go.notified().await;
-            self.done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        })
-    }
-}
-
-/// 017-003 on the task path. `wait` is polled inside a `select!` and can
-/// be dropped while the network is being released; the release must still
-/// run, once, and the next `wait` must not return before it is done. A
-/// process dropped before any `wait` completed releases the same way.
-#[tokio::test]
-async fn a_dropped_wait_still_releases_the_network_once() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let go = Arc::new(tokio::sync::Notify::new());
-    let done = Arc::new(AtomicUsize::new(0));
-    let guard = || {
-        Box::new(SlowGuard {
-            go: go.clone(),
-            done: done.clone(),
-        })
-    };
-
-    // The first `wait` is dropped mid-release, as `select!` does.
-    let mut net = super::NetRelease::new(guard());
-    let dropped = tokio::time::timeout(std::time::Duration::from_millis(20), net.release())
-        .await
-        .is_err();
-    assert!(dropped, "the release must still be in flight");
-    assert_eq!(done.load(Ordering::SeqCst), 0);
-
-    // The next `wait` waits for the same release, which then finishes;
-    // a later one has nothing left to do.
-    go.notify_one();
-    net.release().await;
-    net.release().await;
-    assert_eq!(done.load(Ordering::SeqCst), 1, "released exactly once");
-
-    // Dropped before any `wait`: `Drop` spawns the release; let it run.
-    drop(super::NetRelease::new(guard()));
-    go.notify_one();
-    tokio::task::yield_now().await;
-    assert_eq!(
-        done.load(Ordering::SeqCst),
-        2,
-        "a dropped process still releases"
-    );
-}
-
-/// Bytes flow client→child stdin and child stdout/stderr→client,
-/// and the child's exit code propagates to the bridge's return.
 #[tokio::test]
 async fn bridge_round_trips_stdio_and_propagates_exit_code() {
     let (
@@ -877,9 +228,6 @@ async fn bridge_round_trips_stdio_and_propagates_exit_code() {
     assert!(!ctrl.was_killed());
 }
 
-/// BOX-151: a stop of an attached exec ends its process. The stop fires
-/// the exec's token, the process is killed, and the channel gets the
-/// status the process ended with, not the timeout's.
 #[tokio::test]
 async fn stop_exec_ends_process_group_of_an_attached_exec() {
     use futures::StreamExt as _;
@@ -924,8 +272,6 @@ async fn stop_exec_ends_process_group_of_an_attached_exec() {
     assert_ne!(status, 124, "the stop's status is not the timeout's");
 }
 
-/// BOX-149: an attached exec that its own timeout ends gives its channel
-/// exit status 124, the same as a wait on a detached one.
 #[tokio::test(start_paused = true)]
 async fn attached_exec_timeout_sends_status_124() {
     use futures::StreamExt as _;
@@ -960,12 +306,7 @@ async fn attached_exec_timeout_sends_status_124() {
     assert_eq!(status, 124, "the channel exit status of a timed-out exec");
 }
 
-/// A child that stops reading stdin must not stop the bridge from
-/// relaying the child's output to the client, nor from delivering the
-/// queued stdin once the child reads again. The child's stdin pipe
-/// holds 64 KiB; a 256 KiB write to it parks, and with the write
-/// parked inside the loop's select the child's stdout would never be
-/// polled and this test would time out.
+/// A stdin write parked inside the loop's select would stop the child's stdout from being polled.
 #[tokio::test]
 async fn bridge_relays_output_while_a_stdin_write_is_blocked() {
     use std::time::Duration;
@@ -998,23 +339,16 @@ async fn bridge_relays_output_while_a_stdin_write_is_blocked() {
         .await
     });
 
-    // Far more than the child's stdin pipe holds; this writer blocks
-    // once both pipes are full, which is the point.
     let feeder = tokio::spawn(async move {
         let _ = client_stdin.write_all(&vec![b'x'; 256 * 1024]).await;
     });
 
-    // Reads the child's output as the bridge relays it; the final
-    // read_exact would hang if any of the payload stalled behind the
-    // blocked stdin write.
     let reader = tokio::spawn(async move {
         let mut received = vec![0u8; 256 * 1024];
         client_stdout.read_exact(&mut received).await.unwrap();
         received
     });
 
-    // With a stdin write parked behind a full pipe, output from the
-    // child must still reach the client.
     let payload = vec![b'o'; 256 * 1024];
     timeout(Duration::from_secs(10), stdout_writer.write_all(&payload))
         .await
@@ -1027,7 +361,6 @@ async fn bridge_relays_output_while_a_stdin_write_is_blocked() {
         .unwrap();
     assert_eq!(out, payload);
 
-    // The queued stdin reaches the child as soon as it reads.
     let mut received_stdin = vec![0u8; 256 * 1024];
     timeout(
         Duration::from_secs(10),
@@ -1039,7 +372,6 @@ async fn bridge_relays_output_while_a_stdin_write_is_blocked() {
     assert_eq!(received_stdin, vec![b'x'; 256 * 1024]);
     feeder.await.unwrap();
 
-    // Both output pipes at EOF end the loop; the child then exits.
     drop(stdout_writer);
     ctrl.signal_exit(0).await;
 
@@ -1051,11 +383,7 @@ async fn bridge_relays_output_while_a_stdin_write_is_blocked() {
     assert!(!ctrl.was_killed());
 }
 
-/// A real child that writes its output before it reads more input
-/// (`cat`) gets several MB streamed through it in both directions at
-/// once: every byte comes back in order, and the child sees EOF only
-/// after the queued stdin has drained. With the stdin write parked
-/// inside the loop's select, `cat` blocks on a full stdout pipe, stops
+/// With the stdin write parked inside the loop's select, `cat` blocks on a full stdout pipe, stops
 /// reading stdin, and the bridge never finishes.
 #[tokio::test]
 async fn bridge_streams_megabytes_through_cat() {
@@ -1117,9 +445,6 @@ async fn bridge_streams_megabytes_through_cat() {
     assert!(received == payload, "cat must echo the payload in order");
 }
 
-/// A child that exits with stdin still queued behind its full pipe
-/// drops the queued bytes and still reports its own exit status.
-///
 /// Every pipe end stays open until the bridge returns, so the only
 /// way out of the loop is the `wait` branch with a chunk still
 /// queued: closing the child's stdin first would instead end the
@@ -1162,11 +487,9 @@ async fn bridge_reports_exit_when_child_exits_with_stdin_queued() {
         .await
     });
 
-    // Let the bridge fill the child's stdin pipe and queue a chunk.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!bridge_task.is_finished());
 
-    // The child is reaped while every pipe end is still open.
     ctrl.signal_exit(3).await;
 
     let exit = timeout(Duration::from_secs(10), bridge_task)
@@ -1176,8 +499,6 @@ async fn bridge_reports_exit_when_child_exits_with_stdin_queued() {
     assert_eq!(exit, 3);
     assert!(!ctrl.was_killed());
 
-    // The child's stdin holds exactly what fit in its pipe, then EOF:
-    // the queued chunk was dropped, not delivered late.
     let mut delivered = Vec::new();
     timeout(
         Duration::from_secs(10),
@@ -1193,9 +514,6 @@ async fn bridge_reports_exit_when_child_exits_with_stdin_queued() {
     feeder.abort();
 }
 
-/// An exec the daemon's shutdown ends tells the client why on stderr,
-/// after whatever the command itself wrote there, and still reports the
-/// command's own status. One that ends outside a shutdown gets no notice.
 #[tokio::test]
 async fn an_exec_ended_by_shutdown_writes_the_notice_to_stderr() {
     for shutting_down in [true, false] {
@@ -1258,11 +576,6 @@ async fn an_exec_ended_by_shutdown_writes_the_notice_to_stderr() {
     }
 }
 
-/// An exec the session's destroy ends is told why the same way: the
-/// bridge stops the command when the destroy token fires, and the
-/// notice lands on stderr after whatever the command itself wrote
-/// there. The command's own status still passes through. One that
-/// ends with no destroy gets no notice.
 #[tokio::test]
 async fn an_exec_ended_by_destroy_writes_the_notice_to_stderr() {
     for destroying in [true, false] {
@@ -1334,10 +647,8 @@ async fn an_exec_ended_by_destroy_writes_the_notice_to_stderr() {
     }
 }
 
-/// Only an exec whose process the destroy stops gets the destroy token.
-/// A task runs in a sandbox of its own that the destroy does not stop,
-/// so a task ending 137 during a destroy is not stopped by the bridge
-/// and gets no notice. A shutdown still names every kind.
+/// A task run relays its box's entrypoint and does not own it, so it gets no destroy token and
+/// no destroy notice. A shutdown still names every kind.
 #[tokio::test]
 async fn a_task_ending_during_a_destroy_gets_no_destroy_notice() {
     let destroyed = CancellationToken::new();
@@ -1401,11 +712,8 @@ async fn a_task_ending_during_a_destroy_gets_no_destroy_notice() {
     );
 }
 
-/// A command that exits on its own during a destroy was not stopped by
-/// it, so it gets no destroy notice, whatever its status. A self-exit
-/// of 130 is the case a status check alone cannot tell from a kill.
-/// During a shutdown, only a kill-shaped status (128 or more) gets the
-/// shutdown notice. The command's own status always passes through.
+/// A self-exit of 130 is the case a status check alone cannot tell from a kill. During a shutdown,
+/// only a kill-shaped status (128 or more) gets the notice.
 #[tokio::test]
 async fn an_exec_that_exits_on_its_own_gets_no_notice() {
     for (status, shutting_down, noticed) in [
@@ -1458,8 +766,6 @@ async fn an_exec_that_exits_on_its_own_gets_no_notice() {
         stderr_writer.write_all(b"err!").await.unwrap();
         drop(stderr_writer);
         drop(stdout_writer);
-        // The command exits on its own, and the destroy token fires
-        // after it: the destroy is under way when the bridge sees it.
         ctrl.signal_exit(status).await;
         destroyed.cancel();
 
@@ -1490,9 +796,6 @@ async fn an_exec_that_exits_on_its_own_gets_no_notice() {
     }
 }
 
-/// When the SSH-channel write side fails, the bridge must call
-/// `start_kill` so the child unblocks and `wait` resolves —
-/// otherwise the loop would hang waiting on the now-dead channel.
 #[tokio::test]
 async fn bridge_kills_child_when_ssh_write_fails() {
     let (
@@ -1504,20 +807,13 @@ async fn bridge_kills_child_when_ssh_write_fails() {
             ctrl,
         },
     ) = build_mock();
-    // Model a process with nothing on stderr — bridge sees EOF on
-    // child_stderr immediately and never writes to bridge_stderr.
     drop(stderr_writer);
 
-    // SSH-side stdout reader dropped, so every bridge write to
-    // bridge_stdout errors with BrokenPipe.
     let (broken_reader, mut bridge_stdout) = duplex(64);
     drop(broken_reader);
 
-    // bridge_stderr exists only because the signature requires it;
-    // the bridge will never touch it in this test.
     let (_unused_stderr_peer, mut bridge_stderr) = duplex(64);
 
-    // SSH stdin closed: bridge sees EOF immediately.
     let (closed_stdin_w, mut bridge_stdin) = duplex(64);
     drop(closed_stdin_w);
 
@@ -1544,13 +840,6 @@ async fn bridge_kills_child_when_ssh_write_fails() {
     assert!(ctrl.was_killed());
 }
 
-/// NET-015: a lost client on a non-PTY exec ends the command that exec
-/// spawned — and only it. The lost client is the SSH write side failing
-/// (the channel's peer is gone): the bridge kills the child it was
-/// driving, reports the kill as exit 1, and stops the sequence without
-/// ever pulling the next process, so nothing beyond the exec's own
-/// command was touched. The box the exec ran against is the session
-/// plane's concern (`box_actor::tests` proves it survives the same loss).
 #[tokio::test]
 async fn lost_exec_client_kills_only_its_own_process() {
     use std::time::Duration;
@@ -1564,16 +853,11 @@ async fn lost_exec_client_kills_only_its_own_process() {
         stderr_writer: first_stderr,
         ctrl: first_ctrl,
     } = endpoints.pop().unwrap();
-    // Nothing on stderr; its EOF is the ordinary case.
     drop(first_stderr);
 
-    // The client hung up: writes to its stdout side fail at once.
     let (lost_client, mut bridge_stdout) = duplex(64);
     drop(lost_client);
-    // bridge_stderr exists only because the signature requires it; the
-    // bridge never touches it in this test.
     let (_unused_stderr_peer, mut bridge_stderr) = duplex(64);
-    // The client's stdin went with it: EOF.
     let (closed_stdin_w, mut bridge_stdin) = duplex(64);
     drop(closed_stdin_w);
 
@@ -1590,8 +874,6 @@ async fn lost_exec_client_kills_only_its_own_process() {
         .await
     });
 
-    // The child prints; forwarding it to the dead channel is the write
-    // that models the lost client.
     first_stdout.write_all(b"output").await.unwrap();
     drop(first_stdout);
 
@@ -1611,24 +893,9 @@ async fn lost_exec_client_kills_only_its_own_process() {
     );
 }
 
-/// BOX-150: a plain exec, neither a PTY exec nor detached, ends when its
-/// client disconnects. The bridge drives a real child in the shim's
-/// place, as `BoxExec` spawns it. On client loss the daemon SIGTERMs the
-/// shim, waits, and SIGKILLs a shim that is still alive. This stand-in
-/// traps and ignores SIGTERM, so the test sees each step: the SIGTERM
-/// lands, the wait runs its full length, and the SIGKILL ends the child.
-///
-/// The shim forwards that SIGTERM to the exec's process group in
-/// `on_term_or_hup`. Three tests in `tests/netns_root_integration.rs`,
-/// gated by `MINIMALD_NETNS_TEST=1`, prove that path:
-/// `sigterm_to_the_shim_kills_the_injected_group` proves the SIGTERM
-/// forward, `a_group_member_that_traps_sigterm_runs_its_trap` proves the
-/// grace period, and
-/// `a_group_member_that_ignores_sigterm_is_sigkilled_after_the_grace`
-/// proves the group SIGKILL. This test proves only the daemon's fallback
-/// SIGKILL of a shim that does not exit.
-/// `exec_client_loss_ends_exec_keeps_box_record` in `end_to_end` proves
-/// that the box keeps running.
+/// On client loss the daemon SIGTERMs the shim, waits, then SIGKILLs a shim that is still alive.
+/// The stand-in ignores SIGTERM so each step shows. The shim's forwarding to the exec's process
+/// group is proven in `tests/netns_root_integration.rs`, not here.
 #[tokio::test]
 async fn exec_client_loss_ends_exec_keeps_box() {
     use std::time::{Duration, Instant};
@@ -1639,8 +906,7 @@ async fn exec_client_loss_ends_exec_keeps_box() {
 
     let dir = tempfile::tempdir().expect("a temp dir for the SIGTERM marker");
     let term_marker = dir.path().join("term");
-    // The exec: records the SIGTERM and ignores it, so only a SIGKILL ends
-    // it. `ready` says the trap is installed.
+    // Records the SIGTERM and ignores it, so only a SIGKILL ends it.
     let child = tokio::process::Command::new("/bin/sh")
         .args([
             "-c",
@@ -1658,7 +924,6 @@ async fn exec_client_loss_ends_exec_keeps_box() {
     let process = TokioProcess::shim(child);
     let stream = futures::stream::iter([Ok::<_, std::io::Error>(process)]);
 
-    // The client: stdin held open, stdout read, then the channel closes.
     let (_client_stdin, mut bridge_stdin) = duplex(64);
     let (mut client_stdout, mut bridge_stdout) = duplex(64 * 1024);
     let (_client_stderr, mut bridge_stderr) = duplex(64 * 1024);
@@ -1715,14 +980,8 @@ async fn exec_client_loss_ends_exec_keeps_box() {
     assert!(!alive, "the SIGKILL ends an exec that ignores SIGTERM");
 }
 
-/// gominimal/inbox#813: a lost client on the *read* side — the SSH
-/// channel closes or its sender drops while the child is silent —
-/// must still kill the child. `make_reader()` used to reduce the
-/// read half to a bare `AsyncRead`, which only surfaces `Data` and
-/// `Eof`; a lost client then looked like stdin EOF and a silent
-/// child (sleep, quiet build) kept running indefinitely. The
-/// client-loss watch signal must end the bridge and kill the child
-/// even though the child never writes a byte.
+/// A lost client on the read side must kill a child that never writes a byte, so the client-loss
+/// watch signal, not output, ends the bridge.
 #[tokio::test]
 async fn bridge_kills_silent_child_when_client_disconnects() {
     use std::time::Duration;
@@ -1740,16 +999,12 @@ async fn bridge_kills_silent_child_when_client_disconnects() {
             ctrl,
         },
     ) = build_mock();
-    // A silent child: nothing on stdout or stderr, and it never
-    // exits on its own.
 
-    // SSH stdin closed: bridge sees EOF immediately.
     let (closed_stdin_w, mut bridge_stdin) = duplex(64);
     drop(closed_stdin_w);
     let (_unused_stdout_peer, mut bridge_stdout) = duplex(64 * 1024);
     let (_unused_stderr_peer, mut bridge_stderr) = duplex(64 * 1024);
 
-    // The client-loss signal fires: the SSH channel closed.
     let (client_lost_tx, client_lost_rx) = tokio::sync::watch::channel(None);
 
     let bridge_task = crate::traced::spawn(async move {
@@ -1781,10 +1036,7 @@ async fn bridge_kills_silent_child_when_client_disconnects() {
     );
 }
 
-/// gominimal/inbox#813: stdin EOF alone — the client closing its
-/// input but keeping the channel open — must NOT kill a silent
-/// child. EOF is a normal close, not a disconnect; the child keeps
-/// running and the bridge returns the child's own exit code.
+/// Stdin EOF is a normal close, not a disconnect: it must not kill a silent child.
 #[tokio::test]
 async fn bridge_does_not_kill_silent_child_on_stdin_eof() {
     use std::time::Duration;
@@ -1799,17 +1051,14 @@ async fn bridge_does_not_kill_silent_child_on_stdin_eof() {
             ctrl,
         },
     ) = build_mock();
-    // A silent child: nothing on stdout or stderr.
     drop(stdout_writer);
     drop(stderr_writer);
 
-    // SSH stdin closed: bridge sees EOF immediately.
     let (closed_stdin_w, mut bridge_stdin) = duplex(64);
     drop(closed_stdin_w);
     let (_unused_stdout_peer, mut bridge_stdout) = duplex(64 * 1024);
     let (_unused_stderr_peer, mut bridge_stderr) = duplex(64 * 1024);
 
-    // The client-loss signal never fires: the channel stays open.
     let (_client_lost_tx, client_lost_rx) = tokio::sync::watch::channel(None);
 
     let bridge_task = crate::traced::spawn(async move {
@@ -1825,8 +1074,6 @@ async fn bridge_does_not_kill_silent_child_on_stdin_eof() {
         .await
     });
 
-    // The child exits cleanly on its own; the bridge must return its
-    // code without killing it.
     ctrl.signal_exit(7).await;
 
     let exit = timeout(Duration::from_secs(10), bridge_task)
@@ -1840,9 +1087,7 @@ async fn bridge_does_not_kill_silent_child_on_stdin_eof() {
     );
 }
 
-/// A child that never reads stdin leaves the bridge parked writing
-/// into a full stdin pipe. A disconnect arriving then must still
-/// kill the child rather than wait on a write that never completes.
+/// A disconnect must kill a child while the bridge is parked writing into its full stdin pipe.
 #[tokio::test]
 async fn bridge_kills_child_blocked_on_stdin_when_client_disconnects() {
     use std::time::Duration;
@@ -1864,8 +1109,6 @@ async fn bridge_kills_child_blocked_on_stdin_when_client_disconnects() {
     let (_unused_stderr_peer, mut bridge_stderr) = duplex(64 * 1024);
     let (client_lost_tx, client_lost_rx) = tokio::sync::watch::channel(None);
 
-    // Far more than the child's stdin pipe holds; this writer blocks
-    // once both pipes are full, which is the point.
     let feeder = crate::traced::spawn(async move {
         let _ = client_stdin.write_all(&vec![b'x'; 512 * 1024]).await;
     });
@@ -1883,7 +1126,6 @@ async fn bridge_kills_child_blocked_on_stdin_when_client_disconnects() {
         .await
     });
 
-    // Let the bridge fill the child's stdin pipe and park on it.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!bridge_task.is_finished());
 
@@ -1900,10 +1142,7 @@ async fn bridge_kills_child_blocked_on_stdin_when_client_disconnects() {
     feeder.abort();
 }
 
-/// A child that closes stdout and stderr but keeps running ends the
-/// I/O loop with the child still alive. A disconnect arriving while
-/// the bridge waits on it must still kill the child; if it did not,
-/// this test times out, since nothing else ever ends the child.
+/// A disconnect while the bridge waits on a child that closed stdout and stderr must still kill it.
 #[tokio::test]
 async fn bridge_kills_child_with_closed_output_when_client_disconnects() {
     use std::time::Duration;
@@ -1918,7 +1157,6 @@ async fn bridge_kills_child_with_closed_output_when_client_disconnects() {
             ctrl,
         },
     ) = build_mock();
-    // Output closed, but the child never exits on its own.
     drop(stdout_writer);
     drop(stderr_writer);
 
@@ -1941,7 +1179,6 @@ async fn bridge_kills_child_with_closed_output_when_client_disconnects() {
         .await
     });
 
-    // Let the loop see both EOFs and park on the final wait.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!bridge_task.is_finished());
 
@@ -1957,17 +1194,12 @@ async fn bridge_kills_child_with_closed_output_when_client_disconnects() {
     assert!(ctrl.was_killed());
 }
 
-/// A channel for the bridge to write the command's output to, with a
-/// client end the test holds: a duplex of `room` bytes, so a write past
-/// what the client has read waits until it reads more, and forever if it
-/// never does. Every write that has to wait wakes `parked`, so a test acts
-/// once the bridge is inside such a write, not after a sleep.
+/// A bridge output channel whose writes past `room` bytes wait on the client, waking `parked`.
 struct WatchedChannel {
     inner: tokio::io::DuplexStream,
     parked: std::sync::Arc<tokio::sync::Notify>,
 }
 
-/// A [`WatchedChannel`] of `room` bytes and the client's end of it.
 fn watched_channel(
     room: usize,
     parked: &std::sync::Arc<tokio::sync::Notify>,
@@ -2009,14 +1241,9 @@ impl tokio::io::AsyncWrite for WatchedChannel {
     }
 }
 
-/// gominimal/inbox#1302: a client lost while the bridge's write of the
-/// command's output waits on it ends the command, as a loss between writes
-/// does. A russh writer at zero window waits for a window grant that a dead
-/// session never sends; here the channel has one byte of room and a client
-/// that reads nothing, so the write can never finish. Without the race
-/// against the loss, the loop polls nothing while the write waits: the loss
-/// goes unseen, the command runs on, and this test fails on its timeout.
-/// Run for stdout and for stderr.
+/// A russh writer at zero window waits for a grant that a dead session never sends. Without racing
+/// the write against the loss, the loop polls nothing while the write waits and the loss goes
+/// unseen. Run for stdout and stderr.
 #[tokio::test(start_paused = true)]
 async fn a_lost_client_ends_an_exec_whose_output_write_waits_on_it() {
     use std::sync::Arc;
@@ -2033,8 +1260,6 @@ async fn a_lost_client_ends_an_exec_whose_output_write_waits_on_it() {
                 ctrl,
             },
         ) = build_mock();
-        // One byte of room on the stream under test, plenty on the other;
-        // the test holds both client ends and reads neither.
         let parked = Arc::new(tokio::sync::Notify::new());
         let (out_room, err_room) = if on_stderr {
             (64 * 1024, 1)
@@ -2086,17 +1311,11 @@ async fn a_lost_client_ends_an_exec_whose_output_write_waits_on_it() {
     }
 }
 
-/// The race behind every channel write of the bridge: a write the client
-/// has not taken waits for as long as the client is there, so a slow client
-/// is never cut off, and an input bound does not give it up either; it is
-/// given up once the client is lost, which cuts the channel; and a write
-/// the channel has room for still goes through after the loss.
 #[tokio::test(start_paused = true)]
 async fn a_channel_write_waits_on_the_client_until_it_is_lost() {
     use std::time::Duration;
     use tokio::time::timeout;
 
-    // One byte of room, and a client that reads nothing.
     let (inner, _client) = duplex(1);
     let mut channel = super::ChannelOut::new(inner);
     let (end_tx, end) = tokio::sync::watch::channel(None);
@@ -2105,12 +1324,9 @@ async fn a_channel_write_waits_on_the_client_until_it_is_lost() {
         // One write, polled through every step: the channel is cut once a
         // write is dropped part way, so each step must not drop it.
         let mut write = std::pin::pin!(super::write_unless_lost(&mut channel, b"output", &end));
-        // The control: with no end, the write is still waiting an hour
-        // later (the clock is paused, so the hour passes at once).
         timeout(Duration::from_secs(3600), &mut write)
             .await
             .expect_err("a write the client has not taken waits while the client is there");
-        // An input bound ends the exec between writes, not during one.
         let bound = super::ExecEnd::InputHeldOver(super::HeldBound::Exec);
         end_tx.send(Some(bound)).unwrap();
         timeout(Duration::from_secs(3600), &mut write)
@@ -2143,12 +1359,6 @@ async fn a_channel_write_waits_on_the_client_until_it_is_lost() {
     assert_eq!(got, b"output");
 }
 
-/// A client that is only slow loses nothing: the command exits while the
-/// bridge's write of its stdout waits on a client that has read none of it,
-/// and the client, reading sixteen bytes at a time from then on, still gets
-/// every byte of stdout and stderr and the command's own status. The exit is
-/// seen during the write (the test checks that before the client reads) and
-/// must not cut the write, or the drain after it, short.
 #[tokio::test]
 async fn a_slow_client_gets_all_output_and_the_status_of_a_command_that_exits_mid_write() {
     use std::sync::Arc;
@@ -2169,7 +1379,6 @@ async fn a_slow_client_gets_all_output_and_the_status_of_a_command_that_exits_mi
     let (mut bridge_stderr, mut client_stderr) = duplex(16);
     let (closed_stdin_w, mut bridge_stdin) = duplex(64);
     drop(closed_stdin_w);
-    // The client stays: its loss is never signalled.
     let (_lost_tx, lost_rx) = tokio::sync::watch::channel(None);
 
     let bridge_task = tokio::spawn(async move {
@@ -2185,7 +1394,6 @@ async fn a_slow_client_gets_all_output_and_the_status_of_a_command_that_exits_mi
         .await
     });
 
-    // Both fit the mock's pipes, so these writes finish without a reader.
     let out: Vec<u8> = (0u8..=250).cycle().take(48 * 1024).collect();
     let err: Vec<u8> = (0u8..=240).cycle().take(4 * 1024).collect();
     stdout_writer.write_all(&out).await.unwrap();
@@ -2236,13 +1444,9 @@ async fn a_slow_client_gets_all_output_and_the_status_of_a_command_that_exits_mi
     );
 }
 
-/// A destroy reaches a command whose output write waits on the client: the
-/// destroy is acted on inside the process's `wait`, which the parked write
-/// polls. The destroy and the client's loss are both ready when the
-/// bridge next runs; the exit the destroy causes is taken first, so the
-/// status is the command's own and the destroy notice is written. A write
-/// raced only against the loss would kill the command itself, with no
-/// notice; a write raced against neither would never return.
+/// The destroy and the client's loss are both ready when the bridge next runs. The exit the destroy
+/// causes is taken first, so the status is the command's own and the destroy notice is written. A
+/// write raced only against the loss would kill the command with no notice.
 #[tokio::test(start_paused = true)]
 async fn a_destroy_ends_a_command_whose_output_write_waits_on_the_client() {
     use std::sync::Arc;
@@ -2312,13 +1516,8 @@ async fn a_destroy_ends_a_command_whose_output_write_waits_on_the_client() {
     );
 }
 
-/// An input bound reached while the bridge's write of output waits on the
-/// client does not give the write up: the client is still there, and an
-/// input bound ends the exec between writes, as it did before writes were
-/// raced, so the client gets the rest of the output (and, in `run`, the
-/// notice that names the bound). Once the client has read it, the bridge
-/// sees the end and ends the command. A race that marked the end seen
-/// would leave the exec running, and this test would fail on its timeout.
+/// An input bound reached during a parked output write does not give the write up, because the
+/// client is still there. The bridge ends the command once the client has read the output.
 #[tokio::test(start_paused = true)]
 async fn an_input_bound_during_a_parked_output_write_ends_the_exec_once_the_write_is_done() {
     use std::sync::Arc;
@@ -2353,7 +1552,6 @@ async fn an_input_bound_during_a_parked_output_write_ends_the_exec_once_the_writ
         .await
     });
 
-    // The command keeps its output open, so only the end can end the exec.
     stdout_writer.write_all(b"output").await.unwrap();
     timeout(Duration::from_secs(10), parked.notified())
         .await
@@ -2387,14 +1585,9 @@ async fn an_input_bound_during_a_parked_output_write_ends_the_exec_once_the_writ
     );
 }
 
-/// A client lost after an input bound still ends the exec whose output write
-/// waits on it. The bound does not give the write up (the client may still
-/// take it), so the loss is what must, and the pump has to go on reading the
-/// channel past the bound to see it. Pump and bridge are wired as in
-/// `ExecTask::run`: the command's output waits on a client that reads nothing,
-/// its input passes the exec's cap meanwhile, and then the channel closes. A
-/// pump that returned at the bound would leave the loss unseen and the write
-/// waiting for good, and this test would fail on its timeout.
+/// A client lost after an input bound must still end the exec. The bound does not give the write up,
+/// so the pump has to keep reading the channel past the bound to see the loss. Pump and bridge are
+/// wired as in `ExecTask::run`.
 #[tokio::test(start_paused = true)]
 async fn a_client_lost_after_an_input_bound_ends_an_exec_whose_output_write_waits() {
     use std::sync::Arc;
@@ -2436,14 +1629,11 @@ async fn a_client_lost_after_an_input_bound_ends_an_exec_whose_output_write_wait
         .await
     });
 
-    // The command keeps its output open, so only the end can end the exec.
     stdout_writer.write_all(b"output").await.unwrap();
     timeout(Duration::from_secs(10), parked.notified())
         .await
         .expect("the bridge's write of the output waits on the client");
 
-    // Nothing reads the input while the write waits: the third 100 bytes
-    // pass the 200-byte cap, and the stall ends the exec at the bound.
     for _ in 0..3 {
         msg_tx.send(data(100, 7)).unwrap();
     }
@@ -2478,13 +1668,10 @@ async fn a_client_lost_after_an_input_bound_ends_an_exec_whose_output_write_wait
     assert_eq!(held.held_bytes(), 0, "nothing stays charged");
 }
 
-/// A channel writer with the flaw of russh's `ChannelTx`, whose
-/// `poll_write` (`channels/io/tx.rs`) reuses a send it has started: a write
-/// that has to wait first takes its bytes and keeps them with the send, and
-/// the next `poll_write` finishes that kept send, whatever bytes it is
-/// given, and reports the kept bytes' length. The session takes nothing
-/// until the test sets `taking`, and wakes no writer when it does, so only
-/// a later poll finds out. Every write that has to wait wakes `parked`.
+/// A channel writer with the flaw of russh's `ChannelTx::poll_write`: a write that has to wait keeps
+/// its bytes, and the next `poll_write` finishes that kept send with the kept length, whatever bytes
+/// it is given. The box takes nothing until the test sets `taking`, and wakes no writer when it
+/// does. Every write that has to wait wakes `parked`.
 struct HeldChunkChannel {
     kept: Option<Vec<u8>>,
     taking: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2492,26 +1679,22 @@ struct HeldChunkChannel {
     parked: std::sync::Arc<tokio::sync::Notify>,
 }
 
-/// What a test keeps of a [`HeldChunkChannel`]: what makes the session take
-/// messages, and what it has sent.
 struct HeldChunkHandles {
     taking: std::sync::Arc<std::sync::atomic::AtomicBool>,
     sent: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
 impl HeldChunkHandles {
-    /// Lets the session take messages again; no writer is woken.
+    /// Lets the box take messages again; no writer is woken.
     fn start_taking(&self) {
         self.taking.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Every byte the session has taken so far.
     fn sent(&self) -> Vec<u8> {
         self.sent.lock().unwrap().clone()
     }
 }
 
-/// A [`HeldChunkChannel`] whose session takes nothing yet, and its handles.
 fn held_chunk_channel(
     parked: &std::sync::Arc<tokio::sync::Notify>,
 ) -> (HeldChunkChannel, HeldChunkHandles) {
@@ -2560,14 +1743,9 @@ impl tokio::io::AsyncWrite for HeldChunkChannel {
     }
 }
 
-/// A channel is not written to again once a write to it was given up part
-/// way. The writer here keeps the bytes of a write that waits, as russh's
-/// does, and hands them to the next write: the notice below, written
-/// through it, would send the old 20 bytes in its place and report 20
-/// written for its 6, and `write_all` would panic splitting it at 20. A
-/// write dropped part way, as the bound on the exit notice drops one, cuts
-/// the channel too. The control: a write that waited and then finished
-/// leaves the channel whole, and the next write goes out as written.
+/// The writer keeps the bytes of a write that waits, as russh's does, so a later write through it
+/// would send the old bytes and report their length. A write dropped part way, as the bound on the
+/// exit notice drops one, cuts the channel too.
 #[tokio::test(start_paused = true)]
 async fn a_channel_given_up_part_way_is_not_written_again() {
     use std::sync::Arc;
@@ -2577,13 +1755,10 @@ async fn a_channel_given_up_part_way_is_not_written_again() {
     let parked = Arc::new(tokio::sync::Notify::new());
     let (inner, session) = held_chunk_channel(&parked);
     let mut channel = super::ChannelOut::new(inner);
-    // The client is already lost: the write is polled first, keeps its
-    // bytes and waits, and is then given up.
     let (_lost_tx, lost) = tokio::sync::watch::channel(Some(super::ExecEnd::ClientLost));
     let relayed = super::write_unless_lost(&mut channel, b"twenty bytes of data", &lost).await;
     assert!(matches!(relayed, super::Relayed::Lost), "{relayed:?}");
     assert!(channel.is_cut());
-    // The session takes messages again, but nothing reaches it.
     session.start_taking();
     let relayed = channel.write(b"notice").await;
     assert!(matches!(relayed, super::Relayed::Cut), "{relayed:?}");
@@ -2592,7 +1767,6 @@ async fn a_channel_given_up_part_way_is_not_written_again() {
     let sent = session.sent();
     assert!(sent.is_empty(), "sent {:?}", String::from_utf8_lossy(&sent));
 
-    // Dropped part way: the client reads nothing, and the bound runs out.
     let (inner, _client) = duplex(1);
     let mut bounded = super::ChannelOut::new(inner);
     timeout(Duration::from_secs(5), bounded.write(b"output"))
@@ -2603,7 +1777,6 @@ async fn a_channel_given_up_part_way_is_not_written_again() {
         "a write dropped part way cuts the channel"
     );
 
-    // The control.
     let (inner, session) = held_chunk_channel(&parked);
     let mut whole = super::ChannelOut::new(inner);
     let (_here_tx, here) = tokio::sync::watch::channel(None);
@@ -2627,9 +1800,8 @@ async fn a_channel_given_up_part_way_is_not_written_again() {
     assert_eq!(session.sent(), b"first second");
 }
 
-/// A command that a kill does not end: `wait` returns only once the test
-/// sends a status, so the test can act between the bridge's kill and what
-/// the bridge writes once the command is gone. `start_kill` wakes `killed`.
+/// A command that a kill does not end: `wait` returns only once the test sends a status.
+/// `start_kill` wakes `killed`.
 struct ExitsWhenTold {
     stdio: Option<(
         tokio::io::DuplexStream,
@@ -2665,15 +1837,9 @@ impl super::Process for ExitsWhenTold {
     }
 }
 
-/// inbox#1302, the cut: once a write to a channel is given up part way, the
-/// bridge writes nothing more through that writer. The command's stderr
-/// write waits in a writer that keeps its bytes ([`HeldChunkChannel`]); the
-/// client's loss gives it up and the bridge kills the command. Before the
-/// command is reaped the session takes messages again, as a russh session
-/// does once the input it was stuck delivering is let go. The shutdown
-/// notice that is then due would, through that writer, send the kept 64
-/// bytes and report 64 written for its 56, and `write_all` would panic. It
-/// is not written, and nothing else is sent.
+/// Once a write to a channel is given up part way, the bridge writes nothing more through that
+/// writer. Here the session takes messages again before the command is reaped, so the shutdown notice
+/// would send the kept 64 bytes and report 64 written for its 56, and `write_all` would panic.
 #[tokio::test(start_paused = true)]
 async fn nothing_is_written_through_a_channel_after_a_write_to_it_was_given_up() {
     use std::sync::Arc;
@@ -2722,8 +1888,7 @@ async fn nothing_is_written_through_a_channel_after_a_write_to_it_was_given_up()
     timeout(Duration::from_secs(10), killed.notified())
         .await
         .expect("a client lost during the write has its command killed");
-    // The session takes messages again; then the command ends as the kill
-    // has it, 128 + SIGKILL, during a shutdown, so the shutdown notice is due.
+    // The command ends 128 + SIGKILL during a shutdown, so the shutdown notice is due.
     session.start_taking();
     status_tx.send(Some(137)).unwrap();
 
@@ -2737,8 +1902,7 @@ async fn nothing_is_written_through_a_channel_after_a_write_to_it_was_given_up()
     assert!(sent.is_empty(), "sent {:?}", String::from_utf8_lossy(&sent));
 }
 
-/// A fresh daemon count for one test (the real one is a process-wide
-/// static), and limits a test does not exercise.
+/// A fresh daemon count for one test, since the real one is a process-wide static.
 fn fresh_daemon() -> &'static std::sync::atomic::AtomicUsize {
     Box::leak(Box::new(std::sync::atomic::AtomicUsize::new(0)))
 }
@@ -2757,8 +1921,6 @@ fn unlimited() -> super::HeldInputLimits {
         stall: std::time::Duration::from_millis(300),
         starved: std::time::Duration::from_millis(900),
         unstarted: std::time::Duration::from_secs(5),
-        // One byte: the tests above this helper's introduction are about
-        // the bounds, not the drain; the drain tests set their own.
         quantum: 1,
         registry: fresh_registry(),
     }
@@ -2797,11 +1959,8 @@ async fn until(secs: u64, cond: impl Fn() -> bool) -> bool {
     true
 }
 
-/// `min task run` from a terminal half-closes stdin before anything
-/// else, so a disconnect arrives *after* EOF. The pump must close the
-/// held input on EOF (the command sees EOF once it read what is
-/// queued) yet keep watching, and still report client loss when the
-/// channel then closes.
+/// `min task run` from a terminal half-closes stdin first, so a disconnect arrives after EOF. The
+/// pump must close the held input on EOF yet keep watching for client loss.
 #[tokio::test]
 async fn pump_signals_client_loss_after_stdin_eof() {
     use std::time::Duration;
@@ -2831,12 +1990,9 @@ async fn pump_signals_client_loss_after_stdin_eof() {
     assert_eq!(*end_rx.borrow(), Some(super::ExecEnd::ClientClosed));
 }
 
-/// The deadlock's shape (gominimal/inbox#1089): the command reads
-/// nothing, and the channel must still be taken as it arrives, because
-/// a pump waiting on the command parks russh's session loop and with it
-/// the command's own output. A 1-slot message channel proves each
-/// message was taken before the next was offered; what was held is then
-/// read in order and complete, and nothing was ended.
+/// The command reads nothing, and the channel must still be taken as it arrives, because a pump
+/// waiting on the command parks russh's session loop and with it the command's own output. A 1-slot
+/// message channel proves each message was taken before the next was offered.
 #[tokio::test]
 async fn pump_takes_the_channel_while_the_command_reads_nothing() {
     use std::time::Duration;
@@ -2877,11 +2033,6 @@ async fn pump_takes_the_channel_while_the_command_reads_nothing() {
     assert_eq!(held.held_bytes(), 0, "read bytes are released");
 }
 
-/// Past the exec's cap a running command that reads nothing for the
-/// stall ends rather than holding more: the end reason names the bound,
-/// the queue is cleared and released at once (not when the exec
-/// finishes), and the command's stdin reads EOF. The pump does not let go
-/// of the channel at the bound: a client lost after it is still seen.
 #[tokio::test]
 async fn pump_ends_the_exec_when_the_held_input_passes_the_cap() {
     use std::time::Duration;
@@ -2946,11 +2097,8 @@ async fn pump_ends_the_exec_when_the_held_input_passes_the_cap() {
     assert_eq!(held.held_bytes(), 0, "nothing after the bound is charged");
 }
 
-/// Before the command starts a bound is a wait, not an end: the pump
-/// holds what fits and takes nothing more until the command is up and
-/// reads (on the lab a 300 MB push reached the cap before the box had
-/// spawned the command, 789z). Once it runs, the next bound with nothing
-/// read for the stall ends the exec.
+/// Before the command starts a bound is a wait, not an end: a large push can reach the cap before
+/// the box has spawned the command.
 #[tokio::test]
 async fn before_the_command_starts_a_bound_waits_and_a_stalled_command_ends() {
     use std::time::Duration;
@@ -2969,7 +2117,6 @@ async fn before_the_command_starts_a_bound_waits_and_a_stalled_command_ends() {
         end_tx,
     ));
 
-    // The third chunk would cross the cap: the pump waits, holding two.
     for _ in 0..3 {
         msg_tx.send(data(100, 7)).unwrap();
     }
@@ -2980,7 +2127,6 @@ async fn before_the_command_starts_a_bound_waits_and_a_stalled_command_ends() {
     );
     assert_eq!(held.held_bytes(), 200);
 
-    // The command starts and reads one chunk: the waiting chunk is taken.
     held.command_started();
     let mut first = [0u8; 100];
     timeout(Duration::from_secs(10), stdin_r.read_exact(&mut first))
@@ -2993,7 +2139,6 @@ async fn before_the_command_starts_a_bound_waits_and_a_stalled_command_ends() {
     );
     assert!(end_rx.borrow().is_none());
 
-    // One more with nothing read: the stall ends the exec.
     msg_tx.send(data(100, 7)).unwrap();
     timeout(Duration::from_secs(10), end_rx.changed())
         .await
@@ -3006,11 +2151,9 @@ async fn before_the_command_starts_a_bound_waits_and_a_stalled_command_ends() {
     assert_eq!(held.held_bytes(), 0, "cleared and released on the end");
 }
 
-/// Before the command starts a bound is a wait, but not one without an
-/// end: a command whose spawn never returns would otherwise keep the
-/// connection parked, and its input held, for good. Past `unstarted` the
-/// held input is released, the pump returns (letting go of the
-/// channel), and the exec's end names the unstarted command.
+/// Before the command starts a bound is a wait, but a command whose spawn never returns would keep
+/// the connection parked and its input held for good. Past `unstarted` the held input is released
+/// and the pump returns.
 #[tokio::test]
 async fn a_command_that_never_starts_ends_the_wait_at_a_bound() {
     use std::time::Duration;
@@ -3030,7 +2173,6 @@ async fn a_command_that_never_starts_ends_the_wait_at_a_bound() {
         end_tx,
     ));
 
-    // The third chunk would cross the cap, and the command never starts.
     for _ in 0..3 {
         msg_tx.send(data(100, 7)).unwrap();
     }
@@ -3049,9 +2191,7 @@ async fn a_command_that_never_starts_ends_the_wait_at_a_bound() {
         .unwrap();
 }
 
-/// An exec whose end comes while its command is still starting ends at
-/// once, not when the start does, and hands the stream back; the command
-/// the start yields later is ended and reaped, never left running.
+/// The command that a late start yields is ended and reaped, never left running.
 #[tokio::test]
 async fn an_end_while_the_command_is_starting_ends_the_exec_at_once() {
     use futures::StreamExt as _;
@@ -3060,7 +2200,6 @@ async fn an_end_while_the_command_is_starting_ends_the_exec_at_once() {
 
     let (process, endpoints) = super::testing::build_mock();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-    // The start returns only once released: one still pending.
     let starting = futures::stream::once(async move {
         #[expect(
             clippy::let_underscore_must_use,
@@ -3111,12 +2250,8 @@ async fn an_end_while_the_command_is_starting_ends_the_exec_at_once() {
     );
 }
 
-/// An exec holding nothing at the daemon bound waits for the others, but
-/// not past `starved`: when the budget stays full of a holder that *is*
-/// draining (it reads a quantum per window while its client keeps it
-/// topped up: a busy daemon, not a hoarder), the waiting exec ends with the
-/// daemon-bound reason instead of parking its connection for good. The
-/// holder is untouched: it is doing nothing wrong.
+/// A holder that is draining (a busy daemon, not a hoarder) is untouched. The waiting exec ends with
+/// the daemon-bound reason after `starved` instead of parking its connection for good.
 #[tokio::test]
 async fn an_exec_starved_at_the_daemon_bound_ends_after_the_ceiling() {
     use std::time::Duration;
@@ -3157,9 +2292,6 @@ async fn an_exec_starved_at_the_daemon_bound_ends_after_the_ceiling() {
             == 250)
         .await
     );
-    // The holder drains 60 bytes every 100 ms (a quantum and more per
-    // window) and its client sends 60 more each time: the budget stays
-    // full of input that is being read.
     let (holder_tx, mut holder_stdin) = (
         pumps[0].0.clone(),
         std::mem::replace(&mut pumps[0].1, {
@@ -3200,9 +2332,8 @@ async fn an_exec_starved_at_the_daemon_bound_ends_after_the_ceiling() {
     );
 }
 
-/// #2238: a command at its cap that reads one byte per window is not
-/// reading; the window restarts on a quantum, so it is ended within one
-/// window like a command that reads nothing.
+/// A command at its cap that reads one byte per window is not reading: the window restarts on a
+/// quantum, so it is ended like one that reads nothing.
 #[tokio::test]
 async fn a_trickle_reader_at_its_cap_is_ended_within_a_window() {
     use std::time::Duration;
@@ -3244,10 +2375,8 @@ async fn a_trickle_reader_at_its_cap_is_ended_within_a_window() {
     );
 }
 
-/// #2238's trickle again, in small chunks: a client that feeds one byte per
-/// channel message while the command reads one byte per window gets each
-/// chunk in after one read. The wait at the bound must span chunks, or the
-/// exec at its cap is never ended.
+/// A client feeds one byte per channel message while the command reads one byte per window. The wait
+/// at the bound must span chunks, or the exec at its cap is never ended.
 #[tokio::test]
 async fn a_trickle_reader_fed_one_byte_chunks_is_still_ended() {
     use std::time::Duration;
@@ -3271,12 +2400,10 @@ async fn a_trickle_reader_fed_one_byte_chunks_is_still_ended() {
     for _ in 0..200 {
         msg_tx.send(data(1, 7)).unwrap(); // to the cap, one byte at a time
     }
-    // The client is ahead of the command: one-byte chunks already wait
-    // behind the cap, so each read lets one in and the next is refused at
-    // once. A feeder on the reader's own period raced it instead, and only
-    // queued chunks when it happened to run ahead, so the window filled
-    // late or not at all (a timeout about one run in twelve on `main`).
-    // A hundred chunks outlast the 5 s timeout at one read per 50 ms.
+    // The client is ahead of the command: one-byte chunks already wait behind the cap, so each read
+    // lets one in and the next is refused at once. A feeder on the reader's own period would only
+    // queue chunks when it happened to run ahead. A hundred chunks outlast the 5 s timeout at one
+    // read per 50 ms.
     for _ in 0..100 {
         msg_tx.send(data(1, 7)).unwrap();
     }
@@ -3298,9 +2425,7 @@ async fn a_trickle_reader_fed_one_byte_chunks_is_still_ended() {
     );
 }
 
-/// The other side of the quantum: a command at its cap that reads a
-/// quantum or more per window is reading, and is never ended; it works
-/// through everything held.
+/// A command at its cap that reads a quantum or more per window is reading and is never ended.
 #[tokio::test]
 async fn a_reader_draining_a_quantum_per_window_is_never_ended() {
     use std::time::Duration;
@@ -3336,9 +2461,8 @@ async fn a_reader_draining_a_quantum_per_window_is_never_ended() {
     assert_eq!(held.held_bytes(), 0);
 }
 
-/// A holder whose command has not started is under its own `unstarted`
-/// grace and is never another exec's victim: the starved exec waits its
-/// ceiling out and ends itself, as before.
+/// A holder whose command has not started is under its own `unstarted` grace and is never another
+/// exec's victim.
 #[tokio::test]
 async fn an_unstarted_holder_is_not_a_victim() {
     use std::time::Duration;
@@ -3392,10 +2516,9 @@ async fn an_unstarted_holder_is_not_a_victim() {
     assert_eq!(pumps[0].3.held_bytes(), 200);
 }
 
-/// #2238's daemon half: the exec that would cross the daemon's budget
-/// while holding nothing is not the one at fault. After its wait, the
-/// largest holder that read none of what it owed over the window is the
-/// one ended, and the waiting exec gets its input.
+/// The exec that would cross the daemon's budget while holding nothing is not the one at fault. After
+/// its wait, the largest holder that read none of what it owed is ended, and the waiting exec gets
+/// its input.
 #[tokio::test]
 async fn a_starved_exec_ends_the_holder_that_is_not_draining() {
     use std::time::Duration;
@@ -3454,14 +2577,9 @@ async fn a_starved_exec_ends_the_holder_that_is_not_draining() {
     assert_eq!(daemon_held.load(std::sync::atomic::Ordering::Acquire), 150);
 }
 
-/// A starved wait ends its victim at the daemon bound, but never over the
-/// victim's own loss: the victim's pump can send `ClientLost` after the wait
-/// chose it, and a bound written over that loss would hide it from the
-/// victim's parked output write, which would then wait on a client that is
-/// gone. Here the loss lands first and the write is polled only after both
-/// sends, as a write polled late would be; it must still see the loss. The
-/// control: an exec with no end is ended at the bound, and the bound does not
-/// give up a write the client may still take.
+/// A starved wait ends its victim at the daemon bound, but never over the victim's own loss. The
+/// victim's pump can send `ClientLost` after the wait chose it, and a bound written over that loss
+/// would hide it from the victim's parked output write. A write polled late must still see it.
 #[tokio::test(start_paused = true)]
 async fn the_daemon_bound_never_replaces_a_victims_lost_client() {
     use std::time::Duration;
@@ -3474,7 +2592,6 @@ async fn the_daemon_bound_never_replaces_a_victims_lost_client() {
         "an end already set is kept"
     );
     assert_eq!(*end.borrow(), Some(super::ExecEnd::ClientLost));
-    // One byte of room, and a client that reads nothing: the write waits.
     let (inner, _client) = duplex(1);
     let mut channel = super::ChannelOut::new(inner);
     let relayed = timeout(
@@ -3551,10 +2668,6 @@ async fn another_execs_releases_do_not_extend_a_stall() {
     );
 }
 
-/// Two execs share the daemon's budget. The one that would cross it
-/// while holding nothing of its own is not the one hoarding: it waits,
-/// and goes on the moment the other releases (ended, here), while the
-/// other keeps what it holds untouched.
 #[tokio::test]
 async fn the_daemon_budget_makes_an_exec_holding_nothing_wait_for_the_others() {
     use std::time::Duration;
@@ -3602,8 +2715,6 @@ async fn the_daemon_budget_makes_an_exec_holding_nothing_wait_for_the_others() {
     );
     assert_eq!(pumps[1].3.held_bytes(), 0);
     assert!(pumps[0].2.borrow().is_none(), "the first exec is untouched");
-    // The first exec's input goes (its client is gone): the second's
-    // waiting chunk is taken on that release.
     pumps[0].3.clear();
     assert!(
         until(5, || pumps[1].3.held_bytes() == 150).await,
@@ -3611,8 +2722,6 @@ async fn the_daemon_budget_makes_an_exec_holding_nothing_wait_for_the_others() {
     );
     assert_eq!(daemon_held.load(std::sync::atomic::Ordering::Acquire), 150);
     assert!(pumps[1].2.borrow().is_none());
-    // And an exec that does hold input at the daemon bound is the one
-    // that ends, as before.
     pumps[1].0.send(data(200, 1)).unwrap(); // 350 > 300 again, this time holding 150 of its own
     timeout(Duration::from_secs(10), pumps[1].2.changed())
         .await
@@ -3629,9 +2738,7 @@ async fn the_daemon_budget_makes_an_exec_holding_nothing_wait_for_the_others() {
     );
 }
 
-/// A push that races the reader's drop (the pump is aborted, not
-/// awaited, in the real exec) is not charged: `clear` discards, and what
-/// an exec still counts leaves the daemon's total when it is dropped.
+/// The real exec aborts the pump instead of awaiting it, so a push can race the reader's drop.
 #[tokio::test]
 async fn nothing_stays_charged_after_the_reader_is_gone() {
     let limits = unlimited();
@@ -3671,8 +2778,6 @@ async fn nothing_stays_charged_after_the_reader_is_gone() {
     );
 }
 
-/// A client that goes releases what it had held at once, not when its
-/// command has finally been ended.
 #[tokio::test]
 async fn client_loss_releases_the_held_input_at_once() {
     use std::time::Duration;
@@ -3701,10 +2806,6 @@ async fn client_loss_releases_the_held_input_at_once() {
     );
 }
 
-/// A single program that closes its stdin and runs on is not charged
-/// for input it never reads: once the bridge finds the pipe closed the
-/// rest is dropped on arrival, uncharged, however fast it comes, and
-/// the command is not ended.
 #[tokio::test]
 async fn a_command_that_closed_its_stdin_is_not_charged_for_unread_input() {
     use std::time::Duration;
@@ -3719,7 +2820,6 @@ async fn a_command_that_closed_its_stdin_is_not_charged_for_unread_input() {
             ctrl,
         },
     ) = build_mock();
-    // The command closes its stdin at once and keeps running.
     drop(stdin_reader);
 
     let limits = super::HeldInputLimits {
@@ -3744,16 +2844,12 @@ async fn a_command_that_closed_its_stdin_is_not_charged_for_unread_input() {
         .await
     });
 
-    // The first chunk is what the bridge offers the command and finds
-    // the pipe closed on.
     held.push(&[b'x'; 4096]).expect("under the cap");
     assert!(
         until(5, || held.discarding()).await,
         "the bridge finds the command's stdin closed and stops holding"
     );
-    // Three times the cap at once, with no yield between pushes: on the
-    // lab a 300 MB push outran the bridge's reads and tripped the cap.
-    // Nothing reaches the queue and nothing is charged.
+    // No yield between pushes: a fast push can outrun the bridge's reads and trip the cap.
     for _ in 0..75 {
         held.push(&[b'x'; 4096])
             .expect("never refused once the command closed its stdin");
@@ -3769,8 +2865,6 @@ async fn a_command_that_closed_its_stdin_is_not_charged_for_unread_input() {
     assert_eq!(exit, 0);
 }
 
-/// The channel's sender dropping (the connection died without a
-/// `Close`) ends the message stream; that is a disconnect too.
 #[tokio::test]
 async fn pump_signals_client_loss_when_channel_sender_drops() {
     use std::time::Duration;
@@ -3793,9 +2887,6 @@ async fn pump_signals_client_loss_when_channel_sender_drops() {
     pump.await.unwrap();
 }
 
-/// A client that closed its channel left on purpose, and the command
-/// ending with it is the contract: info. A connection that ended with no
-/// close, and an input bound that ran out, are warnings.
 #[test]
 fn a_closed_channel_ends_the_exec_at_info_and_a_lost_one_warns() {
     use super::{ExecEnd, HeldBound};
@@ -3813,15 +2904,9 @@ fn a_closed_channel_ends_the_exec_at_info_and_a_lost_one_warns() {
     }
 }
 
-/// A grandchild that inherited the child's stdout keeps the pipe
-/// open past the child's own exit — `sh -c 'sleep 20 & echo
-/// STARTED'`. The bridge must return on the *child's* exit, relay
-/// what the child wrote before exiting, and keep reading the orphan's
-/// pipe rather than dropping it (gominimal/inbox#566).
-///
-/// Every other test here drops the stdout writer *before* signalling
-/// exit, which is why none of them caught this: holding it is the
-/// whole point.
+/// A grandchild that inherited the child's stdout keeps the pipe open past the child's own exit,
+/// as in `sh -c 'sleep 20 & echo STARTED'`. The bridge must return on the *child's* exit, relay
+/// what the child wrote, and keep reading the orphan's pipe rather than dropping it.
 #[tokio::test]
 async fn bridge_returns_on_child_exit_with_stdout_still_held_open() {
     use std::time::Duration;
@@ -3839,7 +2924,6 @@ async fn bridge_returns_on_child_exit_with_stdout_still_held_open() {
     // Only stdout models the inherited fd; stderr EOFs as usual.
     drop(stderr_writer);
 
-    // SSH stdin closed: bridge sees EOF immediately.
     let (closed_stdin_w, mut bridge_stdin) = duplex(64);
     drop(closed_stdin_w);
     let (mut client_stdout, mut bridge_stdout) = duplex(1024 * 1024);
@@ -3858,9 +2942,7 @@ async fn bridge_returns_on_child_exit_with_stdout_still_held_open() {
         .await
     });
 
-    // What the child printed before exiting, then the exit — with
-    // the writer still held, standing in for the backgrounded
-    // grandchild's copy of the fd.
+    // The writer stays held, standing in for the backgrounded grandchild's copy of the fd.
     stdout_writer.write_all(b"STARTED\n").await.unwrap();
     ctrl.signal_exit(0).await;
 
@@ -3871,10 +2953,8 @@ async fn bridge_returns_on_child_exit_with_stdout_still_held_open() {
     assert_eq!(exit, 0);
     assert!(!ctrl.was_killed());
 
-    // The orphan lives on. Its next write must not hit a closed read
-    // end — that is EPIPE, and SIGPIPE kills a real process — and
-    // more than a pipeful must still move, proving something is
-    // actually draining rather than merely holding the fd.
+    // A closed read end would give the orphan EPIPE, and SIGPIPE kills a real process. More than
+    // a pipeful must move, which shows something drains the pipe.
     let orphan_output = vec![b'x'; 256 * 1024];
     timeout(
         Duration::from_secs(10),
@@ -3884,19 +2964,14 @@ async fn bridge_returns_on_child_exit_with_stdout_still_held_open() {
     .expect("the daemon must keep draining the orphan's pipe, not stall on a full one")
     .expect("dropping the read end would break the orphan's pipe (EPIPE/SIGPIPE)");
 
-    // Pre-exit output is still relayed in full; post-exit output is
-    // discarded, so the client sees exactly the former.
     drop(stdout_writer);
     let mut out = Vec::new();
     client_stdout.read_to_end(&mut out).await.unwrap();
     assert_eq!(out, b"STARTED\n");
 }
 
-/// A two-process sequence: the first child exits non-zero, so the
-/// bridge must stop and report that code without ever pulling the
-/// second process from the iter. If it tried to drive process 2,
-/// `bridge_task.await` would hang (proc 2's ctrl is never signalled)
-/// and the test would time out.
+/// The bridge must stop after the first child exits non-zero and never pull the second process.
+/// Driving it would hang, since process 2's ctrl is never signalled.
 #[tokio::test]
 async fn bridge_stops_sequence_on_first_non_zero_exit() {
     let (iter, mut endpoints) = build_mock_seq(2);
@@ -3926,8 +3001,6 @@ async fn bridge_stops_sequence_on_first_non_zero_exit() {
         .await
     });
 
-    // Drive the first child to exit non-zero. Closing the writers
-    // gives the bridge EOF on both child stdout and stderr.
     first_stdout.write_all(b"first").await.unwrap();
     first_stderr.write_all(b"oops").await.unwrap();
     drop(first_stdout);
@@ -3936,17 +3009,11 @@ async fn bridge_stops_sequence_on_first_non_zero_exit() {
 
     let exit = bridge_task.await.unwrap();
     assert_eq!(exit, 5);
-    // The second process was never spawned, so its kill flag should
-    // still be unset.
     assert!(!second.ctrl.was_killed());
 }
 
-/// A disconnect consumed by the first step must still stop the
-/// sequence when that child reports exit 0 (it exited just before
-/// the kill landed, or ignores kill like `EchoProcess`). The watch
-/// transition is already spent, so a second, silent child would
-/// never see it: the bridge must not start it. If it did, this test
-/// times out, since nothing ever ends the second child.
+/// A disconnect consumed by the first step must still stop the sequence when that child exits 0.
+/// The watch transition is already spent, so a second child would never see it.
 #[tokio::test]
 async fn bridge_stops_sequence_on_client_loss_after_zero_exit() {
     use std::time::Duration;
@@ -4002,9 +3069,6 @@ async fn bridge_stops_sequence_on_client_loss_after_zero_exit() {
     drop(client_lost_tx);
 }
 
-/// A two-process sequence where both children exit cleanly: the
-/// bridge runs them back-to-back, concatenates their stdout to the
-/// SSH channel, and returns the second's exit code.
 #[tokio::test]
 async fn bridge_runs_sequence_to_completion_and_concatenates_stdout() {
     let (iter, mut endpoints) = build_mock_seq(2);
@@ -4057,54 +3121,8 @@ async fn bridge_runs_sequence_to_completion_and_concatenates_stdout() {
     assert_eq!(out, b"AAABBB");
 }
 
-/// An `EchoProcess` drives through the bridge as a zero-cost stand-in
-/// for a spawned child: its text (plus a trailing newline, matching
-/// `/bin/echo`) reaches the SSH stdout stream, stderr stays empty, and
-/// it reports exit 0 — no sandbox involved.
-#[tokio::test]
-async fn echo_process_writes_text_and_exits_zero() {
-    use futures::stream::{self, StreamExt};
-
-    use super::{EchoProcess, TaskProcess};
-
-    let echo = TaskProcess::Echo(EchoProcess::new("MINIMALD_SESSION_OK"));
-    let mut echo_stream = stream::iter(vec![Ok(echo)]).boxed();
-
-    // SSH stdin closed: bridge sees EOF immediately.
-    let (closed_stdin_w, mut bridge_stdin) = duplex(64);
-    drop(closed_stdin_w);
-    let (mut client_stdout, mut bridge_stdout) = duplex(64 * 1024);
-    let (mut client_stderr, mut bridge_stderr) = duplex(64 * 1024);
-
-    let bridge_task = crate::traced::spawn(async move {
-        bridge(
-            "test",
-            &mut echo_stream,
-            &mut bridge_stdin,
-            &mut bridge_stdout,
-            &mut bridge_stderr,
-            client_lost(),
-            super::UnreadStdin::Keep,
-        )
-        .await
-    });
-
-    let exit = bridge_task.await.unwrap();
-    assert_eq!(exit, 0);
-
-    let mut out = Vec::new();
-    client_stdout.read_to_end(&mut out).await.unwrap();
-    assert_eq!(out, b"MINIMALD_SESSION_OK\n");
-
-    let mut err = Vec::new();
-    client_stderr.read_to_end(&mut err).await.unwrap();
-    assert!(err.is_empty(), "echo should produce no stderr: {err:?}");
-}
-
-/// Execs the daemon starts under an id (BOX-149), run against a box record
-/// in a temp store. The harness has no box sandbox to join, so `command` is
-/// the argv itself, spawned on this host; the box host's join is pinned
-/// separately, in `exec_runs_argv_unshelled_in_box_namespaces_and_cgroup`.
+/// Execs started under an id, against a box record in a temp store. The harness has no box
+/// sandbox to join, so `command` is the argv itself, spawned on this host.
 #[cfg(target_os = "linux")]
 mod managed {
     use std::sync::Arc;
@@ -4121,11 +3139,8 @@ mod managed {
         start_managed_exec_within, timeout_deadline,
     };
 
-    /// The principal the harness starts every exec as.
     const PRINCIPAL: &str = "exec-tester";
 
-    /// A running box's record in a temp store, and the [`ExecBox`] an exec
-    /// in it gets.
     struct DiskExecBox {
         _tmp: tempfile::TempDir,
         loader: DiskLoader,
@@ -4161,7 +3176,6 @@ mod managed {
     }
 
     impl DiskExecBox {
-        /// Starts `argv` in `mode`, as the daemon starts it in the box.
         fn start(
             &self,
             mode: ExecMode,
@@ -4219,7 +3233,6 @@ mod managed {
         }
     }
 
-    /// Reads `out` until what it read holds `needle`, for at most 10 s.
     async fn read_until(out: &mut tokio::io::DuplexStream, seen: &mut String, needle: &str) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let mut buf = [0u8; 4096];
@@ -4233,11 +3246,6 @@ mod managed {
         }
     }
 
-    /// BOX-149: the argv runs as given. The words reach the box host's
-    /// injection unchanged after its `--`, with no shell before them, and
-    /// the injection joins the box's namespaces (through the pidfd of its
-    /// leader) and its cgroup leaf. Run, the words print as data, nothing
-    /// expands them, and the exit code comes back.
     #[tokio::test]
     async fn exec_runs_argv_unshelled_in_box_namespaces_and_cgroup() {
         let words = ["printf", "%s|", "a b", "$HOME", "*", "; echo injected"];
@@ -4245,8 +3253,7 @@ mod managed {
         assert_eq!(program, words[0]);
         assert_eq!(args, words[1..]);
 
-        // The same join the box host builds for an exec (box_runtime's
-        // `command_in_session_env`), against a stand-in box leader.
+        // The join the box host builds for an exec, against a stand-in box leader.
         let leaf =
             sandbox::config::ClassifierLeaf::new("/sys/fs/cgroup/minimald.slice/boxes/allow/b");
         let shim = tempfile::NamedTempFile::new().unwrap();
@@ -4289,9 +3296,6 @@ mod managed {
         assert_eq!(exit.status(), 7);
     }
 
-    /// BOX-149: every exec gets a UUIDv7 id, whatever its mode: the id the
-    /// daemon mints for each, and the id a tty and a detached exec start
-    /// under, which finds the exec in its box and in no other.
     #[tokio::test]
     async fn every_exec_gets_uuidv7_id() {
         let minted: Vec<ExecId> = (0..64).map(|_| mint_exec_id()).collect();
@@ -4311,7 +3315,7 @@ mod managed {
             assert_eq!(uuid.get_version_num(), 7, "{mode:?}");
             assert_eq!(entry.mode, mode);
             assert!(find_exec(box_id, &entry.id).is_some(), "{mode:?}");
-            assert!(find_exec(boxes::SessionId::mint(), &entry.id).is_none());
+            assert!(find_exec(boxes::BoxId::mint(), &entry.id).is_none());
             entry.wait().await;
             let started = disk.exec_events(&entry.id);
             assert_eq!(started[0].kind, BoxEventType::ExecStarted);
@@ -4319,11 +3323,6 @@ mod managed {
         }
     }
 
-    /// BOX-149: a tty exec gets a terminal and returns at once with its id.
-    /// A client attaches by the id, sees the terminal, and goes away while
-    /// the exec runs on. A later attach by the same id resumes it: it
-    /// replays what the terminal wrote, takes input, and ends with the
-    /// exec's exit. The transcript keeps all of it for a read by the id.
     #[tokio::test]
     async fn exec_tty_returns_reattachable_id_and_keeps_transcript() {
         let disk = box_on_disk();
@@ -4339,7 +3338,6 @@ mod managed {
         );
         let found = find_exec(disk.exec_box.record.id, &entry.id).expect("the id finds the exec");
 
-        // First attach: the client sees the terminal, then goes away.
         let (typed, msgs) = super::msg_stream();
         let (mut client, mut server) = tokio::io::duplex(1 << 16);
         let first = tokio::spawn({
@@ -4357,7 +3355,6 @@ mod managed {
             "the exec runs on after its client goes away"
         );
 
-        // Second attach: the replay, then input, then the exit.
         let (typed, msgs) = super::msg_stream();
         let (mut client, mut server) = tokio::io::duplex(1 << 16);
         let second = tokio::spawn({
@@ -4384,28 +3381,20 @@ mod managed {
         assert_eq!(events[0].data["pty"], true);
     }
 
-    /// BCLI-068: a box stop takes the box's host before it signals the
-    /// box's processes. An attached tty exec that ends after that ends its
-    /// attach with 254, whatever status the exec ended with, so the client
-    /// reads the box and says it was stopped. A removal does the same. An
-    /// exec that ends on its own in a running box gives its own status, and
-    /// its records keep that status in every case.
     #[tokio::test]
     async fn box_stop_ends_attached_exec_channel_254() {
         use super::super::{BOX_ENDED_ATTACH_STATUS, ExecExit, attach_terminal};
 
-        // A running box: its actor holds a host. `ending` models the stop
-        // (true) or the removal (false) when it ends the exec.
         let running = || {
-            let session = crate::box_actor::WeakBoxHandle::answering(Vec::new())
+            let box_handle = crate::box_actor::WeakBoxHandle::answering(Vec::new())
                 .upgrade()
                 .expect("the stand-in actor lives");
-            session.put_host_for_test(crate::box_runtime::HostHandle::answering_attrs());
-            session
+            box_handle.put_host_for_test(crate::box_runtime::HostHandle::answering_attrs());
+            box_handle
         };
         let disk = box_on_disk();
         for case in ["own end", "stop", "removal"] {
-            let session = running();
+            let box_handle = running();
             let entry = disk.start(
                 ExecMode::Tty,
                 &["sh", "-c", "echo READY; read line; exit 7"],
@@ -4416,14 +3405,14 @@ mod managed {
             let (mut client, mut server) = tokio::io::duplex(1 << 16);
             let attach = tokio::spawn({
                 let entry = Arc::clone(&entry);
-                let session = session.clone();
-                async move { attach_terminal(&entry, &session, msgs, &mut server).await }
+                let box_handle = box_handle.clone();
+                async move { attach_terminal(&entry, &box_handle, msgs, &mut server).await }
             });
             let mut seen = String::new();
             read_until(&mut client, &mut seen, "READY").await;
             match case {
-                "stop" => session.take_host_for_test(),
-                "removal" => session.start_destroy_for_test(),
+                "stop" => box_handle.take_host_for_test(),
+                "removal" => box_handle.start_destroy_for_test(),
                 _ => {}
             }
             typed
@@ -4453,10 +3442,6 @@ mod managed {
         }
     }
 
-    /// BOX-149: a tty exec whose program never reads its terminal holds no
-    /// more of what a client types than the exec's cap. Past the cap the
-    /// input is dropped. When the exec ends, what it held leaves the daemon's
-    /// count.
     #[tokio::test]
     async fn exec_tty_unread_input_is_held_within_the_cap() {
         const CAP: usize = 64 * 1024;
@@ -4493,7 +3478,7 @@ mod managed {
         });
         let mut seen = String::new();
         read_until(&mut client, &mut seen, "READY").await;
-        // Sixteen times the cap, in chunks of an SSH packet's size.
+        // In chunks of an SSH packet's size.
         let chunk = vec![b'x'; 32 * 1024];
         for _ in 0..16 * CAP / chunk.len() {
             typed
@@ -4530,12 +3515,6 @@ mod managed {
         drop(client);
     }
 
-    /// BOX-149: an exec id belongs to the box it started in. Sent to another
-    /// box, each lookup that attach, output and wait make by the id finds
-    /// nothing, while the exec runs and after it ended. `min://exec/attach`
-    /// and `min://exec/wait` find the exec with `find_exec` under the box the
-    /// request came to. `min://exec/output` reads the transcript in that
-    /// box's directory, and a wait with no live exec reads that box's events.
     #[tokio::test]
     async fn exec_id_from_one_box_is_refused_in_another() {
         let a = box_on_disk();
@@ -4550,7 +3529,6 @@ mod managed {
         );
         let found = find_exec(a_id, &entry.id).expect("box A finds its exec");
 
-        // While it runs: attach and wait find no live exec in box B.
         assert!(find_exec(b_id, &entry.id).is_none(), "attach and wait");
         let (_typed, msgs) = super::msg_stream();
         let (_client, mut server) = tokio::io::duplex(1 << 16);
@@ -4574,7 +3552,6 @@ mod managed {
             .expect("the timeout ends the exec");
         attach.abort();
 
-        // After the end: box B still has no exec, output or exit for the id.
         assert!(find_exec(b_id, &entry.id).is_none(), "attach and wait");
         assert!(
             read_exec_output(&b.exec_box.dir, &entry.id)
@@ -4586,14 +3563,11 @@ mod managed {
             super::super::stored_exec_exit(&b.exec_box.dir, &entry.id).is_none(),
             "wait"
         );
-        // Box A has all three.
         assert!(find_exec(a_id, &entry.id).is_some());
         assert!(a.output(&entry.id).await.contains("FROM-A"));
         assert!(super::super::stored_exec_exit(&a.exec_box.dir, &entry.id).is_some());
     }
 
-    /// BOX-149: a timeout too far out for the clock is no deadline. The
-    /// exec starts, runs to its end, and nothing panics after the spawn.
     #[tokio::test]
     async fn exec_timeout_past_the_clock_is_no_deadline() {
         for huge in [Duration::from_secs(u64::MAX), Duration::MAX] {
@@ -4618,9 +3592,6 @@ mod managed {
         assert_eq!(disk.output(&entry.id).await, "done\n");
     }
 
-    /// BOX-149: a detached exec gets a closed stdin at creation and returns
-    /// at once with its id. Its stdout and stderr read back by the id, and
-    /// a wait by the id returns its exit code, again after it ended.
     #[tokio::test]
     async fn exec_detach_closes_stdin_captures_logs_and_wait_returns_code() {
         let disk = box_on_disk();
@@ -4652,9 +3623,6 @@ mod managed {
         assert_eq!(events[1].data["reason"], "exited");
     }
 
-    /// BOX-149: a command that writes past the transcript cap keeps running
-    /// to its end. Its transcript is never larger than the cap, and it holds
-    /// the newest output: the last line the command wrote.
     #[tokio::test]
     async fn exec_transcript_past_cap_keeps_newest_output_within_cap() {
         let disk = box_on_disk();
@@ -4689,10 +3657,6 @@ mod managed {
         assert!(!output.contains("\n1\n"), "the oldest output is dropped");
     }
 
-    /// BOX-149: an exec's own timeout ends the exec as a stop does: SIGTERM,
-    /// a wait, then SIGKILL for a command that ignores SIGTERM. Its
-    /// `exec_exited` event says `timeout`, and the box is still running:
-    /// its record is unchanged and it has no `exited` event.
     #[tokio::test]
     async fn exec_own_timeout_ends_exec_reason_timeout_box_keeps_running() {
         let disk = box_on_disk();
@@ -4734,8 +3698,6 @@ mod managed {
         );
     }
 
-    /// BOX-149: a wait on a detached exec that a daemon before a restart
-    /// started reads the exit from the box's stored `exec_exited` event.
     #[test]
     fn stored_exec_exit_reads_the_exit_after_a_restart() {
         let disk = box_on_disk();
@@ -4778,8 +3740,6 @@ mod managed {
         assert!(super::super::stored_exec_exit(dir, &unknown).is_none());
     }
 
-    /// The refusal for a box that is not running names its state as
-    /// `min ls` prints it.
     #[test]
     fn the_not_running_refusal_names_the_state() {
         for (status, word) in [
@@ -4819,7 +3779,6 @@ mod managed {
         }
     }
 
-    // BOX-149: an exec that survives its stop still ends, so a wait returns.
     #[tokio::test(start_paused = true)]
     async fn exec_timeout_ends_even_when_the_stop_fails() {
         let mut process = StuckProcess { kills: 0 };
@@ -4834,7 +3793,6 @@ mod managed {
         assert_eq!(process.kills, 2, "the stop, then a last SIGKILL");
     }
 
-    // BOX-149: the exec map does not keep an ended exec of a reaped box.
     #[test]
     fn ended_exec_of_a_reaped_box_is_not_found() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -4842,7 +3800,7 @@ mod managed {
         let id = mint_exec_id();
         let transcript = boxes::store::exec_transcript_path(box_dir, id.as_str());
         std::fs::create_dir_all(transcript.parent().expect("execs dir")).expect("execs dir");
-        let box_id = boxes::SessionId::mint();
+        let box_id = boxes::BoxId::mint();
         let entry = std::sync::Arc::new(ExecEntry::new(
             id.clone(),
             box_id,
@@ -4885,15 +3843,11 @@ mod managed {
         }
     }
 
-    /// BOX-150: the client of a PTY exec or a detached exec goes away, and
-    /// the exec runs on. It writes to its transcript after the client is
-    /// gone, its id still finds it, and a wait by the id gets its exit.
     #[tokio::test]
     async fn pty_or_detached_exec_survives_client_loss() {
         let disk = box_on_disk();
         let box_id = disk.exec_box.record.id;
 
-        // A PTY exec: a client attaches, sees the first line, and goes away.
         let tty = disk.start(
             ExecMode::Tty,
             &["sh", "-c", "echo first; sleep 2; echo later-tty"],
@@ -4913,7 +3867,6 @@ mod managed {
         drop(client);
         assert_eq!(attach.await.unwrap().unwrap(), AttachEnd::ClientGone);
 
-        // A detached exec: its start answered and its client went away.
         let detached = disk.start(
             ExecMode::Detached,
             &["sh", "-c", "sleep 2; echo later-detached"],
@@ -4946,9 +3899,6 @@ mod managed {
         }
     }
 
-    /// BOX-150: the pump of a detached exec stops at the drain after the
-    /// exec ends. A descendant that keeps the pipe open and writes later
-    /// does not hold the pump, its descriptor and its transcript file.
     #[tokio::test]
     async fn pty_or_detached_exec_survives_client_loss_pump_ends_at_drain() {
         let disk = box_on_disk();
@@ -4968,12 +3918,6 @@ mod managed {
         assert!(!output.contains("late"), "the pump ended: {output:?}");
     }
 
-    /// T32, end to end in the daemon: a terminal exec and a detached exec
-    /// run in a box. The client of each goes away, and only the exec id is
-    /// left. A new lookup by that id attaches to the terminal again: it
-    /// replays what the exec wrote, including what it wrote with no client,
-    /// takes input, and ends with the exec's exit. The detached exec's
-    /// output reads by its id, and reads again the same.
     #[tokio::test]
     async fn terminal_exec_reattached_by_id_after_client_drop() {
         let disk = box_on_disk();
@@ -5006,7 +3950,6 @@ mod managed {
             entry.id.clone()
         };
 
-        // First client: attach by id, type a line, see the answer, go away.
         let found = find_exec(box_id, &tty_id).expect("the id finds the terminal exec");
         let (typed, msgs) = super::msg_stream();
         let (mut client, mut server) = tokio::io::duplex(1 << 16);
@@ -5026,13 +3969,10 @@ mod managed {
         assert_eq!(first.await.unwrap().unwrap(), AttachEnd::ClientGone);
         drop(found);
 
-        // No client now. The exec writes on, and its id still finds it.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let found = find_exec(box_id, &tty_id).expect("the id finds the exec after the drop");
         assert_eq!(found.mode, ExecMode::Tty);
 
-        // Second client, by the id alone: the replay holds what the exec
-        // wrote with no client, then input reaches it, then it exits.
         let (typed, msgs) = super::msg_stream();
         let (mut client, mut server) = tokio::io::duplex(1 << 16);
         let second = tokio::spawn({
@@ -5062,7 +4002,6 @@ mod managed {
             assert!(transcript.contains(line), "{line}: {transcript:?}");
         }
 
-        // The detached exec: its client is gone, and its id reads its output.
         let detached = find_exec(box_id, &detached_id).expect("the id finds the detached exec");
         let exit = tokio::time::timeout(Duration::from_secs(10), detached.wait())
             .await
@@ -5072,7 +4011,6 @@ mod managed {
         assert_eq!(first_read, "detached-early\ndetached-late\n");
         assert_eq!(disk.output(&detached_id).await, first_read, "a read again");
 
-        // Each exec's events name its own id, start and exit.
         for id in [&tty_id, &detached_id] {
             let kinds: Vec<_> = disk.exec_events(id).into_iter().map(|e| e.kind).collect();
             assert!(
@@ -5083,11 +4021,8 @@ mod managed {
         }
     }
 
-    /// BOX-151: a stop ends one exec. The exec's process gets SIGTERM
-    /// (here a stand-in for the injection shim, which ends its process
-    /// group on SIGTERM), and the whole group is gone after it. The stop
-    /// answers with the exec's end, writes its `exec_exited` event, and
-    /// leaves the box and its other exec running.
+    /// The exec's process stands in for the injection shim, which ends its process group on
+    /// SIGTERM.
     #[tokio::test]
     async fn stop_exec_ends_process_group() {
         use std::os::unix::process::CommandExt as _;
@@ -5170,7 +4105,6 @@ wait"#;
             .expect("the stop writes the exec_exited event");
         assert_eq!(exited.data["exit_code"], serde_json_lenient::Value::Null);
 
-        // Only that exec ended.
         assert!(
             tokio::time::timeout(Duration::from_millis(300), other.wait())
                 .await
@@ -5182,24 +4116,19 @@ wait"#;
             boxes::BoxState::Active,
             "the box keeps running"
         );
-        // A second stop of the ended exec answers with the same end.
         let again = super::super::stop_exec(box_id, &entry.id)
             .await
             .expect("the ended exec is still known");
         assert_eq!(again.exit, exit);
         assert!(again.already_ended, "the second stop sent no signal");
-        // An exec of another box is not found.
         assert!(
-            super::super::stop_exec(boxes::SessionId::mint(), &other.id)
+            super::super::stop_exec(boxes::BoxId::mint(), &other.id)
                 .await
                 .is_none()
         );
         super::super::stop_exec(box_id, &other.id).await;
     }
 
-    /// BOX-151: a stop at the earliest point an exec's id is observable,
-    /// as its `exec_started` event is written, finds the exec and ends it.
-    /// The stop is registered before the event, in every managed mode.
     #[tokio::test]
     async fn stop_exec_ends_process_group_at_the_first_sight_of_a_managed_exec() {
         for mode in [ExecMode::Detached, ExecMode::Tty] {
@@ -5220,10 +4149,6 @@ wait"#;
         }
     }
 
-    /// BOX-151: a stop of an exec that a daemon before a restart started
-    /// answers from the box's stored `exec_exited` event that the exec
-    /// already ended, with its code. Only an id that no event names gets
-    /// the "no exec" answer.
     #[tokio::test]
     async fn stop_exec_ends_process_group_or_answers_a_stored_end() {
         let disk = box_on_disk();
@@ -5253,7 +4178,9 @@ wait"#;
             "no live entry holds it"
         );
 
-        let answer = crate::rpc::stop_exec_answer(&state_dir, box_id, ended.as_str()).await;
+        let store = crate::store::Store::init(state_dir).await.unwrap();
+        let box_dir = async |id| store.box_dir(id).await;
+        let answer = crate::rpc::stop_exec_answer(box_dir, box_id, ended.as_str()).await;
         assert_eq!(
             answer,
             minimald_rpc::Errorable::Ok(crate::rpc::StopExecResponse {
@@ -5264,28 +4191,22 @@ wait"#;
         );
 
         let unknown = mint_exec_id();
-        let answer = crate::rpc::stop_exec_answer(&state_dir, box_id, unknown.as_str()).await;
+        let answer = crate::rpc::stop_exec_answer(box_dir, box_id, unknown.as_str()).await;
         assert!(
             matches!(&answer, minimald_rpc::Errorable::Err { error } if error.contains("has no exec")),
             "{answer:?}"
         );
-        // The stored end of one box does not answer for another box.
         let answer =
-            crate::rpc::stop_exec_answer(&state_dir, boxes::SessionId::mint(), ended.as_str())
-                .await;
+            crate::rpc::stop_exec_answer(box_dir, boxes::BoxId::mint(), ended.as_str()).await;
         assert!(
             matches!(&answer, minimald_rpc::Errorable::Err { error } if error.contains("has no exec")),
             "{answer:?}"
         );
     }
 
-    /// BOX-151: a tty exec leads its own session, and a shell with job
-    /// control puts a background job in a process group of its own. The
-    /// injection shim's stop reaches that job through the session: SIGTERM
-    /// to the leader's group and to every other group of the session, then
-    /// SIGKILL to what is left. The job here ignores SIGTERM, so only the
-    /// SIGKILL ends it. The unit tests cannot run the shim binary, so this
-    /// drives the session calls the shim makes.
+    /// A tty exec leads its own session, and a shell with job control puts a background job in a
+    /// process group of its own. The job ignores SIGTERM, so only the SIGKILL ends it. The unit
+    /// tests cannot run the shim binary, so this drives the session calls the shim makes.
     #[test]
     fn stop_exec_ends_process_group_of_every_tty_job() {
         use std::os::unix::process::CommandExt as _;
@@ -5357,11 +4278,6 @@ wait"#;
         drop(master);
     }
 
-    /// BOX-149: the PTY of a tty exec is the controlling terminal of the
-    /// process the injection shim starts on it. The shim's pre-exec step
-    /// makes the process lead a new session, and the PTY's foreground
-    /// process group is then that process. A process started without the
-    /// step has no controlling terminal on the PTY.
     #[tokio::test]
     async fn tty_exec_pty_is_controlling_terminal() {
         use std::os::fd::AsRawFd as _;
@@ -5409,8 +4325,6 @@ wait"#;
         );
     }
 
-    /// BOX-152: `exec_started` and `exec_exited` carry the principal, the
-    /// argv and the PTY flag, and `exec_exited` adds the exit code.
     #[tokio::test]
     async fn exec_events_carry_principal_argv_pty_code() {
         use boxes::events::exec_data;
@@ -5465,9 +4379,6 @@ wait"#;
         }
     }
 
-    /// BOX-153: only `io.exec_enabled = false` in the stored spec turns
-    /// exec off. No spec, no key, or `true` leave it on. Bytes that are not
-    /// JSON, or a spec that cannot be read, refuse: the gate fails closed.
     #[test]
     fn exec_disabled_reads_only_a_false_exec_enabled() {
         use super::super::ExecGate;
@@ -5501,23 +4412,16 @@ wait"#;
 }
 
 mod end_to_end {
-    //! Tests that exercise the full ssh-exec stack against a real
-    //! `TestServer`: russh transport, `ConnectionHandler` dispatch,
-    //! and `handle_exec` request routing.
-    use boxes::SessionId;
+    //! Tests that run the ssh-exec stack against a real `TestServer`.
+    use boxes::BoxId;
 
     use minimald_rpc::exec::ExecRequest;
 
     use crate::MINIMAL_SESSION_ID_ENV;
-    use crate::test_harness::{
-        TestClient, TestServer, create_configured_session, create_session_req,
-    };
+    use crate::test_harness::{TestClient, TestServer, create_configured_box, create_session_req};
 
-    /// Creates a fresh session through the public CreateSession RPC
-    /// and returns its id, mirroring how a real client sets up state
-    /// before running commands against the session.
-    async fn fresh_session(client: &mut TestClient) -> SessionId {
-        create_configured_session(client, "exec-test", "/tmp").await
+    async fn fresh_box(client: &mut TestClient) -> BoxId {
+        create_configured_box(client, "exec-test", "/tmp").await
     }
 
     /// A path in the daemon's own filesystem that a command would create if
@@ -5530,27 +4434,21 @@ mod end_to_end {
         ))
     }
 
-    /// An exec request the daemon does not service itself is handed to the
-    /// session's sandbox — and must never run on the daemon's own
-    /// filesystem.
-    ///
-    /// The marker file is what pins that: had the command run here, it
-    /// would exist. This harness launches a mock host with no sandbox to
-    /// join, so the command fails rather than running in-session; where it
-    /// was *sent* is the part that matters and the part that can be proved
-    /// without a real sandbox.
+    /// An exec request the daemon does not service itself goes to the box's sandbox. The
+    /// marker file shows it never ran on the daemon: had it run here, the file would exist. The
+    /// mock host has no sandbox to join, so the command fails.
     #[tokio::test]
     async fn an_unrecognised_command_never_runs_on_the_daemon() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
         let marker = daemon_marker("arbitrary");
         let _ = std::fs::remove_file(&marker);
 
         let out = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &format!("printf pwned > {}", marker.display()),
                 &[],
@@ -5576,42 +4474,29 @@ mod end_to_end {
         );
     }
 
-    /// Brings a session to `Active` with a task-only `minimal.toml` in
-    /// its workspace: the create → populate → configure → finalize
-    /// sequence a task run's client drives, shared by every test here
-    /// that execs a task.
-    ///
-    /// The mfile holds only echo tasks — `tasks.echo_ok`, plus
-    /// `tasks.greet`, which declares one defaulted arg — whose entire
-    /// output lives in their declarations: no `[upstream]`, package
-    /// graph, or sandbox:
-    /// the echo short-circuit never builds a graph, so nothing here
-    /// reaches the (network-bound) package machinery. A task-only mfile
-    /// gates nothing, so the loadout composes in one shot, and this
-    /// composition has no patches, so `FinalizeSession` takes the
-    /// empty-composition shortcut past the marker check and promotes
-    /// the record to `Active` in one call.
-    async fn active_session_with_echo_task(
+    /// Brings a session to `Active` with a task-only `minimal.toml` in its workspace, holding the
+    /// echo tasks `echo_ok` and `greet`. It has no `[upstream]`, so nothing reaches the
+    /// network-bound package machinery, and its composition has no attachments, so `FinalizeSession`
+    /// promotes the record in one call.
+    async fn active_box_with_echo_task(
         server: &TestServer,
         client: &mut TestClient,
         name: &str,
-    ) -> SessionId {
+    ) -> BoxId {
         use minimald_rpc::{
             ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, FinalizeSession,
             FinalizeSessionRequest,
         };
 
-        let session_id = client
+        let box_id = client
             .call::<CreateSession>(&create_session_req(name, "/tmp"))
             .await
             .unwrap()
             .id;
 
-        // Drop a task-only `minimal.toml` into the session workspace,
-        // standing in for the e2e test's SFTP upload.
         server
             .seed_workspace_mfile(
-                session_id,
+                box_id,
                 "[tasks.echo_ok]\necho = \"MINIMALD_SESSION_OK\"\n\n\
                  [tasks.greet]\n\
                  args.name = { type = \"string\", default = \"world\" }\n\
@@ -5622,7 +4507,7 @@ mod end_to_end {
         crate::test_harness::unwrap_ready(
             client
                 .call::<ConfigureLoadout>(&ConfigureLoadoutRequest {
-                    session_id,
+                    session_id: box_id,
                     contribution: Default::default(),
                 })
                 .await
@@ -5631,7 +4516,7 @@ mod end_to_end {
 
         match client
             .call::<FinalizeSession>(&FinalizeSessionRequest {
-                session_id,
+                session_id: box_id,
                 report_shared_port_collisions: false,
             })
             .await
@@ -5642,204 +4527,25 @@ mod end_to_end {
             }
         }
 
-        session_id
+        box_id
     }
 
-    /// End-to-end happy path for `min run <task>`: an `echo` task is
-    /// serviced straight from the workspace `minimal.toml` — no
-    /// package graph, upstream, or sandbox — and its text (plus a
-    /// trailing newline) round-trips over the channel with exit 0.
-    ///
-    /// Drives the client's real ordering — create, populate the
-    /// workspace, *then* configure the loadout against it — which is the
-    /// sequence `minvmd`'s libkrun e2e test runs over the bridge. Keeping
-    /// it in-process here means a break in that sequence (e.g. execing a
-    /// session whose loadout was never configured, which has no context
-    /// to resolve a task against) surfaces without needing a VM.
-    #[tokio::test]
-    async fn exec_runs_echo_task() {
-        let server = TestServer::new().await;
-        let mut client = server.connect().await;
-        let session_id = active_session_with_echo_task(&server, &mut client, "exec-test").await;
-        let session_str = session_id.to_string();
-
-        let out = client
-            .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
-                false,
-                &ExecRequest::TaskRun {
-                    task: "echo_ok".to_string(),
-                    owns_box: false,
-                    args: vec![],
-                    cwd: String::new(),
-                }
-                .encode(),
-                &[],
-            )
-            .await
-            .expect("a task/run request should be accepted");
-
-        assert_eq!(out.stdout, b"MINIMALD_SESSION_OK\n");
-        assert_eq!(out.exit_status, Some(0));
-        assert!(
-            out.stderr.is_empty(),
-            "echo task should produce no stderr: {:?}",
-            out.stderr,
-        );
-    }
-
-    /// A task run's args reach the task: the daemon parses the argv off
-    /// the wire against the task's declared `args`, so `%{name}` binds
-    /// to the default when none is given, to the value when one is, and
-    /// an undeclared flag fails the run rather than being dropped.
-    #[tokio::test]
-    async fn exec_binds_task_args_and_defaults() {
-        let server = TestServer::new().await;
-        let mut client = server.connect().await;
-        let session_id = active_session_with_echo_task(&server, &mut client, "args-test").await;
-        let session_str = session_id.to_string();
-
-        let run = |args: Vec<String>| {
-            ExecRequest::TaskRun {
-                task: "greet".to_string(),
-                owns_box: false,
-                args,
-                cwd: String::new(),
-            }
-            .encode()
-        };
-
-        // No args: the declared default applies.
-        let out = client
-            .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
-                false,
-                &run(vec![]),
-                &[],
-            )
-            .await
-            .expect("a task/run request should be accepted");
-        assert_eq!(out.stdout, b"hi world\n");
-        assert_eq!(out.exit_status, Some(0));
-
-        // An explicit value overrides the default.
-        let out = client
-            .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
-                false,
-                &run(vec!["--name".into(), "Alice".into()]),
-                &[],
-            )
-            .await
-            .expect("a task/run request should be accepted");
-        assert_eq!(out.stdout, b"hi Alice\n");
-        assert_eq!(out.exit_status, Some(0));
-
-        // An undeclared flag fails the run instead of being ignored.
-        let out = client
-            .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
-                false,
-                &run(vec!["--nope".into(), "x".into()]),
-                &[],
-            )
-            .await
-            .expect("a task/run request should be accepted");
-        assert!(out.stdout.is_empty(), "stdout: {:?}", out.stdout);
-        assert_ne!(out.exit_status, Some(0));
-    }
-
-    /// NET-131: a box created for a run ends when the run's command
-    /// exits, whether or not the client that started it is still here.
-    /// The request carries the owns-box flag; the daemon destroys the
-    /// session after the exit status is on the wire — the destroy the
-    /// client used to issue after a normal run, moved here so a client
-    /// killed mid-run strands nothing.
-    ///
-    /// The destroy runs after the channel closes, so this client's exec
-    /// can return before the box is gone: the end is polled for, not
-    /// raced on. The info line the run's end emits is asserted too — it
-    /// is what a diagnostic bundle's daemon-log tail reads the end of a
-    /// run box from.
-    #[tokio::test]
-    async fn run_box_ends_when_its_run_ends() {
-        let server = TestServer::new().await;
-        let mut client = server.connect().await;
-
-        let capture = crate::test_harness::captured_log();
-
-        let session_id = active_session_with_echo_task(&server, &mut client, "run-box-ends").await;
-        let session_str = session_id.to_string();
-
-        let out = client
-            .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
-                false,
-                &ExecRequest::TaskRun {
-                    task: "echo_ok".to_string(),
-                    owns_box: true,
-                    args: vec![],
-                    cwd: String::new(),
-                }
-                .encode(),
-                &[],
-            )
-            .await
-            .expect("a task/run request should be accepted");
-        assert_eq!(out.exit_status, Some(0));
-        assert_eq!(out.stdout, b"MINIMALD_SESSION_OK\n");
-
-        // The box ends after the channel closes; poll until the listing
-        // is empty rather than racing the destroy.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let listed = client.call::<minimald_rpc::ListSessions>(&()).await;
-            if listed.sessions.is_empty() {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the run's box must end once its task exits, but {} session(s) are still \
-                 listed: {:?}",
-                listed.sessions.len(),
-                listed.sessions,
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-
-        // The one info line the run's end emits, naming the session, the
-        // exec and the exit code.
-        let logged = capture.contents();
-        assert!(
-            logged.contains("run box ended"),
-            "expected the run-box-end info line, got: {logged}"
-        );
-        assert!(logged.contains(&session_str), "names the session: {logged}");
-        assert!(logged.contains("echo_ok"), "names the exec: {logged}");
-        assert!(logged.contains("exit=0"), "names the exit code: {logged}");
-    }
-
-    /// BOX-150: when the client of a plain exec (no PTY, not detached)
-    /// disconnects, the daemon ends the exec and the box keeps running.
-    /// The client opens the exec and then drops its connection while the
-    /// exec is open or just after the daemon accepts it. A new client must
-    /// still find the session in the daemon's own list.
     #[tokio::test]
     async fn exec_client_loss_ends_exec_keeps_box_record() {
         use std::time::Duration;
 
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id =
-            active_session_with_echo_task(&server, &mut client, "plain-exec-client-loss").await;
-        let session_str = session_id.to_string();
+        let box_id =
+            active_box_with_echo_task(&server, &mut client, "plain-exec-client-loss").await;
+        let box_id_str = box_id.to_string();
 
         // The client owns its connection, so aborting this task drops
         // the connection with the exec still open.
         let exec_task = tokio::spawn(async move {
             client
                 .exec(
-                    &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                    &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                     false,
                     &ExecRequest::Argv(vec!["sleep".to_string(), "600".to_string()]).encode(),
                     &[],
@@ -5857,7 +4563,7 @@ mod end_to_end {
         let listed = observer.call::<minimald_rpc::ListSessions>(&()).await;
         assert_eq!(
             listed.sessions.iter().map(|s| s.id).collect::<Vec<_>>(),
-            vec![session_id],
+            vec![box_id],
             "losing a plain exec's client must not end its box; got {:?}",
             listed.sessions,
         );
@@ -5866,7 +4572,7 @@ mod end_to_end {
         let entry = listed
             .sessions
             .iter()
-            .find(|s| s.id == session_id)
+            .find(|s| s.id == box_id)
             .expect("the session is listed");
         assert_eq!(
             entry.status,
@@ -5875,70 +4581,103 @@ mod end_to_end {
         );
     }
 
-    /// A task run that does not own its box leaves the session standing:
-    /// the daemon ends only what the run owns, and the unflagged
-    /// spelling — what `min session run` sends, and what every client
-    /// from before the flag sent — keeps the box for whoever holds it.
-    /// After the exec has returned, and the moment a stray destroy would
-    /// have needed, the session is still listed.
     #[tokio::test]
-    async fn run_box_survives_when_run_keeps_it() {
+    async fn an_older_clients_task_run_is_refused_with_the_skew_text() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = active_session_with_echo_task(&server, &mut client, "run-box-kept").await;
-        let session_str = session_id.to_string();
-
-        let out = client
-            .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
-                false,
-                &ExecRequest::TaskRun {
-                    task: "echo_ok".to_string(),
-                    owns_box: false,
-                    args: vec![],
-                    cwd: String::new(),
-                }
-                .encode(),
-                &[],
-            )
-            .await
-            .expect("a task/run request should be accepted");
-        assert_eq!(out.exit_status, Some(0));
-        assert_eq!(out.stdout, b"MINIMALD_SESSION_OK\n");
-
-        // The exec is over; the box is not. Give the moment a stray
-        // destroy would have needed before asserting.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let listed = client.call::<minimald_rpc::ListSessions>(&()).await;
-        assert_eq!(
-            listed.sessions.iter().map(|s| s.id).collect::<Vec<_>>(),
-            vec![session_id],
-            "a run that keeps its box must not end it; got {:?}",
-            listed.sessions,
+        let box_id = active_box_with_echo_task(&server, &mut client, "older-client").await;
+        let box_id_str = box_id.to_string();
+        let skew = format!(
+            "{}\n",
+            minimald_rpc::older_client_skew_message(version::VERSION)
         );
+
+        for wire in [
+            "min://task/run --owns-box echo_ok".to_string(),
+            "min://task/run [\"greet\",[\"--name\",\"Alice\"]]".to_string(),
+            ExecRequest::TaskRun {
+                task: "echo_ok".to_string(),
+                cwd: String::new(),
+            }
+            .encode(),
+        ] {
+            let out = client
+                .exec(
+                    &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
+                    false,
+                    &wire,
+                    &[],
+                )
+                .await
+                .expect("the refusal is reported over the channel");
+            assert_eq!(out.exit_status, Some(1), "{wire}");
+            assert!(out.stdout.is_empty(), "{wire}: {:?}", out.stdout);
+            assert_eq!(String::from_utf8_lossy(&out.stderr), skew, "{wire}");
+        }
     }
 
-    /// `min task run <task>` is the canonical spelling of the legacy
-    /// `min run <task>` and must be accepted by the exec channel; a
-    /// prefix-matched `min task runx` must still be refused. Acceptance
-    /// (vs `channel_failure`) is settled purely by argv parsing before any
-    /// process spawns, so an unpopulated task name is enough to exercise
-    /// the dispatch arm.
+    #[tokio::test]
+    async fn a_task_run_whose_box_spec_cannot_be_read_exits_125() {
+        let server = TestServer::new().await;
+        let mut client = server.connect().await;
+        let box_id = fresh_box(&mut client).await;
+        let handle = server
+            .state
+            .box_manager()
+            .await
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
+            .await
+            .unwrap()
+            .expect("the box is live");
+        let exec_box = super::super::ExecBox::of(&handle).await.unwrap();
+        let spec = exec_box.dir.join(boxes::store::SPEC_FILE);
+        let box_id_str = box_id.to_string();
+        for unreadable in ["not json", "a directory"] {
+            if unreadable == "a directory" {
+                std::fs::remove_file(&spec).unwrap();
+                std::fs::create_dir(&spec).unwrap();
+            } else {
+                std::fs::write(&spec, unreadable).unwrap();
+            }
+            let out = client
+                .exec(
+                    &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
+                    false,
+                    &ExecRequest::TaskRun {
+                        task: "lint".to_string(),
+                        cwd: String::new(),
+                    }
+                    .encode(),
+                    &[],
+                )
+                .await
+                .expect("the refusal is reported over the channel");
+            assert_eq!(out.exit_status, Some(125), "{unreadable}");
+            assert!(out.stdout.is_empty(), "{unreadable}: {:?}", out.stdout);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                "Task lint did not start, because the settings of its box cannot be read.\n",
+                "{unreadable}"
+            );
+        }
+    }
+
+    /// `min task run <task>` must be accepted by the exec channel, and a prefix-matched
+    /// `min task runx` must be refused. Acceptance is settled by argv parsing before any process
+    /// spawns, so an unpopulated task name is enough.
     #[tokio::test]
     async fn exec_accepts_task_run_canonical_form() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
 
         let accepted = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &ExecRequest::TaskRun {
                     task: "some_task".to_string(),
-                    owns_box: false,
-                    args: vec![],
                     cwd: String::new(),
                 }
                 .encode(),
@@ -5954,12 +4693,10 @@ mod end_to_end {
         // there is nothing useful to stream, so it is a channel failure.
         let empty = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &ExecRequest::TaskRun {
                     task: String::new(),
-                    owns_box: false,
-                    args: vec![],
                     cwd: String::new(),
                 }
                 .encode(),
@@ -5971,12 +4708,10 @@ mod end_to_end {
             "a task/run naming no task must be refused, got {empty:?}",
         );
 
-        // A near-miss tag is a form this daemon does not serve. It is not
-        // silently downgraded to a session shell command: the scheme was
-        // named, so the client asked for something specific.
+        // A near-miss tag is not downgraded to a session shell command: the scheme was named.
         let unknown = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 "min://task/runx some_task",
                 &[],
@@ -5991,25 +4726,19 @@ mod end_to_end {
         );
     }
 
-    /// End-to-end happy path for `min check`: the exec is accepted,
-    /// routed to a check side-op, and the run reports a terminal outcome
-    /// with an exit status. This workspace holds no `packages/`,
-    /// `profiles/`, or `stacks/` dirs, so there is nothing to lint and
-    /// the run completes clean — what's under test is the routing and the
-    /// exit-status contract a scripted `min check` depends on.
     #[tokio::test]
     async fn exec_runs_check_and_exits_zero_when_nothing_fails() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
         // `start_check` builds a fresh workspace-rooted context per call,
         // so the workspace needs an mfile for it to resolve at all.
-        server.seed_workspace_mfile(session_id, "").await;
+        server.seed_workspace_mfile(box_id, "").await;
 
         let out = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &ExecRequest::Check(String::new()).encode(),
                 &[],
@@ -6029,21 +4758,19 @@ mod end_to_end {
         );
     }
 
-    /// A mistyped flag must exit non-zero. Parsed as a name filter it
-    /// would match nothing, so the run would check zero objects and report
-    /// success — and the exit status is the whole contract for a scripted
-    /// `min check` over SSH.
+    /// A mistyped flag must exit non-zero. Parsed as a name filter it would match nothing, so the
+    /// run would check zero objects and report success.
     #[tokio::test]
     async fn exec_check_rejects_a_typod_flag_rather_than_passing() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
-        server.seed_workspace_mfile(session_id, "").await;
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
+        server.seed_workspace_mfile(box_id, "").await;
 
         let out = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &ExecRequest::Check("--packags".to_string()).encode(),
                 &[],
@@ -6058,39 +4785,28 @@ mod end_to_end {
             String::from_utf8_lossy(&out.stdout),
         );
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("unknown flag `--packags`"),
+            String::from_utf8_lossy(&out.stderr).contains("min check has no flag '--packags'"),
             "the bad flag should be named on stderr, got {:?}",
             String::from_utf8_lossy(&out.stderr),
         );
     }
 
-    /// A command that merely *looks* like one of the daemon's own belongs
-    /// to the session, and reaches it.
-    ///
-    /// This is the contract that replaced prefix-sniffing: the daemon used
-    /// to claim every command starting with `min ` and refuse the ones it
-    /// did not recognise, which made a session's own `min` binary
-    /// unreachable through exec (gominimal/inbox#558). Now only the
-    /// `min://` scheme addresses the daemon, so `min checkx` is just a
-    /// command — routed to the session, and never run on the daemon's own
-    /// filesystem.
-    ///
-    /// The marker file pins the second half: had it run here, it would
-    /// exist. This harness launches a mock host with no sandbox to join, so
-    /// the command fails rather than running in-session; where it was
-    /// *sent* is what matters and what can be proved without a real sandbox.
+    /// A command that merely looks like one of the daemon's own goes to the box. Only the
+    /// `min://` scheme addresses the daemon, so `min checkx` is a command like any other. The
+    /// marker file shows it did not run on the daemon. The mock host has no sandbox to join, so
+    /// the command fails.
     #[tokio::test]
-    async fn a_min_lookalike_goes_to_the_session_not_the_daemon() {
+    async fn a_min_lookalike_goes_to_the_box_not_the_daemon() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
         let marker = daemon_marker("checkx");
         let _ = std::fs::remove_file(&marker);
 
         let out = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &format!("min checkx > {}", marker.display()),
                 &[],
@@ -6109,8 +4825,6 @@ mod end_to_end {
             "the mock harness has no sandbox to run in, so this cannot succeed; stdout was {:?}",
             String::from_utf8_lossy(&out.stdout),
         );
-        // Routed, not refused: the old daemon answered this with an
-        // "unsupported command" refusal instead of handing it over.
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !stderr.contains("unsupported"),
@@ -6118,22 +4832,21 @@ mod end_to_end {
         );
     }
 
-    /// An argv reaches the session as words, not as a line for some shell
-    /// to re-split — the fix for gominimal/inbox#558. The mock harness has
-    /// no sandbox, so what is provable here is that the form is accepted
-    /// and routed to the session rather than refused or run on the daemon.
+    /// An argv reaches the session as words, not as a line for some shell to re-split. The mock
+    /// host has no sandbox, so the check is that the form is routed to the session, not refused
+    /// or run on the daemon.
     #[tokio::test]
-    async fn an_argv_form_is_accepted_and_routed_to_the_session() {
+    async fn an_argv_form_is_accepted_and_routed_to_the_box() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
         let marker = daemon_marker("argv");
         let _ = std::fs::remove_file(&marker);
 
         let out = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &ExecRequest::Argv(vec![
                     "sh".to_string(),
@@ -6158,9 +4871,6 @@ mod end_to_end {
         );
     }
 
-    /// BOX-149: a command sent to a box that is not running is refused
-    /// with exit 2, and the refusal names the box's state. Nothing runs:
-    /// the marker a run on the daemon would leave is absent.
     #[tokio::test]
     async fn exec_into_non_running_box_refused_exit2_names_state() {
         use minimald_rpc::exec::{ExecMode, ExecSpec};
@@ -6172,14 +4882,12 @@ mod end_to_end {
         let _ = std::fs::remove_file(&marker);
         let touch = vec!["touch".to_string(), marker.display().to_string()];
 
-        // A box still being created: its record is pending.
         let pending = client
             .call::<CreateSession>(&create_session_req("exec-pending", "/tmp"))
             .await
             .unwrap()
             .id;
-        // A box that ran and was stopped.
-        let stopped = fresh_session(&mut client).await;
+        let stopped = fresh_box(&mut client).await;
         match client
             .call::<StopBox>(&StopBoxRequest {
                 id: stopped,
@@ -6191,8 +4899,8 @@ mod end_to_end {
             Errorable::Err { error } => panic!("StopBox failed: {error}"),
         }
 
-        for (session_id, state) in [(pending, "pending"), (stopped, "stopped")] {
-            let session_str = session_id.to_string();
+        for (box_id, state) in [(pending, "pending"), (stopped, "stopped")] {
+            let box_id_str = box_id.to_string();
             for request in [
                 ExecRequest::Argv(touch.clone()),
                 ExecRequest::Shell(format!("touch {}", marker.display())),
@@ -6204,7 +4912,7 @@ mod end_to_end {
             ] {
                 let out = client
                     .exec(
-                        &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                        &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                         false,
                         &request.encode(),
                         &[],
@@ -6226,21 +4934,18 @@ mod end_to_end {
         }
     }
 
-    /// BOX-153: a box whose stored spec sets `[io] exec_enabled = false`
-    /// refuses every command with exit 5, and the refusal names the key.
-    /// Nothing runs: the marker a run on the daemon would leave is absent.
     #[tokio::test]
     async fn exec_disabled_refuses_exit5() {
         use minimald_rpc::exec::{ExecMode, ExecSpec};
 
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let handle = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
             .await
             .unwrap()
             .expect("the box is live");
@@ -6254,7 +4959,7 @@ mod end_to_end {
         let marker = daemon_marker("exec-disabled");
         let _ = std::fs::remove_file(&marker);
         let touch = vec!["touch".to_string(), marker.display().to_string()];
-        let session_str = session_id.to_string();
+        let box_id_str = box_id.to_string();
         for request in [
             ExecRequest::Argv(touch.clone()),
             ExecRequest::Shell(format!("touch {}", marker.display())),
@@ -6271,7 +4976,7 @@ mod end_to_end {
         ] {
             let out = client
                 .exec(
-                    &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                    &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                     false,
                     &request.encode(),
                     &[],
@@ -6292,29 +4997,27 @@ mod end_to_end {
         }
     }
 
-    /// BOX-151: a live attached exec is known by its id, so a stop of that
-    /// id ends it and leaves the box running. An id this daemon never
-    /// started in the box gets the "no exec" answer.
     #[tokio::test]
     async fn stop_exec_ends_process_group_of_a_live_attached_exec() {
         use minimald_rpc::exec::{ExecMode, ExecSpec};
 
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let handle = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
             .await
             .unwrap()
             .expect("the box is live");
         let exec_box = super::super::ExecBox::of(&handle).await.unwrap();
         let events_path = exec_box.dir.join(boxes::events::EVENTS_FILE);
-        let state_dir = server.state.minimal_state_dir().await;
+        let manager = server.state.box_manager().await;
+        let box_dir = async |id| manager.box_dir(id).await;
 
-        let session_str = session_id.to_string();
+        let box_id_str = box_id.to_string();
         let request = ExecRequest::Exec(ExecSpec {
             argv: vec!["sleep".to_string(), "600".to_string()],
             mode: ExecMode::Attached,
@@ -6323,7 +5026,7 @@ mod end_to_end {
         let run = tokio::spawn(async move {
             client
                 .exec(
-                    &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                    &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                     false,
                     &request.encode(),
                     &[],
@@ -6358,7 +5061,7 @@ mod end_to_end {
 
         let answer = tokio::time::timeout(
             crate::nsenter::SHIM_ESCALATION + std::time::Duration::from_secs(10),
-            crate::rpc::stop_exec_answer(&state_dir, session_id, &exec_id),
+            crate::rpc::stop_exec_answer(box_dir, box_id, &exec_id),
         )
         .await
         .expect("the stop ends the exec");
@@ -6373,7 +5076,7 @@ mod end_to_end {
             .expect("the channel reports the end");
 
         let unknown = super::super::mint_exec_id();
-        let answer = crate::rpc::stop_exec_answer(&state_dir, session_id, unknown.as_str()).await;
+        let answer = crate::rpc::stop_exec_answer(box_dir, box_id, unknown.as_str()).await;
         assert!(
             matches!(&answer, minimald_rpc::Errorable::Err { error } if error.contains("has no exec")),
             "{answer:?}"
@@ -6385,27 +5088,24 @@ mod end_to_end {
         );
     }
 
-    /// BOX-151: a stop of a live attached exec at the earliest point its id
-    /// is observable, as its `exec_started` event is written, finds the
-    /// exec and ends it. The client sees the end, and the box runs on.
     #[tokio::test]
     async fn stop_exec_ends_process_group_at_the_first_sight_of_an_attached_exec() {
         use minimald_rpc::exec::{ExecMode, ExecSpec};
 
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let handle = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
             .await
             .unwrap()
             .expect("the box is live");
-        super::super::stop_at_start::arm(session_id);
+        super::super::stop_at_start::arm(box_id);
 
-        let session_str = session_id.to_string();
+        let box_id_str = box_id.to_string();
         let request = ExecRequest::Exec(ExecSpec {
             argv: vec!["sleep".to_string(), "600".to_string()],
             mode: ExecMode::Attached,
@@ -6414,7 +5114,7 @@ mod end_to_end {
         tokio::time::timeout(
             crate::nsenter::SHIM_ESCALATION + std::time::Duration::from_secs(10),
             client.exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &request.encode(),
                 &[],
@@ -6424,7 +5124,7 @@ mod end_to_end {
         .expect("the stop at exec_started ends the exec")
         .expect("the channel reports the end");
 
-        let seen = super::super::stop_at_start::seen(session_id);
+        let seen = super::super::stop_at_start::seen(box_id);
         assert_eq!(seen.len(), 1, "one exec started: {seen:?}");
         assert!(
             seen.values().all(|fired| *fired),
@@ -6437,17 +5137,16 @@ mod end_to_end {
         );
     }
 
-    /// An argv naming no program is refused rather than guessed at.
     #[tokio::test]
     async fn an_empty_argv_is_refused() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
 
         let out = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 "min://argv []",
                 &[],
@@ -6463,21 +5162,18 @@ mod end_to_end {
         );
     }
 
-    /// An argv exec carrying a credential-shaped token emits an `exec
-    /// request` line without the token and with the rest of the command
-    /// intact.
     #[tokio::test]
     async fn exec_request_scrubs_credentials_from_log() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
 
         let capture = crate::test_harness::captured_log();
 
         let out = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &ExecRequest::Argv(vec![
                     "sh".to_string(),
@@ -6505,7 +5201,6 @@ mod end_to_end {
             logged.contains("<redacted:len=13>"),
             "token must be replaced with placeholder, got: {logged}"
         );
-        // The rest of the command is intact.
         assert!(
             logged.contains("curl -H 'Authorization: Bearer"),
             "non-credential parts of the command must survive, got: {logged}"
@@ -6515,7 +5210,6 @@ mod end_to_end {
             "URL must survive, got: {logged}"
         );
 
-        // The exec outcome is not the point of this test.
         let _ = out;
     }
 }
@@ -6534,7 +5228,7 @@ impl super::Process for FailedSandbox {
     }
 
     async fn wait(&mut self) -> std::io::Result<Option<i32>> {
-        Ok(Some(super::SANDBOX_FAILURE_CODE))
+        Ok(Some(125))
     }
 
     fn start_kill(&mut self) -> std::io::Result<()> {
@@ -6542,15 +5236,12 @@ impl super::Process for FailedSandbox {
     }
 
     fn exit_notice(&mut self) -> Option<String> {
-        Some(super::sandbox_failure_notice("mount /home/h810: ENOENT"))
+        Some("the task's sandbox failed: mount /home/h810: ENOENT\n".to_string())
     }
 }
 
-/// A task whose sandbox failed ends with hakoniwa's 125 and nothing of its
-/// own on stdout or stderr; the reason reaches the client's stderr
-/// (inbox#1129). The process goes through [`bridge_noting_reason`], which
-/// wraps it in `StoppedOnDestroy` as production does, so the wrapper must
-/// pass the notice on.
+/// The process goes through [`bridge_noting_reason`], which wraps it in `StoppedOnDestroy` as
+/// production does, so the wrapper must pass the notice on.
 #[tokio::test]
 async fn a_sandbox_failure_reaches_the_client_stderr() {
     let (bridge_stdout, mut client_stdout) = duplex(64 * 1024);
@@ -6582,103 +5273,6 @@ async fn a_sandbox_failure_reaches_the_client_stderr() {
     assert!(out.is_empty());
 }
 
-/// Only hakoniwa's own container failure counts: a command that exits 125
-/// itself, one that was signalled, a container that a SIGKILL ended, and a
-/// task the daemon killed are not reported as a sandbox failure.
-#[test]
-fn only_a_container_failure_is_a_sandbox_failure() {
-    let status = |code, exit_code: Option<i32>, reason: &str| hakoniwa::ExitStatus {
-        code,
-        reason: reason.to_string(),
-        exit_code,
-        rusage: None,
-        proc_pid_smaps_rollup: None,
-        proc_pid_status: None,
-    };
-    assert_eq!(
-        super::sandbox_failure(&status(125, None, "mount /home/h810: ENOENT"), false),
-        Some("mount /home/h810: ENOENT".to_string())
-    );
-    assert_eq!(
-        super::sandbox_failure(
-            &status(125, Some(125), "process(bash) exited with code 125"),
-            false
-        ),
-        None
-    );
-    assert_eq!(
-        super::sandbox_failure(
-            &status(137, None, "process(bash) received signal SIGKILL"),
-            false
-        ),
-        None
-    );
-    assert_eq!(
-        super::sandbox_failure(&status(125, None, super::CONTAINER_SIGKILL_REASON), false),
-        None,
-        "a container that a SIGKILL ended may have run its command"
-    );
-    assert_eq!(
-        super::sandbox_failure(&status(125, None, "mount /home/h810: ENOENT"), true),
-        None,
-        "a task the daemon killed is not a sandbox failure"
-    );
-}
-
-/// A task whose container a SIGKILL ended reports 137, as a SIGKILLed
-/// command does, so the shutdown notice (`KILLED_STATUS_MIN`) covers it
-/// (gominimal/minimal#3062). Every other end keeps hakoniwa's code: a
-/// command that exits 125 itself, a sandbox failure, a signalled command and
-/// a clean exit.
-#[test]
-fn a_container_sigkill_reports_137() {
-    let status = |code, exit_code: Option<i32>, reason: &str| hakoniwa::ExitStatus {
-        code,
-        reason: reason.to_string(),
-        exit_code,
-        rusage: None,
-        proc_pid_smaps_rollup: None,
-        proc_pid_status: None,
-    };
-    let killed = status(125, None, super::CONTAINER_SIGKILL_REASON);
-    assert_eq!(super::task_exit_code(&killed), 137);
-    assert!(u32::try_from(super::task_exit_code(&killed)).unwrap() >= super::KILLED_STATUS_MIN);
-    assert_eq!(
-        super::task_exit_code(&status(
-            125,
-            Some(125),
-            "process(bash) exited with code 125"
-        )),
-        125,
-        "a command that exits 125 itself keeps it"
-    );
-    assert_eq!(
-        super::task_exit_code(&status(125, None, "mount /home/h810: ENOENT")),
-        125,
-        "a sandbox failure keeps 125"
-    );
-    assert_eq!(
-        super::task_exit_code(&status(143, None, "process(bash) received signal SIGTERM")),
-        143
-    );
-    assert_eq!(
-        super::task_exit_code(&status(0, Some(0), "process(bash) exited with code 0")),
-        0
-    );
-}
-
-/// The notice quotes hakoniwa's reason, which can name a path the box
-/// chose; a control character in it is escaped, so the notice stays one line.
-#[test]
-fn the_sandbox_failure_notice_escapes_control_characters() {
-    assert_eq!(
-        super::sandbox_failure_notice("mount /home/x\n\u{1b}[2J: ENOENT"),
-        "the task's sandbox failed: mount /home/x\\n\\u{1b}[2J: ENOENT\n"
-    );
-}
-
-/// A client that stops reading does not hold the status back: the exit
-/// notice write gives up after [`super::EXIT_NOTICE_BOUND`].
 #[tokio::test(start_paused = true)]
 async fn an_unread_exit_notice_does_not_hold_the_status() {
     let (mut bridge_stdout, _client_stdout) = duplex(64 * 1024);
@@ -6699,9 +5293,6 @@ async fn an_unread_exit_notice_does_not_hold_the_status() {
     assert_eq!(status, 125);
 }
 
-/// A client that stops reading does not hold an ended exec back: the write
-/// of the notice that names an input bound gives up after
-/// [`super::EXIT_NOTICE_BOUND`] and leaves the channel cut.
 #[tokio::test(start_paused = true)]
 async fn an_unread_input_bound_notice_does_not_hold_the_exec() {
     // One byte of room and nobody reading: the notice write never completes.
@@ -6769,14 +5360,8 @@ async fn close_while_a_write_waits<F: std::future::Future>(
         .expect("a client lost while a write waits on it must end the work")
 }
 
-/// gominimal/inbox#1302: a client lost while a line of a build's or a
-/// check's output waits on it ends the relay of the side-op's updates, as a
-/// failed write does, so the exec answers and the update receiver is let go.
-/// The channel has one byte of room and a client that reads nothing, so the
-/// write can never finish, as a russh writer at zero window waits for a
-/// grant a dead session never sends. A relay whose write was not raced
-/// against the loss would wait on for good, and this test would fail on the
-/// timeout in [`close_while_a_write_waits`]. Run for stdout and for stderr.
+/// A write to a channel with one byte of room and a client that reads nothing never finishes, as a
+/// russh writer at zero window waits for a grant a dead session never sends.
 #[tokio::test(start_paused = true)]
 async fn a_lost_client_ends_a_side_op_relay_whose_line_waits_on_it() {
     use super::run::LineTo;
@@ -6820,13 +5405,6 @@ async fn a_lost_client_ends_a_side_op_relay_whose_line_waits_on_it() {
     }
 }
 
-/// gominimal/inbox#1302: a client lost while the answer to its request waits
-/// on it ends the answer, so the status and the close follow. One byte of
-/// room and a client that reads nothing, as in
-/// [`a_lost_client_ends_a_side_op_relay_whose_line_waits_on_it`]; an answer
-/// written without the race would wait on for good, and this test would fail
-/// on the timeout in [`close_while_a_write_waits`]. Run for stdout and for
-/// stderr.
 #[tokio::test(start_paused = true)]
 async fn a_lost_client_ends_an_answer_whose_write_waits_on_it() {
     use std::sync::Arc;
@@ -6860,13 +5438,7 @@ async fn a_lost_client_ends_an_answer_whose_write_waits_on_it() {
     }
 }
 
-/// gominimal/inbox#1302: a client lost while a chunk of an exec's output
-/// (`min://exec/output`) waits on it ends the read of the transcript. One
-/// byte of room and a client that reads nothing, as in
-/// [`a_lost_client_ends_a_side_op_relay_whose_line_waits_on_it`]; a copy
-/// written without the race would wait on for good, and this test would fail
-/// on the timeout in [`close_while_a_write_waits`]. Not on a paused clock: the
-/// transcript is read from a file.
+/// Not on a paused clock, because the transcript is read from a file.
 #[tokio::test]
 async fn a_lost_client_ends_an_output_read_whose_chunk_waits_on_it() {
     use std::sync::Arc;
@@ -6888,9 +5460,6 @@ async fn a_lost_client_ends_an_output_read_whose_chunk_waits_on_it() {
     assert!(w.is_cut());
 }
 
-/// The lines an exec writes to the client's stderr read as the product's:
-/// none opens with, or names, the daemon's process name, and a refusal's
-/// reason reaches the client unchanged, as the sandbox-failure line does.
 #[test]
 fn client_stderr_lines_do_not_name_the_daemon() {
     use super::HeldBound;
@@ -6907,12 +5476,11 @@ fn client_stderr_lines_do_not_name_the_daemon() {
         super::bridge::held_input_notice(HeldBound::Daemon),
         super::bridge::unstarted_input_notice(HeldBound::Exec),
         super::bridge::unstarted_input_notice(HeldBound::Daemon),
-        super::sandbox_failure_notice("mount /home/h810: ENOENT"),
         super::bridge::spawn_failed_notice(&"No such file or directory (os error 2)"),
         super::git::NO_REPOSITORY_NOTICE.to_owned(),
         super::run::start_failed_notice("build", &"the session is gone"),
         super::run::start_failed_notice("check", &"the session is gone"),
-        super::run::check_args_notice(&"unknown flag `--nope`"),
+        super::run::check_args_notice(&mctx::CheckArgs::parse("--nope").unwrap_err()),
         String::from_utf8(SHUTDOWN_NOTICE.to_vec()).unwrap(),
         String::from_utf8(super::bridge::DESTROYED_NOTICE.to_vec()).unwrap(),
     ];
@@ -6928,15 +5496,10 @@ fn client_stderr_lines_do_not_name_the_daemon() {
     }
 }
 
-/// NET-138. An exec or a run refused because the VM host released the
-/// box's row ends its channel with 1, never the interactive attach's
-/// row-ended status, so `min session exec`, `min box exec` and
-/// `min session run`, which pass the channel's status through, never exit
-/// 253 for it. The exec (`BoxExec`) and the run (`TaskExec`) both turn
-/// `ensure_host`'s [`crate::box_actor::AttachError`] into the stream's
-/// error, as this stream carries it, and the bridge ends it with 1.
+/// An exec refused because the VM host released the box's row ends its channel with 1, not the
+/// attach's row-ended status, so `min box exec` never exits 253 for it.
 #[tokio::test]
-async fn an_exec_or_run_refused_for_a_released_row_ends_with_1() {
+async fn an_exec_refused_for_a_released_row_ends_with_1() {
     use futures::StreamExt as _;
     let refusal = crate::box_actor::AttachError::BoxHostRowEnded;
     let stream = futures::stream::iter(vec![Err::<super::testing::MockProcess, _>(
@@ -6967,94 +5530,24 @@ async fn an_exec_or_run_refused_for_a_released_row_ends_with_1() {
     );
 }
 
-/// The exec-channel task run refuses a task whose patch entry is not under
-/// `~/` before it builds anything, keeps a `~/` entry as declared, and
-/// leaves a task with no patches alone (inbox#602). An entry added to the
-/// project's file after the context was first built is refused the same way.
+/// An exec whose box's command cannot replace its hook shell says why in plain words,
+/// without the spawn-failure prefix that other start failures keep.
 #[test]
-fn an_exec_task_run_refuses_a_patch_outside_home() {
-    let (repo, _state, mut ctx) = crate::task_patches::fixture_ctx(
-        "[tasks.abs]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
-         patch.dir.\"/etc\" = \"read-only\"\n\n\
-         [tasks.home]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
-         patch.file.\"~/.toolrc\" = \"read-only\"\n\n\
-         [tasks.plain]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n",
-    );
-    let graph = ctx.graph_from_all_packages().unwrap();
-    let err = super::process::declared_task(&mut ctx, graph, "abs").unwrap_err();
-    assert!(
-        err.to_string()
-            .starts_with("refused task 'abs': its `patch.dir` entry `/etc` is not under `~/`"),
-        "{err}"
-    );
-
-    let graph = ctx.graph_from_all_packages().unwrap();
-    let (task, _) = super::process::declared_task(&mut ctx, graph, "home").unwrap();
+fn an_exec_refused_behind_a_hook_shell_has_no_spawn_prefix() {
+    use crate::box_actor::{AttachError, CommandBehindHookShell, exec_start_error};
+    let refused = exec_start_error(AttachError::SpawnFailed(std::io::Error::other(
+        CommandBehindHookShell,
+    )));
     assert_eq!(
-        task.patch.file.keys().collect::<Vec<_>>(),
-        vec!["~/.toolrc"],
-        "a `~/` entry is kept as declared"
+        super::exec_start_failure(&refused),
+        "The command did not start in the box. The box has its own network address. The \
+         box's command must replace the shell that ran the project's activate hooks. The \
+         box's host did not confirm that the box keeps the address when that shell ends.\n"
     );
-
-    let graph = ctx.graph_from_all_packages().unwrap();
-    let (task, _) = super::process::declared_task(&mut ctx, graph, "plain").unwrap();
-    assert!(task.patch.dir.is_empty() && task.patch.file.is_empty());
-
-    // The box edits its copy of the file: `plain` now declares a host path.
-    let manifest = std::fs::read_to_string(repo.path().join("minimal.toml")).unwrap();
-    std::fs::write(
-        repo.path().join("minimal.toml"),
-        format!("{manifest}patch.file.\"/run/x.sock\" = \"read-write\"\n"),
-    )
-    .unwrap();
-    let mut ctx = ctx.cloned_reinit().unwrap();
-    let graph = ctx.graph_from_all_packages().unwrap();
-    let err = super::process::declared_task(&mut ctx, graph, "plain").unwrap_err();
+    let other = exec_start_error(AttachError::BoxBusy);
+    assert!(!CommandBehindHookShell::is_io(&other), "{other}");
     assert!(
-        err.to_string().contains("`patch.file` entry `/run/x.sock`"),
-        "{err}"
-    );
-}
-
-/// BCLI-010: the exec-channel task run (`min session run`, which passes the
-/// channel's status through) ends a task refused for a patch entry outside
-/// `~/` with exit 3, as the task-box path does, and names the refusal on
-/// stderr. Any other spawn failure still ends with 1.
-#[tokio::test]
-async fn an_exec_task_run_refused_for_a_patch_outside_home_ends_with_3() {
-    use futures::StreamExt as _;
-    let (_repo, _state, mut ctx) = crate::task_patches::fixture_ctx(
-        "[tasks.abs]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
-         patch.dir.\"/etc\" = \"read-only\"\n",
-    );
-    let graph = ctx.graph_from_all_packages().unwrap();
-    let err = super::process::declared_task(&mut ctx, graph, "abs").unwrap_err();
-    assert_eq!(super::bridge::spawn_failure_exit(&err), 3);
-    assert_eq!(
-        super::bridge::spawn_failure_exit(&std::io::Error::other("no sandbox")),
-        1
-    );
-
-    let stream = futures::stream::iter(vec![Err::<super::testing::MockProcess, _>(err)]).boxed();
-    let (_client_stdin, mut bridge_stdin) = duplex(1024);
-    let (mut bridge_stdout, _client_stdout) = duplex(1024);
-    let (mut bridge_stderr, mut client_stderr) = duplex(4096);
-    let exit = bridge(
-        "test",
-        stream,
-        &mut bridge_stdin,
-        &mut bridge_stdout,
-        &mut bridge_stderr,
-        client_lost(),
-        super::UnreadStdin::Keep,
-    )
-    .await;
-    assert_eq!(exit, u32::from(crate::env::EXIT_CONFIG));
-    drop(bridge_stderr);
-    let mut stderr = String::new();
-    client_stderr.read_to_string(&mut stderr).await.unwrap();
-    assert!(
-        stderr.contains("refused task 'abs': its `patch.dir` entry `/etc` is not under `~/`"),
-        "{stderr}"
+        super::exec_start_failure(&other).starts_with("the command could not start in the box: "),
+        "{other}"
     );
 }

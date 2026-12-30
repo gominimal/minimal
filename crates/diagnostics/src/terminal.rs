@@ -1,20 +1,8 @@
-//! The terminal a bundle's producer was invoked on: whether each standard
-//! stream is a tty, and what that terminal says about itself.
+//! The terminal a bundle's producer was invoked on: whether each standard stream is a tty, and what
+//! that terminal says about itself.
 //!
-//! Sessions are interactive by design, so "the TUI is garbled", "lines wrap
-//! wrong", "resize does nothing" (#950) are all claims about a terminal no
-//! bundle described. Two facts answer most of them. Whether the streams are
-//! ttys separates "ran under a pipe, a script, or CI" from a real terminal —
-//! the precondition `min attach` and the interactive prompts gate on, so a
-//! refused attach or a prompt nobody saw is explained by this field alone.
-//! The window size explains the rendering: a zero or stale `TIOCGWINSZ` is
-//! the classic wrong-wrapping cause, and a size the user's window plainly is
-//! not says the resize never reached the pty.
-//!
-//! The caveat the capture cannot escape is that it describes the terminal the
-//! *bundle* ran on, which is the terminal that rendered wrong only when the
-//! user reports from the same window. Recording it beside the other host
-//! facts is what makes that judgeable instead of unasked.
+//! The capture describes the terminal the bundle ran on, which is the terminal that rendered wrong
+//! only when the user reports from the same window.
 
 use std::ffi::CStr;
 use std::os::fd::RawFd;
@@ -37,10 +25,7 @@ pub struct TerminalInfo {
 #[non_exhaustive]
 pub struct StreamInfo {
     pub tty: bool,
-    /// The tty device behind the stream (`/dev/ttys004`, `/dev/pts/3`), which
-    /// tells a console apart from a pty — and tells two streams pointing at
-    /// different terminals apart from the usual case where all three share
-    /// one.
+    /// The tty device behind the stream (`/dev/ttys004`, `/dev/pts/3`).
     pub device: Option<String>,
     pub size: Option<WinSize>,
 }
@@ -80,16 +65,12 @@ fn stream_info(fd: RawFd) -> StreamInfo {
 
 /// The tty device path behind `fd`, `None` when it cannot be resolved.
 ///
-/// `ttyname_r`, not `ttyname`: the latter answers out of a buffer that glibc
-/// and musl both make a *process-wide* static, so two threads probing at once
-/// can each be handed the other's device. Collectors run sequentially today,
-/// but a probe that is only correct because of its caller's scheduling is a
-/// trap for the next one. The `_r` form writes into a caller-owned buffer and
-/// is safe unconditionally.
+/// `ttyname_r`, not `ttyname`: the latter answers out of a buffer that glibc and musl both make a
+/// process-wide static, so two threads probing at once can each be handed the other's device. The
+/// `_r` form writes into a caller-owned buffer.
 fn device_name(fd: RawFd) -> Option<String> {
-    // POSIX puts TTY_NAME_MAX at 32; 256 is headroom for any /dev/pts/N a
-    // kernel cares to invent. ERANGE (too small) reads as "unresolved", which
-    // is what every other failure here does too.
+    // POSIX puts TTY_NAME_MAX at 32, and 256 is headroom. ERANGE reads as unresolved, like every
+    // other failure here.
     let mut buf = [0 as libc::c_char; 256];
     // SAFETY: `buf` is a valid writable buffer of exactly the length passed;
     // on success ttyname_r writes a NUL-terminated string within it.
@@ -174,9 +155,8 @@ mod tests {
         assert!(info.device.is_none() && info.size.is_none());
     }
 
-    /// The device lookup is reentrant. `ttyname` would answer all of these
-    /// threads out of one process-wide buffer, so a probe could return a
-    /// terminal it never looked at; `ttyname_r` gives each caller its own.
+    /// `ttyname` would answer all of these threads out of one process-wide buffer, so a probe could
+    /// return a terminal it never looked at. `ttyname_r` gives each caller its own.
     #[test]
     fn concurrent_device_lookups_do_not_collide() {
         // Held open for the whole test: /dev/pts numbers are recycled on
@@ -185,7 +165,6 @@ mod tests {
         let probe =
             |slave: &OwnedFd| device_name(slave.as_raw_fd()).expect("a pty names its device");
 
-        // The uncontended answers, taken one at a time.
         let expected: Vec<String> = ptys.iter().map(|(_, slave)| probe(slave)).collect();
 
         let concurrent: Vec<String> = std::thread::scope(|s| {
@@ -196,8 +175,6 @@ mod tests {
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
 
-        // Contention changes nothing. Under `ttyname` these would smear into
-        // whichever name the shared static held when each thread read it.
         assert_eq!(
             concurrent, expected,
             "a probe returned another pty's device"

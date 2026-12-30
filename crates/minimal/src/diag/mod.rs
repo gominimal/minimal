@@ -1,16 +1,6 @@
-//! `min bug` — collect a diagnostic bundle for the minimal dev team, and
-//! optionally hand it to the portal that diagnoses one (see [`upload`]).
-//!
-//! One command, one artifact: a `minimal-diag-<timestamp>.tar.zst` containing
-//! the logs, config (redacted), state listings, process/network state, and
-//! per-host daemon bundles needed to root-cause field issues. Every
-//! collector is independent and failure-isolated: a fully broken install
-//! still yields a valid archive whose `manifest.json` explains what's
-//! missing. Nothing here mutates state or autospawns daemons — diagnosing a
-//! wedged system must not change it.
-//!
-//! Collecting is local and stays local; only `--upload` sends anything, and
-//! only after the archive is safely on disk.
+//! `min bug` and `min diag`: collect a diagnostic bundle, and optionally upload it ([`upload`]).
+//! Every collector is failure-isolated, and nothing here mutates state or autospawns daemons.
+//! Only `--upload` sends anything, and only after the archive is on disk.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -40,25 +30,27 @@ pub struct DiagArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum DiagCommand {
-    /// Collect a diagnostic bundle (what `min bug` does)
+    /// Collect a diagnostic bundle for a bug report
+    ///
+    /// It is the same command as min bug, with the same flags.
     Collect(BugArgs),
-    /// Send a bundle collected earlier to the diag portal
+    /// Send a bundle you collected before to the diag portal
     ///
-    /// Prints the report URL and the command that deletes the bundle. Use
-    /// this for a bundle someone handed you, or one collected before the
-    /// portal was reachable; `min diag collect --upload` does both steps in
-    /// one.
+    /// min prints the report URL and the command that deletes the bundle.
+    /// Use it for a bundle that someone gave you, or for one you collected
+    /// while the portal was out of reach. min diag collect --upload
+    /// collects and sends in one step.
     Upload(UploadArgs),
-    /// Delete an uploaded bundle before it expires
+    /// Delete a bundle from the diag portal before it expires
     ///
-    /// Takes the id and delete token an upload printed. The portal deletes
-    /// the bundle and any diagnosis made from it.
+    /// Give the id and the delete token that the upload printed. The
+    /// portal deletes the bundle and any diagnosis made from it.
     Delete(DeleteArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct UploadArgs {
-    /// The bundle to send
+    /// The bundle file to send
     pub path: PathBuf,
     #[command(flatten)]
     pub portal: PortalArgs,
@@ -66,11 +58,11 @@ pub struct UploadArgs {
 
 #[derive(Debug, Args)]
 pub struct DeleteArgs {
-    /// The diagnosis id the upload printed
+    /// The id that the upload printed
     pub id: String,
-    /// The delete token the upload printed
+    /// The delete token that the upload printed
     pub token: String,
-    /// The portal's base URL
+    /// Use the diag portal at this base URL
     #[arg(long, default_value = DEFAULT_ENDPOINT)]
     pub endpoint: String,
 }
@@ -83,67 +75,69 @@ pub struct DeleteArgs {
 /// person signs in on the report page to start its diagnosis.
 #[derive(Debug, Args)]
 pub struct PortalArgs {
-    /// What went wrong, in a sentence; shown beside the report and given to
-    /// the agent that reads the bundle
+    /// Say in one sentence what went wrong
     ///
-    /// Worth writing. The agent is told what the bundle contains but not what
-    /// you were doing when it stopped working.
+    /// The report shows it, and the agent that reads the bundle gets it.
+    /// The bundle tells the agent what ran, but not what you were doing
+    /// when it broke.
     #[arg(long)]
     pub context: Option<String>,
-    /// Send this as a security report, for a suspected vulnerability
+    /// Send the bundle as a security report
     ///
-    /// Only portal owners can read the report. Its description is never
-    /// public, it is never filed to public GitHub, and the results go to a
-    /// private channel. The report page only confirms receipt. `min bug` and
-    /// `min diag collect` refuse this flag without `--upload`.
+    /// Use it for a suspected vulnerability. Only the portal owners can
+    /// read the report. Its description is never public, it is never filed
+    /// on public GitHub, and the results go to a private channel. The
+    /// report page only confirms that the portal got it. min bug and min
+    /// diag collect refuse --security without --upload.
     #[arg(long)]
     pub security: bool,
-    /// The portal's base URL
+    /// Use the diag portal at this base URL
     #[arg(long, default_value = DEFAULT_ENDPOINT)]
     pub endpoint: String,
 }
 
 #[derive(Debug, Args)]
 pub struct BugArgs {
-    /// Output path (default: ./minimal-diag-<timestamp>.tar.zst)
+    /// Write the bundle to this file
+    ///
+    /// The default is minimal-diag-<timestamp>.tar.zst in the current
+    /// directory.
     #[arg(long, short)]
     pub output: Option<PathBuf>,
-    /// Skip contacting daemons; collect host-side state only
+    /// Collect from this computer only, and ask no daemon for its bundle
     #[arg(long)]
     pub no_guest: bool,
-    /// Deadline in seconds for each provider's daemon-bundle download
+    /// Wait this many seconds for each daemon's bundle
     #[arg(long, default_value_t = 60)]
     pub guest_timeout_secs: u64,
-    /// Bytes of each log file to capture, counted from the end
+    /// Keep this many bytes from the end of each log file
     ///
-    /// Raise this when the interesting window is older than the tail the
-    /// default buys you. A daemon at `RUST_LOG=debug` can outrun any cap —
-    /// most of that volume is dependency chatter, not minimal's own records —
-    /// and the current day's file is not size-rotated, so a fixed tail can
-    /// start well after the incident.
+    /// Raise it when the problem happened earlier than the default keeps.
+    /// A daemon with RUST_LOG=debug writes a lot, and today's log file
+    /// does not rotate by size. So the end of the file can start well after
+    /// the problem.
     #[arg(long, default_value_t = LOG_TAIL_CAP, value_parser = parse_log_tail_bytes)]
     pub log_tail_bytes: u64,
     /// Send the bundle to the diag portal and print its report URL
     ///
-    /// The bundle leaves this machine. It is the same archive either way —
-    /// secret-shaped values redacted, file contents never included — but
-    /// collecting one is local and this is not. The portal stores it for the
-    /// minimal team for 7 days and does not diagnose it until someone signs
-    /// in at the report URL and starts the diagnosis. The upload also prints
-    /// the `min diag delete` command that removes it sooner.
+    /// The bundle leaves this computer. It is the same file that min bug
+    /// writes without --upload. It holds logs, config, state and process
+    /// and network listings from this computer and from each daemon. min
+    /// redacts values that look like secrets, such as tokens. It lists the
+    /// files of boxes and projects by name and size, and never copies their
+    /// contents.
+    /// The portal keeps it for the Minimal team for 7 days. No one
+    /// diagnoses it until someone signs in at the report URL and starts the
+    /// diagnosis. min also prints the min diag delete command that removes
+    /// it sooner.
     #[arg(long)]
     pub upload: bool,
     #[command(flatten)]
     pub portal: PortalArgs,
 }
 
-/// Parses `--log-tail-bytes`, refusing anything the bundle writer cannot
-/// honor.
-///
-/// Refusing rather than clamping is the point. A clamp reports success while
-/// quietly capturing less than was asked for, so the resulting short log
-/// reads as a fact about the system instead of a fact about the flag — the
-/// exact shape of mistake that makes a diagnostic bundle actively misleading.
+/// Refuses rather than clamps: a clamp would capture less than asked and report success, so the
+/// short log would read as a fact about the system.
 fn parse_log_tail_bytes(raw: &str) -> Result<u64, String> {
     let bytes: u64 = raw
         .parse()
@@ -158,10 +152,7 @@ fn parse_log_tail_bytes(raw: &str) -> Result<u64, String> {
     }
 }
 
-/// Process names (argv0 basenames) that mark a process as one of ours. This is
-/// minimal's policy — the *data*; the matching mechanic lives in
-/// [`diagnostics::procs`], which takes this list as an argument so the same
-/// code serves the daemon-side capture.
+/// Process names (argv0 basenames) that mark a process as one of ours.
 const PROCESS_MARKERS: &[&str] = &[
     "min",
     "minimal",
@@ -169,24 +160,20 @@ const PROCESS_MARKERS: &[&str] = &[
     "minvmd",
     "__krun-vmm",
     // Both names: `gvproxy-min` is what an install stamps into `bin/` (see
-    // `switch::GVPROXY_FILE`); a dev checkout and a system package still run
-    // the binary under its upstream name.
+    // `switch::GVPROXY_FILE`). A dev checkout and a system package run the binary under its
+    // upstream name.
     "gvproxy-min",
     "gvproxy",
 ];
 
-// The collector-step contract — the deadline, the manifest recording, the
-// failure isolation — is `diagnostics::collect_step!`, shared with the daemon
-// bundle so the two cannot drift. The CLI takes the silent form: a collector
-// failure is already in the manifest and in the summary line `cmd_bug` prints,
-// and this binary's tracing goes to the user's terminal.
+// The CLI takes the silent form of `collect_step!`: a collector failure is already in the manifest
+// and in the summary line `cmd_bug` prints, and this binary's tracing goes to the user's terminal.
 use diagnostics::collect_step;
 
 pub async fn cmd_bug(global: &GlobalArgs, args: BugArgs) -> Result<(), anyhow::Error> {
-    // Refused rather than ignored: without `--upload` nothing is sent, and a
-    // reporter who asked for `--security` must not read that as a report made.
-    // Not a clap `requires`, because `min diag upload` shares the flag and has
-    // no `--upload` to require.
+    // Without `--upload` nothing is sent, and a reporter who asked for `--security` must not read
+    // that as a report made. Not a clap `requires`, because `min diag upload` shares the flag and
+    // has no `--upload` to require.
     if args.portal.security && !args.upload {
         anyhow::bail!("--security marks an upload, so it needs --upload; nothing was collected");
     }
@@ -203,8 +190,6 @@ pub async fn cmd_bug(global: &GlobalArgs, args: BugArgs) -> Result<(), anyhow::E
     let paths = resolve_paths(global);
     let mut w = BundleWriter::create(&out_path, &bundle_name, version::LONG_VERSION).await?;
 
-    // ── Host-side collectors: independent, each failure becomes a
-    // manifest error rather than aborting the run.
     collect_step!(w, "host.system", collect::system(&mut w, &paths));
     collect_step!(
         w,
@@ -214,16 +199,12 @@ pub async fn cmd_bug(global: &GlobalArgs, args: BugArgs) -> Result<(), anyhow::E
     collect_step!(w, "host.terminal", collect::terminal(&mut w));
     collect_step!(w, "host.env", collect::env(&mut w));
     collect_step!(w, "host.dirs", dirs_report(&mut w, global));
-    // Which project this bundle is *about*. Runs early: it sets the
-    // manifest's project scope, and a bundle that cannot be attributed to a
-    // project is the failure this collector exists to prevent (#1211).
+    // Runs early: it sets the manifest's project scope.
     collect_step!(
         w,
         "project",
         project::project(&mut w, &paths.cwd, global.repo_dir.as_deref())
     );
-    // Incident collectors: the wedged-system captures. The mechanics live in
-    // `diagnostics`; minimal supplies the marker list and the "host" group.
     collect_step!(
         w,
         "host.process-tree",
@@ -257,9 +238,9 @@ pub async fn cmd_bug(global: &GlobalArgs, args: BugArgs) -> Result<(), anyhow::E
     );
     collect_step!(w, "config", collect::config(&mut w, &paths));
     collect_step!(w, "state", collect::state(&mut w, &paths));
-    // Log prefixes that matched nothing on the host come back rather than
-    // becoming skips here: whether "not under <state>/logs" also means "not in
-    // this bundle" is not known until the host loop below has run.
+    // Log prefixes that matched nothing on the host come back rather than becoming skips here:
+    // whether "not under <state>/logs" also means "not in this bundle" is not known until the host
+    // loop below has run.
     let mut absent_log_prefixes = Vec::new();
     collect_step!(
         w,
@@ -278,14 +259,10 @@ pub async fn cmd_bug(global: &GlobalArgs, args: BugArgs) -> Result<(), anyhow::E
     );
     collect_step!(w, "telemetry-state", collect::telemetry(&mut w, &paths));
 
-    // ── Per-host: files and liveness, then the staged socket probe, then
-    // (when the probe handshook and --no-guest wasn't given) the daemon's own
-    // bundle over the connection the probe already opened. An unreadable
-    // providers dir is an error, not absence.
+    // An unreadable providers dir is an error, not absence.
     let hosts_started = std::time::Instant::now();
-    // `None` is "the listing failed", which is not the same fact as an empty
-    // listing: one leaves host existence unknown, the other settles it.
-    // The log skips below turn on that difference.
+    // `None` is "the listing failed", which is not the same fact as an empty listing: one leaves
+    // host existence unknown, the other settles it. The log skips below turn on that difference.
     let hosts = match collect::host_dirs(&paths.state).await {
         Ok(hosts) => {
             if hosts.is_empty() {
@@ -320,10 +297,8 @@ pub async fn cmd_bug(global: &GlobalArgs, args: BugArgs) -> Result<(), anyhow::E
         }
     }
 
-    // The held-back log skips, now that the guest side has reported. A daemon
-    // that logs inside the microVM leaves nothing under `<state>/logs`, and
-    // saying so as plain absence would contradict the nested bundle this run
-    // just collected.
+    // A daemon that logs inside the microVM leaves nothing under `<state>/logs`, and saying so as
+    // plain absence would contradict the nested bundle this run collected.
     collect::explain_absent_log_prefixes(
         &mut w,
         &paths,
@@ -351,10 +326,8 @@ pub async fn cmd_bug(global: &GlobalArgs, args: BugArgs) -> Result<(), anyhow::E
         println!("Review the contents before sharing; send it to the minimal dev team.");
         return Ok(());
     }
-    // After the bundle is on disk, never instead of it. An upload that fails
-    // — a refusal, no network from a machine broken enough to be worth
-    // diagnosing — must still leave the archive behind, because collecting
-    // it again is the expensive half.
+    // An upload that fails must still leave the archive behind, because collecting it again is the
+    // expensive half.
     let sent = send(&out_path, &args.portal).await?;
     for line in sent.receipt() {
         println!("{line}");
@@ -362,7 +335,6 @@ pub async fn cmd_bug(global: &GlobalArgs, args: BugArgs) -> Result<(), anyhow::E
     Ok(())
 }
 
-/// `min diag upload` — hand a bundle collected earlier to the portal.
 pub async fn cmd_diag_upload(args: UploadArgs) -> Result<(), anyhow::Error> {
     let sent = send(&args.path, &args.portal).await?;
     println!("Sent {}", args.path.display());
@@ -372,14 +344,12 @@ pub async fn cmd_diag_upload(args: UploadArgs) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-/// `min diag delete` — take an uploaded bundle back before it expires.
 pub async fn cmd_diag_delete(args: DeleteArgs) -> Result<(), anyhow::Error> {
     upload::delete(&args.endpoint, &args.id, &args.token).await?;
     println!("Deleted {}", args.id);
     Ok(())
 }
 
-/// The upload both commands do.
 async fn send(
     path: &std::path::Path,
     portal: &PortalArgs,
@@ -393,12 +363,9 @@ async fn send(
     .await
 }
 
-/// Reduces what the host loop learned to the single fact the held-back log
-/// skips are read against.
-///
-/// `hosts` is `None` when the listing itself failed. A confirmed carrier
-/// outranks an unconfirmed one: if any nested bundle demonstrably holds the
-/// daemon's logs, naming it is true whatever the others managed.
+/// `hosts` is `None` when the listing itself failed. A confirmed carrier outranks an unconfirmed
+/// one: if any nested bundle demonstrably holds the daemon's logs, naming it is true whatever the
+/// others managed.
 fn daemon_log_sources<'a>(
     hosts: Option<&[(String, PathBuf)]>,
     carriers: &'a [&'a str],
@@ -413,27 +380,20 @@ fn daemon_log_sources<'a>(
     }
 }
 
-/// Probes one host's daemon socket and, when it answers, nests the
-/// daemon's own bundle; otherwise falls back to the data volume image.
+/// Never fails: every outcome becomes a manifest record. The download is not wrapped in
+/// [`collect_step!`]: it carries its own, longer `--guest-timeout-secs` deadline, since a large
+/// bundle over a slow bridge is not a hang.
 ///
-/// Never fails: every outcome — including "this collector itself broke" —
-/// becomes a manifest record. The download is not wrapped in
-/// [`collect_step!`]: it carries its own, longer `--guest-timeout-secs`
-/// deadline, since a large bundle over a slow bridge is not a hang.
-///
-/// Returns what the archive can now be said to hold for this host, which
-/// is what the log collector's held-back skips are read against: not merely
-/// whether a bundle arrived, but whether it was confirmed to carry the
-/// daemon's own logs.
+/// Returns not merely whether a bundle arrived, but whether it was confirmed to carry the daemon's
+/// own logs.
 async fn collect_guest(
     w: &mut BundleWriter,
     args: &BugArgs,
     name: &str,
     dir: &std::path::Path,
 ) -> guest::GuestOutcome {
-    // `--no-guest` means "collect host-side state only" — the socket probe
-    // handshakes with the daemon (a GetVersion RPC), so it is a guest contact
-    // and must be skipped too, not just the bundle download (R7.4).
+    // The socket probe handshakes with the daemon (a GetVersion RPC), so `--no-guest` skips it
+    // too, not just the bundle download.
     let started = std::time::Instant::now();
     if args.no_guest {
         if let Err(e) = guest::record_skipped(w, name, "guest collection skipped: --no-guest").await
@@ -453,8 +413,7 @@ async fn collect_guest(
 
     let started = std::time::Instant::now();
     let result = match client {
-        // The daemon being unreachable is the volume fallback's marquee case:
-        // nothing else can say what the guest was doing when it died (R7.5).
+        // Nothing else can say what the guest was doing when the daemon died.
         None => match guest::record_skipped(
             w,
             name,
@@ -484,8 +443,6 @@ async fn collect_guest(
     })
 }
 
-/// Resolve every base path the collectors need, honoring the same overrides
-/// (`--minimal-dir`, `--config-dir`) the rest of the CLI uses.
 fn resolve_paths(global: &GlobalArgs) -> DiagPaths {
     DiagPaths {
         config: crate::config::resolve_minimal_config_dir(global),
@@ -505,7 +462,6 @@ fn resolve_paths(global: &GlobalArgs) -> DiagPaths {
     }
 }
 
-/// The `min dirs` table, captured as `host/dirs.txt`.
 async fn dirs_report(w: &mut BundleWriter, global: &GlobalArgs) -> Result<(), anyhow::Error> {
     let report = crate::dirs::report(global);
     w.add_bytes("host/dirs.txt", report.as_bytes(), Redaction::None)
@@ -520,8 +476,7 @@ mod tests {
     use tokio::io::AsyncReadExt as _;
     use tokio_stream::StreamExt as _;
 
-    /// Parses `min bug`'s arguments the way the real CLI does, so these
-    /// assertions cover the `value_parser` wiring and not just the function.
+    /// Parses like the real CLI, so the assertions cover the `value_parser` wiring.
     #[derive(Debug, clap::Parser)]
     struct Harness {
         #[command(flatten)]
@@ -532,8 +487,6 @@ mod tests {
         Harness::try_parse_from(std::iter::once("bug").chain(argv.iter().copied())).map(|h| h.args)
     }
 
-    /// The flag tracks the shared default rather than restating it, so
-    /// raising `LOG_TAIL_CAP` raises what an unflagged `min bug` collects.
     #[test]
     fn omitting_the_flag_uses_the_shared_default() {
         assert_eq!(parse(&[]).unwrap().log_tail_bytes, LOG_TAIL_CAP);
@@ -547,8 +500,6 @@ mod tests {
         }
     }
 
-    /// The whole point of the flag's validation: an over-large cap fails the
-    /// command rather than being quietly reduced to the ceiling.
     #[test]
     fn an_over_large_cap_is_rejected_not_clamped() {
         for bytes in [MAX_LOG_TAIL_BYTES + 1, u64::MAX] {
@@ -563,8 +514,6 @@ mod tests {
         }
     }
 
-    /// `--upload` is off unless asked for, and the portal's address is a
-    /// default rather than something every caller has to know.
     #[test]
     fn collecting_does_not_upload_unless_asked() {
         let plain = parse(&[]).unwrap();
@@ -575,8 +524,6 @@ mod tests {
         assert!(parse(&["--upload"]).unwrap().upload);
     }
 
-    /// Both commands that upload take `--security`, because it lives on the
-    /// arguments they share.
     #[test]
     fn both_commands_that_upload_take_security() {
         use crate::cli::{Cli, Command};
@@ -606,8 +553,6 @@ mod tests {
         assert_eq!(args.portal.context.as_deref(), Some("min up hangs"));
     }
 
-    /// The two spellings are the same command, and `min bug` keeps working:
-    /// it is what every existing bug report asks for.
     #[test]
     fn min_bug_and_min_diag_collect_are_one_command() {
         use crate::cli::{Cli, Command};
@@ -630,8 +575,6 @@ mod tests {
         assert_eq!(bug.portal.endpoint, collect.portal.endpoint);
     }
 
-    /// `min diag upload` takes the bundle to send as its one positional, so
-    /// an agent that already has a bundle does not have to collect another.
     #[test]
     fn uploading_a_bundle_collected_earlier_takes_its_path() {
         use crate::cli::{Cli, Command};
@@ -644,13 +587,9 @@ mod tests {
             panic!("`min diag upload <path>` must parse");
         };
         assert_eq!(args.path, PathBuf::from("b.tar.zst"));
-        // A path is not optional: uploading "whatever is lying around" is a
-        // guess, and the bundle is named after the minute it was collected.
         assert!(Cli::try_parse_from(["min", "diag", "upload"]).is_err());
     }
 
-    /// `min diag delete <id> <token>` takes both positionals the upload
-    /// printed, and the portal's address like the upload does.
     #[test]
     fn deleting_takes_the_id_and_token_the_upload_printed() {
         use crate::cli::{Cli, Command};
@@ -679,29 +618,20 @@ mod tests {
             "http://localhost:8787",
         ]);
         assert_eq!(args.endpoint, "http://localhost:8787");
-        // Both are required: a delete without its token would be refused
-        // by the portal, so it is refused here first.
         assert!(Cli::try_parse_from(["min", "diag", "delete", "d-123"]).is_err());
     }
 
     #[test]
     fn a_zero_or_non_numeric_cap_is_rejected() {
-        // 0 is the wire contract's "use the default" sentinel; taken
-        // literally here it would bundle empty logs labelled tail-capped.
+        // 0 is the wire contract's "use the default" sentinel. Taken literally it would bundle
+        // empty logs labelled tail-capped.
         assert!(parse(&["--log-tail-bytes", "0"]).is_err());
         assert!(parse(&["--log-tail-bytes", "5MiB"]).is_err());
         assert!(parse(&["--log-tail-bytes", "-1"]).is_err());
     }
 
-    // ── cmd_bug integration tests ─────────────────────────────────────────
-
-    /// Unpacks a written bundle to `bundle-relative path -> contents`.
-    ///
-    /// `cmd_bug` writes entries under a single top-level directory (the
-    /// timestamped bundle name), so the first path component is stripped to
-    /// yield the collector-relative keys the assertions use. The `root`
-    /// parameter is accepted for symmetry with the `collect.rs` helper but is
-    /// not used: the bundle name is timestamped and unknown to the caller.
+    /// Strips the timestamped top-level directory from each path. The `root` parameter is unused,
+    /// because the bundle name is unknown to the caller.
     async fn unpack(out: &std::path::Path, _root: &str) -> BTreeMap<String, Vec<u8>> {
         let bytes = tokio::fs::read(out).await.unwrap();
         let decoder = async_compression::tokio::bufread::ZstdDecoder::new(&bytes[..]);
@@ -712,7 +642,6 @@ mod tests {
             let path = entry.path().unwrap().to_string_lossy().into_owned();
             let mut contents = Vec::new();
             entry.read_to_end(&mut contents).await.unwrap();
-            // Drop the leading `<bundle-name>/` component.
             let key = path
                 .split_once('/')
                 .map(|(_, rest)| rest.to_string())
@@ -722,8 +651,6 @@ mod tests {
         files
     }
 
-    /// `cmd_bug` with `--no-guest` produces a valid bundle with a manifest
-    /// and the expected host-side collectors.
     #[tokio::test]
     async fn cmd_bug_no_guest_produces_valid_bundle() {
         let state = tempfile::TempDir::new().unwrap();
@@ -782,7 +709,6 @@ mod tests {
         assert!(!manifest["collected"].as_array().unwrap().is_empty());
     }
 
-    /// `cmd_bug` with `--no-guest` records the skip reason in the manifest.
     #[tokio::test]
     async fn cmd_bug_no_guest_records_skip() {
         let state = tempfile::TempDir::new().unwrap();
@@ -826,8 +752,6 @@ mod tests {
         );
     }
 
-    /// `cmd_bug` with a state dir that has a `logs/` directory collects log
-    /// tails.
     #[tokio::test]
     async fn cmd_bug_collects_log_tails_when_log_dir_exists() {
         let state = tempfile::TempDir::new().unwrap();
@@ -874,12 +798,9 @@ mod tests {
         );
     }
 
-    /// `cmd_bug` with a missing log directory records the absence as a skip,
-    /// not an error.
     #[tokio::test]
     async fn cmd_bug_missing_log_dir_is_skip_not_error() {
         let state = tempfile::TempDir::new().unwrap();
-        // No logs/ directory at all.
 
         let out_dir = tempfile::TempDir::new().unwrap();
         let out = out_dir.path().join("diag.tar.zst");
@@ -923,15 +844,11 @@ mod tests {
         );
     }
 
-    /// `cmd_bug` with a state dir that has host directories records
-    /// host files.
     #[tokio::test]
     async fn cmd_bug_collects_host_files() {
         let state = tempfile::TempDir::new().unwrap();
         let host_dir = state.path().join("providers").join("local-minvmd0");
         std::fs::create_dir_all(&host_dir).unwrap();
-        // A minvmd.toml so the host-files collector has something to
-        // read.
         std::fs::write(
             host_dir.join("minvmd.toml"),
             b"state = \"running\"\npid = 42\n",
@@ -971,12 +888,9 @@ mod tests {
         );
     }
 
-    /// `cmd_bug` with a state dir that has no hosts records the absence
-    /// as a skip.
     #[tokio::test]
     async fn cmd_bug_no_hosts_is_skip() {
         let state = tempfile::TempDir::new().unwrap();
-        // No providers/ directory.
 
         let out_dir = tempfile::TempDir::new().unwrap();
         let out = out_dir.path().join("diag.tar.zst");
@@ -1013,7 +927,6 @@ mod tests {
         );
     }
 
-    /// `cmd_bug` with `--no-guest` records the skip for each host.
     #[tokio::test]
     async fn cmd_bug_no_guest_records_per_host_skip() {
         let state = tempfile::TempDir::new().unwrap();
@@ -1055,16 +968,13 @@ mod tests {
         );
     }
 
-    /// `cmd_bug` with `--log-tail-bytes` set to a small value tail-caps
-    /// large log files.
     #[tokio::test]
     async fn cmd_bug_tail_caps_large_logs() {
         let state = tempfile::TempDir::new().unwrap();
         let log_dir = state.path().join("logs");
         std::fs::create_dir_all(&log_dir).unwrap();
-        // A log file larger than the cap, with the first and last 1024 bytes
-        // made of different characters: a read from the head would fail the
-        // tail assertion below, so this test can tell the two apart.
+        // The head and the tail are different characters, so a read from the head fails the tail
+        // assertion.
         let mut content = vec![b'H'; 1024];
         content.extend(std::iter::repeat_n(b'T', 1024));
         std::fs::write(log_dir.join("minimald.log"), &content).unwrap();
@@ -1098,8 +1008,6 @@ mod tests {
             1024,
             "log must be tail-capped to 1024 bytes"
         );
-        // The tail of the file (its last 1024 bytes, all 'T's — the 'H' head
-        // must not have been captured).
         assert!(
             log_contents.iter().all(|&b| b == b'T'),
             "tail-capped content must be the last bytes of the file: {log_contents:?}"
@@ -1119,9 +1027,8 @@ mod tests {
         );
     }
 
-    /// `cmd_bug` with a config dir that has a `config.toml` collects it
-    /// redacted. `--config-dir` names the *parent* of the `minimal/`
-    /// subdirectory, so the file lives at `<config-dir>/minimal/config.toml`.
+    /// `--config-dir` names the parent of the `minimal/` subdirectory, so the file lives at
+    /// `<config-dir>/minimal/config.toml`.
     #[tokio::test]
     async fn cmd_bug_collects_config_redacted() {
         let state = tempfile::TempDir::new().unwrap();
@@ -1169,12 +1076,9 @@ mod tests {
         );
     }
 
-    /// `cmd_bug` with a state dir that has a `state/` subdirectory collects
-    /// a state listing.
     #[tokio::test]
     async fn cmd_bug_collects_state_listing() {
         let state = tempfile::TempDir::new().unwrap();
-        // Create a minimal state structure.
         std::fs::create_dir_all(state.path().join("sessions")).unwrap();
         std::fs::write(state.path().join("sessions").join("active"), b"session-1\n").unwrap();
 
@@ -1207,8 +1111,6 @@ mod tests {
         );
     }
 
-    /// `cmd_bug` with a state dir that has a `mesh-enrolment` file collects
-    /// it under `config/mesh-enrolment`.
     #[tokio::test]
     async fn cmd_bug_collects_mesh_enrolment() {
         let state = tempfile::TempDir::new().unwrap();
@@ -1252,12 +1154,10 @@ mod tests {
         );
     }
 
-    /// `cmd_bug` with no `mesh-enrolment` file omits it without error: an
-    /// un-enrolled install is a normal state, not a finding.
+    /// An un-enrolled install is a normal state, not a finding.
     #[tokio::test]
     async fn cmd_bug_missing_mesh_enrolment_is_absent_not_error() {
         let state = tempfile::TempDir::new().unwrap();
-        // No mesh-enrolment file.
 
         let out_dir = tempfile::TempDir::new().unwrap();
         let out = out_dir.path().join("diag.tar.zst");
@@ -1288,10 +1188,8 @@ mod tests {
         );
         let manifest: serde_json_lenient::Value =
             serde_json_lenient::from_slice(&files["manifest.json"]).unwrap();
-        // Scoped to mesh-enrolment on purpose: the manifest's error list is
-        // fed by every host collector (net, procs, power read the live
-        // system), and this test's subject is only the missing-enrolment
-        // handling. An error from an unrelated collector must not fail it.
+        // The manifest's error list is fed by every host collector, and net, procs and power read
+        // the live system, so an error from an unrelated collector must not fail this test.
         let errors = manifest["errors"].as_array().unwrap();
         assert!(
             !errors
@@ -1301,8 +1199,6 @@ mod tests {
         );
     }
 
-    /// `cmd_bug` with a `config/loadouts/` directory under the resolved
-    /// config dir collects loadout definitions.
     #[tokio::test]
     async fn cmd_bug_collects_loadout_definitions() {
         let state = tempfile::TempDir::new().unwrap();

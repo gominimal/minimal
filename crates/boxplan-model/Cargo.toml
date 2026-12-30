@@ -1,0 +1,20 @@
+[package]
+name = "boxplan-model"
+description = "The launch protocol between the daemon, the launcher and the box, built on boxplan's own transitions: explored and certified by crates/fv-boxplan, and checked by Kani in the proofs."
+version = "0.0.1"
+rust-version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# boxplan alone: a verifier that ingests this crate ingests only the kernel.
+[dependencies]
+boxplan = { path = "../boxplan" }
+
+
+[features]
+# The recorded invariants and their controls, which fail by design: a lane that builds them expects those failures.
+kani-found = []
+
+[lints]
+workspace = true

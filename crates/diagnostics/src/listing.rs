@@ -1,15 +1,11 @@
-//! Metadata-only directory listings for diagnostic bundles.
-//!
-//! Shared by host-side collectors and the daemon diagnostic RPC: both need to
-//! show *what exists* (names, sizes, types, modes) without ever copying file
-//! contents.
+//! Metadata-only directory listings (names, sizes, types, modes) for diagnostic bundles. File
+//! contents are never read.
 
 use std::path::Path;
 
 use anyhow::Context as _;
 
-/// A completed listing. Structured so a caller can tell failure from
-/// emptiness and record truncation in its manifest.
+/// A completed directory listing.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Listing {
@@ -19,31 +15,29 @@ pub struct Listing {
     pub truncated: bool,
 }
 
-/// Lists everything under `root`, depth-first with sorted siblings
-/// (deterministic, diffable), capped at `max_entries`.
+/// Lists everything under `root`, depth-first with sorted siblings, capped at `max_entries`.
+/// Symlinks are never followed.
 ///
-/// An unreadable `root` is an error — the caller records it in the manifest
-/// instead of shipping a listing indistinguishable from an empty directory.
-/// Per-entry read failures are recorded inline; hitting the cap appends an
-/// explicit trailing truncation marker. The walk is iterative (walkdir), so a
-/// pathologically deep tree cannot blow the stack, and symlinks are never
-/// followed.
+/// The walk is synchronous, so async callers must run it in `tokio::task::spawn_blocking`. On a
+/// wedged filesystem it would otherwise block the worker thread and their timeouts would never
+/// fire.
 ///
-/// The walk is synchronous. Async callers must wrap it in
-/// `tokio::task::spawn_blocking`, or a wedged filesystem blocks the worker
-/// thread and their timeouts never fire.
+/// # Errors
+///
+/// Returns an error when `root` cannot be read, so the caller can tell that from an empty
+/// directory.
 pub fn listing(root: &Path, max_entries: usize) -> Result<Listing, anyhow::Error> {
     listing_pruned(root, max_entries, |_| false)
 }
 
-/// Like [`listing`], but `prune(rel)` — given each entry's path relative to
-/// `root` — may return true for a directory whose subtree should be summarised
-/// rather than walked: the directory itself is still listed, a single
-/// `<pruned: …>` line stands in for its contents, and neither the descent nor
-/// those contents count against `max_entries`. A caller uses this to keep a
-/// content-addressed store, whose files can number in the hundreds of
-/// thousands, from spending the whole entry budget before the rest of the tree
-/// is reached.
+/// Like [`listing`], but a directory for which `prune` returns true is listed with a single
+/// `<pruned: …>` line in place of its contents. Neither it nor its contents count against
+/// `max_entries`, so a content-addressed store with hundreds of thousands of files cannot use up
+/// the budget. `prune` receives each path relative to `root`.
+///
+/// # Errors
+///
+/// Returns an error when `root` cannot be read.
 pub fn listing_pruned(
     root: &Path,
     max_entries: usize,
@@ -55,9 +49,17 @@ pub fn listing_pruned(
     std::fs::read_dir(root).with_context(|| format!("listing {}", root.display()))?;
     let mut text = String::from("type\tsize\tmtime\tmode\tpath\n");
     let mut truncated = false;
+    // At most 10 directories open at once: unbounded, walkdir holds one open
+    // per level, so a tree deeper than the open-file limit would stop part
+    // way down.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a leaf crate may not depend on common, so it sets common::walk::new's bound itself"
+    )]
     let mut walk = walkdir::WalkDir::new(root)
         .min_depth(1)
         .sort_by_file_name()
+        .max_open(10)
         .into_iter();
     let mut seen = 0;
     while let Some(entry) = walk.next() {
@@ -69,9 +71,8 @@ pub fn listing_pruned(
         match entry {
             Ok(entry) => {
                 let rel = entry.path().strip_prefix(root).unwrap_or(entry.path());
-                // metadata() is lstat-shaped here (follow_links is off), so a
-                // symlink reports itself, never its target.
-                let (kind, size, mtime, mode) = match entry.metadata() {
+                // An lstat: a symlink reports itself, never its target.
+                let (kind, size, mtime, mode) = match std::fs::symlink_metadata(entry.path()) {
                     Ok(m) => (
                         file_kind(&m),
                         m.len().to_string(),
@@ -81,12 +82,9 @@ pub fn listing_pruned(
                     Err(_) => ('?', "-".into(), "-".into(), "-".into()),
                 };
                 let _ = writeln!(text, "{kind}\t{size}\t{mtime}\t{mode}\t{}", rel.display());
-                // A pruned directory is listed, but a single summary line stands
-                // in for its subtree, which is never descended into — so its
-                // entries cannot spend the cap before the rest of the tree is
-                // reached. The pruned directory itself is not charged to the
-                // cap either: more pruned siblings than `max_entries` must not
-                // exhaust the budget before later, diagnosis-relevant entries.
+                // The contents of a pruned directory are skipped and the directory is not
+                // charged to the cap, so many pruned siblings cannot exhaust it before later
+                // entries are reached.
                 if entry.file_type().is_dir() && prune(rel) {
                     let _ = writeln!(text, "<pruned: {} — contents not listed>", rel.display());
                     walk.skip_current_dir();
@@ -186,6 +184,86 @@ mod tests {
     }
 
     #[test]
+    fn mode_and_mtime_are_the_entry_s_own() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "12345").unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink("file", tmp.path().join("link")).unwrap();
+
+        let listing = listing(tmp.path(), 10).unwrap();
+        let lines: Vec<&str> = listing.text.lines().collect();
+        assert_eq!(lines[1], "f\t5\t1000000000\t640\tfile", "{}", listing.text);
+        let link = std::fs::symlink_metadata(tmp.path().join("link")).unwrap();
+        let expected = format!(
+            "l\t4\t{}\t{:o}\tlink",
+            std::os::unix::fs::MetadataExt::mtime(&link),
+            std::os::unix::fs::MetadataExt::mode(&link) & 0o7777
+        );
+        assert_eq!(lines[2], expected, "{}", listing.text);
+    }
+
+    /// A directory the walk cannot read is listed, a line marks it
+    /// unreadable, and the walk goes on to its later siblings. Skipped when
+    /// the process reads it anyway (it runs as root).
+    #[test]
+    fn an_unreadable_directory_is_marked_and_the_walk_goes_on() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("hidden"), "x").unwrap();
+        std::fs::write(tmp.path().join("z-after"), "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&locked).is_ok();
+        let listing = listing(tmp.path(), 10);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if privileged {
+            return;
+        }
+        let text = listing.unwrap().text;
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(
+            lines[0].starts_with("d\t") && lines[0].ends_with("\t0\tlocked"),
+            "{text}"
+        );
+        assert_eq!(lines[1], "?\t-\t-\t-\tlocked <unreadable>", "{text}");
+        assert!(lines[2].ends_with("\tz-after"), "{text}");
+    }
+
+    /// A link back to an ancestor is listed as a link and never walked.
+    #[test]
+    fn a_symlink_loop_is_listed_once_and_not_walked() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join("a")).unwrap();
+        std::fs::write(tmp.path().join("a/f"), "x").unwrap();
+        std::os::unix::fs::symlink("..", tmp.path().join("a/back")).unwrap();
+
+        let listing = listing(tmp.path(), 100).unwrap();
+        let names: Vec<&str> = listing
+            .text
+            .lines()
+            .skip(1)
+            .map(|l| l.rsplit('\t').next().unwrap())
+            .collect();
+        assert_eq!(names, ["a", "a/back", "a/f"], "{}", listing.text);
+        assert!(
+            listing.text.lines().nth(2).unwrap().starts_with("l\t"),
+            "{}",
+            listing.text
+        );
+    }
+
+    #[test]
     fn unreadable_root_is_an_error_not_an_empty_listing() {
         let err = listing(Path::new("/nonexistent/diag-listing-root"), 10).unwrap_err();
         assert!(err.to_string().contains("listing"), "got: {err:#}");
@@ -194,8 +272,6 @@ mod tests {
     #[test]
     fn listing_pruned_summarises_a_subtree_without_spending_the_cap() {
         let tmp = tempfile::TempDir::new().unwrap();
-        // A store-shaped subtree with more files than the cap, beside a sibling
-        // that sorts after it (c < s) and must still be reached.
         let store = tmp.path().join("cache/built/aa/deadbeef");
         std::fs::create_dir_all(&store).unwrap();
         for i in 0..50 {
@@ -204,8 +280,6 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("sessions/x")).unwrap();
         std::fs::write(tmp.path().join("sessions/x/record.json"), "{}").unwrap();
 
-        // Prune the store entry `cache/built/<hh>/<hash>`: list it, summarise
-        // its contents.
         let prune = |rel: &Path| {
             let names: Vec<_> = rel.components().map(|c| c.as_os_str()).collect();
             names.len() == 4 && names[0] == "cache" && names[1] == "built"
@@ -242,9 +316,6 @@ mod tests {
     #[test]
     fn pruned_siblings_do_not_charge_the_cap() {
         let tmp = tempfile::TempDir::new().unwrap();
-        // More pruned store entries than the cap, each with contents that would
-        // otherwise exhaust the budget, plus a `sessions/` sibling that sorts
-        // after `cache` and must still be reached.
         for i in 0..10 {
             let store = tmp.path().join(format!("cache/built/aa/hash{i:02}"));
             std::fs::create_dir_all(&store).unwrap();
@@ -257,9 +328,7 @@ mod tests {
             let names: Vec<_> = rel.components().map(|c| c.as_os_str()).collect();
             names.len() == 4 && names[0] == "cache" && names[1] == "built"
         };
-        // Six non-pruned entries (cache, cache/built, cache/built/aa, sessions,
-        // sessions/x, sessions/x/record.json) fit exactly; the ten pruned
-        // siblings would push the walk past the cap if they were charged.
+        // Six unpruned entries fit the cap exactly, so charging the pruned siblings would truncate.
         let listing = listing_pruned(tmp.path(), 6, prune).unwrap();
 
         assert!(

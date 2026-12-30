@@ -1,24 +1,11 @@
-//! Items in Secret Service, over D-Bus.
+//! Items in Secret Service over D-Bus: the [`Items`] trait, [`SessionItems`] for the user's Secret
+//! Service on the session bus, and [`MemoryItems`] for tests.
 //!
-//! Every Linux use of Secret Service goes through [`Items`]: the proxy's
-//! keys ([`secret_service`](crate::secret_service)), the GitHub sign-in
-//! ([`signin`](crate::signin)), the store references of `min secret`
-//! ([`store`](crate::store)), and the client's signing key in `min`.
-//! [`SessionItems`] is the user's Secret Service on the session bus.
-//! [`MemoryItems`] holds items in memory, for tests.
-//! [`HostItems`](crate::host_items::HostItems) is what a command uses: the
-//! user's Secret Service, and Minimal's encrypted file store
-//! ([`file_items`](crate::file_items)) on a host that has none.
+//! No call unlocks a keyring or asks for a prompt. A locked item or collection is
+//! [`Cause::Locked`]. A write asks whether the collection is locked first, so a collection that
+//! locks between that question and the write can still show its prompt.
 //!
-//! No call unlocks a keyring or asks for a prompt. A search returns the
-//! paths of locked and unlocked items apart, a secret is read from an
-//! unlocked item only, and a write asks whether the collection is locked
-//! first. A locked item or collection is [`Cause::Locked`]. A collection
-//! that locks between that question and the write can still show its
-//! prompt.
-//!
-//! A value is bytes: Secret Service keeps what it is given, of any length
-//! and in any encoding.
+//! A value is bytes of any length and encoding.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -479,12 +466,6 @@ impl Items for SessionItems {
     }
 }
 
-/// A connection to Secret Service. Each method call on it gives up after
-/// `timeout`.
-///
-/// The session encrypts each secret on the bus (`EncryptionType::Dh`), and
-/// a Secret Service that refuses that is refused here. No call falls back
-/// to a session that carries secrets in the clear.
 /// The default collection, which takes a write. `CreateItem` on a locked
 /// collection answers with a prompt to unlock it, so a write refuses a
 /// collection that is locked when it asks. A collection that locks
@@ -502,6 +483,11 @@ async fn unlocked_default<'a>(
     Ok(collection)
 }
 
+/// A connection to Secret Service. Each method call on it gives up after `timeout`.
+///
+/// The session encrypts each secret on the bus (`EncryptionType::Dh`), and a Secret Service that
+/// refuses that is refused here. No call falls back to a session that carries secrets in the
+/// clear.
 async fn connect(
     timeout: Duration,
     address: Option<&str>,
@@ -534,7 +520,6 @@ async fn open_bus(timeout: Duration, address: Option<&str>) -> Result<zbus::Conn
     }
     match failure {
         Some(cause) => Err(cause),
-        // No address is named, so the client works out the session's own.
         None => open(zbus::connection::Builder::session(), timeout).await,
     }
 }
@@ -889,8 +874,6 @@ mod tests {
 
     const ONE: &[(&str, &str)] = &[("service", "dev.minimal.test"), ("id", "one")];
 
-    // A session with no bus is unreachable, by the error's kind and not by
-    // its text.
     #[test]
     fn a_session_with_no_bus_is_unreachable() {
         let items = SessionItems::new().at("unix:path=/nonexistent/bus");
@@ -927,8 +910,6 @@ mod tests {
         }
     }
 
-    // An address can list several buses. The first one that connects is the
-    // bus, so an address that is gone ahead of it changes nothing.
     #[test]
     fn a_listed_address_that_is_gone_gives_way_to_the_next() {
         let dir = tempfile::tempdir().unwrap();
@@ -949,8 +930,6 @@ mod tests {
         assert!(matches!(answer, Err(Cause::Unreachable(_))), "{answer:?}");
     }
 
-    // An address that does not parse is a failing store, not a session
-    // with no bus, so a first start stops on it.
     #[test]
     fn a_bus_address_that_does_not_parse_is_not_a_session_with_no_bus() {
         let answer = SessionItems::within(Duration::from_secs(5))
@@ -959,9 +938,7 @@ mod tests {
         assert!(matches!(answer, Err(Cause::Other(_))), "{answer:?}");
     }
 
-    // A store replaces an item that carries more attributes than it gives,
-    // as Secret Service does. An item that `secret-tool` wrote carries a
-    // schema attribute, and a write over it leaves one item.
+    // An item that `secret-tool` wrote carries a schema attribute beside the caller's.
     #[test]
     fn a_store_replaces_an_item_that_carries_more_attributes() {
         let items = MemoryItems::default();
@@ -978,14 +955,12 @@ mod tests {
         assert_eq!(items.lookup(ONE).unwrap().unwrap().as_slice(), b"new");
         assert_eq!(items.lookup(&written).unwrap(), None);
         assert_eq!(items.lookup(&two).unwrap().unwrap().as_slice(), b"other");
-        // The secret is in no debug text.
+        // `[110, 101, 119]` is the secret `b"new"`, which no debug text shows.
         let text = format!("{items:?}");
         assert!(text.contains("service"), "{text}");
         assert!(!text.contains("[110, 101, 119]"), "{text}");
     }
 
-    // Of the failures of a list of addresses, a bus that refused is kept
-    // ahead of an address with no bus, whichever came first.
     #[test]
     fn a_refusal_is_kept_ahead_of_an_address_with_no_bus() {
         let gone = |n: u8| Cause::Unreachable(format!("gone {n}"));
@@ -1003,8 +978,6 @@ mod tests {
         }
     }
 
-    // A bus that accepts the connection and says nothing ends the call at
-    // the timeout, as a stuck Secret Service does.
     #[test]
     fn a_bus_that_says_nothing_ends_at_the_timeout() {
         let dir = tempfile::tempdir().unwrap();
@@ -1016,14 +989,11 @@ mod tests {
         let err = items.lookup(ONE).unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(err, Cause::NoAnswer(timeout));
-        // Nothing of the call outlives it: its end of the connection is
-        // closed, so the bus reads to the end.
         let mut peer = accept_within(&listener, Duration::from_secs(10));
         peer.set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         std::io::Read::read_to_end(&mut peer, &mut Vec::new())
             .expect("the call closed its connection");
-        // A write ends the same way.
         assert_eq!(
             items.store("label", ONE, b"v"),
             Err(Cause::NoAnswer(timeout))
@@ -1049,7 +1019,6 @@ mod tests {
             ))
         };
         assert!(matches!(sort(Error::Locked), Cause::Locked(_)));
-        // A bus with no Secret Service is not a session with no bus.
         assert!(matches!(sort(Error::Unavailable), Cause::NoProvider(_)));
         assert!(matches!(sort(method(NO_PROVIDER)), Cause::NoProvider(_)));
         assert!(matches!(
@@ -1065,11 +1034,7 @@ mod tests {
                 kind,
             ))))
         };
-        // A call ran on a connection that was made, so none of its errors
-        // says that the session has no bus or no Secret Service: a bus that
-        // dropped the call (`BrokenPipe` is what the client gives for it),
-        // that says it is disconnected, or that names no owner is a store
-        // that failed, and a first start stops on it.
+        // `BrokenPipe` is what the client gives for a bus that dropped the call.
         for other in [
             method("org.freedesktop.DBus.Error.Failed"),
             method("org.freedesktop.Secret.Error.NoSuchObject"),
@@ -1090,9 +1055,6 @@ mod tests {
             assert!(matches!(cause, Cause::Other(_)), "{cause:?}");
         }
 
-        // A connection that was not made is a session with no bus when the
-        // socket is not there or takes no connection. An address that does
-        // not parse, and a bus that ended the connection, are not.
         let bus = |kind| zbus::Error::InputOutput(Arc::new(std::io::Error::from(kind)));
         for kind in [
             std::io::ErrorKind::NotFound,
@@ -1115,8 +1077,6 @@ mod tests {
             Cause::NoAnswer(_)
         ));
 
-        // For a method that changes an item, an answer that did not arrive
-        // leaves the change unsettled, and an answer that refuses does not.
         for lost in [
             io(std::io::ErrorKind::BrokenPipe),
             io(std::io::ErrorKind::ConnectionRefused),
@@ -1144,8 +1104,6 @@ mod tests {
         assert!(matches!(sort_sent(Error::Prompt), Cause::Other(_)));
     }
 
-    // The fake answers as Secret Service does, so a test of a caller pins
-    // the caller's behaviour on a real keyring.
     #[test]
     fn memory_items_match_replace_and_lock_as_secret_service_does() {
         let items = MemoryItems::default();
@@ -1158,7 +1116,6 @@ mod tests {
                 b"2",
             )
             .unwrap();
-        // The exact attributes replace. A subset of them matches.
         items.store("one", ONE, b"\xff\x00second").unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(

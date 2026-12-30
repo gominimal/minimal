@@ -64,6 +64,11 @@ pub struct EntryMeta {
 
     pub epoch_millis: u128,
     pub origin: Option<SpecOrigin>,
+
+    /// The content digest of the entry's directory tree (see [crate::tree_digest()]), recorded
+    /// when the entry was written. `None` when it was not recorded, which is the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_digest: Option<String>,
 }
 
 impl Default for EntryMeta {
@@ -79,36 +84,33 @@ impl Default for EntryMeta {
                 .unwrap()
                 .as_millis(),
             origin: None,
+            tree_digest: None,
         }
     }
 }
 
 impl EntryMeta {
+    /// Where the metadata for the given hash is, relative to the cache's directory.
+    pub(crate) fn path(hash: &SpecHash) -> String {
+        format!(
+            "meta/{:02x}/{}.json",
+            hash.as_bytes()[0],
+            &hash.0.to_hex().as_str()[2..]
+        )
+    }
+
     /// Writes this metadata to the cache filesystem for the given hash.
     pub fn write<FS: FileSystem>(&self, fs: &FS, hash: &SpecHash) -> Result<(), CacheErr> {
-        let hash_hex = hash.0.to_hex();
-        let dir_hex = hash.as_bytes()[0];
-        fs.mkdir(format!("meta/{:02x}", dir_hex)).ok(); //ignore error
+        fs.mkdir(format!("meta/{:02x}", hash.as_bytes()[0])).ok();
 
-        let f = fs.open_write(format!(
-            "meta/{:02x}/{}.json",
-            dir_hex,
-            &hash_hex.as_str()[2..]
-        ))?;
+        let f = fs.open_write(Self::path(hash))?;
         serde_json_lenient::to_writer(f, self).map_err(std::io::Error::from)?;
         Ok(())
     }
 
     /// Reads metadata from the cache filesystem for the given hash.
     pub fn read<FS: FileSystem>(fs: &FS, hash: &SpecHash) -> Result<Self, CacheErr> {
-        let hash_hex = hash.0.to_hex();
-        let dir_hex = hash.as_bytes()[0];
-
-        let f = fs.open_read(format!(
-            "meta/{:02x}/{}.json",
-            dir_hex,
-            &hash_hex.as_str()[2..]
-        ))?;
+        let f = fs.open_read(Self::path(hash))?;
         serde_json_lenient::from_reader(f).map_err(|e| CacheErr::IO(std::io::Error::from(e)))
     }
 
@@ -171,7 +173,6 @@ impl EntryMeta {
             }
         }
 
-        // Sort by recency (most recent first)
         candidates.sort_by(|a, b| a.1.cmp(&b.1).reverse());
         Ok(candidates)
     }
@@ -183,7 +184,7 @@ mod tests {
 
     #[test]
     fn deserialize_smoketest() {
-        // format as of 2025-10-28
+        // An entry already on disk, without the `#[serde(default)]` fields, must still load.
         assert_eq!(
             serde_json_lenient::from_str::<EntryMeta>(
                 "{\"inner\":{\"Spec\":\"setuptools\"},\"fetched\":true,\"epoch_millis\":1760653637323}"
@@ -196,7 +197,32 @@ mod tests {
                 epoch_millis: 1760653637323,
                 inner: MetaInner::Spec("setuptools".to_string()),
                 origin: None,
+                tree_digest: None,
             }
         )
+    }
+
+    #[test]
+    fn tree_digest_round_trips_and_is_omitted_when_absent() {
+        let without = EntryMeta {
+            inner: MetaInner::Spec("zlib".to_string()),
+            ..Default::default()
+        };
+        let json = serde_json_lenient::to_string(&without).unwrap();
+        assert!(!json.contains("tree_digest"), "{json}");
+        assert_eq!(
+            serde_json_lenient::from_str::<EntryMeta>(&json).unwrap(),
+            without
+        );
+
+        let with = EntryMeta {
+            tree_digest: Some("v1:abc".to_string()),
+            ..without
+        };
+        let json = serde_json_lenient::to_string(&with).unwrap();
+        assert_eq!(
+            serde_json_lenient::from_str::<EntryMeta>(&json).unwrap(),
+            with
+        );
     }
 }

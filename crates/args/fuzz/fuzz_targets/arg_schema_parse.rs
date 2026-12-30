@@ -1,8 +1,6 @@
 #![no_main]
 
-//! Fuzz `ArgSchema` string parsing — the hand-written schema parser
-//! (`parse_bracketed_list`, enum/primitive specs). Malformed schema strings
-//! must return an error, never panic.
+//! Fuzz `ArgSchema` string parsing. Malformed schema strings must return an error, never panic.
 
 use libfuzzer_sys::fuzz_target;
 

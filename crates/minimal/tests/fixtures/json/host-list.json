@@ -1,0 +1,14 @@
+[
+  {
+    "schema": "min/v1/host",
+    "name": "local-minvmd0",
+    "provider": "local-minvmd",
+    "state": "running"
+  },
+  {
+    "schema": "min/v1/host",
+    "name": "a-long-vm-name.local-minvmd0",
+    "provider": "local-minvmd",
+    "state": "stopped"
+  }
+]

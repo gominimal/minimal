@@ -1,0 +1,16 @@
+[package]
+name = "fv-recheck"
+description = "A second checker of a certificate file, without the model and with no code shared with the first."
+version = "0.0.1"
+rust-version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# A second checker of a certificate file. It depends on nothing: not on the
+# crate that writes the file, not on the model. What it shares with the
+# first checker is the page that describes the format.
+[dependencies]
+
+[lints]
+workspace = true

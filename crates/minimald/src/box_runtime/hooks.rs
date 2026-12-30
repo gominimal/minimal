@@ -1,42 +1,29 @@
-//! The lifecycle hooks a host runs, and the per-attach environment files it
-//! publishes.
+//! The lifecycle hooks a host runs, and the per-attach environment files it publishes.
 
 use super::*;
 
-/// An owned snapshot of everything a hook run needs.
-///
-/// Owned rather than borrowed because a `Host` holds a non-`Sync`
-/// `dyn NetGuard`: keeping a `&Host` alive across an await would make
-/// the whole session future non-`Send`.
+/// An owned snapshot of everything a hook run needs. A `Host` holds a non-`Sync` `dyn NetGuard`,
+/// so a `&Host` kept across an await would make the session future non-`Send`.
 pub(super) struct HookPlan {
     pub(super) event: crate::hooks::HookEvent,
     pub(super) commands: crate::hooks::InjectedCommands,
     pub(super) composition: Arc<boxes::core::compose::Composition>,
-    pub(super) session_id: boxes::SessionId,
-    pub(super) session_name: String,
+    pub(super) box_id: boxes::BoxId,
+    pub(super) box_name: String,
     pub(super) hooks_dir: paths::DaemonAbsPath,
     pub(super) workspace: paths::DaemonAbsPath,
     pub(super) output: crate::hooks::HookOutput,
 }
 
-/// Writes the session's per-attach environment files: `env` rendered into
-/// [`ATTACH_ENV_SH_REL`], [`ATTACH_ENV_FISH_REL`], and [`ATTACH_ENV_JSON_REL`]
-/// under the session's `home` directory.
+/// Writes `env` into [`ATTACH_ENV_SH_REL`], [`ATTACH_ENV_FISH_REL`], and [`ATTACH_ENV_JSON_REL`]
+/// under the session's `home` directory. A running shell cannot have its `environ` rewritten, so
+/// it re-reads these files through the hooks `crate::env` installs. The daemon writes them from
+/// its side of the session home, so they work before anything runs in the session.
 ///
-/// This is how a fact about the *current* terminal reaches a shell that was
-/// spawned for a previous one — a process's `environ` cannot be rewritten from
-/// outside, so the value is published to a file the shell re-reads, at every
-/// prompt and before every command, through the hooks `crate::env` installs
-/// into the session rootfs. Written from the daemon's side of the session home
-/// rather than through the sandbox: it is the same directory, and it works
-/// before the session has anything running to inject into.
-///
-/// Best-effort. A failure here costs a stale `TERM` in the shell, which must
-/// never be allowed to refuse an attach.
+/// Best-effort. A failure costs a stale `TERM` and must not refuse an attach.
 pub(super) async fn write_connection_env(home: paths::DaemonAbsPath, env: ConnectionEnv) {
-    // Nothing to say: leave whatever the last attach published in place. An
-    // attach that carries no facts is a client that couldn't describe its
-    // terminal, not a client asserting there is no terminal.
+    // A client that carries no facts could not describe its terminal. Leave the last attach's
+    // files in place.
     if env.is_empty() {
         return;
     }
@@ -50,9 +37,8 @@ pub(super) async fn write_connection_env(home: paths::DaemonAbsPath, env: Connec
     let mut sh = String::from("# Written by minimald on attach; edits are lost.\n");
     let mut fish = sh.clone();
     for (k, v) in &env {
-        // Single quotes are the only quoting both shells read literally. POSIX
-        // has no escape inside them, so a quote is closed, escaped, and
-        // reopened; fish does take a backslash escape.
+        // Single quotes are the only quoting both shells read literally. POSIX has no escape
+        // inside them, so a quote is closed, escaped, and reopened. Fish takes a backslash escape.
         sh.push_str(&format!("export {k}='{}'\n", v.replace('\'', r"'\''")));
         fish.push_str(&format!(
             "set -gx {k} '{}'\n",
@@ -60,8 +46,7 @@ pub(super) async fn write_connection_env(home: paths::DaemonAbsPath, env: Connec
         ));
     }
 
-    // The data form. Serialized rather than hand-rendered so the escaping is
-    // the serializer's problem; a failure here is not fatal to the others.
+    // A failure here is not fatal to the other files.
     let json = match serde_json_lenient::to_string_pretty(&env) {
         Ok(j) => Some(j),
         Err(e) => {
@@ -79,63 +64,83 @@ pub(super) async fn write_connection_env(home: paths::DaemonAbsPath, env: Connec
         let Some(body) = body else { continue };
         let path = home.sub_path_unchecked(rel);
 
-        // Write a sibling and rename over the destination, rather than
-        // truncating in place. A shell reads these files constantly — bash's
-        // `DEBUG` trap sources one before every command — so an in-place
-        // rewrite has a window where a reader sees a truncated file, and half
-        // an `export TERM='xterm-256co` is a syntax error on the user's
-        // terminal. `rename(2)` is atomic within a directory, and the sibling
-        // is in the same one by construction.
-        let tmp = home.sub_path_unchecked(&format!(
-            "{rel}.{}.{}.tmp",
-            std::process::id(),
-            ATTACH_ENV_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        if let Err(e) = tokio::fs::write(tmp.as_str(), body).await {
-            tracing::warn!(error = %e, path = %tmp, "writing the per-attach env file");
-            // Nothing was published, so nothing is half-written — but the
-            // sibling may exist and must not accumulate.
-            let _ = tokio::fs::remove_file(tmp.as_str()).await;
-            continue;
-        }
-        if let Err(e) = tokio::fs::rename(tmp.as_str(), path.as_str()).await {
+        // Replace the file whole instead of truncating it in place. A shell sources these files
+        // before every command, and a truncated `export TERM='xterm-256co` is a syntax error.
+        let target = std::path::PathBuf::from(path.as_str());
+        let written = crate::traced::spawn_blocking(move || {
+            ::paths::replace::replace_file(&target, body.as_bytes(), 0o644)
+                .map_err(::paths::replace::ReplaceError::into_io_error)
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        if let Err(e) = written {
             tracing::warn!(error = %e, path = %path, "publishing the per-attach env file");
-            let _ = tokio::fs::remove_file(tmp.as_str()).await;
         }
     }
 }
 
-/// Distinguishes the temporary files [`write_connection_env`] renames into
-/// place, so two attaches publishing at once cannot pick the same sibling and
-/// clobber each other's half-written file.
-pub(super) static ATTACH_ENV_SEQ: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Run a snapshotted plan, warning on any hook that failed.
-///
-/// Never fatal: an attach must not be refused, and a detach must not be
-/// blocked, because a hook misbehaved.
+/// Runs a snapshotted plan and warns on any hook that failed. A failing hook never refuses an
+/// attach or blocks a detach.
 pub(super) async fn run_hook_plan(plan: HookPlan) {
     let ctx = crate::hooks::HookContext {
-        session_id: plan.session_id,
-        session_name: &plan.session_name,
+        box_id: plan.box_id,
+        box_name: &plan.box_name,
         composition: &plan.composition,
         hooks_dir: plan.hooks_dir,
         workspace: plan.workspace,
     };
-    // No budget: the only event still routed through the host is
-    // `on_attach`, which runs on the user's terminal under a command
-    // they can interrupt. Teardown is budgeted where it runs, on the
-    // session actor.
+    // No budget: `on_attach` is the only event routed through the host, and the user can
+    // interrupt it.
     for o in crate::hooks::run_hooks(&plan.commands, &ctx, plan.event, plan.output, None).await {
         if o.failed() {
             tracing::warn!(
-                session = plan.session_name,
+                session = plan.box_name,
                 event = o.event,
                 declared_by = %o.declared_by,
                 status = ?o.status,
                 "lifecycle hook failed",
             );
         }
+    }
+}
+
+impl crate::hooks::BoxCommands for crate::hooks::InjectedCommands {
+    async fn command(
+        &self,
+        program: &str,
+        args: &[&str],
+        extra_env: BTreeMap<String, String>,
+    ) -> std::io::Result<std::process::Command> {
+        let mut vars = self.vars.clone();
+        vars.extend(extra_env);
+        let injection = crate::nsenter::Injection::new(self.leader_pid, program, args)
+            .with_cwd(self.cwd.clone())
+            .with_env(vars);
+        let injection = if self.seal_none_box {
+            injection.seal_none_box()
+        } else {
+            injection
+        };
+        placed_injection_command(
+            injection,
+            &self.box_id,
+            self.leaf.as_ref(),
+            self.host_ip_enforced,
+            self.cohort,
+        )
+        .map_err(std::io::Error::other)
+    }
+}
+
+impl crate::hooks::BoxCommands for HostHandle {
+    fn command(
+        &self,
+        program: &str,
+        args: &[&str],
+        extra_env: BTreeMap<String, String>,
+    ) -> impl std::future::Future<Output = std::io::Result<std::process::Command>> + Send {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        let program = program.to_string();
+        async move { self.command_in_box_env(program, args, extra_env).await }
     }
 }

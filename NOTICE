@@ -9,7 +9,7 @@ Third-party attributions
 The release artifacts redistribute the following third-party
 components:
 
-  * libkrun (v1.19.6), modified by the patches in
+  * libkrun (v1.19.8), modified by the patches in
     vendor/libkrun/patches/. The macOS (darwin/arm64) release ships it
     as libkrun.1.dylib; the Linux (amd64, arm64) release statically
     links it into the minvmd binary.

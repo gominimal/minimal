@@ -21,9 +21,7 @@ pub async fn cmd_pkg_build_plan(args: PkgBuildPlanArgs, ctx: &mut Context) -> Re
     let cache = ctx.local_cache();
 
     match (!ctx.use_local_cache(), !ctx.use_remote_cache()) {
-        // no local or remote cache
         (true, true) => print_plan(&graph, &cache, ExecPlan::new(&graph)),
-        // both local and remote cache
         (false, false) => {
             let local_adapter = CacheBinProvider::new(&graph, cache.clone());
             let remote_cache = ctx.remote_cache(false, false).await?;
@@ -35,7 +33,6 @@ pub async fn cmd_pkg_build_plan(args: PkgBuildPlanArgs, ctx: &mut Context) -> Re
             )
         }
 
-        // Only remote cache
         (true, false) => {
             let remote_cache = ctx.remote_cache(false, false).await?;
             let remote_adapter = RemoteBinProvider::new(&graph, &remote_cache);
@@ -45,7 +42,6 @@ pub async fn cmd_pkg_build_plan(args: PkgBuildPlanArgs, ctx: &mut Context) -> Re
                 ExecPlan::new_with_bin_provider(&graph, remote_adapter),
             )
         }
-        // Only local cache
         (false, true) => {
             let local_adapter = CacheBinProvider::new(&graph, cache.clone());
             print_plan(

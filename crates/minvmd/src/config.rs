@@ -1,51 +1,34 @@
-//! Persisted per-VM resource configuration (#747, R9.4).
+//! Persisted per-VM resource configuration in `config.toml`.
 //!
-//! User-set resource parameters (vcpu count, RAM MiB) live in `config.toml` in
-//! the host dir, **separate** from the runtime [`State`](crate::state::State):
-//! `State::stopped()` and `StartingGuard` reset runtime state on every stop or
-//! crash, so config kept there would be silently wiped. This file is written
-//! only by `minvmd config set` and read at boot and by `minvmd status` /
-//! `minvmd config show`.
-//!
-//! Writes are atomic (tmp → fsync → rename) via
-//! [`crate::state::atomic_write_toml`], the same primitive that persists
-//! `minvmd.toml`.
+//! Kept apart from [`State`](crate::state::State), which is reset on every stop or crash.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Persisted resource parameters. A `None` field means "unset — use the
-/// built-in default"; an explicit value overrides the default (but is itself
-/// overridden by the matching environment variable at resolution time, see
-/// [`crate::cmd::effective_ram_mib`]).
+/// A `None` field means unset, so the built-in default applies. The matching environment variable
+/// overrides a set value (see [`crate::cmd::effective_ram_mib`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ResourceConfig {
-    /// Persisted vcpu count, if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vcpus: Option<u8>,
-    /// Persisted guest RAM in MiB, if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_mib: Option<u32>,
-    /// Persisted per-box cap on the Box Egress Proxy connections a box can
-    /// hold at once, if set. Read at boot, so a change takes effect on the
-    /// next boot (see [`crate::cmd::effective_bep_per_box_cap`]).
+    /// Per-box cap on concurrent Box Egress Proxy connections. Read at boot, so a change takes
+    /// effect on the next boot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bep_per_box_cap: Option<u32>,
 }
 
 impl ResourceConfig {
-    /// Path to `config.toml` within `dir` (the host dir).
     #[must_use]
     pub fn path(dir: &Path) -> PathBuf {
         dir.join("config.toml")
     }
 
-    /// Read the persisted config from `dir`. A missing file is not an error —
-    /// it yields the all-`None` default (every parameter falls back to its
-    /// built-in default).
+    /// A missing file yields the all-`None` default.
     pub fn read(dir: &Path) -> io::Result<Self> {
         match std::fs::read_to_string(Self::path(dir)) {
             Ok(s) => toml::from_str(&s).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
@@ -54,7 +37,6 @@ impl ResourceConfig {
         }
     }
 
-    /// Persist this config to `config.toml` in `dir` atomically.
     pub fn write(&self, dir: &Path) -> io::Result<()> {
         crate::state::atomic_write_toml(&Self::path(dir), self)
     }
@@ -92,7 +74,6 @@ mod tests {
 
     #[test]
     fn partial_config_round_trips() {
-        // Only ram_mib set; vcpus stays None (falls back to default at boot).
         let tmp = temp_dir();
         let cfg = ResourceConfig {
             vcpus: None,

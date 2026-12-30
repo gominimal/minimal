@@ -1,0 +1,21 @@
+[package]
+name = "fv-certfile"
+description = "Writes a model's checked graph and the verdicts on it as a text file that a second checker can hold to itself."
+version = "0.0.1"
+rust-version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+fv-model = { path = "../fv-model" }
+fv-cert = { path = "../fv-cert" }
+
+# The tests check files that an explorer's graph was written into, and hold
+# them to the second checker, which shares no code with this crate.
+[dev-dependencies]
+fv-explore = { path = "../fv-explore" }
+fv-recheck = { path = "../fv-recheck" }
+
+[lints]
+workspace = true

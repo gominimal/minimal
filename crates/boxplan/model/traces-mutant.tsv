@@ -1,0 +1,6 @@
+# Runs of a model broken on purpose (the last stage's record read as started). The code must disagree with each.
+# origin<TAB>steps, each <event>><reading after it>
+launchMutStarted/stepDaemonDiesLate/seed3	R1:0>E2 R2:0>E3 R3:0>E4 R4:0>E5 R5:0>E6 R6:0>E7 R7:0>STARTED
+launchMutStarted/stepDaemonDiesLate/seed2	R1:0>E2 R2:0>E3 R3:0>E4 R4:0>E5 R5:0>E6 R6:0>E7 R7:0>STARTED C>STARTED
+launchMutStarted/stepExecFails/seed1	R1:0>E2 R2:0>E3 R3:0>E4 R4:0>E5 R5:0>E6 R6:0>E7 R7:0>STARTED C>STARTED C>STARTED
+launchMutStarted/stepExecFails/seed1	R1:0>E2 R2:0>E3 R3:0>E4 R4:0>E5 R5:0>E6 R6:0>E7 R7:0>STARTED R8:5>STARTED C>STARTED C>STARTED

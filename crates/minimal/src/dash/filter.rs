@@ -1,13 +1,11 @@
-//! Fuzzy filtering of the session list, reusing [`common::fuzzy_match`]
-//! against each session's name, id, and project path.
+//! Fuzzy filtering of the session list.
 
 use common::fuzzy_search::{SearchMatch, fuzzy_match};
 use minimald_rpc::ListSessionsEntry;
 
-/// The best fuzzy match of `filter` against a session's name, id, and
-/// project path (last path segment). `None` means no match; an empty
-/// filter is not special-cased here, the caller (`Model::visible_rows`)
-/// treats it as "show everything".
+/// The best fuzzy match of `filter` against a session's name, id, and last project path segment.
+/// An empty filter returns `None`, and the caller (`Model::visible_rows`) treats it as "show
+/// everything".
 pub fn session_match(filter: &str, entry: &ListSessionsEntry) -> Option<SearchMatch> {
     if filter.is_empty() {
         return None;
@@ -47,14 +45,12 @@ mod tests {
 
     #[test]
     fn empty_filter_matches_nothing_here() {
-        // "No filter" is the caller's concern, not a match.
         assert!(session_match("", &entry(Some("api"), "/src/api")).is_none());
         assert!(session_match("", &entry(None, "/src/api")).is_none());
     }
 
     #[test]
     fn matches_name_prefix() {
-        // Project segment doesn't match, so the name prefix is the best rank.
         assert!(matches!(
             session_match("api", &entry(Some("api-staging"), "/work/other")),
             Some(SearchMatch::PrefixMatch { .. })

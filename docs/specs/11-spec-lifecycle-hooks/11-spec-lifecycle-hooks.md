@@ -155,12 +155,12 @@ Transport depends on origin:
 - **Project** scripts travel with the project tree, which activation uploads
   into the session workspace, and the daemon resolves them there.
 - **Loadout** scripts are uploaded during activation, in a stream alongside
-  the patch upload.
+  the attachment upload.
 
 That upload is a separate archive stream rather than extra entries in the
-patch stream. Patch destinations are arbitrary paths under the session home,
-so any prefix reserved inside the patch archive is one a user could
-legitimately claim; and the daemon copies the entire staged patch tree into
+attachment stream. Attachment destinations are arbitrary paths under the session home,
+so any prefix reserved inside the attachment archive is one a user could
+legitimately claim; and the daemon copies the entire staged attachment tree into
 the home directory at finalize, where hook scripts do not belong. The stream
 reuses the existing archive builder and the existing atomic unpack-and-swap,
 landing scripts in a `hooks` directory beside `patches` in the session
@@ -237,7 +237,7 @@ Every hook receives the session's composed environment plus:
 
 ### Trigger points
 
-**`on_activate`** runs when a session is finalized, after its patches are
+**`on_activate`** runs when a session is finalized, after its attachments are
 materialized into the sandbox home and before the session is marked
 attachable. The sandbox has not been built at that point — the daemon builds
 it lazily on first attach — so finalization builds it. That is the same
@@ -362,7 +362,7 @@ Daemon tests cover the activate, detach, and destroy trigger points against a
 mock sandbox: that hooks dispatch at the right moment, that a failing activate
 hook prevents a session from becoming attachable, that teardown hooks run for
 a session whose actor is idle, and that the teardown budget bounds a run in
-aggregate. The upload path is covered like the patch upload it mirrors.
+aggregate. The upload path is covered like the attachment upload it mirrors.
 
 `on_attach` has no daemon-level test. It is the one transition that runs in
 the user's shell, so it resolves the sandbox's session leader from `/proc`,

@@ -85,6 +85,14 @@ expect 0 "0.8.0-rc1 is next" "0.8.0-rc1 is next on 0.8.x" -- check release/0.8.x
 set_used 0.7.9 0.7.10
 expect 0 "0.7.11" "patch numbers compare as numbers" -- next release/0.7.x
 
+# --- an older line after a newer one is tagged ------------------------------------
+
+set_used 0.7.0 0.7.4 0.8.0-rc1 0.8.0
+expect 0 "0.7.5" "the older line's next ignores the newer line" -- next release/0.7.x
+expect 0 "0.7.5 is next" "the older line stages its next final" -- check release/0.7.x 0.7.5
+expect 0 "0.7.5-rc1 is next" "the older line stages its next candidate" -- check release/0.7.x 0.7.5-rc1
+expect 1 "does not belong" "the newer line's version is refused on the older line" -- check release/0.7.x 0.8.1
+
 # --- restage ---------------------------------------------------------------------
 
 restage() {

@@ -150,6 +150,34 @@ readonly MASK_RECORD_PREFIX=ct-mark-mask-
 # marker as "$CARVE_OUT_RECORD_PREFIX<address>-<port>" so the daemon can
 # refuse a deny-all box whose carve-out no longer names its live answerer.
 readonly CARVE_OUT_RECORD_PREFIX=carve-out-
+# The version of the rules this script renders, recorded beside the marker
+# as "$RULES_VERSION_RECORD_PREFIX<version>". The daemon and `min
+# finalize-install` read it (RULES_VERSION in
+# crates/minimald/src/net/classifier.rs and in
+# crates/minimal/src/cmd/finalize_install.rs), and a table with no record,
+# or an older one, is out of date.
+readonly RULES_VERSION=0.9
+readonly RULES_VERSION_RECORD_PREFIX=rules-version-
+# Each DNS server the table admits on the DNS port inside a refused range,
+# recorded beside the marker as "$DNS_SERVER_RECORD_PREFIX<address>". The
+# daemon and `min finalize-install` compare them with the servers
+# $RESOLV_CONF names now, and a table whose servers differ is out of date.
+readonly DNS_SERVER_RECORD_PREFIX=dns-server-
+# The IPv4 ranges a box in the boxes subtree is refused, whatever its allow
+# list says: link-local, where cloud metadata services listen, and the
+# shared address space.
+readonly REFUSED_IPV4_RANGES='169.254.0.0/16, 100.64.0.0/10'
+# The box network inside the shared address space, which a box keeps:
+# minimald's switch subnet (DEFAULT_SUBNET in crates/switch/src/lib.rs).
+# On a VM guest it holds the gateway, the host and the egress proxy.
+readonly BOX_NETWORK=100.64.0.0/16
+# The IPv6 addresses a box is refused by name, beside the refusal of all
+# non-loopback IPv6: link-local, and the metadata services of AWS, GCP and
+# Oracle Cloud.
+readonly REFUSED_IPV6_ADDRESSES='fe80::/10, fd00:ec2::254, fd20:ce::254, fd00:c1::a9fe:a9fe'
+# The file the host's DNS servers are read from. A box keeps DNS to each
+# IPv4 server it names inside a refused range.
+readonly RESOLV_CONF=${MINIMAL_OVERRIDE_RESOLV_CONF:-/etc/resolv.conf}
 readonly DEFAULT_CT_MARK_MASK=0x30000000
 # The mark ranges well-known components of a host class connections with,
 # one "<component> <range>" per line. --ct-mark-mask refuses a mask that
@@ -908,6 +936,29 @@ install_quic443_helper() {
         die "cannot install the sudoers rule for the QUIC block helper at $QUIC443_SUDOERS: $why"
 }
 
+# host_dns_servers — the IPv4 nameservers $RESOLV_CONF names that the
+# shared_refuse chain would refuse, comma separated, each once, in file
+# order: those in 169.254.0.0/16, and those in 100.64.0.0/10 outside
+# $BOX_NETWORK (100.64.0.0/16). A server anywhere else is never refused by
+# that chain, so it is left out, and the rendered table does not change
+# with it. A missing file, an IPv6 server and a malformed line print
+# nothing. An octet with a leading zero is malformed, as the daemon and
+# `min finalize-install` parse an address.
+host_dns_servers() {
+    [ -r "$RESOLV_CONF" ] || return 0
+    awk '
+        $1 == "nameserver" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
+            n = split($2, octet, ".")
+            ok = 1
+            for (i = 1; i <= n; i++) if (octet[i] + 0 > 255 || octet[i] ~ /^0[0-9]/) ok = 0
+            a = octet[1] + 0
+            b = octet[2] + 0
+            refused = (a == 169 && b == 254) || (a == 100 && b > 64 && b < 128)
+            if (ok && refused && !seen[$2]++) printf "%s%s", (count++ ? ", " : ""), $2
+        }
+    ' "$RESOLV_CONF"
+}
+
 # render_ruleset — the one table this step owns, on stdout, as one `nft -f`
 # reads it. Every rule is keyed on a cgroup path alone — never a uid, pid or
 # mark, which a box could change about itself — and nothing is per-box, so
@@ -1024,8 +1075,25 @@ install_quic443_helper() {
 # IPv6 admission path of design section 12 item 5 (gominimal/arch#43)
 # lands. That path decides a box's IPv6 egress the way the IPv4 rules
 # decide it, and replaces this blanket refusal. Until then, IPv6 is a way
-# around the allow list, and this chain closes it.
+# around the allow list, and this chain closes it. The chain's first rule
+# names the link-local and metadata addresses, so their refusal does not
+# depend on the blanket one.
+#
+# The shared_out chain refuses a box in the boxes subtree every connection
+# to $REFUSED_IPV4_RANGES, whatever the box declares. It is a base chain of
+# its own, so its accepts end only its own evaluation: the deny chain still
+# refuses a deny-all box everything but the answerer. Its exceptions are
+# replies, the box network $BOX_NETWORK, the answerer, and the DNS port of
+# each IPv4 server in those ranges that $RESOLV_CONF names when the table
+# is rendered. Loopback is outside both ranges and is never refused here.
+# The caller sets $dns_servers from host_dns_servers once, so the records
+# written after the load name the same servers the table admits.
 render_ruleset() {
+    dns_rule=
+    if [ -n "$dns_servers" ]; then
+        dns_rule="
+        ip daddr { $dns_servers } meta l4proto { tcp, udp } th dport 53 accept"
+    fi
     leaf_elements=
     if [ -n "${quic443_kept_leaves:-}" ]; then
         leaf_elements="$(printf '%s\n' "$quic443_kept_leaves" |
@@ -1100,8 +1168,21 @@ table inet $TABLE_NAME {
         limit rate 1/second burst 4 packets log prefix "minimal-classifier: refused " level warn
         reject with icmpx admin-prohibited
     }
+    chain shared_out {
+        type filter hook output priority filter; policy accept;
+        ip daddr { $REFUSED_IPV4_RANGES } socket cgroupv2 level $(cgroup_level "$boxes_path") "$boxes_path" jump shared_refuse
+    }
+    chain shared_refuse {
+        ct state established,related ct direction reply accept
+        ip daddr $BOX_NETWORK accept
+        ip daddr $answerer_address udp dport $answerer_port accept$dns_rule
+        counter name "$REFUSED_COUNTER"
+        limit rate 1/second burst 4 packets log prefix "minimal-classifier: refused " level warn
+        reject with icmpx admin-prohibited
+    }
     chain ipv6_out {
         type filter hook output priority filter; policy accept;
+        ip6 daddr { $REFUSED_IPV6_ADDRESSES } oifname != "lo" socket cgroupv2 level $(cgroup_level "$boxes_path") "$boxes_path" jump ipv6_refuse
         meta nfproto ipv6 oifname != "lo" socket cgroupv2 level $(cgroup_level "$boxes_path") "$boxes_path" jump ipv6_refuse
     }
     chain ipv6_refuse {
@@ -1848,6 +1929,7 @@ if [ "$mode" = print_ruleset ]; then
     require_identities
     require_mask
     compute_cgroup_paths
+    dns_servers="$(host_dns_servers)"
     render_ruleset
     exit 0
 fi
@@ -1890,7 +1972,7 @@ if [ "$mode" = uninstall ]; then
     # The mask records go with the marker they were written beside, read
     # back by prefix so whatever mask an install chose comes away with its
     # install, never a record left vouching for a table that is gone.
-    for record in "$tree_root"/"$MASK_RECORD_PREFIX"* "$tree_root"/"$CARVE_OUT_RECORD_PREFIX"*; do
+    for record in "$tree_root"/"$MASK_RECORD_PREFIX"* "$tree_root"/"$CARVE_OUT_RECORD_PREFIX"* "$tree_root"/"$RULES_VERSION_RECORD_PREFIX"* "$tree_root"/"$DNS_SERVER_RECORD_PREFIX"*; do
         [ -d "$record" ] || continue
         rmdir "$record" 2>/dev/null || true
     done
@@ -2092,7 +2174,7 @@ fi
 # loaded table classifies with reads the step as not installed — so a
 # re-install that cannot remove the records it is about to replace dies
 # before touching the table, exactly as it does for the marker.
-for stale_record in "$tree_root"/"$MASK_RECORD_PREFIX"* "$tree_root"/"$CARVE_OUT_RECORD_PREFIX"*; do
+for stale_record in "$tree_root"/"$MASK_RECORD_PREFIX"* "$tree_root"/"$CARVE_OUT_RECORD_PREFIX"* "$tree_root"/"$RULES_VERSION_RECORD_PREFIX"* "$tree_root"/"$DNS_SERVER_RECORD_PREFIX"*; do
     [ -d "$stale_record" ] || continue
     rmdir "$stale_record" 2>/dev/null ||
         die "cannot remove the previous record at $stale_record: a re-install must leave no record beside a table it did not load"
@@ -2102,6 +2184,7 @@ done
 # wrote: `read -d ''` with an empty delimiter reads without a terminator, so
 # every trailing newline survives (a command substitution would strip them and
 # the digest below would then cover different bytes than nft received).
+dns_servers="$(host_dns_servers)"
 IFS= read -r -d '' ruleset < <(render_ruleset) || true
 ruleset_sha256="$(sha256_of "$ruleset")"
 printf '%s' "$ruleset" | nft -f - || die "nft refused the classifier table: the previous table, if any, is untouched and neither the marker nor its ct-mark mask record was written, so minimald reports no per-box verdict until this step succeeds (nft's own error is above)"
@@ -2134,6 +2217,16 @@ mask_record="$tree_root/$MASK_RECORD_PREFIX$mask_hex"
 mkdir "$mask_record" 2>/dev/null ||
     [ -d "$mask_record" ] ||
     die "cannot record the table's ct-mark mask at $mask_record"
+version_record="$tree_root/$RULES_VERSION_RECORD_PREFIX$RULES_VERSION"
+mkdir "$version_record" 2>/dev/null ||
+    [ -d "$version_record" ] ||
+    die "cannot record the table's rules version at $version_record"
+for dns_server in $(printf '%s' "$dns_servers" | tr ',' ' '); do
+    dns_record="$tree_root/$DNS_SERVER_RECORD_PREFIX$dns_server"
+    mkdir "$dns_record" 2>/dev/null ||
+        [ -d "$dns_record" ] ||
+        die "cannot record the DNS server the table admits at $dns_record"
+done
 mkdir "$tree_root/$TABLE_MARKER" 2>/dev/null ||
     [ -d "$tree_root/$TABLE_MARKER" ] ||
     die "cannot create the table's presence marker at $tree_root/$TABLE_MARKER"
@@ -2148,6 +2241,8 @@ if [ "$rehearsal" != 1 ] || [ "$quic443_helper_overridden" = 1 ]; then
 fi
 note "delegated to $owner_uid:$owner_gid per the v2 contract: each directory plus its cgroup.procs, cgroup.threads and cgroup.subtree_control"
 note "loaded the classifier table inet $TABLE_NAME: $deny_path is refused everything but the answerer at $answerer_address:$answerer_port (its DNS-port lookups retargeted there), and the refusal is active, never a silent drop"
+note "every box is refused $REFUSED_IPV4_RANGES outside $BOX_NETWORK, and IPv6 except loopback. DNS stays open to the DNS servers in $RESOLV_CONF that those ranges hold: ${dns_servers:-none}. Run this step again after those servers change."
+note "recorded the rules version $RULES_VERSION at $version_record, and each of those DNS servers as $tree_root/$DNS_SERVER_RECORD_PREFIX<address>"
 if [ -n "$cohort_address" ]; then
     note "the boxes cohort leaves as $cohort_address; everything else in the slice as $node_plane_address"
 else

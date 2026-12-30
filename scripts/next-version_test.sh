@@ -8,7 +8,8 @@
 # (never a major while ALLOW_MAJOR is off), fix/perf and everything else ->
 # patch, breaking changes detected from `!` AND from body-only footers,
 # pre-release tags skipped over as the range base yet counted by the
-# strictly-greater lint, and --check's two rules. Run directly or via
+# strictly-greater lint, and --check's three rules, including two release
+# lines open at once. Run directly or via
 # `just test-shell`.
 
 set -euo pipefail
@@ -244,8 +245,8 @@ fi
 
 # --- a tag on an unmerged branch: not the range base, but counted by the lint --
 #
-# Tags are repo-global: a version tagged on ANY branch is a version that was
-# published, so package.version must exceed it even though it is not
+# Tags are repo-global: a version tagged on ANY branch was published, so a
+# package.version on that tag's line must exceed it even though it is not
 # reachable from the rev under test.
 
 git -C "$repo" checkout -q -b stray v0.5.4
@@ -254,8 +255,10 @@ git -C "$repo" checkout -q -
 expect_out "0.6.0" "an unmerged branch's tag is not the range base: the derivation still spans since v0.5.4" -- nv
 expect_notes "notes ignore the unmerged branch's commits" "since v0.5.4." "- **op**: an rc fix ("
 refute_notes "the stray branch's commit is not in the notes" "cut a stray rc"
-expect 1 "package.version 0.6.0 is not strictly greater than the newest tag v0.7.0-rc1" \
-    "check: a tag anywhere in the repo counts (tags are one namespace)" -- check 0.6.0
+expect 1 "package.version 0.7.0-rc1 is not strictly greater than the newest tag v0.7.0-rc1 on line 0.7" \
+    "check: a tag on an unmerged branch counts on its line" -- check 0.7.0-rc1
+expect 0 "package.version 0.6.0 satisfies" \
+    "check: a tag on a newer line does not block the line the rev is on" -- check 0.6.0
 expect 0 "package.version 0.7.0 satisfies" "check: declaring above the stray tag passes" -- check 0.7.0
 git -C "$repo" tag -d v0.7.0-rc1 >/dev/null
 git -C "$repo" branch -q -D stray
@@ -293,6 +296,147 @@ printf '# package.version moved into a comment\n' >"$root/Cargo.toml"
 expect 1 "could not extract package.version" "--check with no package.version fails loudly" -- \
     nv --check --cargo-toml "$root/Cargo.toml"
 expect 1 "unknown argument" "unknown flags are rejected" -- nv --bogus
+
+# --- two release lines open at once --------------------------------------------
+#
+# release/0.7.x keeps getting patches after release/0.8.x ships v0.8.0: each
+# version is checked against the newest tag on its own X.Y line.
+
+repo="$root/lines"
+git init -q "$repo"
+commit "chore: initial" v0.7.0
+trunk="$(git -C "$repo" symbolic-ref --short HEAD)"
+commit "fix: a 0.7 fix" v0.7.4
+git -C "$repo" branch release/0.7.x
+commit "feat: 0.8 work"
+git -C "$repo" branch release/0.8.x
+commit "chore: bump to 0.9.0"
+commit "feat: 0.9 work"
+
+git -C "$repo" checkout -q release/0.8.x
+commit "chore: cut rc1" v0.8.0-rc1
+expect 0 "is greater than the newest tag v0.8.0-rc1 on line 0.8" \
+    "lines: the next rc passes once rc1 is tagged" -- check 0.8.0-rc2
+git -C "$repo" tag v0.9.0-rc1 "$trunk"
+expect 0 "package.version 0.8.0 satisfies" \
+    "lines: a line with only rc tags ships its final after a newer line is tagged" -- check 0.8.0
+expect 0 "package.version 0.8.0-rc2 satisfies" \
+    "lines: a line with only rc tags cuts its next rc after a newer line is tagged" -- check 0.8.0-rc2
+git -C "$repo" tag -d v0.9.0-rc1 >/dev/null
+commit "fix: an rc fix" v0.8.0
+expect 1 "not strictly greater than the newest tag v0.8.0 on line 0.8" \
+    "lines: an rc below the tagged final fails" -- check 0.8.0-rc2
+expect 1 "not strictly greater than the newest tag v0.8.0 on line 0.8" \
+    "lines: the tagged final fails" -- check 0.8.0
+expect 0 "package.version 0.8.1 satisfies" "lines: the next 0.8 patch passes" -- check 0.8.1
+
+git -C "$repo" checkout -q release/0.7.x
+commit "fix: a 0.7 patch"
+expect 0 "is greater than the newest tag v0.7.4 on line 0.7" \
+    "lines: a 0.7 patch passes after v0.8.0 is tagged" -- check 0.7.5
+expect 1 "not strictly greater than the newest tag v0.7.4 on line 0.7" \
+    "lines: the tagged 0.7 version fails" -- check 0.7.4
+expect 0 "package.version 0.7.5-rc1 satisfies" "lines: a 0.7 rc passes" -- check 0.7.5-rc1
+expect_out "0.7.5" "lines: --next on the old line derives from its own release" -- nv --next
+expect_notes "lines: notes on the old line span since its own release" "1 commit(s) since v0.7.4."
+
+git -C "$repo" checkout -q "$trunk"
+expect 0 "package.version 0.9.0 satisfies" "lines: main on the next minor passes" -- check 0.9.0
+expect 1 "not strictly greater than the newest tag v0.8.0 on line 0.8" \
+    "lines: main still on the tagged minor fails" -- check 0.8.0
+expect 1 "and HEAD is not on the 0.7 release line" \
+    "lines: main dropping back to the old line fails before the merge-back" -- check 0.7.9
+git -C "$repo" merge -q --no-ff -m "chore: merge release/0.8.x" release/0.8.x
+expect 1 "and HEAD is not on the 0.7 release line" \
+    "lines: main dropping back to the old line fails after the merge-back" -- check 0.7.9
+expect 0 "package.version 0.9.0 satisfies" "lines: main on the next minor passes after the merge-back" -- check 0.9.0
+
+git -C "$repo" checkout -q release/0.7.x
+git -C "$repo" tag v0.7.5
+commit "chore: bump to 0.7.6"
+expect 0 "is greater than the newest tag v0.7.5 on line 0.7" \
+    "lines: the bump after a 0.7 promotion passes" -- check 0.7.6
+expect 1 "not strictly greater than the newest tag v0.7.5 on line 0.7" \
+    "lines: the promoted 0.7 version fails" -- check 0.7.5
+
+git -C "$repo" checkout -q -b meta
+commit "chore: a build-metadata tag" v0.7.6+meta
+git -C "$repo" checkout -q release/0.7.x
+expect 1 "not strictly greater than the newest tag v0.7.6" \
+    "lines: a tag that differs only in build metadata counts as equal" -- check 0.7.6
+
+repo="$root/numeric"
+git init -q "$repo"
+commit "chore: initial" v0.1.5
+git -C "$repo" branch release/0.1.x
+commit "feat: 0.10 work" v0.10.0
+git -C "$repo" checkout -q release/0.1.x
+commit "fix: a 0.1 fix"
+expect 0 "is greater than the newest tag v0.1.5 on line 0.1" \
+    "lines: line 0.1 is not line 0.10" -- check 0.1.6
+expect 1 "not strictly greater than the newest tag v0.1.5 on line 0.1" \
+    "lines: line 0.1 compares against its own tag" -- check 0.1.5
+
+# main with only fixes since its last 0.7 release, while release/0.8.x has
+# v0.8.0 and is not merged back: rule 3 asks only for a patch, so rule 2 must
+# refuse the drop back.
+repo="$root/dropback"
+git init -q "$repo"
+commit "chore: initial" v0.7.0
+trunk="$(git -C "$repo" symbolic-ref --short HEAD)"
+commit "fix: a 0.7 fix" v0.7.4
+git -C "$repo" branch release/0.7.x
+commit "fix: a main fix"
+git -C "$repo" checkout -q -b release/0.8.x
+commit "chore: release 0.8.0" v0.8.0
+git -C "$repo" checkout -q "$trunk"
+commit "fix: another main fix"
+expect 1 "is not on the 0.7 release line" \
+    "lines: main with only fixes cannot drop back to the old line" -- check 0.7.5
+expect 0 "package.version 0.9.0 satisfies" "lines: main with only fixes passes on the next minor" -- check 0.9.0
+git -C "$repo" checkout -q release/0.7.x
+commit "fix: a 0.7 patch" v0.7.5
+expect 0 "package.version 0.7.6 satisfies" "lines: the old line still passes its next patch" -- check 0.7.6
+git -C "$repo" checkout -q "$trunk"
+git -C "$repo" merge -q -s ours -m "chore: merge v0.7.5 back" release/0.7.x
+expect 1 "is not on the 0.7 release line" \
+    "lines: main cannot drop back after an ours merge of an old-line release" -- check 0.7.6
+
+# Criss-cross merges give the rev and the newer line's tag two best merge
+# bases, X and Y. Git names the one with the newer commit date, so X is dated
+# later to make plain merge-base pick the base that is in v0.8.0.
+repo="$root/crisscross"
+git init -q "$repo"
+GIT_COMMITTER_DATE="2020-01-01T00:00:00 +0000" commit "chore: initial" v0.7.0
+fork_point="$(git -C "$repo" rev-parse HEAD)"
+GIT_COMMITTER_DATE="2020-01-03T00:00:00 +0000" commit "fix: x" v0.8.0
+git -C "$repo" checkout -q -b y "$fork_point"
+GIT_COMMITTER_DATE="2020-01-02T00:00:00 +0000" commit "fix: y"
+git -C "$repo" merge -q --no-ff -m "chore: merge x into y" v0.8.0
+git -C "$repo" tag v0.9.0
+git -C "$repo" checkout -q -b release/0.8.x v0.8.0
+git -C "$repo" merge -q --no-ff -m "chore: merge y into x" "y~1"
+expect 1 "is not on the 0.8 release line" \
+    "lines: every merge base of a criss-cross merge must be in the line's tag" -- check 0.8.1
+
+# git's version sort puts rc10 above rc2, SemVer puts it below. The newest tag
+# stays git's first, as on every other line, and an equal tag is refused.
+repo="$root/rcsort"
+git init -q "$repo"
+commit "chore: initial" v0.7.0
+commit "chore: cut rc2" v0.8.0-rc2
+commit "chore: cut rc10" v0.8.0-rc10
+expect 1 "package.version 0.8.0-rc2 equals the existing tag v0.8.0-rc2" \
+    "lines: an existing rc tag fails when a two-digit rc sorts above it" -- check 0.8.0-rc2
+expect 0 "is greater than the newest tag v0.8.0-rc10 on line 0.8" \
+    "lines: the next two-digit rc passes as before" -- check 0.8.0-rc11
+
+repo="$root/basemeta"
+git init -q "$repo"
+commit "chore: initial" v0.5.1+meta
+commit "fix: a fix"
+expect_out "0.5.2" "a reachable final tag with build metadata is a valid range base" -- nv --next
+expect 0 "package.version 0.5.2 satisfies" "check: a range base with build metadata" -- check 0.5.2
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

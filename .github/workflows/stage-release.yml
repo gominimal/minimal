@@ -1,8 +1,9 @@
 name: stage-release
 
-# One click to stage the next version from the newest release/X.Y.x line. It
-# checks the tip, runs release.yml on the line as a dry run, then runs it for
-# real. A dispatch is the only way in: a release line never builds by itself.
+# One click to stage the next version from a release/X.Y.x line: the one named
+# in the line input, else the newest. It checks the tip, runs release.yml on
+# the line as a dry run, then runs it for real. A dispatch is the only way in:
+# a release line never builds by itself.
 #
 # release.yml runs by dispatch, not `uses:`. A called workflow would run on
 # this workflow's ref, so it would build main, and the signing runner group
@@ -12,6 +13,11 @@ name: stage-release
 on:
     workflow_dispatch:
         inputs:
+            line:
+                description: "Release line to stage, such as release/0.7.x. Leave empty for the newest line"
+                type: string
+                required: false
+                default: ""
             dry_run:
                 description: "Stop after the dry run: stage nothing and use up no version number"
                 type: boolean
@@ -49,16 +55,24 @@ jobs:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
               with:
                   persist-credentials: false
-            - name: Pick the newest release line
+            - name: Pick the release line
               id: line
               env:
                   GH_TOKEN: ${{ github.token }}
+                  INPUT_LINE: ${{ inputs.line }}
               run: |
                   set -euo pipefail
-                  line="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/release/" --paginate --jq '.[].ref' \
-                    | sed 's|^refs/heads/||' | scripts/stage-version.sh --newest-line)"
+                  line="$INPUT_LINE"
+                  if [ -z "$line" ]; then
+                    line="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/release/" --paginate --jq '.[].ref' \
+                      | sed 's|^refs/heads/||' | scripts/stage-version.sh --newest-line)"
+                  fi
+                  if [[ ! "$line" =~ ^release/[0-9]+\.[0-9]+\.x$ ]]; then
+                    echo "::error::not a release line: '$line' (want release/X.Y.x)"
+                    exit 1
+                  fi
                   sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$line" --jq .object.sha)"
-                  echo "newest line: $line at $sha"
+                  echo "line: $line at $sha"
                   {
                     echo "line=$line"
                     echo "sha=$sha"

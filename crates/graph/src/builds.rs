@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 pub use decode::{AttrValue, StrPos};
 
-/// A map with ordered iteration semantics - we need this for stable spec hashes.
+/// Ordered so that spec hashes are stable.
 type OutputMap = IndexMap<String, BuildOutput>;
 
 /// A description of pulling source code regardless of form.
@@ -114,8 +114,6 @@ impl From<(BuildSpecRef, HashSet<String>)> for SubsetInput {
 }
 
 /// An input to a build spec.
-///
-/// Each entry in a build-spec's `build_deps` array corresponds to one [BuildDep].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BuildDep {
     Build(BuildSpecRef),
@@ -135,7 +133,6 @@ pub enum BuildDep {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl BuildDep {
-    /// Returns the underlying build-spec reference if this value was the Build variant.
     pub(crate) fn as_build(&self) -> Option<&BuildSpecRef> {
         match self {
             BuildDep::Build(bsr) => Some(bsr),
@@ -148,14 +145,14 @@ impl BuildDep {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum BuildOutput {
-    /// This output describes shared libraries matched with the given glob.
-    Library { glob: String, allow_data: bool },
-    /// This output describes data files matched with the given glob.
+    Library {
+        glob: String,
+        allow_data: bool,
+    },
     Data {
         glob: String,
         allow_executable: bool,
     },
-    /// This output describes binaries matched with the given glob.
     Binary {
         glob: String,
         allow_missing_interpreter: bool,
@@ -182,13 +179,9 @@ impl BuildOutput {
 }
 
 /// A runtime dependency declared on a build-spec.
-///
-/// Each entry in a build-spec's `runtime_deps` array corresponds to one [RuntimeDep].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RuntimeDep {
-    /// A direct runtime dependency on the build-spec described by the contained reference.
     Build(BuildSpecRef),
-    /// A direct runtime dependency on a subset of the outputs of some other build-spec.
     Subset(SubsetInput),
 }
 
@@ -207,28 +200,23 @@ impl RuntimeDep {
 pub struct SpecTest {
     /// The test needs to run in the build sandbox, rather than standalone.
     pub build_test: bool,
-    /// Additional dependencies needed for the test.
     pub deps: Option<SmallVec<[BuildSpecRef; 6]>>,
-    /// The tests commands.
     pub cmds: Vec<Vec<String>>,
 }
 
 /// Definition of a package in the dependency graph.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BuildSpec {
-    /// The human-readable name declared on the build spec.
     pub name: String,
     /// The system this build-spec is meant to run on. Defaults to amd64 Linux.
     pub target: Target,
     /// This spec was marked as a prebuilt - no computation, fetch the output from an archive directly.
     pub(crate) prebuilt: bool,
 
-    /// The build commands declared on the build spec.
     pub cmds: Vec<Vec<String>>,
     /// Any arguments to the build command, ultimately passed as environment variables.
     pub build_args: Option<IndexMap<String, String>>,
 
-    /// The dependencies needed to execute the build spec.
     pub build_deps: SmallVec<[BuildDep; 10]>,
     /// The dependencies needed to run outputs of this build spec, as well as possibly needed
     /// during the build.
@@ -241,10 +229,8 @@ pub struct BuildSpec {
     /// An alternative build spec to use to break cycles in resolving dependencies on this build spec.
     pub replace_on_cycle: Option<BuildSpecRef>,
 
-    /// The attributes defined on the build-spec.
     pub attrs: IndexMap<String, AttrValue>,
 
-    /// Any unit tests defined on the build-spec.
     pub tests: Option<IndexMap<String, SpecTest>>,
 
     /// Identifies the collection of build-specs where this was defined.

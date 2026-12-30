@@ -1,6 +1,4 @@
-//! The switches that turn the check off: the environment and the config
-//! files (the user's and the organization's), read in a fixed order
-//! ([`off_switch`]).
+//! The environment variables and config files that turn the update check off ([`off_switch`]).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -11,24 +9,18 @@ use mlog::otel::Flag;
 /// What turned the check off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateDisabledReason {
-    /// `[telemetry] enabled = false` in this file: the user config or the
-    /// organization's (`/etc/minimal/config.toml`). Either turns it off.
+    /// `[telemetry] enabled = false` in this user or organization config file.
     Config(PathBuf),
-    /// This config file exists but could not be read or parsed, or (`None`)
-    /// no config directory resolves at all. The check fails closed until it
-    /// is fixed, and says so rather than claiming a setting the file may not
-    /// hold.
+    /// This config file could not be read or parsed, or (`None`) no config directory resolves.
+    /// The check fails closed.
     ConfigUnreadable(Option<PathBuf>),
-    /// An environment variable, named.
     Env(&'static str),
-    /// `--minimal-dir`: an alternate state directory has its own state file
-    /// and no install record, so the same install would be counted twice,
-    /// once as a `source` build.
+    /// `--minimal-dir`: an alternate state directory has no install record, so the install would
+    /// be counted twice, once as a `source` build.
     MinimalDir,
 }
 
 impl UpdateDisabledReason {
-    /// What the person can do to run the check again, as one sentence.
     pub fn remedy(&self) -> String {
         match self {
             Self::Config(path) if path == Path::new(ORGANIZATION_CONFIG_PATH) => {
@@ -70,12 +62,9 @@ impl std::fmt::Display for UpdateDisabledReason {
     }
 }
 
-/// The switch that turns the check off, if any. `DO_NOT_TRACK` (the
-/// cross-tool convention) and `CI` win on presence; `OTEL_SDK_DISABLED`
-/// when it is `true` (any case, as mlog reads it: the architecture's D9 has
-/// it turn off everything, the check included); `MINIMAL_TELEMETRY` turns
-/// it off when falsy (`0`, `false`, `no`, `off`; a truthy value is the
-/// OpenTelemetry opt-in and says nothing here); then the config.
+/// The switch that turns the check off, if any. `DO_NOT_TRACK` and `CI` win on presence,
+/// `OTEL_SDK_DISABLED` when it is `true` in any case, `MINIMAL_TELEMETRY` when falsy. A truthy
+/// `MINIMAL_TELEMETRY` is the OpenTelemetry opt-in and says nothing here. Then the config.
 pub fn off_switch(
     config: ConfigState,
     var: impl Fn(&str) -> Option<OsString>,
@@ -90,8 +79,7 @@ pub fn off_switch(
     if var("OTEL_SDK_DISABLED").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
         return Some(UpdateDisabledReason::Env("OTEL_SDK_DISABLED"));
     }
-    // the same reading of a boolean-ish variable as the telemetry switches
-    // (`0`, `false`, `no`, `off`, any case): one parser for every switch
+    // Falsy means `0`, `false`, `no` or `off` in any case, as for the telemetry switches.
     let telemetry = var("MINIMAL_TELEMETRY").and_then(|v| v.into_string().ok());
     if Flag::parse(telemetry.as_deref().map(str::trim)) == Flag::False {
         return Some(UpdateDisabledReason::Env("MINIMAL_TELEMETRY"));
@@ -103,22 +91,19 @@ pub fn off_switch(
     }
 }
 
-/// What the config files say about the check: the user's and the
-/// organization's, read together, the stricter winning.
+/// What the user's and the organization's config files say about the check, the stricter winning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigState {
-    /// Both missing, or present with the check on (the default).
     Enabled,
     /// `[telemetry] enabled = false` in this file.
     Disabled(PathBuf),
-    /// This file is present but not readable or not parsable, or (`None`)
-    /// the user's config directory does not resolve.
+    /// This file is not readable or parsable, or (`None`) the user's config directory does not
+    /// resolve.
     Unreadable(Option<PathBuf>),
 }
 
-/// [`ConfigState`] from the user's config directory (`None` when it does
-/// not resolve) and the organization's file. An unreadable file wins over
-/// one that turns the check off, and the user's file is named first.
+/// An unreadable file wins over one that turns the check off, and the user's file is named
+/// first.
 pub fn config_state_at(user_dir: Option<&Path>, organization: &Path) -> ConfigState {
     use boxes::client::config::read_config_or_default;
     let Some(user_dir) = user_dir else {

@@ -1,15 +1,6 @@
-//! Bounded subprocess output capture for command-shaped collectors.
+//! Runs a command with a timeout and keeps only the most recent bytes of each output stream.
 //!
-//! One helper, one contract: run a command, capture stdout/stderr/status,
-//! never outlive the timeout, never leak a child past the collection run.
-//! On timeout the child is killed and the output captured so far is returned
-//! inside the error — partial evidence from a hung tool is still evidence.
-//!
-//! Output is size-bounded as well as time-bounded: a fast, steady producer can
-//! stay well inside its deadline while writing arbitrarily much, so each stream
-//! retains only its most recent [`DEFAULT_CAPTURE_CAP`] bytes (tail-first,
-//! because the collectors that need this filter for the newest lines) and the
-//! dropped-byte count rides back on the [`Capture`].
+//! On timeout the child is killed and the output captured so far returns inside the error.
 
 use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
@@ -18,17 +9,14 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 
-/// Everything a finished (or killed) command left behind.
+/// The output and exit status of a command.
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct Capture {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    /// Bytes dropped from the front of `stdout` because it exceeded the size
-    /// cap; `0` when the whole stream fit. Non-zero means `stdout` holds only
-    /// the most recent bytes, and the bundle should record the truncation.
+    /// Bytes dropped from the front of `stdout` because it exceeded the size cap.
     pub stdout_dropped: u64,
-    /// Same as [`stdout_dropped`](Self::stdout_dropped), for `stderr`.
     pub stderr_dropped: u64,
     /// `None` when the child was killed before exiting (timeout).
     pub status: Option<ExitStatus>,
@@ -49,38 +37,24 @@ pub enum CaptureError {
         #[source]
         source: std::io::Error,
     },
-    /// The command outlived its deadline and was killed; `partial` retains
-    /// whatever it wrote first.
+    /// The command outlived its deadline and was killed.
     #[error("`{cmd}` timed out after {timeout:?}")]
     Timeout {
         cmd: String,
         timeout: Duration,
         partial: Capture,
     },
-    /// The command ran but exited non-zero and wrote nothing to stdout — no
-    /// usable output to salvage, so a caller can fall through to the next
-    /// source.
+    /// The command exited non-zero and wrote nothing to stdout.
     #[error("`{cmd}` exited unsuccessfully with no output")]
     NonZero { cmd: String },
 }
 
-/// Default per-stream size cap for [`command_capture`]. Command captures in
-/// this crate run to hundreds of KB to a few MB in the common case; the cap
-/// sits above that so normal output is retained untouched, and well below a
-/// size that would bloat a support bundle.
+/// Default per-stream size cap for [`command_capture`].
 const DEFAULT_CAPTURE_CAP: usize = 8 * 1024 * 1024;
 
-/// A byte buffer that retains only the most recent `cap` bytes: once a write
-/// pushes it past the cap the oldest bytes are dropped, and the running count
-/// of dropped bytes is kept so the caller can record the truncation. The
-/// collectors that need this (kernel-journal and `pmset -g log` scrapers)
-/// filter for the *newest* lines, so the tail is the half worth keeping.
-///
-/// The buffer is a [`VecDeque`] so eviction is front-popping a ring, not
-/// `Vec::drain(..excess)` (which memmoves the whole retained tail on every
-/// chunk once the cap is reached — near-quadratic against a large steady
-/// stream). Bytes materialize into a `Vec` once, when the [`Capture`] is
-/// built.
+/// Retains only the most recent `cap` bytes and counts the bytes dropped. A [`VecDeque`] makes
+/// eviction a front pop, where `Vec::drain(..excess)` would memmove the retained tail on every
+/// chunk. The tail is kept because the collectors that need the cap filter for the newest lines.
 struct Tail {
     cap: usize,
     buf: VecDeque<u8>,
@@ -106,11 +80,9 @@ impl Tail {
     }
 }
 
-/// Runs `cmd args…` with stdin closed, capturing stdout and stderr until the
-/// process exits or `timeout` elapses. A timed-out child is killed
-/// (`kill_on_drop` backstops the explicit kill) and the bytes captured so far
-/// ride back in [`CaptureError::Timeout`]. Each stream is size-bounded at
-/// [`DEFAULT_CAPTURE_CAP`]; use [`command_capture_capped`] to raise it.
+/// Runs `cmd args…` with stdin closed and captures its output, each stream bounded at
+/// [`DEFAULT_CAPTURE_CAP`]. A child still running at `timeout` is killed, and `kill_on_drop`
+/// kills it if this future is dropped first.
 pub async fn command_capture(
     cmd: &str,
     args: &[&str],
@@ -119,10 +91,7 @@ pub async fn command_capture(
     command_capture_capped(cmd, args, timeout, DEFAULT_CAPTURE_CAP).await
 }
 
-/// Like [`command_capture`] but with an explicit per-stream size cap, for the
-/// rare collector whose output is legitimately larger than the default. `cap`
-/// bounds stdout and stderr independently, tail-first; the dropped-byte counts
-/// ride back on the [`Capture`] (or on the [`CaptureError::Timeout`] partial).
+/// Like [`command_capture`] with `cap` bytes per stream.
 pub async fn command_capture_capped(
     cmd: &str,
     args: &[&str],
@@ -195,14 +164,8 @@ pub async fn command_capture_capped(
     })
 }
 
-/// stdout of `cmd args…` when the command produced usable output: a clean
-/// exit, or a non-zero exit that still wrote to stdout — the `lsof`/`ss`
-/// convention, where exit 1 with a partial listing is evidence, not failure.
-/// [`Spawn`](CaptureError::Spawn) and [`Timeout`](CaptureError::Timeout)
-/// propagate so a caller can fall through to the next source; a silent
-/// non-zero exit is [`NonZero`](CaptureError::NonZero). This is the entry
-/// point the net/procs/power collectors run their command-shaped captures
-/// through.
+/// stdout of `cmd args…` after a clean exit, or after a non-zero exit that still wrote to
+/// stdout, as `lsof` and `ss` do. A silent non-zero exit is [`NonZero`](CaptureError::NonZero).
 pub async fn command_stdout(
     cmd: &str,
     args: &[&str],
@@ -218,9 +181,7 @@ pub async fn command_stdout(
     }
 }
 
-/// First line of `cmd args…` stdout, or `None` when the command can't run,
-/// fails, or times out. The one-liner for collectors that want a single
-/// fact from a tool (`uname -srvm`) and treat any failure as "unknown".
+/// First line of `cmd args…` stdout, or `None` when the command cannot run, fails or times out.
 pub async fn first_stdout_line(cmd: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let capture = command_capture(cmd, args, timeout).await.ok()?;
     capture.status.is_some_and(|s| s.success()).then(|| {
@@ -268,8 +229,6 @@ mod tests {
 
     #[tokio::test]
     async fn size_cap_keeps_the_tail_and_reports_the_drop() {
-        // 1000 bytes of a 10-byte repeating block, capped at 100: the retained
-        // buffer is exactly the last 100 bytes and the drop count is the rest.
         let cap = command_capture_capped(
             "sh",
             &["-c", "printf '0123456789%.0s' $(seq 1 100)"],
@@ -288,11 +247,6 @@ mod tests {
 
     #[tokio::test]
     async fn size_cap_bounds_a_large_multi_read_stream_to_the_tail() {
-        // 200 KB of a 10-byte repeating block streamed through the 8 KiB read
-        // loop and capped at 5000: many reads, many front evictions, yet the
-        // result is exactly the last 5000 bytes with the rest counted as
-        // dropped. Exercises the eviction path across chunk boundaries, not
-        // just a single over-cap write.
         let cap = command_capture_capped(
             "sh",
             &["-c", "printf '0123456789%.0s' $(seq 1 20000)"],
@@ -319,7 +273,6 @@ mod tests {
 
     #[tokio::test]
     async fn command_stdout_keeps_output_from_a_nonzero_exit() {
-        // The lsof/ss convention: exit 1 with a partial listing is evidence.
         let out = command_stdout(
             "sh",
             &["-c", "echo listing; exit 1"],
@@ -329,7 +282,6 @@ mod tests {
         .unwrap();
         assert_eq!(out, "listing\n");
 
-        // A silent non-zero exit has nothing to salvage.
         let err = command_stdout("sh", &["-c", "exit 1"], Duration::from_secs(10))
             .await
             .unwrap_err();

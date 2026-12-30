@@ -347,8 +347,8 @@ jobs:
         run: cargo hack check --rust-version --workspace --all-targets --locked
 
   miri:
-    # miri on `switch` — the vsock/subnet/MAC primitives (docs/ci-strategy.md §6
-    # "vsock framing"). It has zero dependencies and pure integer/IP tests, so it
+    # miri on `switch`, which holds the vsock, subnet and MAC helpers. It has
+    # zero dependencies and pure integer/IP tests, so it
     # compiles + interprets under miri in seconds (unlike `graph`, whose ~1k-dep
     # tree pulls in all of nickel and blows the timeout). Non-blocking.
     runs-on: ubuntu-latest
@@ -434,8 +434,8 @@ jobs:
         run: ./scripts/kani.sh
 
   macos-e2e:
-    # macOS/HVF VM smoke nightly — closes the docs/ci-strategy.md §9 "both
-    # platforms" row (the Linux/KVM soak above is the other half). Reuses the
+    # macOS/HVF VM smoke nightly, the macOS counterpart of the Linux/KVM soak
+    # above. Reuses the
     # macOS lane via workflow_call; on this scheduled (non-PR) call the lane's
     # internal path filter is bypassed so the full hypervisor e2e runs on the
     # self-hosted Apple Silicon runner (still honoring the RUN_MACOS_CI

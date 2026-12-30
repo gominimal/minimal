@@ -423,6 +423,12 @@ done
 
 [ "${#upload_list[@]}" -gt 0 ] || die "no artifacts matched the component table in $ARTIFACTS_DIR"
 
+# Test code must not ship. The check runs here, before the dry-run exit and
+# the first upload, so it covers every artifact this run stages, the macOS
+# programs that dist-build.sh never sees included.
+"$repo_root/scripts/check-release-contents.sh" "${upload_list[@]}" \
+    || die "an artifact contains test code, so nothing was uploaded"
+
 # --- Report / upload -------------------------------------------------------
 
 version_prefix="$BUCKET/versions/$VERSION"

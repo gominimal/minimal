@@ -1,0 +1,37 @@
+[package]
+name = "zoneanswerer"
+description = "The host's box-name service for `*.min.internal`: the DNS answerer, the channel nodes publish their rows on, and the address book, linked without the VM program."
+rust-version.workspace = true
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Exposes `AnswererStatus::allocating_for_tests`, so tests in other crates can
+# hand out box addresses without a running name service. No production code
+# should turn it on.
+test-support = []
+
+[dependencies]
+# The shared answer decisions and channel messages (`boxes::core::zone_answer`).
+boxes.workspace = true
+# The DNS wire format queries are decoded and replies encoded in.
+hickory-proto.workspace = true
+libc.workspace = true
+minimald-rpc.workspace = true
+paths.workspace = true
+serde = { workspace = true }
+serde_json_lenient.workspace = true
+# The reserved local range and the probe of its loopback aliases.
+switch.workspace = true
+tracing.workspace = true
+# The state directory and VM name a node's id is built from.
+vmhost.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

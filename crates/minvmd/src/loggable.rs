@@ -1,19 +1,11 @@
 //! A guest's bytes as a log line names them: bounded and escaped.
 //!
-//! Some of what this daemon logs is the guest's to choose — a refused
-//! request's target, a request line the door could not parse — and a line
-//! written with `%` writes it as it is. The file appender's own escaping
-//! covers ESC and a few other terminal controls, but not CR, LF, NUL or the
-//! rest of C0, and an exporter's attribute is written raw: a guest that
-//! spells a newline can forge a line after its own, and one that spells a CR
-//! can overwrite the line it is on in a terminal that tails the log.
+//! The file appender escapes ESC and a few other terminal controls but not CR, LF, NUL or the
+//! rest of C0, and an exporter attribute is written raw. A guest-chosen value logged as it is
+//! could forge a log line with a newline or overwrite one with a CR.
 //!
-//! A value of printable ASCII within its bound — everything the daemon's own
-//! clients send — is named as it is, so an honest line reads the same as it
-//! always has. Anything else is named escaped and quoted, the way `{:?}`
-//! writes a string, so it cannot break the line or forge one, and cut to the
-//! bound on a char boundary with a marker naming its full length, so it
-//! cannot flood the log either.
+//! Printable ASCII within the bound is named as it is. Anything else is escaped and quoted like
+//! `{:?}`, and cut to the bound on a char boundary with a marker giving its full length.
 
 use std::borrow::Cow;
 
@@ -72,9 +64,6 @@ mod tests {
             .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
     }
 
-    /// An honest value — printable ASCII within the bound — is named as it
-    /// is, borrowed, so the lines the daemon's own clients cause read the
-    /// same as before.
     #[test]
     fn an_honest_value_is_named_as_it_is() {
         for plain in [
@@ -95,8 +84,6 @@ mod tests {
         }
     }
 
-    /// CR, LF, ESC, NUL and the rest are named escaped and quoted, so a
-    /// guest's value cannot break the line, overwrite it, or forge another.
     #[test]
     fn a_control_byte_is_named_escaped() {
         let forged = "/a\rWARN forged rule_matched=\"none\"\n\u{1b}[2J\u{0}";
@@ -133,16 +120,11 @@ mod tests {
         }
     }
 
-    /// Bytes that are not UTF-8 are named as the bytes they are, not as a
-    /// replacement character.
     #[test]
     fn bytes_that_are_not_utf8_are_named_as_bytes() {
         assert_eq!(bytes_within(b"/a\xff\xfe", MAX), r#""/a\xff\xfe""#);
     }
 
-    /// An over-long value is cut to the bound, keeps its head, and is
-    /// marked with its full length; printable or not, it cannot flood the
-    /// log.
     #[test]
     fn an_over_long_value_is_cut_and_marked() {
         let long = format!("/{}", "x".repeat(7000));
@@ -166,8 +148,6 @@ mod tests {
         assert!(has_no_raw_control(&named), "no raw control: {named:?}");
     }
 
-    /// A cut inside a multi-byte character lands on its boundary, at every
-    /// offset the bound can fall on, and never panics the logging path.
     #[test]
     fn a_cut_lands_on_a_char_boundary() {
         for run in 0..=MAX {

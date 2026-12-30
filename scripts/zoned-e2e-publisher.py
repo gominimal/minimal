@@ -4,7 +4,7 @@ into the installed minzoned service over its channel, the way a VM host
 daemon does, without a VM.
 
 The channel is newline-delimited JSON over a unix stream
-(crates/minvmd/src/net/answerer.rs): a hello, then an address allocation for
+(crates/zoneanswerer/src/answerer.rs): a hello, then an address allocation for
 the box, then a publish of the box's row. The service holds the row only
 while the connection stays open, so `hold` keeps it open, and reconnects and
 re-publishes when the service restarts, as a node does.

@@ -5,7 +5,7 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::RwLock;
 
-use boxes::SessionId;
+use boxes::BoxId;
 use common::SpecHash;
 use tokio_util::sync::CancellationToken;
 
@@ -14,61 +14,42 @@ use super::{
 };
 use crate::box_actor::BoxHandle;
 
-/// The handle to the session manager.
+/// The handle to the box manager.
 #[derive(Debug, Clone)]
 pub struct BoxManagerHandle {
     pub(super) sender: crate::traced::Sender<ManagerMessage>,
-    /// The actor's [`BoxManager::in_shutdown`](super::BoxManager::in_shutdown).
     pub(super) in_shutdown: CancellationToken,
-    /// The ids of the manager's `sessions.manager` root: the trace a message
-    /// the daemon sends by itself joins, when no request's span is current
-    /// ([`Self::enqueue_resume_active_sessions`]), instead of starting a
-    /// trace of its own.
+    /// The ids of the manager's `sessions.manager` root. A message the daemon sends by itself
+    /// joins this trace when no request's span is current.
     #[cfg(target_os = "linux")]
     pub(super) lifetime: crate::traced::Caller,
-    /// A clone of the actor's shared PTask hostname registry, handed to the
-    /// host-side proxies so they resolve `Host:` headers without a round-trip
-    /// through the actor mainloop.
+    /// The actor's shared PTask hostname registry, so host-side proxies resolve `Host:` headers
+    /// without a round-trip through the actor mainloop.
     #[cfg(target_os = "linux")]
     pub(super) hostnames: Arc<RwLock<crate::net::dns::HostnameRegistry>>,
-    /// The forwarder-conducted range walk of a microVM daemon, set at init
-    /// when the daemon publishes through the host's forwarder. Empty on a
-    /// native daemon, whose own loopback is its publish surface.
+    /// The forwarder's range walk, set at init when the daemon publishes through the host's
+    /// forwarder. Empty on a native daemon.
     #[cfg(target_os = "linux")]
     pub(super) range_walk: Arc<std::sync::OnceLock<Arc<super::RangeWalk>>>,
-    /// The actor's lease book, held only for the one test seam below: a test
-    /// that needs this daemon to be in the state a daemon whose deferred
-    /// probe is still walking holds its book in. Production callers reach
-    /// the book through the manager actor, which owns it.
+    /// The actor's lease book, held only so a test can put this daemon in the state of one whose
+    /// deferred probe is still walking.
     #[cfg(all(test, target_os = "linux"))]
     pub(super) loopback: Arc<crate::net::dns::LoopbackLeaseBook>,
 }
 
-/// A non-owning handle to the [`BoxManager`](super::BoxManager) actor.
-///
-/// Held by per-session machinery that must be able to reach the manager
-/// (notably a session's [`Binding`](crate::box_runtime), to request its own
-/// destruction) without keeping the actor alive. See [`BoxManager::weak_self`](super::BoxManager::weak_self) for
-/// why the path back to the manager must be weak.
+/// A non-owning handle to the [`BoxManager`](super::BoxManager) actor, for per-session machinery
+/// such as a session's [`Binding`](crate::box_runtime) that must not keep the actor alive.
 #[derive(Debug, Clone)]
 pub struct WeakBoxManagerHandle {
     pub(super) sender: crate::traced::WeakSender<ManagerMessage>,
-    /// Mirrors [`BoxManagerHandle::in_shutdown`].
     pub(super) in_shutdown: CancellationToken,
-    /// Mirrors [`BoxManagerHandle::lifetime`], so an
-    /// [`upgrade`](Self::upgrade) keeps the manager root's trace.
     #[cfg(target_os = "linux")]
     pub(super) lifetime: crate::traced::Caller,
-    /// Mirrors [`BoxManagerHandle::hostnames`]; the registry `Arc` is held so an
-    /// [`upgrade`](Self::upgrade) can reconstruct a full handle. This does not
-    /// keep the actor alive (only live senders do).
+    /// Holding the registry `Arc` does not keep the actor alive, only live senders do.
     #[cfg(target_os = "linux")]
     pub(super) hostnames: Arc<RwLock<crate::net::dns::HostnameRegistry>>,
-    /// Mirrors [`BoxManagerHandle::range_walk`].
     #[cfg(target_os = "linux")]
     pub(super) range_walk: Arc<std::sync::OnceLock<Arc<super::RangeWalk>>>,
-    /// Mirrors [`BoxManagerHandle::loopback`], for the same reason: the test seam
-    /// must survive an upgrade.
     #[cfg(all(test, target_os = "linux"))]
     pub(super) loopback: Arc<crate::net::dns::LoopbackLeaseBook>,
 }
@@ -93,29 +74,25 @@ impl WeakBoxManagerHandle {
     }
 }
 
-/// A non-owning handle to manipulate a specific session on a sessions actor.
-///
-/// Used by downstream actors (i.e. [`Binding`](crate::box_runtime)) to
-/// manipulate the session itself, such as deletion.
+/// A non-owning handle to one box, for downstream actors such as
+/// [`Binding`](crate::box_runtime).
 #[derive(Debug, Clone)]
 pub struct BoxControl {
     pub(super) manager: WeakBoxManagerHandle,
-    pub(super) id: SessionId,
+    pub(super) id: BoxId,
 }
 
 impl BoxControl {
-    /// Binds the destroy capability to a specific session.
     #[must_use]
-    pub fn new(manager: WeakBoxManagerHandle, id: SessionId) -> Self {
+    pub fn new(manager: WeakBoxManagerHandle, id: BoxId) -> Self {
         Self { manager, id }
     }
 
-    /// Requests the manager delete this session: kills the host and removes the
-    /// on-disk record. Errors if the manager has already shut down, or if the
-    /// delete itself fails (e.g. the manager is mid-shutdown).
+    /// Requests the manager delete this session. Errors if the manager has shut down or the
+    /// delete fails.
     pub async fn destroy(&self) -> Result<(), BoxManagerError> {
         match self.manager.upgrade() {
-            Some(mngr) => mngr.delete_session(self.id).await.map(drop),
+            Some(mngr) => mngr.delete_box(self.id).await.map(drop),
             None => Err(BoxManagerError::new(
                 std::io::ErrorKind::NotConnected,
                 "sessions manager is gone",
@@ -123,20 +100,15 @@ impl BoxControl {
         }
     }
 
-    /// Reports that a binding has left a session that outlives it, so the
-    /// session runs its `on_detach` hooks.
-    ///
-    /// Returns nothing: leaving is not a fallible operation from the
-    /// departing side, and every way this can come up empty — the manager
-    /// already shut down, the session already gone — means there is nothing
-    /// left to run hooks against. Those are logged where they can be
-    /// explained, not raised here.
+    /// Reports that a binding has left a session that outlives it, so the box runs its
+    /// `on_detach` hooks. Returns nothing: a manager or box that is already gone leaves no
+    /// hooks to run.
     pub async fn detached(&self) {
         let Some(mngr) = self.manager.upgrade() else {
             return;
         };
-        match mngr.get_session(BoxKeyPredicate::Id(self.id)).await {
-            Ok(Some(session)) => session.run_detach_hooks().await,
+        match mngr.get_box(BoxKeyPredicate::Id(self.id)).await {
+            Ok(Some(box_handle)) => box_handle.run_detach_hooks().await,
             Ok(None) => {}
             Err(e) => tracing::warn!(
                 error = %e,
@@ -148,14 +120,13 @@ impl BoxControl {
 }
 
 impl BoxManagerHandle {
-    /// Whether a shutdown is under way: set before the shutdown stops any
-    /// session, so a command it ends can still see why when it returns.
+    /// Whether a shutdown is under way. Set before the shutdown stops any box, so a command
+    /// it ends can still see why.
     #[must_use]
     pub fn is_shutting_down(&self) -> bool {
         self.in_shutdown.is_cancelled()
     }
 
-    /// Returns a non-owning handle to this manager.
     #[must_use]
     pub fn downgrade(&self) -> WeakBoxManagerHandle {
         WeakBoxManagerHandle {
@@ -172,28 +143,15 @@ impl BoxManagerHandle {
         }
     }
 
-    /// Returns a shared handle to the in-memory PTask hostname registry, for the
-    /// daemon's host-side proxies ([`crate::net::proxy`]) to route by `Host:`
-    /// header.
     #[cfg(target_os = "linux")]
     #[must_use]
     pub fn hostnames(&self) -> Arc<RwLock<crate::net::dns::HostnameRegistry>> {
         Arc::clone(&self.hostnames)
     }
 
-    /// Puts this daemon's verdict over the reserved local range back in the
-    /// state a daemon whose forwarder-conducted probe is still walking holds
-    /// its book in ([`crate::net::dns::RangeVerdict::Pending`]) — the window a
-    /// microVM daemon is already serving RPCs in, and the one a box resumed
-    /// by the first of them must still be answered in (NET-013).
-    ///
-    /// Test-only: no production path needs to *un-know* a verdict it has, and
-    /// one that did would want a message, not a setter.
-    ///
-    /// The daemon's one verdict deadline restarts with it, as it does for a
-    /// daemon that has just started, so the window is the full
-    /// [`crate::net::dns::HAND_VERDICT_WAIT`] however long the harness took
-    /// to come up.
+    /// Test-only: sets the range verdict back to [`crate::net::dns::RangeVerdict::Pending`] and
+    /// restarts the verdict deadline, so the window is the full
+    /// [`crate::net::dns::HAND_VERDICT_WAIT`].
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn hold_range_verdict_pending(&self) {
         self.loopback
@@ -202,32 +160,22 @@ impl BoxManagerHandle {
             .reset_hand_verdict_deadline(crate::net::dns::HAND_VERDICT_WAIT.as_millis() as u64);
     }
 
-    /// The session-start range walk (NET-123) of a daemon that publishes
-    /// through the host's forwarder: the forwarder walks the reserved local
-    /// range again at every session start, whatever verdict landed last,
-    /// and lands what it finds. A present landing moves every box that
-    /// stands at the `127.0.0.1` interim onto its range address, the same
-    /// present arm [`Self::land_range_verdict`] runs. So a host that gained
-    /// the range after the daemon started (`min finalize-install`)
-    /// publishes the next box in the range, without a VM restart. An absent
-    /// landing after a present one moves every box in the range onto the
+    /// Walks the reserved local range again through the host's forwarder and lands what it
+    /// finds. A present landing moves every box at the `127.0.0.1` interim onto its range
+    /// address, so a host that gained the range after the daemon started publishes the next box
+    /// in it without a VM restart. An absent landing moves every box in the range back onto the
     /// interim, because the range can go away under a running VM.
     ///
-    /// `None` on a native daemon: its own loopback is the publish surface,
-    /// and the create handler's local bind probe is the honest one there.
+    /// `None` on a native daemon, whose own loopback is the publish surface.
     #[cfg(target_os = "linux")]
     pub(crate) async fn session_start_range_walk(&self) -> Option<super::RangeWalkAnswer> {
         let walk = Arc::clone(self.range_walk.get()?);
         Some(walk.session_start().await)
     }
 
-    /// Makes this daemon a forwarder-walking one whose walk is `walk`, a
-    /// stand-in for the host forwarder's bind of the reserved local range.
-    /// The create handler then asks [`Self::session_start_range_walk`], as
-    /// it does on a microVM daemon, and the stand-in decides the verdict.
-    ///
-    /// Test-only: a production daemon gets its walk from its switch
-    /// transport at init. Panics if a walk is already installed.
+    /// Test-only: installs `walk` as a stand-in for the host forwarder's bind of the reserved
+    /// local range, so [`Self::session_start_range_walk`] answers from it. Panics if a walk is
+    /// already installed.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn install_range_walk_standin(
         &self,
@@ -244,71 +192,45 @@ impl BoxManagerHandle {
         );
     }
 
-    /// Lands a range verdict with the arms the deferred walk runs when it
-    /// lands one — the state change and the re-publishes that follow it — so
-    /// a test drives the window's endings the way the walk does.
-    /// [`Self::hold_range_verdict_pending`] opens the window; this closes it,
-    /// over whatever the window published.
-    ///
-    /// Test-only: the production path that lands a verdict is the walk
-    /// itself, and it lands the probe's answer, never a test's.
+    /// Test-only: lands `verdict` with the state change and re-publishes the deferred walk runs.
+    /// Closes the window [`Self::hold_range_verdict_pending`] opens.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn land_range_verdict(&self, verdict: crate::net::dns::RangeVerdict) {
         super::land_range_verdict(&self.loopback, &self.hostnames, verdict);
     }
 
-    /// The daemon's answerer lease book, for the tests that drive a
-    /// landing's two halves apart — the draw and the apply between which a
-    /// box can die — the way the walk's single landing never does.
-    ///
-    /// Test-only: production code reaches the book through the paths that
-    /// ask it, not by handle.
+    /// Test-only: the daemon's answerer lease book, for tests that drive a landing's draw and
+    /// apply apart, between which a box can die.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn loopback_book(&self) -> &std::sync::Arc<crate::net::dns::LoopbackLeaseBook> {
         &self.loopback
     }
 
-    /// Moves the daemon's one verdict deadline to `millis` from now, so a
-    /// test proves the expiry shape — the interim published when the
-    /// deadline runs out — without paying the real deadline, or holds the
-    /// window open long enough to tell a registration that waited from one
-    /// that did not.
-    ///
-    /// Test-only: no production path changes a deadline it is itself bounded
-    /// by.
+    /// Test-only: moves the daemon's verdict deadline to `millis` from now.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn reset_hand_verdict_deadline(&self, millis: u64) {
         self.loopback.reset_hand_verdict_deadline(millis);
     }
 
-    /// How many registrations are waiting on the range verdict right now
-    /// ([`crate::net::dns::LoopbackLeaseBook::verdict_waiters`]), so a test
-    /// lands the verdict only once a registration provably waits for it.
+    /// How many registrations wait on the range verdict
+    /// ([`crate::net::dns::LoopbackLeaseBook::verdict_waiters`]).
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn verdict_waiters(&self) -> usize {
         self.loopback.verdict_waiters()
     }
 
-    /// Enqueues the resume of every active session restored from the store
-    /// (see [`BoxManager::resume_active_sessions`](super::BoxManager::resume_active_sessions)) and returns the future that
-    /// answers with how many actors it started. The message is in the
-    /// manager's mailbox when this returns, so any message sent after it —
-    /// an RPC's lookup of a restored session, say — is served once the
-    /// resume has registered the restored names; the answer can be awaited
-    /// later, or not at all.
-    ///
-    /// [`crate::server::Server::run`] enqueues this once, before its accept
-    /// loop opens, and awaits the answer off that path. It is a message
-    /// rather than part of [`BoxManager::init`](super::BoxManager::init) so the test harness, which
-    /// builds the manager without `Server::run`, can open a window (a
-    /// pending range verdict, say) before the resume.
+    /// Enqueues the resume of every active box restored from the store and returns the
+    /// future that answers with how many actors it started. The message is in the mailbox when
+    /// this returns, so any message sent after it is served once the resume has registered the
+    /// restored names. It is a message rather than part of
+    /// [`BoxManager::init`](super::BoxManager::init) so the test harness, which builds the manager
+    /// without `Server::run`, can open a window such as a pending range verdict before the resume.
     #[cfg(target_os = "linux")]
-    pub async fn enqueue_resume_active_sessions(
+    pub async fn enqueue_resume_active_boxes(
         &self,
     ) -> impl Future<Output = Result<usize, BoxManagerError>> + Send + 'static {
         let (send, recv) = Responder::channel();
-        // At daemon start no request's span is current: the resume is the
-        // manager's own work and joins its root's trace.
+        // At daemon start no request's span is current, so join the manager root's trace.
         let caller = crate::traced::caller_context().or(self.lifetime);
         #[expect(
             clippy::let_underscore_must_use,
@@ -322,15 +244,15 @@ impl BoxManagerHandle {
         async move { recv.await.expect("corresponding sessions manager is dead") }
     }
 
-    /// [`Self::enqueue_resume_active_sessions`], awaited: starts the actor
-    /// of every active session restored from the store and returns how many
+    /// [`Self::enqueue_resume_active_boxes`], awaited: starts the actor
+    /// of every active box restored from the store and returns how many
     /// it started.
     #[cfg(target_os = "linux")]
-    pub async fn resume_active_sessions(&self) -> Result<usize, BoxManagerError> {
-        self.enqueue_resume_active_sessions().await.await
+    pub async fn resume_active_boxes(&self) -> Result<usize, BoxManagerError> {
+        self.enqueue_resume_active_boxes().await.await
     }
 
-    /// Lists the sessions known to this (minimald) instance.
+    /// Lists the boxes known to this (minimald) instance.
     pub async fn list(&self) -> Result<Vec<BoxInfo>, BoxManagerError> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
@@ -338,7 +260,7 @@ impl BoxManagerHandle {
         recv.await.expect("corresponding sessions manager is dead")
     }
 
-    /// How many session actors are live. See
+    /// How many box actors are live. See
     /// [`ManagerMessage::RunningCount`].
     #[cfg(test)]
     pub(crate) async fn running_count(&self) -> usize {
@@ -349,13 +271,10 @@ impl BoxManagerHandle {
             .expect("counting live actors cannot fail")
     }
 
-    /// Reads a session's persisted composition snapshot.
+    /// Reads a box's persisted composition snapshot.
     ///
-    /// Read-only: unlike [`Self::get_session`] this never brings the
-    /// session's actor up, so a query about a stopped session does not
-    /// start it. `None` for an unknown session and for one with no
-    /// snapshot — the two are indistinguishable here on purpose, since
-    /// both mean "nothing recorded to report".
+    /// Unlike [`Self::get_box`] this never starts the box's actor. `None` for an unknown
+    /// box and for one with no snapshot.
     pub async fn get_composition(
         &self,
         pred: BoxKeyPredicate,
@@ -369,7 +288,7 @@ impl BoxManagerHandle {
         recv.await.expect("corresponding sessions manager is dead")
     }
 
-    /// Gets the session record which corresponds to the given predicate.
+    /// Gets the box record which corresponds to the given predicate.
     pub async fn get_record(
         &self,
         pred: BoxKeyPredicate,
@@ -383,9 +302,8 @@ impl BoxManagerHandle {
         recv.await.expect("corresponding sessions manager is dead")
     }
 
-    /// Creates a session from the given config, returning its allocated id.
-    /// The session comes up live but unconfigured — [`configure_loadout`]
-    /// against the returned id composes its loadout and finalizes it.
+    /// Creates a box from the given config, returning its id. The box is live but
+    /// unconfigured until [`configure_loadout`] runs against the id.
     ///
     /// `username` is the authenticated SSH user from the connection context;
     /// pass `None` for non-SSH callers (e.g. in-process daemon callers and
@@ -396,22 +314,20 @@ impl BoxManagerHandle {
         &self,
         config: minimald_rpc::BoxConfig,
         username: Option<String>,
-    ) -> Result<SessionId, BoxManagerError> {
+    ) -> Result<BoxId, BoxManagerError> {
         self.create_session_by(config, username, None).await
     }
 
-    /// [`Self::create_session`] for a session created over a connection:
-    /// `creator` is that connection's liveness. While it still upgrades the
-    /// session's activation belongs to its creator, so an attach to the
-    /// still-unconfigured session is refused instead of configuring it (see
-    /// the `Draft` shortcut in `BoxActor::attach`). Passed at creation, not
-    /// afterwards, so there is no window in which the actor exists without it.
+    /// [`Self::create_session`] for a session created over a connection. While `creator`, that
+    /// connection's liveness, still upgrades, an attach to the unconfigured session is refused
+    /// (the `Draft` shortcut in `BoxActor::attach`). It is passed at creation so the actor never
+    /// exists without it.
     pub async fn create_session_by(
         &self,
         config: minimald_rpc::BoxConfig,
         username: Option<String>,
         creator: Option<std::sync::Weak<()>>,
-    ) -> Result<SessionId, BoxManagerError> {
+    ) -> Result<BoxId, BoxManagerError> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
         let _ = self
@@ -429,8 +345,8 @@ impl BoxManagerHandle {
     /// The union of what every active session needs: the spec hash of each package
     /// reachable from any session's tasks, stack, or `[session]` block.
     ///
-    /// Resolving a session brings its actor up if it isn't running, exactly as
-    /// [`get_session`](Self::get_session) does.
+    /// Resolving a box brings its actor up if it isn't running, exactly as
+    /// [`get_box`](Self::get_box) does.
     pub async fn needed_packages(&self) -> Result<HashSet<SpecHash>, BoxManagerError> {
         let mut out = HashSet::new();
         for info in self.list().await? {
@@ -438,10 +354,10 @@ impl BoxManagerHandle {
                 continue;
             }
             // Deleted between the list and the lookup: gone, so needs nothing.
-            let Some(session) = self.get_session(BoxKeyPredicate::Id(info.id)).await? else {
+            let Some(box_handle) = self.get_box(BoxKeyPredicate::Id(info.id)).await? else {
                 continue;
             };
-            let pkgs = session
+            let pkgs = box_handle
                 .needed_packages()
                 .await
                 .map_err(|e| BoxManagerError::other(format!("session {}: {e}", info.id)))?;
@@ -451,26 +367,23 @@ impl BoxManagerHandle {
         Ok(out)
     }
 
-    /// Gets a handle to the session corresponding with the given predicate.
-    pub async fn get_session(
+    /// Gets a handle to the box corresponding with the given predicate.
+    pub async fn get_box(
         &self,
         pred: BoxKeyPredicate,
     ) -> Result<Option<BoxHandle>, BoxManagerError> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
-        let _ = self
-            .sender
-            .send(ManagerMessage::GetSession(pred, send))
-            .await;
+        let _ = self.sender.send(ManagerMessage::GetBox(pred, send)).await;
         recv.await.expect("corresponding sessions manager is dead")
     }
 
-    /// The handle of the session's live actor, if it has one. Never starts
+    /// The handle of the box's live actor, if it has one. Never starts
     /// an actor. See [`ManagerMessage::GetRunning`].
     #[cfg(target_os = "linux")]
-    pub(crate) async fn running_session(
+    pub(crate) async fn running_box(
         &self,
-        id: SessionId,
+        id: BoxId,
     ) -> Result<Option<BoxHandle>, BoxManagerError> {
         let (send, recv) = Responder::channel();
         #[expect(
@@ -501,38 +414,36 @@ impl BoxManagerHandle {
     ///
     /// On success, returns one line per `on_destroy` hook that failed.
     /// Returns a `NotFound` error if no session with that ID is known.
-    pub async fn delete_session(&self, id: SessionId) -> Result<Vec<String>, BoxManagerError> {
+    pub async fn delete_box(&self, id: BoxId) -> Result<Vec<String>, BoxManagerError> {
         self.delete(id, false).await.map(Option::unwrap_or_default)
     }
 
-    /// [`Self::delete_session`] for a session that has not finished
-    /// activating: `Ok(None)`, with the session left as it is, when it had —
-    /// decided by the session after any finalize already in flight. The
-    /// cleanup a client or the connection-close reap sends for an activation
-    /// that was given up on (inbox#690).
-    pub async fn delete_session_if_unfinalized(
+    /// [`Self::delete_box`] only for a session that has not finished activating. Returns
+    /// `Ok(None)` and leaves the session alone when it had, as decided by the session after any
+    /// finalize already in flight.
+    pub async fn delete_box_if_unfinalized(
         &self,
-        id: SessionId,
+        id: BoxId,
     ) -> Result<Option<Vec<String>>, BoxManagerError> {
         self.delete(id, true).await
     }
 
     async fn delete(
         &self,
-        id: SessionId,
+        id: BoxId,
         only_if_unfinalized: bool,
     ) -> Result<Option<Vec<String>>, BoxManagerError> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
         let _ = self
             .sender
-            .send(ManagerMessage::DeleteSession(id, only_if_unfinalized, send))
+            .send(ManagerMessage::DeleteBox(id, only_if_unfinalized, send))
             .await;
         recv.await.expect("corresponding sessions manager is dead")
     }
 
-    /// Shuts down all sessions for process termination. If force is true, live sessions are killed.
-    /// If force is false but there are live sessions, an error is returned.
+    /// Shuts down all boxes for process termination. If force is true, live boxes are killed.
+    /// If force is false but there are live boxes, an error is returned.
     pub async fn shutdown(&self, force: bool) -> Result<(), ()> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
@@ -545,11 +456,11 @@ impl BoxManagerHandle {
             .expect("no SessionError expected from shutdown msg")
     }
 
-    /// Drop the `running` entry for a session whose actor terminated on its
+    /// Drop the `running` entry for a box whose actor terminated on its
     /// own (abort, failed verdict resume, create failure). Fire-and-forget:
     /// never awaits a reply, so a self-terminating actor can call it without
     /// any risk of a cycle with a manager that might be awaiting the actor.
-    pub(crate) async fn evict(&self, id: SessionId) {
+    pub(crate) async fn evict(&self, id: BoxId) {
         let _ = self.sender.send(ManagerMessage::Evict(id)).await;
     }
 }

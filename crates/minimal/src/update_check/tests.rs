@@ -64,8 +64,7 @@ fn the_switches_each_turn_it_off_in_order() {
     );
 }
 
-/// D9: `OTEL_SDK_DISABLED=true` turns off everything, the check included.
-/// Read as mlog reads it: `true` in any case, and no other value.
+/// `OTEL_SDK_DISABLED` is read as mlog reads it: `true` in any case, and no other value.
 #[test]
 fn otel_sdk_disabled_turns_the_check_off_too() {
     for v in ["true", "TRUE", "True"] {
@@ -84,10 +83,8 @@ fn otel_sdk_disabled_turns_the_check_off_too() {
     }
 }
 
-/// The child is muted signal by signal, never by a veto: with the parent
-/// opted in and an endpoint set, the child's environment exports nothing
-/// and spools nothing (mlog's own reading of it), and names none of the
-/// check's switches, so the child still makes its request.
+/// The child's environment exports and spools nothing and names none of the check's switches, so
+/// the child still makes its request.
 #[test]
 fn the_child_is_muted_without_a_veto() {
     let parent = [
@@ -276,9 +273,6 @@ fn the_state_round_trips_and_a_bad_file_is_the_default() {
     assert_eq!(read_state(&path), State::default());
 }
 
-/// Two first commands at once mint one id between them: the second finds
-/// the first's on disk under the lock, and a child's answer written in the
-/// meantime is not clobbered by the disclosure write.
 #[test]
 fn a_first_run_claims_one_id_and_keeps_what_was_written_meanwhile() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -288,7 +282,6 @@ fn a_first_run_claims_one_id_and_keeps_what_was_written_meanwhile() {
     let second = claim_install_id(dir, &path).expect("read back");
     assert_eq!(first.install_id, second.install_id, "one id for both");
     assert!(!dir.join(LOCK_FILE).exists(), "the lock is released");
-    // the lock held by another command: no mint, no clobber
     std::fs::write(dir.join(LOCK_FILE), b"").unwrap();
     std::fs::remove_file(&path).unwrap();
     assert!(matches!(
@@ -297,8 +290,7 @@ fn a_first_run_claims_one_id_and_keeps_what_was_written_meanwhile() {
     ));
     assert!(!path.exists(), "nothing written while the lock is held");
     std::fs::remove_file(dir.join(LOCK_FILE)).unwrap();
-    // a state file that cannot be written is told apart from the lock: the
-    // message names the file, and running again would not cure it
+    // An unwritable state file is told apart from the lock: running again would not cure it.
     let blocked = dir.join("not-a-dir");
     std::fs::write(&blocked, b"").unwrap();
     match claim_install_id(dir, &blocked.join(STATE_FILE)) {
@@ -309,7 +301,6 @@ fn a_first_run_claims_one_id_and_keeps_what_was_written_meanwhile() {
         !dir.join(LOCK_FILE).exists(),
         "the lock is released after a failed write"
     );
-    // a child's answer lands between the read and the disclosure write
     let state = claim_install_id(dir, &path).unwrap();
     record_answer(&path, "0.7.1", Some(("stable".into(), "0.7.2".into())));
     record_disclosed(&path).unwrap();
@@ -323,9 +314,8 @@ fn a_first_run_claims_one_id_and_keeps_what_was_written_meanwhile() {
     assert_eq!(read.install_id, state.install_id);
 }
 
-/// A hand-edited state file cannot put anything into the request query or
-/// onto the terminal: a field outside its charset reads as absent (the id
-/// is minted again, the pointer fetched again), the rest is kept.
+/// A field outside its charset reads as absent, so a hand-edited state file cannot reach the
+/// request query or the terminal.
 #[test]
 fn a_state_field_outside_its_charset_reads_as_absent() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -362,8 +352,8 @@ fn a_check_is_due_daily() {
     assert!(!due(&s, 1_000_000 + day - 1));
     assert!(due(&s, 1_000_000 + day));
     assert!(!due(&s, 999_000), "a clock that went backwards is not due");
-    // a stamp a little ahead is skew and not due; one more than a day ahead (a wrong clock
-    // once, a copied state file) is due now rather than holding the check off for weeks
+    // A stamp more than a day ahead is due now, so a wrong clock or a copied state file does not
+    // hold the check off for weeks.
     assert!(!due(&s, 1_000_000 - 3_600), "an hour of skew is not due");
     assert!(
         due(&s, 1_000_000 - day - 1),
@@ -389,9 +379,8 @@ fn the_lock_is_exclusive_until_stale() {
     assert!(acquire_lock(&lock), "released");
 }
 
-/// A fresh install has no `<state>/minimal` yet: the first command makes
-/// it and mints the id, rather than reading a lock it cannot create as held
-/// on every run.
+/// A fresh install has no `<state>/minimal` yet. The first command creates it, or a lock it cannot
+/// create would read as held on every run.
 #[test]
 fn a_missing_state_dir_is_made_not_a_dead_end() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -441,8 +430,7 @@ fn recording_an_answer_keeps_what_another_command_wrote_meanwhile() {
         },
     )
     .unwrap();
-    // Between the child's read and its write, a command told the user
-    // about 0.7.2 and wrote `notified`.
+    // A command told the user about 0.7.2 and wrote `notified` between the child's read and write.
     write_state(
         &path,
         &State {
@@ -488,7 +476,6 @@ fn recording_the_notice_keeps_an_answer_that_landed_meanwhile() {
         },
     )
     .unwrap();
-    // The child finished between this command's read and its notice.
     record_answer(&path, "0.7.1", Some(("stable".into(), "0.7.2".into())));
     record_notified(&path, "0.7.2");
     let after = read_state(&path);
@@ -510,6 +497,7 @@ fn the_notice_is_owed_once_per_new_pointer_on_a_channel_install() {
         channel: "stable".into(),
         method: "installer".into(),
         key: "0.7.1".into(),
+        origin: None,
     };
     let mut state = State {
         latest: Some("0.7.2".into()),
@@ -562,6 +550,7 @@ fn a_pinned_install_is_never_told_and_the_notice_waits_for_a_plain_command() {
         channel: PINNED_CHANNEL.into(),
         method: "installer".into(),
         key: "0.8.0".into(),
+        origin: None,
     };
     assert_eq!(notice_due(&state, &pinned), None);
     assert!(
@@ -570,7 +559,7 @@ fn a_pinned_install_is_never_told_and_the_notice_waits_for_a_plain_command() {
     );
     assert!(leaves_the_notice_visible(&Some(crate::cli::Command::Dirs)));
     assert!(!leaves_the_notice_visible(&Some(crate::cli::Command::Dash)));
-    // A debug-only command: a release build of the tests has no such name.
+    // A release build of the tests has no such command.
     #[cfg(debug_assertions)]
     assert!(!leaves_the_notice_visible(&Some(
         crate::cli::Command::DebugAnswererCommand
@@ -583,6 +572,7 @@ fn the_notice_names_the_pointer_and_the_docs_page() {
         channel: "stable".into(),
         method: "installer".into(),
         key: "0.7.1".into(),
+        origin: None,
     };
     let text = notice(&install, "0.7.2");
     assert!(text.contains("0.7.2"), "{text}");
@@ -614,6 +604,7 @@ fn the_request_carries_the_six_fields_and_nothing_more() {
         channel: "stable".into(),
         method: "installer".into(),
         key: "0.7.1".into(),
+        origin: None,
     };
     let url = request_url("https://u.example/v1/", &install, "abc");
     let (path, query) = url.split_once('?').unwrap();
@@ -690,8 +681,6 @@ async fn a_404_an_odd_body_and_a_slow_endpoint_are_silent_within_the_budget() {
     assert_eq!(fetch_latest(unreachable).await, None);
 }
 
-/// The disclosure is one sentence for a person: it names the switches by their
-/// settings, with no type name of this module's in it.
 #[test]
 fn the_disclosure_reads_as_a_sentence() {
     let text = disclosure();
@@ -706,8 +695,7 @@ fn the_disclosure_reads_as_a_sentence() {
     assert!(text.ends_with(DOCS_URL), "{text}");
 }
 
-/// The config files are read without a panic: a config directory that does
-/// not resolve fails closed, and each outcome names the file it came from.
+/// A config directory that does not resolve fails closed.
 #[test]
 fn the_config_state_names_its_file_and_never_panics() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -733,7 +721,6 @@ fn the_config_state_names_its_file_and_never_panics() {
     );
 }
 
-/// Every refusal says what to do next, in a sentence of its own.
 #[test]
 fn each_switch_names_its_remedy() {
     let org = PathBuf::from(boxes::client::config::ORGANIZATION_CONFIG_PATH);
@@ -761,7 +748,6 @@ fn each_switch_names_its_remedy() {
     }
 }
 
-/// The installer's own `min` calls are kept out of the check.
 #[test]
 fn the_installer_guard_is_its_variable_set_and_not_empty() {
     assert!(under_installer(env(&[(INSTALLER_VAR, "1")])));
@@ -769,8 +755,7 @@ fn the_installer_guard_is_its_variable_set_and_not_empty() {
     assert!(!under_installer(env(&[])));
 }
 
-/// `min update-check` prints the answer in the notice's words, and never
-/// calls a pointer newer: the client does not order versions.
+/// The client does not order versions, so the answer never calls a pointer newer.
 #[test]
 fn the_answer_line_states_the_pointer_and_the_installed_key() {
     assert_eq!(
@@ -784,8 +769,7 @@ fn the_answer_line_states_the_pointer_and_the_installed_key() {
     assert!(!answer_line("stable", "0.7.0", "0.7.1").contains("newer"));
 }
 
-/// A reinstall leaves the cached answer behind: an answer asked for another
-/// installed key is not told to this build.
+/// A reinstall leaves the cached answer behind, and an answer for another installed key is not told.
 #[test]
 fn an_answer_for_another_key_is_not_told() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -797,6 +781,7 @@ fn an_answer_for_another_key_is_not_told() {
         channel: "stable".into(),
         method: "installer".into(),
         key: "0.7.3".into(),
+        origin: None,
     };
     assert_eq!(notice_due(&state, &reinstalled), None);
     let before = Install {
@@ -806,8 +791,6 @@ fn an_answer_for_another_key_is_not_told() {
     assert_eq!(notice_due(&state, &before), Some("0.7.2"));
 }
 
-/// The request's `User-Agent` is the same for every install, so the header
-/// carries nothing beyond the six fields.
 #[tokio::test]
 async fn the_request_sends_a_fixed_user_agent() {
     use std::io::{Read as _, Write as _};
@@ -833,4 +816,298 @@ async fn the_request_sends_a_fixed_user_agent() {
     let head = rx.recv().unwrap();
     assert!(head.contains("\r\nuser-agent: min\r\n"), "{head}");
     assert_eq!(USER_AGENT, "min");
+}
+
+// --- The install origin ---
+
+/// An install with an origin, for the origin tests.
+fn install_with_origin(method: &str, origin: Option<&str>) -> Install {
+    Install {
+        channel: "stable".into(),
+        method: method.into(),
+        key: "0.7.1".into(),
+        origin: origin.map(str::to_string),
+    }
+}
+
+/// The query keys of a request URL, in order.
+fn query_keys(url: &str) -> Vec<String> {
+    let (_, query) = url.split_once('?').unwrap();
+    query
+        .split('&')
+        .map(|kv| kv.split_once('=').unwrap().0.to_string())
+        .collect()
+}
+
+#[test]
+fn update_check_sends_the_recorded_origin() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let prefix = tmp.path().join("prefix");
+    let exe = prefix.join("bin").join("min");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(prefix.join("share").join("minimal")).unwrap();
+    std::fs::create_dir_all(prefix.join("bin")).unwrap();
+    std::fs::write(&exe, b"").unwrap();
+
+    std::fs::write(
+        prefix.join("share").join("minimal").join(INSTALL_FILE),
+        "channel = \"stable\"\nmethod = \"brew\"\nkey = \"0.7.0\"\norigin = \"gh\"\n",
+    )
+    .unwrap();
+    let packaged = read_install(&state, Some(&exe));
+    assert_eq!(packaged.origin.as_deref(), Some("gh"));
+    assert!(
+        request_url("https://u.example/v1", &packaged, "abc").contains("&install=brew&origin=gh&")
+    );
+
+    std::fs::write(
+        state.join(INSTALL_FILE),
+        format!(
+            "channel = \"stable\"\nmethod = \"installer\"\nkey = \"0.7.1\"\norigin = \"docs\"\n\
+             bin = '{}'\n",
+            exe.display()
+        ),
+    )
+    .unwrap();
+    let user = read_install(&state, Some(&exe));
+    assert_eq!(user.origin.as_deref(), Some("docs"));
+    let url = request_url("https://u.example/v1", &user, "abc");
+    assert_eq!(query_keys(&url), ["os", "arch", "install", "origin", "id"]);
+    assert!(
+        url.ends_with("install=installer&origin=docs&id=abc"),
+        "{url}"
+    );
+
+    for method in ["installer", "brew", "apt", "aur", "source"] {
+        let url = request_url(
+            "https://u.example/v1",
+            &install_with_origin(method, Some("docs")),
+            "abc",
+        );
+        assert!(url.contains("&origin=docs&"), "{method}: {url}");
+    }
+}
+
+/// An origin outside the charset is dropped and the rest of the record kept.
+#[test]
+fn update_check_sends_no_origin_when_none_is_recorded() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let exe = tmp.path().join("bin").join("min");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, b"").unwrap();
+    let record = |origin: &str| {
+        format!(
+            "channel = \"stable\"\nmethod = \"installer\"\nkey = \"0.7.1\"\n{origin}bin = '{}'\n",
+            exe.display()
+        )
+    };
+
+    std::fs::write(state.join(INSTALL_FILE), record("")).unwrap();
+    let none = read_install(&state, Some(&exe));
+    assert_eq!(none.method, "installer");
+    assert_eq!(none.origin, None);
+    let url = request_url("https://u.example/v1", &none, "abc");
+    assert_eq!(query_keys(&url), ["os", "arch", "install", "id"]);
+    assert!(!url.contains("origin"), "{url}");
+
+    for bad in [
+        "origin = \"\"\n",
+        "origin = \"a?b=c\"\n",
+        "origin = \"a b\"\n",
+        "origin = \"\\u001b[31m\"\n",
+    ] {
+        std::fs::write(state.join(INSTALL_FILE), record(bad)).unwrap();
+        let install = read_install(&state, Some(&exe));
+        assert_eq!(install.method, "installer", "{bad:?} keeps the record");
+        assert_eq!(install.origin, None, "{bad:?} is dropped");
+        assert!(!request_url("https://u.example/v1", &install, "abc").contains("origin"));
+    }
+    let long = format!("origin = \"{}\"\n", "x".repeat(65));
+    std::fs::write(state.join(INSTALL_FILE), record(&long)).unwrap();
+    assert_eq!(read_install(&state, Some(&exe)).origin, None);
+
+    assert_eq!(
+        Install::source().origin,
+        None,
+        "a source build has no origin"
+    );
+}
+
+#[test]
+fn update_check_has_no_first_check_field() {
+    for origin in [None, Some("docs")] {
+        let url = request_url(
+            "https://u.example/v1",
+            &install_with_origin("installer", origin),
+            "abc",
+        );
+        for key in query_keys(&url) {
+            assert!(
+                ["os", "arch", "install", "origin", "id"].contains(&key.as_str()),
+                "{key} in {url}"
+            );
+        }
+        assert!(!url.to_ascii_lowercase().contains("first"), "{url}");
+    }
+}
+
+#[test]
+fn off_switches_stop_the_update_check() {
+    for (var, value) in [
+        ("MINIMAL_TELEMETRY", "0"),
+        ("DO_NOT_TRACK", "1"),
+        ("CI", "true"),
+    ] {
+        assert_eq!(
+            off_switch(ConfigState::Enabled, env(&[(var, value)])),
+            Some(UpdateDisabledReason::Env(var)),
+            "{var}={value}"
+        );
+    }
+}
+
+/// The `.rs` files under `dir`, recursively.
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Only the update check reads the install record, and inside it only the request URL and the dry
+/// run's printout use the origin.
+fn assert_origin_reaches_only_the_update_check() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let check_dir = src.join("update_check");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    assert!(!files.is_empty());
+    for file in &files {
+        let text = std::fs::read_to_string(file).unwrap();
+        if !file.starts_with(&check_dir) {
+            for reader in ["read_install(", "INSTALL_FILE", "\"install.toml\""] {
+                assert!(
+                    !text.contains(reader),
+                    "{} reads the install record ({reader})",
+                    file.display()
+                );
+            }
+            continue;
+        }
+        let name = file.file_name().unwrap().to_str().unwrap();
+        if name == "tests.rs" {
+            continue;
+        }
+        let uses = text.matches(".origin").count();
+        match name {
+            // the read, the drop of a bad value, and the source build's none
+            "state.rs" => assert!(uses <= 4, "state.rs: {uses}"),
+            // request_url and dry_run_lines, one each
+            "request.rs" => assert_eq!(uses, 2, "request.rs"),
+            _ => assert_eq!(uses, 0, "{name} uses the origin"),
+        }
+    }
+    assert!(
+        super::request::CHILD_MUTE
+            .iter()
+            .all(|(k, v)| !k.contains("ORIGIN") && !v.contains("origin"))
+    );
+}
+
+#[test]
+fn origin_leaves_min_only_in_the_update_check() {
+    assert_origin_reaches_only_the_update_check();
+    let url = request_url(
+        "https://u.example/v1",
+        &install_with_origin("installer", Some("docs")),
+        "abc",
+    );
+    assert!(url.contains("origin=docs"), "{url}");
+}
+
+/// `DO_NOT_TRACK=1` or `CI` stops the one request that carries the origin, also under
+/// `MINIMAL_TELEMETRY=1`.
+#[test]
+fn min_off_switch_keeps_the_origin_under_opt_in() {
+    assert_eq!(
+        off_switch(
+            ConfigState::Enabled,
+            env(&[("MINIMAL_TELEMETRY", "1"), ("DO_NOT_TRACK", "1")])
+        ),
+        Some(UpdateDisabledReason::Env("DO_NOT_TRACK"))
+    );
+    assert_eq!(
+        off_switch(
+            ConfigState::Enabled,
+            env(&[("MINIMAL_TELEMETRY", "1"), ("CI", "true")])
+        ),
+        Some(UpdateDisabledReason::Env("CI"))
+    );
+    assert_origin_reaches_only_the_update_check();
+}
+
+/// The origin item's content, as the closing card, the disclosure and the telemetry page give it.
+const ORIGIN_ITEM: [&str; 3] = [
+    "where the install command was copied from",
+    "(for example, the docs)",
+    "names a page or a file, not a person or a machine.",
+];
+
+#[test]
+fn disclosure_lists_the_origin() {
+    let text = disclosure();
+    assert!(
+        text.contains(
+            "install method, where the install command was copied from (for example, the docs) \
+             and a random install id to update.minimal.dev."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Where the install command was copied from names a page or a file, not a person or \
+             a machine."
+        ),
+        "{text}"
+    );
+    let card = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.sh"),
+    )
+    .unwrap();
+    for part in ORIGIN_ITEM {
+        assert!(text.contains(part), "the disclosure lacks {part:?}");
+        assert!(card.contains(part), "the closing card lacks {part:?}");
+    }
+}
+
+#[test]
+fn dry_run_prints_the_origin() {
+    let install = install_with_origin("installer", Some("docs"));
+    let url = request_url("https://u.example/v1", &install, "abc");
+    let lines = dry_run_lines(&url, None, &install);
+    assert!(lines[0].starts_with("GET ") && lines[0].contains("origin=docs"));
+    assert!(
+        lines.contains(&"where the install command was copied from: docs".to_string()),
+        "{lines:?}"
+    );
+    let off = UpdateDisabledReason::Env("DO_NOT_TRACK");
+    assert!(
+        dry_run_lines(&url, Some(&off), &install)
+            .contains(&"where the install command was copied from: docs".to_string())
+    );
+    let none = install_with_origin("installer", None);
+    let url = request_url("https://u.example/v1", &none, "abc");
+    let lines = dry_run_lines(&url, None, &none);
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("origin") || l.contains("copied"))
+    );
 }

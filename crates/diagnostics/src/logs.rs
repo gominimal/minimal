@@ -6,22 +6,16 @@ use std::time::SystemTime;
 /// The newest `limit` files in `dir` whose names start with `prefix`,
 /// newest first.
 ///
-/// "Newest" is modified-time order, which is rotation-scheme agnostic: it is
-/// correct for date-suffixed rolling names (`app.log.2026-07-15`) and for
-/// logrotate-style numeric shifting (`app.log` live, `app.log.1` the most
-/// recently rotated) alike — filename order is not, since the two schemes
-/// sort in opposite directions. Name order (descending) breaks ties for
-/// determinism. A missing or unreadable `dir` yields an empty list — callers
-/// that need to distinguish "no log dir" from "no matches" check the
-/// directory first.
+/// Newest is by modified time, not filename, because date-suffixed names
+/// (`app.log.2026-07-15`) and numeric shifting (`app.log.1` is the most recently rotated) sort in
+/// opposite directions by name. Name order (descending) breaks ties. A missing or unreadable `dir`
+/// yields an empty list.
 pub async fn newest_rotated(dir: &Path, prefix: &str, limit: usize) -> Vec<PathBuf> {
     newest_matching(dir, limit, |name| name.starts_with(prefix)).await
 }
 
-/// The newest `limit` files in `dir` whose names satisfy `keep`, newest
-/// first — the general form of [`newest_rotated`] for selections that are not
-/// prefix-shaped (crash reports picked out by their `.panic` extension).
-/// Same ordering and same missing-dir behavior.
+/// The newest `limit` files in `dir` whose names satisfy `keep`, newest first.
+/// Ordering and missing-dir behavior are those of [`newest_rotated`].
 pub async fn newest_matching(
     dir: &Path,
     limit: usize,
@@ -32,14 +26,10 @@ pub async fn newest_matching(
         .unwrap_or_default()
 }
 
-/// [`newest_matching`] with the directory read's failure surfaced instead of
-/// folded into an empty list.
+/// [`newest_matching`] that returns the directory read's error instead of an empty list.
 ///
-/// For most callers "no directory" and "nothing matched" are the same
-/// finding, which is why the plain form collapses them. For a caller whose
-/// finding *turns* on the difference the collapse is a lie: a panic-report
-/// directory the OS denied us is not a host that never panicked, and saying
-/// so would rule out the exact cause the reader is looking for.
+/// Use it where "no directory" must not read as "nothing matched", such as a panic-report
+/// directory the OS denied access to.
 pub async fn try_newest_matching(
     dir: &Path,
     limit: usize,
@@ -78,7 +68,6 @@ mod tests {
     async fn newest_first_capped_and_prefix_filtered() {
         let tmp = tempfile::TempDir::new().unwrap();
         for day in 1..=7 {
-            // Older dates get older mtimes, as rotation produces them.
             write_with_mtime(
                 &tmp.path().join(format!("app.log.2026-07-{day:02}")),
                 (8 - day) * 100,
@@ -107,9 +96,6 @@ mod tests {
     #[tokio::test]
     async fn logrotate_style_numeric_suffixes_order_by_recency() {
         let tmp = tempfile::TempDir::new().unwrap();
-        // logrotate-style shift: the live file is newest, `.1` the most
-        // recently rotated, higher suffixes older. Reverse filename order
-        // would return exactly the wrong end of this list.
         write_with_mtime(&tmp.path().join("app.log"), 0);
         write_with_mtime(&tmp.path().join("app.log.1"), 100);
         write_with_mtime(&tmp.path().join("app.log.2"), 200);
@@ -132,9 +118,6 @@ mod tests {
         );
     }
 
-    /// The fallible form is what a caller uses when "could not look" must not
-    /// read as "nothing there": it hands back the errno instead of an empty
-    /// list, and distinguishes an absent directory from an unlistable one.
     #[tokio::test]
     async fn try_form_reports_why_the_directory_could_not_be_read() {
         let missing = try_newest_matching(Path::new("/nonexistent/diag-log-dir"), 5, |_| true)
@@ -142,9 +125,8 @@ mod tests {
             .expect_err("a missing directory is an error, not an empty list");
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
 
-        // A non-directory stands in for the unreadable case: `read_dir` fails
-        // with something other than `NotFound` (here `ENOTDIR`), the shape a
-        // permission-denied system directory has.
+        // A regular file makes `read_dir` fail with `ENOTDIR`, standing in for a directory that
+        // is not readable.
         let tmp = tempfile::TempDir::new().unwrap();
         let not_a_dir = tmp.path().join("regular-file");
         std::fs::write(&not_a_dir, "").unwrap();

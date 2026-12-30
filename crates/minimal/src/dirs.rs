@@ -1,39 +1,19 @@
-//! `minimal dirs` — print the important directories and files a user
-//! might want to inspect when debugging.
+//! `minimal dirs`: prints the directories and files a user may inspect when debugging.
 
 use std::path::PathBuf;
 
 use crate::GlobalArgs;
 use crate::config::resolve_minimal_config_dir;
-#[cfg(feature = "remote-access")]
-use crate::mesh_enrolment_path;
 
-/// Print the important directories and files a user might want to
-/// inspect when debugging. Grouped by role (config / state / cache)
-/// with an "exists?" marker so unused paths don't look identical to
-/// misconfigured ones.
 pub fn cmd_dirs(global: &GlobalArgs) -> Result<(), anyhow::Error> {
     print!("{}", report(global));
     Ok(())
 }
 
-/// The `cmd_dirs` table as a string — also captured verbatim into `min bug`
-/// diagnostic bundles as `host/dirs.txt`.
+/// Also captured verbatim into `min bug` diagnostic bundles as `host/dirs.txt`.
 pub(crate) fn report(global: &GlobalArgs) -> String {
     let dirs = DirsLookup {
         config: resolve_minimal_config_dir(global),
-        #[cfg(feature = "remote-access")]
-        mesh_enrolment: mesh_enrolment_path(global),
-        // `mesh_enrolment_path` follows `--minimal-dir` when set,
-        // so the row groups with State in that case rather than
-        // Config — otherwise a user reading `minimal dirs` would
-        // find the mesh file under the wrong header.
-        #[cfg(feature = "remote-access")]
-        mesh_group: if global.minimal_dir.is_some() {
-            MeshGroup::State
-        } else {
-            MeshGroup::Config
-        },
         state: match &global.minimal_dir {
             Some(dir) => dir.clone(),
             None => paths::minimal_state_dir()
@@ -50,71 +30,16 @@ pub(crate) fn report(global: &GlobalArgs) -> String {
     format_dir_rows(&build_dir_rows(&dirs))
 }
 
-/// Resolved locations `cmd_dirs` prints, materialized once so
-/// [`build_dir_rows`] stays a pure function of its inputs (easy to
-/// snapshot-test without touching env or the filesystem).
 struct DirsLookup {
-    /// `<config>/minimal` — root for `config.toml`, `loadouts/`,
-    /// mTLS certs.
     config: PathBuf,
-    /// The specific path `min mesh join` writes to. Kept separate
-    /// so a `--minimal-dir` override that redirects the mesh file
-    /// (but not the loadouts subsystem) still shows up correctly.
-    #[cfg(feature = "remote-access")]
-    mesh_enrolment: PathBuf,
-    /// Which group heading the mesh row prints under —
-    /// `Config` in the common case, `State` when
-    /// `--minimal-dir` redirected the mesh file to the state tree.
-    #[cfg(feature = "remote-access")]
-    mesh_group: MeshGroup,
-    /// `<state>/minimal` (or the `--minimal-dir` override).
     state: PathBuf,
-    /// `<cache>/minimal`.
     cache: PathBuf,
     /// The backend whose host dir the CLI would connect to, so the SSH
     /// socket row names the right `providers/local-<kind>0` path.
     host_kind: paths::HostKind,
 }
 
-/// Which top-level group the mesh-enrolment row prints under. Values
-/// match the row group labels one-to-one via [`Self::as_row_group`].
-#[cfg(feature = "remote-access")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MeshGroup {
-    Config,
-    State,
-}
-
-#[cfg(feature = "remote-access")]
-impl MeshGroup {
-    /// Group label used in [`DirRow::group`] and printed as the
-    /// column header. Kept as a method (not `Display`) so the mapping
-    /// is grep-friendly and callers can't accidentally pass an
-    /// unrelated `&str`.
-    fn as_row_group(self) -> &'static str {
-        match self {
-            Self::Config => "Config",
-            Self::State => "State",
-        }
-    }
-}
-
-/// Build the `cmd_dirs` row list from a resolved [`DirsLookup`].
-/// Pure function of its input — no env reads, no filesystem stat
-/// calls beyond what [`DirRow::existence_marker`] does at print
-/// time.
 fn build_dir_rows(dirs: &DirsLookup) -> Vec<DirRow> {
-    #[cfg(feature = "remote-access")]
-    let mesh_row = || {
-        (
-            dirs.mesh_group.as_row_group(),
-            "Mesh enrolment",
-            Some(dirs.mesh_enrolment.clone()),
-            None,
-        )
-            .into_row()
-    };
-
     let mut rows = vec![
         ("Config", "Config dir", Some(dirs.config.clone()), None).into_row(),
         (
@@ -132,10 +57,6 @@ fn build_dir_rows(dirs: &DirsLookup) -> Vec<DirRow> {
         )
             .into_row(),
     ];
-    #[cfg(feature = "remote-access")]
-    if dirs.mesh_group == MeshGroup::Config {
-        rows.push(mesh_row());
-    }
     rows.extend([("State", "State dir", Some(dirs.state.clone()), None).into_row()]);
     // The session store lives inside the VM on minvmd-backed hosts, so the
     // host sessions path is never created there; show the in-VM note instead.
@@ -170,13 +91,6 @@ fn build_dir_rows(dirs: &DirsLookup) -> Vec<DirRow> {
         )
             .into_row(),
     ]);
-    #[cfg(feature = "remote-access")]
-    if dirs.mesh_group == MeshGroup::State {
-        // After the SSH-socket row so the mesh file lands at the
-        // tail of the State group — visually adjacent to the state
-        // dir root it lives under.
-        rows.push(mesh_row());
-    }
     rows.extend([
         ("Cache", "Cache dir", Some(dirs.cache.clone()), None).into_row(),
         (
@@ -190,8 +104,6 @@ fn build_dir_rows(dirs: &DirsLookup) -> Vec<DirRow> {
     rows
 }
 
-/// Format the row list produced by [`build_dir_rows`] with per-column
-/// width-alignment and a blank line between groups.
 fn format_dir_rows(rows: &[DirRow]) -> String {
     use std::fmt::Write as _;
 
@@ -239,9 +151,6 @@ fn format_dir_rows(rows: &[DirRow]) -> String {
     out
 }
 
-/// One row emitted by [`cmd_dirs`]. Kept as a struct rather than
-/// a tuple so the group / mark / path / note columns can be widened
-/// independently at print time.
 struct DirRow {
     group: &'static str,
     name: &'static str,
@@ -283,20 +192,10 @@ impl IntoDirRow for (&'static str, &'static str, Option<PathBuf>, Option<String>
 mod tests {
     use super::*;
 
-    /// `build_dir_rows` produces the fixed layout [Config, State × 4,
-    /// Cache × 2] — plus a "Mesh enrolment" row under Config (the
-    /// common case) only when the `remote-access` feature is compiled
-    /// in — each with the right group tag, name, and derived path.
-    /// Guards against a future edit that drops a row or shuffles
-    /// groups without noticing.
     #[test]
     fn build_dir_rows_layout_is_stable() {
         let dirs = DirsLookup {
             config: PathBuf::from("/home/u/.config/minimal"),
-            #[cfg(feature = "remote-access")]
-            mesh_enrolment: PathBuf::from("/home/u/.config/minimal/mesh-enrolment"),
-            #[cfg(feature = "remote-access")]
-            mesh_group: MeshGroup::Config,
             state: PathBuf::from("/home/u/.local/state/minimal"),
             cache: PathBuf::from("/home/u/.cache/minimal"),
             host_kind: paths::HostKind::Minimald,
@@ -307,7 +206,7 @@ mod tests {
             .map(|r| (r.group, r.name, r.path_display()))
             .collect();
         #[allow(unused_mut)]
-        let mut expected = vec![
+        let expected = vec![
             (
                 "Config",
                 "Config dir",
@@ -350,30 +249,13 @@ mod tests {
                 "/home/u/.cache/minimal/built".to_string(),
             ),
         ];
-        // Mesh enrolment prints under Config, right after "Loadouts
-        // dir", only in `remote-access` builds where `min mesh` exists.
-        #[cfg(feature = "remote-access")]
-        expected.insert(
-            3,
-            (
-                "Config",
-                "Mesh enrolment",
-                "/home/u/.config/minimal/mesh-enrolment".to_string(),
-            ),
-        );
         assert_eq!(shape, expected);
     }
 
-    /// The "Daemon logs" row's note names both daemons' rotated files so
-    /// operators know which filenames to look at.
     #[test]
     fn build_dir_rows_daemon_logs_note_names_both_daemons() {
         let dirs = DirsLookup {
             config: PathBuf::from("/c"),
-            #[cfg(feature = "remote-access")]
-            mesh_enrolment: PathBuf::from("/c/mesh-enrolment"),
-            #[cfg(feature = "remote-access")]
-            mesh_group: MeshGroup::Config,
             state: PathBuf::from("/s"),
             cache: PathBuf::from("/x"),
             host_kind: paths::HostKind::Minimald,
@@ -386,17 +268,10 @@ mod tests {
         );
     }
 
-    /// On a minvmd-backed host the session store lives inside the VM, so the
-    /// Sessions row must carry no host path and the in-VM note; the native
-    /// minimald keeps the host sessions path.
     #[test]
     fn build_dir_rows_sessions_row_depends_on_host_kind() {
         let native = DirsLookup {
             config: PathBuf::from("/c"),
-            #[cfg(feature = "remote-access")]
-            mesh_enrolment: PathBuf::from("/c/mesh-enrolment"),
-            #[cfg(feature = "remote-access")]
-            mesh_group: MeshGroup::Config,
             state: PathBuf::from("/s"),
             cache: PathBuf::from("/x"),
             host_kind: paths::HostKind::Minimald,
@@ -410,10 +285,6 @@ mod tests {
 
         let vm = DirsLookup {
             config: PathBuf::from("/c"),
-            #[cfg(feature = "remote-access")]
-            mesh_enrolment: PathBuf::from("/c/mesh-enrolment"),
-            #[cfg(feature = "remote-access")]
-            mesh_group: MeshGroup::Config,
             state: PathBuf::from("/s"),
             cache: PathBuf::from("/x"),
             host_kind: paths::HostKind::Minvmd,
@@ -429,8 +300,6 @@ mod tests {
         );
     }
 
-    /// `DirRow::existence_marker` returns `?` when path is `None`,
-    /// `-` for a resolved-but-missing file, `*` for one that exists.
     #[test]
     fn dir_row_existence_marker_covers_all_three_states() {
         let tmp = tempfile::tempdir().unwrap();
@@ -445,31 +314,5 @@ mod tests {
         assert_eq!(row_present.existence_marker(), '*');
         assert_eq!(row_missing.existence_marker(), '-');
         assert_eq!(row_unresolved.existence_marker(), '?');
-    }
-
-    /// When `--minimal-dir` redirects the mesh file to the state
-    /// tree, the Mesh row must render under the State group so the
-    /// output stays semantically honest. Guards the `mesh_group`
-    /// branching added to `build_dir_rows`.
-    #[cfg(feature = "remote-access")]
-    #[test]
-    fn build_dir_rows_places_mesh_under_state_when_minimal_dir_overrides() {
-        let dirs = DirsLookup {
-            config: PathBuf::from("/c"),
-            mesh_enrolment: PathBuf::from("/override/mesh-enrolment"),
-            mesh_group: MeshGroup::State,
-            state: PathBuf::from("/override"),
-            cache: PathBuf::from("/x"),
-            host_kind: paths::HostKind::Minimald,
-        };
-        let rows = build_dir_rows(&dirs);
-        let mesh = rows.iter().find(|r| r.name == "Mesh enrolment").unwrap();
-        assert_eq!(mesh.group, "State");
-        assert_eq!(mesh.path_display(), "/override/mesh-enrolment");
-
-        // And there must be no "Mesh enrolment" row under Config
-        // (bug: the row was duplicated when we introduced the flag).
-        let mesh_count = rows.iter().filter(|r| r.name == "Mesh enrolment").count();
-        assert_eq!(mesh_count, 1, "mesh row must appear exactly once");
     }
 }

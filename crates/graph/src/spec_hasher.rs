@@ -12,25 +12,6 @@ use std::io::Write;
 type Edges = SmallVec<[Edge; 12]>;
 
 /// The byte-encoding primitives the spec-hash serializer emits through.
-///
-/// This trait is the seam between two concerns that used to be interleaved:
-/// - **traversal** — [`SpecHasher::process`] discovers every referenced spec
-///   and assigns it a stable discovery index (unchanged by this split);
-/// - **encoding** — turning each spec's fields and edges into the bytes fed to
-///   Blake3, which now happens exclusively through this trait.
-///
-/// Isolating encoding behind one trait means a future hash format (the injective
-/// redesign — length-prefixed framing, deps-as-sets) is a *new impl of this
-/// trait*, selected at the call site, rather than edits threaded through the
-/// walk. It also localizes the layer where the known non-injectivity lives
-/// (unframed concatenation, in-band markers).
-///
-/// The method names carry semantic intent that today's [`LegacyEncoder`]
-/// deliberately collapses — a structural `tag` and variable `bytes` are both raw
-/// `write_all` in the legacy scheme — but a framed successor distinguishes (a
-/// tag is fixed; content gets a length prefix). This split is **byte-for-byte
-/// preserving**: the golden hash tests below pin concrete digests and are
-/// unchanged.
 trait SpecEncoder {
     /// A fixed structural marker (e.g. `b"src"`, `b"i"`, `b"-outputs"`).
     fn tag(&mut self, tag: &[u8]);
@@ -38,21 +19,16 @@ trait SpecEncoder {
     fn bytes(&mut self, bytes: &[u8]);
     /// A discovery/traversal index.
     fn index(&mut self, idx: usize);
-    /// A hashed number (`AttrValue::Number`).
     fn number(&mut self, n: f64);
-    /// The build target.
     fn target(&mut self, target: &Target);
-    /// Consume the encoder and produce the digest.
+    /// Ends a variable-length group: one command's argv, a list or a map. The legacy encoding
+    /// writes nothing here, which is why it cannot tell `[[a, b], [c]]` from `[[a], [b, c]]`.
+    fn close(&mut self) {}
     fn finish(self) -> SpecHash;
 }
 
-/// Epoch-0 encoder: byte-for-byte the historical scheme — raw concatenation,
-/// in-band markers, platform-width little-endian indices.
-///
-/// **Do not change its output.** These bytes are the live cache keyspace
-/// (~46k entries, sealed per-commit closures, signed catalogs). A new hash
-/// format is a *sibling* `SpecEncoder` impl chosen at the call site, never an
-/// edit to this one.
+/// Its output must not change: these bytes are the live cache keyspace. Indices are hashed as
+/// platform-width little-endian `usize`.
 struct LegacyEncoder {
     h: Hasher,
 }
@@ -82,6 +58,83 @@ impl SpecEncoder for LegacyEncoder {
     fn finish(self) -> SpecHash {
         SpecHash(self.h.finalize())
     }
+}
+
+/// Frames every call: a one-byte kind, then the length of the content as a u64 LE, then the
+/// content, and writes group ends. No two different sequences of calls give the same bytes.
+struct FramedEncoder {
+    h: Hasher,
+}
+
+impl FramedEncoder {
+    fn new(context: &str) -> Self {
+        Self {
+            h: Hasher::new_derive_key(context),
+        }
+    }
+
+    fn framed(&mut self, kind: u8, content: &[u8]) {
+        self.h.update(&[kind]);
+        self.h.update(&(content.len() as u64).to_le_bytes());
+        self.h.update(content);
+    }
+}
+
+impl SpecEncoder for FramedEncoder {
+    fn tag(&mut self, tag: &[u8]) {
+        self.framed(b't', tag);
+    }
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.framed(b'b', bytes);
+    }
+    fn index(&mut self, idx: usize) {
+        self.framed(b'i', &(idx as u64).to_le_bytes());
+    }
+    fn number(&mut self, n: f64) {
+        self.framed(b'n', &n.to_le_bytes());
+    }
+    fn target(&mut self, target: &Target) {
+        let mut h = Hasher::new();
+        target.hash_to(&mut h);
+        self.framed(b'T', h.finalize().as_bytes());
+    }
+    fn close(&mut self) {
+        self.h.update(b".");
+    }
+    fn finish(self) -> SpecHash {
+        SpecHash(self.h.finalize())
+    }
+}
+
+/// The digest of a build spec's own fields, with every field framed.
+///
+/// It covers what [SpecHasher::hash] encodes for the spec itself (name, commands, build args,
+/// sources and local files, outputs, target, needs) and the names of its runtime dependencies,
+/// with the outputs of a subset. It does not walk the spec's dependencies or include their spec
+/// hashes, so a change to a dependency's recipe leaves it unchanged. An action key pairs it with
+/// the content of what the build box mounts.
+///
+/// `None` when `bsr` or one of its runtime dependencies is not in `graph`.
+pub fn own_spec_digest(graph: &Graph, bsr: &BuildSpecRef) -> Option<blake3::Hash> {
+    let spec = graph.get(bsr)?;
+    let mut enc = FramedEncoder::new("minimal own spec digest v1");
+    build_attrs_hash(spec, &mut enc);
+
+    enc.tag(b"-runtime deps");
+    for dep in spec.runtime_deps.iter() {
+        let (from, outputs) = match dep {
+            RuntimeDep::Build(bsr) => (bsr, None),
+            RuntimeDep::Subset(si) => (&si.from, Some(&si.outputs)),
+        };
+        enc.bytes(graph.get(from)?.name.as_bytes());
+        if let Some(outputs) = outputs {
+            enc.tag(b"ss");
+            outputs.iter().for_each(|o| enc.bytes(o.as_bytes()));
+            enc.close();
+        }
+    }
+    enc.close();
+    Some(enc.finish().0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,11 +168,6 @@ impl<'a> SpecHasher<'a> {
         sh.encode(LegacyEncoder::new())
     }
 
-    /// The encoding pass: walk the specs discovered by [`Self::process`] in
-    /// discovery order, emitting each spec's fields then its edges through
-    /// `enc`. Pure over `self.specs` — contains no traversal. The hash *format*
-    /// is entirely the choice of `enc`; swapping in a different [`SpecEncoder`]
-    /// is the whole surface a future hash epoch touches here.
     fn encode<E: SpecEncoder>(self, mut enc: E) -> SpecHash {
         let SpecHasher { graph, specs, .. } = self;
         for (i, (bsr, edges)) in specs.into_iter().enumerate() {
@@ -158,12 +206,11 @@ impl<'a> SpecHasher<'a> {
         }
         let build = self.graph.get(bsr).unwrap();
 
-        // allocate a spot in the specs array, remember our index
         let idx = SpecIndex(self.specs.len());
         self.specs.push((*bsr, None));
         self.spec_idx.insert(*bsr, idx);
 
-        // recurse in a well-defined order to capture referenced specs.
+        // Recursion order assigns the discovery indices, which are hashed.
         let mut edges = Edges::new();
         for (bsr, subset_info) in build.build_deps.iter().filter_map(|i| match i {
             BuildDep::Build(bsr) => Some((bsr, None)),
@@ -185,15 +232,12 @@ impl<'a> SpecHasher<'a> {
             edges.push(Edge::ReplaceOnCycle(self.process(replace_on_cycle)));
         }
 
-        // update our spot in the specs array with the data
         self.specs[idx.0].1 = Some(edges);
 
         idx
     }
 }
 
-/// Emit a build/runtime edge's optional subset-output list. Factored from the
-/// two byte-identical inline copies the edge encoding used to carry.
 fn encode_subset_info<E: SpecEncoder>(subset_info: Option<&SubsetInfo>, enc: &mut E) {
     if let Some(SubsetInfo(outputs)) = subset_info {
         enc.tag(b"ss");
@@ -297,6 +341,7 @@ fn build_attrs_hash<E: SpecEncoder>(spec: &BuildSpec, enc: &mut E) {
     }
     for cmd in &spec.cmds {
         cmd.iter().for_each(|e| enc.bytes(e.as_bytes()));
+        enc.close();
     }
     if let Some(build_args) = &spec.build_args
         && !build_args.is_empty()
@@ -311,8 +356,8 @@ fn build_attrs_hash<E: SpecEncoder>(spec: &BuildSpec, enc: &mut E) {
     }
 
     enc.tag(b"-inputs");
-    // Build and Subset deps are hashed as edges (by index) in SpecHasher::encode,
-    // not as inline inputs — build_input_hash treats both as `unreachable!()`.
+    // Build and Subset deps are hashed as edges in SpecHasher::encode, and
+    // build_input_hash treats both as `unreachable!()`.
     spec.build_deps
         .iter()
         .filter(|i| !matches!(i, BuildDep::Build(_) | BuildDep::Subset(_)))
@@ -360,6 +405,7 @@ fn build_attrvalue_hash<E: SpecEncoder>(v: &AttrValue, enc: &mut E) {
             if !v.is_empty() {
                 v.iter().for_each(|av| build_attrvalue_hash(av, enc));
             }
+            enc.close();
         }
         AttrValue::Map(m) => {
             enc.tag(b"m");
@@ -369,6 +415,7 @@ fn build_attrvalue_hash<E: SpecEncoder>(v: &AttrValue, enc: &mut E) {
                     build_attrvalue_hash(av, enc);
                 });
             }
+            enc.close();
         }
         AttrValue::EnumVariant(name, v) => {
             enc.tag(b"ev");
@@ -382,7 +429,7 @@ fn build_attrvalue_hash<E: SpecEncoder>(v: &AttrValue, enc: &mut E) {
 pub struct SubsetHasher;
 
 impl SubsetHasher {
-    /// Computs the [SpecHash] of a subset of outputs from the given [BuildSpecRef].
+    /// Computes the [SpecHash] of a subset of outputs from the given [BuildSpecRef].
     pub fn hash_single<'a, S: Into<String>>(
         graph: &'a Graph,
         bsr: &'a BuildSpecRef,
@@ -403,10 +450,12 @@ impl SubsetHasher {
         Self::hash(&subset_spec)
     }
 
-    /// Computs the [SpecHash] of the given [SubsetSpec].
+    /// Computes the [SpecHash] of the given [SubsetSpec].
     pub fn hash(subset_spec: &SubsetSpec) -> SpecHash {
         let mut enc = LegacyEncoder::new();
-        enc.tag(b"subset");
+        // Subset hashes name entries of the local cache only and enter no spec hash. Change this
+        // tag whenever a subset's contents change for the same package, so each is cut again.
+        enc.tag(b"subset, links kept");
         for (spec, sorted_outputs) in subset_spec.iter_components() {
             enc.bytes(spec.as_bytes());
             for output in sorted_outputs {
@@ -421,20 +470,15 @@ impl SubsetHasher {
 
 /// Computes the [SpecHash] for a container.
 ///
-/// A container is a declaration *over* packages rather than a build of its own,
-/// so its hash combines two things: the packages it embeds, hashed **by
-/// content** (their [SpecHash], not their name — an image must change when what
-/// goes into it changes), and every field of the image config it declares.
-///
-/// A package's own [SpecHash] already covers its transitive runtime closure, so
-/// the closure needs no separate walk here.
+/// Packages are hashed by their [SpecHash], not their name, so an image changes when its contents
+/// do. A package's [SpecHash] already covers its runtime closure, so the closure is not walked
+/// here.
 pub struct ContainerHasher;
 
 impl ContainerHasher {
     /// Computes the [SpecHash] of `container` against the packages in `graph`.
     ///
-    /// The [`SpecEncoder`] chosen here is the whole surface a future hash epoch
-    /// touches for containers.
+    /// # Errors
     ///
     /// Returns [`Error::NoSuchPkg`] if a named package is not in the graph.
     pub fn hash(graph: &Graph, container: &Container) -> Result<SpecHash, Error> {
@@ -443,15 +487,12 @@ impl ContainerHasher {
         Ok(enc.finish())
     }
 
-    /// The encoding pass, generic over the encoder for the same reason
-    /// [`SpecHasher::encode`] is: the hash *format* is the encoder's choice.
     fn encode<E: SpecEncoder>(
         graph: &Graph,
         container: &Container,
         enc: &mut E,
     ) -> Result<(), Error> {
-        // Destructured exhaustively on purpose: a field added to Container
-        // fails to compile here rather than silently falling out of the hash.
+        // Exhaustive, so a new Container field fails to compile here instead of going unhashed.
         let Container {
             name,
             packages,
@@ -471,9 +512,7 @@ impl ContainerHasher {
         enc.tag(b"container");
         enc.bytes(name.as_bytes());
 
-        // Packages enter as a set of *content* hashes: an image must change
-        // when what goes into it changes, but not when the same packages are
-        // listed in a different order, or listed twice.
+        // A set of content hashes: order and repeats do not change the image.
         enc.tag(b"-packages");
         let mut package_hashes = Vec::with_capacity(packages.len());
         for pkg in packages {
@@ -506,8 +545,7 @@ impl ContainerHasher {
         enc.tag(b"-env_vars");
         encode_string_map(env_vars, enc);
 
-        // Both become keys of a JSON object in the image config, so both are
-        // sets: `ExposedPorts` keyed `"80/tcp"`, and `Volumes` keyed by path.
+        // Both are keys of a JSON object in the image config, so both are sets.
         enc.tag(b"-exposed_ports");
         encode_string_set(
             exposed_ports
@@ -529,8 +567,8 @@ impl ContainerHasher {
     }
 }
 
-/// An absent optional field carries a marker rather than being skipped:
-/// skipping is what lets "unset" alias "set to the next field's value".
+/// An absent field carries a marker because skipping it would let "unset" alias the next field's
+/// value.
 fn encode_opt_bytes<E: SpecEncoder>(value: Option<&str>, enc: &mut E) {
     match value {
         Some(v) => {
@@ -554,14 +592,8 @@ fn encode_opt_argv<E: SpecEncoder>(argv: Option<&[String]>, enc: &mut E) {
     }
 }
 
-/// Length-prefixed and sorted by key, so the declaration order of a map that
-/// becomes an unordered image-config object does not reach the hash — see
-/// [`ContainerHasher`]. Keys are unique within an [`IndexMap`], so the sort is
-/// total and needs no dedup.
-///
-/// The `k`/`v` markers are the legacy scheme's idiom for maps, matching
-/// `build_attrs_hash`'s `build_args` encoding: without them `{AB: "C"}` and
-/// `{A: "BC"}` are the same bytes.
+/// Sorted by key because the map becomes an unordered image-config object. Keys are unique, so no
+/// dedup is needed. Without the `k`/`v` markers `{AB: "C"}` and `{A: "BC"}` are the same bytes.
 fn encode_string_map<E: SpecEncoder>(map: &IndexMap<String, String>, enc: &mut E) {
     let mut entries: Vec<(&String, &String)> = map.iter().collect();
     entries.sort_unstable_by_key(|(key, _)| *key);
@@ -575,8 +607,7 @@ fn encode_string_map<E: SpecEncoder>(map: &IndexMap<String, String>, enc: &mut E
     }
 }
 
-/// Length-prefixed, sorted, and deduplicated: the collection describes a set in
-/// the image config, so neither order nor a repeat says anything.
+/// Sorted and deduplicated because the collection is a set in the image config.
 fn encode_string_set<E: SpecEncoder, S: AsRef<str> + Ord>(mut values: Vec<S>, enc: &mut E) {
     values.sort_unstable();
     values.dedup();
@@ -610,10 +641,6 @@ mod tests {
 
     #[test]
     fn subset_build_dep_does_not_panic() {
-        // Regression: a BuildDep::Subset in build_deps used to reach
-        // build_input_hash's `Build(_) | Subset(_) => unreachable!()` because
-        // build_attrs_hash's filter only excluded the Build variant. process()
-        // already treats Subset build-deps as edges, so this is a real state.
         use crate::SubsetInput;
         let mut g = Graph::new();
         let b = g.insert_build(BuildSpec {
@@ -630,16 +657,11 @@ mod tests {
             .collect(),
             ..Default::default()
         });
-        // Must not panic.
         let _ = SpecHasher::hash(&g, &a);
     }
 
-    /// Builds the representative spec that `attrs_hash` and `subset_hash`
-    /// pin a golden hash over: a Source build-dep plus one output of each
-    /// kind. Constructed in Rust rather than via Nickel so the hash is
-    /// deterministic across architectures — Nickel stdlib evaluation is
-    /// host-sensitive, which is why the Nickel-backed hash tests still need
-    /// the `arch_hash!` macro.
+    /// Built in Rust rather than Nickel, because Nickel stdlib evaluation differs by host and
+    /// would make the golden hash architecture-dependent.
     fn representative_spec(g: &mut Graph) -> BuildSpecRef {
         use crate::SourceInput;
         g.insert_build(BuildSpec {
@@ -733,7 +755,6 @@ mod tests {
         );
 
         assert_ne!(SpecHasher::hash(&dp, &dp.top_levels[0]), {
-            // Identical except without setting needs
             let layer = Layer::new_for_test(
                 indoc! {
                     "
@@ -846,6 +867,93 @@ mod tests {
         );
     }
 
+    /// A graph with `top`, which builds with `dep` and runs with `rt`. `dep` runs `dep_cmd`.
+    fn top_with_deps(dep_cmd: &str, rt_name: &str) -> (Graph, BuildSpecRef) {
+        let mut g = Graph::new();
+        let dep = g.insert_build(BuildSpec {
+            name: "dep".into(),
+            cmds: vec![vec![dep_cmd.into()]],
+            ..Default::default()
+        });
+        let rt = g.insert_build(BuildSpec {
+            name: rt_name.into(),
+            ..Default::default()
+        });
+        let top = g.insert_build(BuildSpec {
+            name: "top".into(),
+            cmds: vec![vec!["make".into(), "install".into()]],
+            build_deps: [BuildDep::Build(dep)].into_iter().collect(),
+            runtime_deps: [RuntimeDep::Build(rt)].into_iter().collect(),
+            ..Default::default()
+        });
+        (g, top)
+    }
+
+    #[test]
+    fn own_spec_digest_ignores_a_dependency_recipe_change() {
+        let (g1, top1) = top_with_deps("./configure", "rt");
+        let (g2, top2) = top_with_deps("./configure --fast", "rt");
+
+        assert_ne!(SpecHasher::hash(&g1, &top1), SpecHasher::hash(&g2, &top2));
+        assert_eq!(
+            own_spec_digest(&g1, &top1).unwrap(),
+            own_spec_digest(&g2, &top2).unwrap()
+        );
+    }
+
+    #[test]
+    fn own_spec_digest_names_runtime_deps() {
+        let (g1, top1) = top_with_deps("./configure", "rt");
+        let (g2, top2) = top_with_deps("./configure", "other-rt");
+        assert_ne!(
+            own_spec_digest(&g1, &top1).unwrap(),
+            own_spec_digest(&g2, &top2).unwrap()
+        );
+    }
+
+    #[test]
+    fn own_spec_digest_changes_with_the_spec_itself() {
+        let mut g = Graph::new();
+        let a = representative_spec(&mut g);
+        let mut changed = g.get(&a).unwrap().clone();
+        changed.cmds = vec![vec!["something".into(), "else".into()]];
+        let b = g.insert_build(changed);
+        assert_ne!(
+            own_spec_digest(&g, &a).unwrap(),
+            own_spec_digest(&g, &b).unwrap()
+        );
+        // Stable for the same spec.
+        assert_eq!(
+            own_spec_digest(&g, &a).unwrap(),
+            own_spec_digest(&g, &a).unwrap()
+        );
+    }
+
+    #[test]
+    fn own_spec_digest_frames_command_boundaries() {
+        let mut g = Graph::new();
+        let split_after_b = g.insert_build(BuildSpec {
+            name: "x".into(),
+            cmds: vec![vec!["a".into(), "b".into()], vec!["c".into()]],
+            ..Default::default()
+        });
+        let split_after_a = g.insert_build(BuildSpec {
+            name: "x".into(),
+            cmds: vec![vec!["a".into()], vec!["b".into(), "c".into()]],
+            ..Default::default()
+        });
+        let joined = g.insert_build(BuildSpec {
+            name: "x".into(),
+            cmds: vec![vec!["ab".into(), "c".into()]],
+            ..Default::default()
+        });
+        let digests =
+            [split_after_b, split_after_a, joined].map(|s| own_spec_digest(&g, &s).unwrap());
+        assert_ne!(digests[0], digests[1]);
+        assert_ne!(digests[0], digests[2]);
+        assert_ne!(digests[1], digests[2]);
+    }
+
     #[test]
     fn subset_hash() {
         let mut g = Graph::new();
@@ -854,15 +962,11 @@ mod tests {
         // println!("{}", SubsetHasher::hash_single(&g, &a, vec!["uwu_tool", "something"]).0.to_hex());
         assert_eq!(
             SubsetHasher::hash_single(&g, &a, vec!["uwu_tool", "something"]),
-            SpecHash::from_hex("c5c005aebf5871b30387126e5052e48206f19112fb9d2c5127c5303195726780")
+            SpecHash::from_hex("f3a0667023378c8d1bfcd26b000d5ea7dd6ad7f3c41a18398ce62a137a0e6b36")
                 .unwrap(),
         );
     }
 
-    // ── Container hashing ────────────────────────────────────────────────────
-
-    /// A graph with two packages plus a container that embeds both, with every
-    /// image-config field set — the shape the golden hash below pins.
     fn container_fixture() -> (Graph, Container) {
         use decode::{ExposedPort, ExposedPortProto};
 
@@ -908,8 +1012,6 @@ mod tests {
         (g, container)
     }
 
-    /// Golden hash. Built in Rust rather than Nickel, so it is stable across
-    /// architectures — see [`representative_spec`].
     #[test]
     fn container_hash() {
         let (g, c) = container_fixture();
@@ -922,9 +1024,6 @@ mod tests {
         );
     }
 
-    /// The point of hashing packages by [SpecHash] rather than by name: an
-    /// image must change when what goes into it changes, even though the
-    /// container declaration is untouched.
     #[test]
     fn container_hash_tracks_package_contents() {
         let (g, c) = container_fixture();
@@ -938,7 +1037,6 @@ mod tests {
         });
         g2.insert_build(BuildSpec {
             name: "nginx".into(),
-            // The one difference: nginx builds with a different command.
             cmds: vec![vec!["configure".into(), "--with-http_v3_module".into()]],
             ..Default::default()
         });
@@ -950,9 +1048,6 @@ mod tests {
         );
     }
 
-    /// The `k`/`v` markers and the list-length prefixes earn their keep: without
-    /// them the legacy scheme's raw concatenation hashes both of these pairs
-    /// identically.
     #[test]
     fn container_hash_separates_string_boundaries() {
         let (g, base) = container_fixture();
@@ -971,7 +1066,6 @@ mod tests {
             "key/value boundary must be part of the hash"
         );
 
-        // Same property across a list's element boundaries.
         let split = Container {
             volumes: vec!["/a".into(), "/b".into()],
             ..base.clone()
@@ -987,13 +1081,8 @@ mod tests {
         );
     }
 
-    /// What the `k`/`v` markers do *not* fix, pinned so the state of play is
-    /// visible rather than folklore: they are in-band, so content containing a
-    /// marker still aliases. `Av` + `B` and `A` + `vB` both encode to `kAvvB`.
-    ///
-    /// This is inherited from the legacy scheme, not specific to containers.
-    /// **Flip this to `assert_ne!` when the injective encoder lands** — it is
-    /// the executable form of that migration's success criterion.
+    /// The markers are in-band, so `Av` + `B` and `A` + `vB` both encode to `kAvvB`. Flip this to
+    /// `assert_ne!` when the encoding gains framing.
     #[test]
     fn container_hash_marker_aliasing_is_a_known_legacy_gap() {
         let (g, base) = container_fixture();
@@ -1014,8 +1103,6 @@ mod tests {
         );
     }
 
-    /// An unset field must not hash like a set-but-empty one — the reason
-    /// optional fields carry a present/absent marker instead of being skipped.
     #[test]
     fn container_hash_distinguishes_absent_from_empty() {
         let (g, base) = container_fixture();
@@ -1036,9 +1123,6 @@ mod tests {
         );
     }
 
-    /// Collections that become unordered image-config objects are hashed as
-    /// sets: reordering a declaration describes the same image and must reach
-    /// the same cache entry.
     #[test]
     fn container_hash_ignores_collection_order() {
         use decode::{ExposedPort, ExposedPortProto};
@@ -1066,7 +1150,6 @@ mod tests {
             "packages and ports are sets, not sequences"
         );
 
-        // Maps, over more than one entry so the order can actually differ.
         let pairs = [
             ("A".to_string(), "1".to_string()),
             ("B".to_string(), "2".to_string()),
@@ -1090,7 +1173,6 @@ mod tests {
             "env_vars, labels and config are unordered in an image config"
         );
 
-        // But argv order is argv's whole meaning.
         let flipped_argv = Container {
             cmd: Some(vec!["/etc/nginx/nginx.conf".into(), "-c".into()]),
             ..base
@@ -1102,8 +1184,6 @@ mod tests {
         );
     }
 
-    /// Naming a package twice adds nothing to an image, so it must not change
-    /// the hash — the set is deduplicated, not merely sorted.
     #[test]
     fn container_hash_ignores_duplicate_set_entries() {
         let (g, base) = container_fixture();
@@ -1117,8 +1197,6 @@ mod tests {
         assert_eq!(baseline, ContainerHasher::hash(&g, &with_repeats).unwrap());
     }
 
-    /// Sorting must not blur *which* values are present: a set that ignores
-    /// order still distinguishes contents.
     #[test]
     fn container_hash_tracks_set_membership() {
         let (g, base) = container_fixture();
@@ -1143,8 +1221,8 @@ mod tests {
         assert_ne!(baseline, ContainerHasher::hash(&g, &extra_env).unwrap());
     }
 
-    /// A graph decoded off the wire carries whatever containers the peer sent,
-    /// with no package validation — so this is an error, not a panic.
+    /// A container decoded off the wire is not validated, so an unknown package is an error, not a
+    /// panic.
     #[test]
     fn container_hash_rejects_unknown_package() {
         let (g, base) = container_fixture();
@@ -1160,10 +1238,6 @@ mod tests {
         );
     }
 
-    /// The leading `container` tag keeps the keyspace disjoint from the build
-    /// specs' (which open with a discovery index) and subsets' (`subset`): a
-    /// container whose only content is one package must not hash like that
-    /// package.
     #[test]
     fn container_hash_does_not_alias_spec_hash() {
         let mut g = Graph::new();

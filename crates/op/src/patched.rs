@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use anyhow::anyhow;
 use graph::{BuildSpecRef, Transitives};
 use lcache::{CacheErr, EntryMeta, MetaInner, PendingDir};
@@ -7,9 +5,8 @@ use rcache::RemoteCache;
 
 use crate::{Error, Options, Runnable, SpecBuild};
 
-/// The return value of a successful patched build. Its outputs finalize under
-/// the spec's [`common::SpecHash::patched_slot`], never under its spec hash,
-/// so a lookup by spec hash never returns them. A later patched build finds
+/// The outputs of a successful patched build, finalized under the spec's
+/// [`common::SpecHash::patched_slot`] and never under its spec hash. A later patched build finds
 /// them by name.
 pub struct PatchedBuildResult {
     pub outputs: PendingDir,
@@ -17,29 +14,19 @@ pub struct PatchedBuildResult {
     pub meta: EntryMeta,
 }
 
-/// Builds a spec, resolving each dependency to its most recent cached build by
-/// name, falling back to its exact spec-hash entry. Every dependency that has
-/// neither is reported together in one error.
-///
-/// This breaks the normal caching model but is useful for development workflows
-/// where you want to test a build against locally-modified dependencies.
+/// Builds a spec against the most recent cached build of each dependency by name, falling back
+/// to its spec-hash entry. Dependencies with neither are reported together in one error.
 pub struct PatchedBuild<'a, SF: crate::SourceFetcher> {
-    /// The spec to be built.
     pub spec: &'a BuildSpecRef,
-    /// A fetcher which can be used to fetch sources.
     pub remote_fetcher: &'a SF,
 
-    /// Optional async writer that receives a copy of the sandbox's stdout stream.
     pub stdout_writer: Option<Box<dyn tokio::io::AsyncWrite + Unpin + Send + Sync>>,
-    /// Optional async writer that receives a copy of the sandbox's stderr stream.
     pub stderr_writer: Option<Box<dyn tokio::io::AsyncWrite + Unpin + Send + Sync>>,
 
     /// The remote cache to consult before reporting a dependency missing.
     /// When `None`, dependency resolution stays purely local.
     pub remote_cache: Option<&'a RemoteCache<common::fetchers::AnyBackend>>,
 
-    /// The build box this build runs in, if it runs for a box (NET-155). A
-    /// patched build always follows its requester's rules (NET-169).
     pub build_box: Option<crate::BuildBox>,
 }
 
@@ -49,8 +36,7 @@ impl<'a, SF: crate::SourceFetcher> Runnable for PatchedBuild<'a, SF> {
     async fn run<'b>(&mut self, opts: &Options<'b>) -> Result<Self::Result, Error> {
         let build = opts.graph.get(self.spec).unwrap();
 
-        // Select dependencies by name to be used in the build.
-        let mut dependencies = BTreeSet::new();
+        let mut dependencies = Vec::new();
         let transitives = Transitives::new(opts.graph, self.spec, true);
         let build_deps: Vec<_> = transitives
             .transitive_runtime_deps
@@ -70,11 +56,8 @@ impl<'a, SF: crate::SourceFetcher> Runnable for PatchedBuild<'a, SF> {
                         Ok(entry) => entry,
                         Err(by_hash) => {
                             warn_unless_not_found(&dep_build.name, "by spec hash", &by_hash);
-                            // A patched build exists to pick up locally-modified
-                            // dependencies, so a local build (by name, then by
-                            // spec hash) always wins. Only a dependency absent
-                            // in both local caches falls through to the remote
-                            // cache; a dependency absent everywhere is reported.
+                            // A local build (by name, then by spec hash) wins over the remote
+                            // cache.
                             match self.remote_cache {
                                 Some(remote_cache) => {
                                     let spec_hash = opts.graph.spec_hash(bsr);
@@ -84,15 +67,12 @@ impl<'a, SF: crate::SourceFetcher> Runnable for PatchedBuild<'a, SF> {
                                     {
                                         Ok(fetched) => fetched,
                                         Err(rcache::Error::NotFound { .. }) => {
-                                            // A plain miss: the dependency is
-                                            // reported in the final error.
                                             missing.push(dep_build.name.clone());
                                             continue;
                                         }
                                         Err(e) => {
-                                            // A real failure (fetch, hash mismatch,
-                                            // IO) is not an absence; report it as a
-                                            // fetch failure, not as "could not find".
+                                            // A real failure is not an absence, so it is reported
+                                            // as a fetch failure.
                                             tracing::warn!(
                                                 dep = %dep_build.name,
                                                 error = %e,
@@ -122,7 +102,12 @@ impl<'a, SF: crate::SourceFetcher> Runnable for PatchedBuild<'a, SF> {
                     }
                 }
             };
-            dependencies.insert(cache_dir.path().to_path_buf());
+            // The layer is named for the declared dependency, so the link order is the same
+            // whichever entry stood in for it.
+            dependencies.push((
+                crate::layer_name(opts.graph, bsr, None, &opts.graph.spec_hash(bsr)),
+                cache_dir.path().to_path_buf(),
+            ));
         }
 
         let mut problems = Vec::new();
@@ -156,6 +141,7 @@ impl<'a, SF: crate::SourceFetcher> Runnable for PatchedBuild<'a, SF> {
             build_box: self.build_box.clone(),
             patched: true,
             needs_decide: false,
+            action_key_layers: None,
         }
         .run(opts)
         .await?;
@@ -175,8 +161,6 @@ impl<'a, SF: crate::SourceFetcher> Runnable for PatchedBuild<'a, SF> {
     }
 }
 
-/// Logs a dependency lookup failure that is not a plain cache miss, so an IO
-/// error or a corrupt cache is not mistaken for an unbuilt dependency.
 fn warn_unless_not_found(name: &str, lookup: &str, err: &CacheErr) {
     if !matches!(err, CacheErr::NotFound) {
         tracing::warn!(dep = name, lookup, error = ?err, "patched-build dependency lookup failed");
@@ -195,8 +179,6 @@ mod tests {
     use rcache::{INDEX_FILENAME, IndexFile, IndexSource, RemoteCache};
     use tempfile::TempDir;
 
-    /// A [`SourceFetcher`] that must never be called: the paths exercised here
-    /// short-circuit before any source is fetched.
     #[derive(Debug)]
     struct UnusedFetcher;
 
@@ -241,9 +223,8 @@ mod tests {
         }
     }
 
-    /// Fakes a completed build of `package` whose cache entry is recorded
-    /// under `meta_name` rather than the package's own name, so a by-name
-    /// lookup for `package` misses while its spec-hash entry still exists.
+    /// Records the cache entry under `meta_name`, so a by-name lookup for `package` misses while
+    /// its spec-hash entry exists.
     fn fake_build(cache: &Cache<LocalDir>, graph: &Graph, package: &str, meta_name: &str) {
         let hash = graph.spec_hash(graph.by_name(package).expect("package in graph"));
         let pending = cache.write_dir(&hash).expect("write cache dir");
@@ -256,9 +237,8 @@ mod tests {
             .expect("finalize cache entry");
     }
 
-    /// Serializes a one-file payload as a compressed artifact and returns the
-    /// index wire bytes mapping every one of `spec_hashes ->` it, plus the
-    /// artifact's sha256 and bytes.
+    /// Returns the index wire bytes mapping every one of `spec_hashes` to a one-file artifact, plus
+    /// the artifact's sha256 and bytes.
     fn remote_artifact(spec_hashes: &[SpecHash]) -> (Vec<u8>, [u8; 32], Vec<u8>) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("remote.txt"), b"from remote cache").unwrap();
@@ -274,9 +254,8 @@ mod tests {
         (index_bytes, sha256, artifact)
     }
 
-    /// A throwaway HTTP/1.1 server resolving `GET /<path>` against `objects`;
-    /// every other path 404s. Returns a base URL ending in `/`, so
-    /// [`RemoteCache::new_any_https`] joins object names against it correctly.
+    /// Serves `GET /<path>` from `objects` and 404s every other path. Returns a base URL ending in
+    /// `/`, which [`RemoteCache::new_any_https`] needs to join object names.
     fn serve_objects(objects: Vec<(String, Vec<u8>)>) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -306,8 +285,6 @@ mod tests {
         format!("http://{addr}/")
     }
 
-    /// Builds a [`RemoteCache`] over a local server that serves an artifact
-    /// for each of `spec_hashes` and nothing else.
     async fn remote_cache_for(
         spec_hashes: &[SpecHash],
     ) -> RemoteCache<common::fetchers::AnyBackend> {
@@ -323,16 +300,12 @@ mod tests {
             .with_fetch_retries(0)
     }
 
-    /// A dependency with no local build but a remote-cache entry is resolved
-    /// from the remote cache and not reported missing.
     #[tokio::test]
     async fn resolves_dependency_from_remote_cache_on_local_miss() {
         let tmp = TempDir::new().unwrap();
         let cache = Cache::at_dir(tmp.path()).unwrap();
         let dg = graph_from(THREE_DEPS);
 
-        // dep-a resolves by name; dep-b is absent locally but lives in the
-        // remote cache; dep-c is absent everywhere.
         fake_build(&cache, &dg, "dep-a", "dep-a");
 
         let bsr = *dg.by_name("top").unwrap();
@@ -368,8 +341,6 @@ mod tests {
             "the error must say how to recover, got: {msg}"
         );
 
-        // dep-b was materialized from the remote cache and finalized into the
-        // local cache as a fetched entry.
         let entry = cache
             .read_dir(&dep_b_hash)
             .expect("dep-b is in the local cache");
@@ -378,15 +349,12 @@ mod tests {
         assert!(meta.fetched, "dep-b must be recorded as fetched");
     }
 
-    /// A local build, by name or by spec hash, wins over a remote-cache entry
-    /// for the same dependency: the remote cache is never consulted.
     #[tokio::test]
     async fn local_build_wins_over_remote_cache() {
         let tmp = TempDir::new().unwrap();
         let cache = Cache::at_dir(tmp.path()).unwrap();
         let dg = graph_from(THREE_DEPS);
 
-        // dep-a and dep-c resolve by name; dep-b only by spec hash.
         fake_build(&cache, &dg, "dep-a", "dep-a");
         fake_build(&cache, &dg, "dep-b", "some-other-name");
         fake_build(&cache, &dg, "dep-c", "dep-c");
@@ -395,7 +363,6 @@ mod tests {
             .iter()
             .map(|n| dg.spec_hash(dg.by_name(n).unwrap()))
             .collect();
-        // The remote cache serves all three dependencies too.
         let remote_cache = remote_cache_for(&hashes).await;
 
         let bsr = *dg.by_name("top").unwrap();
@@ -430,9 +397,6 @@ mod tests {
         }
     }
 
-    /// A patched build's output finalizes under the spec's patched slot: a
-    /// lookup by the spec hash finds nothing, and the next patched build
-    /// finds it by name.
     #[tokio::test]
     async fn a_patched_output_stays_out_of_its_spec_hash_slot() {
         let tmp = TempDir::new().unwrap();
@@ -477,9 +441,6 @@ mod tests {
         );
     }
 
-    /// A normal build after a patched build of the same spec hash does not
-    /// use the patched output: its slot stays empty until the normal build
-    /// writes it, and the patched output stays where it was.
     #[tokio::test]
     async fn a_normal_build_after_a_patched_build_does_not_use_its_output() {
         let tmp = TempDir::new().unwrap();
@@ -520,6 +481,7 @@ mod tests {
             build_box: None,
             patched: false,
             needs_decide: false,
+            action_key_layers: None,
         }
         .run(&opts)
         .await
@@ -541,10 +503,6 @@ mod tests {
         assert!(patched.path().join("patched").exists());
     }
 
-    /// A dependency the remote index lists but whose artifact cannot be
-    /// fetched is reported as a fetch failure, not as absent. The failure
-    /// here is a corrupt artifact (its hash does not match the index); a
-    /// gone one is a miss, see the next test.
     #[tokio::test]
     async fn reports_remote_fetch_failure_distinctly_from_a_miss() {
         let tmp = TempDir::new().unwrap();
@@ -554,7 +512,6 @@ mod tests {
         fake_build(&cache, &dg, "dep-a", "dep-a");
         fake_build(&cache, &dg, "dep-c", "dep-c");
 
-        // The index lists dep-b, but its artifact is not what the index says.
         let dep_b_hash = dg.spec_hash(dg.by_name("dep-b").unwrap());
         let (index_bytes, sha256, _) = remote_artifact(std::slice::from_ref(&dep_b_hash));
         let base = serve_objects(vec![
@@ -599,10 +556,6 @@ mod tests {
         );
     }
 
-    /// A dependency the remote index lists but whose artifact object is gone
-    /// (inbox#535: a snapshot index outlives the store's retention) is a
-    /// miss, reported as "could not find" like any other, not as a fetch
-    /// failure.
     #[tokio::test]
     async fn a_dangling_index_hit_is_reported_as_a_miss() {
         let tmp = TempDir::new().unwrap();
@@ -612,7 +565,6 @@ mod tests {
         fake_build(&cache, &dg, "dep-a", "dep-a");
         fake_build(&cache, &dg, "dep-c", "dep-c");
 
-        // The index lists dep-b, but its artifact 404s.
         let dep_b_hash = dg.spec_hash(dg.by_name("dep-b").unwrap());
         let (index_bytes, _, _) = remote_artifact(std::slice::from_ref(&dep_b_hash));
         let base = serve_objects(vec![(INDEX_FILENAME.to_string(), index_bytes)]);
@@ -655,8 +607,6 @@ mod tests {
         );
     }
 
-    /// A remote cache with no entry for a locally-missing dependency still
-    /// reports it missing.
     #[tokio::test]
     async fn reports_missing_when_remote_cache_lacks_dependency() {
         let tmp = TempDir::new().unwrap();
@@ -666,8 +616,6 @@ mod tests {
         fake_build(&cache, &dg, "dep-a", "dep-a");
 
         let bsr = *dg.by_name("top").unwrap();
-        // Serve an index for an unrelated hash, so the remote cache has no
-        // entry for dep-b or dep-c.
         let remote_cache = remote_cache_for(&[SpecHash::from_bytes([0xEE; 32])]).await;
 
         let fetcher = UnusedFetcher;
@@ -705,8 +653,6 @@ mod tests {
         );
     }
 
-    /// A top-level pure collection with three runtime dependencies, so
-    /// dependency resolution runs without any sandbox build work.
     const THREE_DEPS: &str = indoc! {r#"
         let {BuildSpec, ..} = import "minimal.ncl" in
         let dep_a = { name = "dep-a", build_deps = [], cmd = "" } | BuildSpec in
@@ -720,16 +666,12 @@ mod tests {
         } | BuildSpec
     "#};
 
-    /// A dependency with no by-name build but a spec-hash entry is still used,
-    /// and every dependency that has no local build at all is reported in one
-    /// error rather than one per attempt.
     #[test]
     fn reports_every_missing_dependency_and_uses_spec_hash_fallback() {
         let tmp = TempDir::new().unwrap();
         let cache = Cache::at_dir(tmp.path()).unwrap();
         let dg = graph_from(THREE_DEPS);
 
-        // dep-a resolves by name; dep-b only by spec hash; dep-c is absent.
         fake_build(&cache, &dg, "dep-a", "dep-a");
         fake_build(&cache, &dg, "dep-b", "some-other-name");
 
@@ -763,15 +705,12 @@ mod tests {
         );
     }
 
-    /// Several missing dependencies are collected into one error rather than
-    /// the first miss aborting the lookup.
     #[test]
     fn reports_several_missing_dependencies_in_one_error() {
         let tmp = TempDir::new().unwrap();
         let cache = Cache::at_dir(tmp.path()).unwrap();
         let dg = graph_from(THREE_DEPS);
 
-        // Only dep-a is built; dep-b and dep-c are both absent.
         fake_build(&cache, &dg, "dep-a", "dep-a");
 
         let bsr = *dg.by_name("top").unwrap();
@@ -806,8 +745,6 @@ mod tests {
         );
     }
 
-    /// When every dependency resolves — some by name, some only by spec hash —
-    /// the build proceeds.
     #[test]
     fn resolves_dependencies_by_name_or_spec_hash() {
         let tmp = TempDir::new().unwrap();
@@ -832,7 +769,6 @@ mod tests {
         let result =
             futures::executor::block_on(pb.run(&opts)).expect("all dependencies are resolvable");
 
-        // `top` is a pure collection, so no build work is performed.
         assert_eq!(result.build_ms, 0);
     }
 }

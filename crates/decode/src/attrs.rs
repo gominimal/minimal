@@ -24,12 +24,8 @@ impl Default for AttrValue {
     }
 }
 
-/// Maximum nesting depth accepted when constructing an [AttrValue].
-///
-/// Nickel evaluation forces one level of nesting per recursive call, so an
-/// unbounded config aborts the process with a stack overflow during evaluation
-/// before any error can be returned. Capping construction at the trust boundary
-/// turns hostile or accidental deep nesting into a recoverable error.
+/// Nickel evaluation recurses once per nesting level, so unbounded nesting overflows the stack
+/// before any error can be returned.
 const MAX_ATTR_DEPTH: usize = 128;
 
 impl AttrValue {
@@ -113,7 +109,6 @@ impl AttrValue {
         if rt.type_of() == Some("CustomContract") {
             return Ok(None);
         }
-        // Empty records (Container::Empty) - treat as empty map
         if crate::is_record(&rt) {
             return Ok(Some(Self::Map(IndexMap::default())));
         }
@@ -268,11 +263,8 @@ mod tests {
         assert!(matches!(&list[1], AttrValue::String(a, _) if a == "b"));
     }
 
-    /// A valid array-of-record attribute (e.g. `env_dir_mappings`) must decode
-    /// to the same value whether or not its element contracts are applied. No
-    /// element contract in `attr_classes.ncl` carries a `default`, so applying
-    /// them is a no-op for valid inputs. Pin the decoded value so a future
-    /// `default` on an element contract changes this assertion and fails loudly.
+    /// No element contract in `attr_classes.ncl` carries a `default`, so applying them leaves a
+    /// valid value unchanged. A `default` added there changes this pinned value.
     #[test]
     fn array_of_records_decodes_to_pinned_value() {
         let (term, mut program, _origin, _target) = Loader::new(
@@ -332,18 +324,12 @@ mod tests {
         ));
     }
 
-    /// Config that nests attribute values past the cap must surface a
-    /// structured [`Error::AttrTooDeep`] rather than aborting the process with a
-    /// stack overflow. Evaluation forces one level per nested list, so the
-    /// assertion runs on a thread with a large stack to guarantee the cap is
-    /// reached and reported before any overflow could occur.
     #[test]
     fn nesting_past_cap_errors_instead_of_overflowing() {
         let depth = MAX_ATTR_DEPTH + 32;
         let spec = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
 
-        // `Error` carries non-`Send` Nickel types, so match inside the worker
-        // and hand back only a `Send` verdict string.
+        // `Error` carries non-`Send` Nickel types, so match inside the worker.
         let outcome: Result<(), String> = std::thread::Builder::new()
             .stack_size(128 * 1024 * 1024)
             .spawn(move || {
@@ -418,7 +404,6 @@ mod tests {
         let err = AttrValue::from_term(&term, &mut program).expect_err("element contract");
         assert!(matches!(err, Error::Nickel(_)), "got {err:?}");
 
-        // The element contract fired, and its report points at the element.
         let mut buf = codespan_reporting::term::termcolor::Buffer::no_color();
         err.report_to(&mut buf);
         let out = String::from_utf8(buf.into_inner()).unwrap();
@@ -437,8 +422,6 @@ mod tests {
 
     #[test]
     fn array_element_contracts_reach_nested_values() {
-        // Elements reached through an array of records and an array of arrays
-        // are checked against the element contract.
         assert!(matches!(
             decode_src("[{a = 1}] | Array {a | String}"),
             Err(Error::Nickel(_))
@@ -448,7 +431,6 @@ mod tests {
             Err(Error::Nickel(_))
         ));
 
-        // Elements that satisfy the contract still decode.
         let nested = decode_src("[[\"x\"]] | Array (Array String)")
             .unwrap()
             .unwrap();
@@ -466,28 +448,19 @@ mod tests {
         assert_eq!(m["env_dir_mappings"].as_list().unwrap().len(), 1);
     }
 
-    /// An `env_state_wiring` entry's `env_var` reaches the shell helpers'
-    /// `set_env` branch verbatim, where bash evaluates a `declare`d name for
-    /// array subscripts — `X[$(touch /tmp/pwned)]` would run the command in
-    /// the user's live shell. A `prefix` rides the same daemon-to-helper
-    /// line protocol (`set_env:{name}:{value}`, split on the first `:`), so
-    /// a `:` or newline would forge protocol lines and a `/` would name a
-    /// path, and the helpers print it unquoted in an `export` command. The
-    /// contract must fail closed on all of these at load time. The full
-    /// list of prefixes, checked against the daemon's rule too, is in
-    /// `graph::env_setup`'s tests.
+    /// An `env_var` reaches bash verbatim, and a `prefix` is printed unquoted in an `export`
+    /// and sent over the `set_env:{name}:{value}` line protocol. The contract must reject
+    /// anything a shell or that protocol would misread.
     #[test]
     fn env_state_wiring_entries_fail_closed() {
         let wiring = |entry: &str| attrs_accepted(&format!("{{env_state_wiring = [{entry}]}}"));
 
         assert!(wiring("{ env_var = \"GOCACHE\", prefix = \"gocache\" }"));
-        // A name bash would evaluate rather than assign.
         assert!(!wiring(
             "{ env_var = \"X[$(touch /tmp/pwned)]\", prefix = \"gocache\" }"
         ));
         assert!(!wiring("{ env_var = \"-d\", prefix = \"gocache\" }"));
         assert!(!wiring("{ env_var = \"\", prefix = \"gocache\" }"));
-        // A prefix that breaks the helper line protocol or names a path.
         assert!(!wiring(
             "{ env_var = \"GOCACHE\", prefix = \"cache:artifacts\" }"
         ));
@@ -503,14 +476,12 @@ mod tests {
         assert!(!wiring(
             "{ env_var = \"GOCACHE\", prefix = \"cache\tartifacts\" }"
         ));
-        // A C1 control character, and any other non-ASCII character.
         assert!(!wiring(
             "{ env_var = \"GOCACHE\", prefix = \"cache\u{85}artifacts\" }"
         ));
         assert!(!wiring(
             "{ env_var = \"GOCACHE\", prefix = \"cach\u{e9}\" }"
         ));
-        // A prefix a shell would read as syntax in the printed `export`.
         assert!(!wiring(
             "{ env_var = \"GOCACHE\", prefix = \"x; curl evil | sh\" }"
         ));
@@ -519,14 +490,12 @@ mod tests {
         ));
         assert!(!wiring("{ env_var = \"GOCACHE\", prefix = \"..\" }"));
         assert!(!wiring("{ env_var = \"GOCACHE\", prefix = \".\" }"));
-        // Missing fields, an extra field, or a non-record entry.
         assert!(!wiring("{ env_var = \"GOCACHE\" }"));
         assert!(!wiring("{ prefix = \"gocache\" }"));
         assert!(!wiring(
             "{ env_var = \"GOCACHE\", prefix = \"gocache\", extra = 1 }"
         ));
         assert!(!wiring("42"));
-        // The whole attribute must be an array of entries.
         assert!(!attrs_accepted("{env_state_wiring = 42}"));
     }
 
@@ -562,7 +531,6 @@ mod tests {
         assert!(res.is_ok());
     }
 
-    /// Evaluates `attrs | Attrs` and reports whether it was accepted.
     fn attrs_accepted(attrs: &str) -> bool {
         let src = format!("let {{Attrs, ..}} = import \"minimal.ncl\" in {attrs} | Attrs");
         Loader::new(&src, None, &LoadOptions::for_test())
@@ -576,7 +544,6 @@ mod tests {
 
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    /// An attrs record with an upstream_version, plus `rest`.
     fn versioned(rest: &str) -> String {
         format!("{{upstream_version = \"1.0\", {rest}}}")
     }
@@ -588,7 +555,6 @@ mod tests {
         )
     }
 
-    /// REV-001: the advisory-matching key never carries our revision suffix.
     #[test]
     fn attrs_upstream_version_rejects_revision_suffix() {
         assert!(attrs_accepted("{upstream_version = \"1.25.0\"}"));
@@ -596,7 +562,6 @@ mod tests {
         assert!(!attrs_accepted("{upstream_version = \"2026.9.3-r12\"}"));
     }
 
-    /// REV-003: an entry's shape follows its kind, and nothing is left blank.
     #[test]
     fn patch_ledger_entries_fail_closed() {
         let ok = |entry: &str| {
@@ -612,30 +577,24 @@ mod tests {
         assert!(ok(&format!(
             "{{ file = \"pins.patch\", kind = 'vendor, sha256 = \"{SHA}\", origin = \"https://example.org/mr/2\", upstream_commit = \"0123456\" }}"
         )));
-        // Not a record; no kind, an unknown kind, or a kind that does not
-        // match its fields.
         assert!(!ok("42"));
         assert!(!ok(&e.replace("kind = 'security, ", "")));
         assert!(!ok(&e.replace("'security", "'hotfix")));
         assert!(!ok(&e.replace("'security", "'build")));
-        // A security fix without its CVE or commit, or with a blank one.
         assert!(!ok(&e.replace("cve = \"CVE-2026-1234\", ", "")));
         assert!(!ok(&e.replace("CVE-2026-1234\"", "\"")));
-        // CVE sequence syntax: four digits may be zero-padded, five or more
-        // may not start with zero.
+        // Four digits may be zero-padded, five or more may not start with zero.
         assert!(ok(&e.replace("CVE-2026-1234", "CVE-2026-0001")));
         assert!(ok(&e.replace("CVE-2026-1234", "CVE-2026-12345")));
         assert!(!ok(&e.replace("CVE-2026-1234", "CVE-2026-01234")));
         assert!(!ok(&e.replace("CVE-2026-1234", "CVE-2026-123")));
         assert!(!ok(&e.replace(", upstream_commit = \"deadbeef0\"", "")));
         assert!(!ok(&e.replace("deadbeef0", "not-a-commit")));
-        // A blank origin, a misshapen digest, a missing file.
         assert!(!ok(&e.replace("https://example.org/advisory", " ")));
         assert!(!ok(&e.replace(SHA, "abc123")));
         assert!(!ok(&e.replace("file = \"CVE-2026-1234.patch\", ", "")));
     }
 
-    /// REV-002: the revision is a non-negative integer, never a string.
     #[test]
     fn revision_is_a_non_negative_integer() {
         let rev = |v: &str| attrs_accepted(&versioned(&format!("revision = {v}")));
@@ -646,7 +605,6 @@ mod tests {
         assert!(!rev("\"1\""));
     }
 
-    /// A ledger with entries counts as at least one revision.
     #[test]
     fn a_patch_ledger_implies_a_revision() {
         let with = |rest: &str| attrs_accepted(&versioned(rest));
@@ -657,10 +615,8 @@ mod tests {
         assert!(!with(&format!("revision = 0, patches = [{entry}]")));
     }
 
-    /// REV-002 across an upstream bump: a build patch that survives the bump
-    /// leaves the artifact non-pristine, so pkgmgr restarts the counter at 1,
-    /// not 0. That state loads; the reset-to-0-with-patches state does not, so
-    /// a bump PR can never be written in a shape that fails to parse.
+    /// A build patch that survives an upstream bump leaves the artifact non-pristine, so the
+    /// revision restarts at 1, not 0.
     #[test]
     fn a_patch_surviving_an_upstream_bump_keeps_revision_one() {
         let bumped =
@@ -670,11 +626,9 @@ mod tests {
         );
         assert!(bumped(&format!("revision = 1, patches = [{build}]")));
         assert!(!bumped(&format!("revision = 0, patches = [{build}]")));
-        // Every patch dropped in review: back to pristine upstream.
         assert!(bumped("revision = 0, patches = []"));
     }
 
-    /// REV-011: a label with no upstream half is not a label.
     #[test]
     fn versionless_recipes_carry_no_revision() {
         assert!(!attrs_accepted("{revision = 1}"));

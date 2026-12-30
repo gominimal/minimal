@@ -1,8 +1,4 @@
-//! OCI image generation for minimal packages.
-//!
-//! This module provides functionality to create OCI-compliant container images
-//! from minimal packages. It generates multi-layer images where each runtime dependency
-//! becomes a separate layer.
+//! OCI image tarballs with one layer per runtime dependency.
 
 use crate::materialize_events::{Emitter, MaterializeEvent};
 use crate::{Error, Options};
@@ -20,9 +16,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Seek;
 use std::str::FromStr;
 
-/// An OCI image assembled from the built top levels of [`Options::graph`] and
-/// their transitive runtime dependencies, one layer per package. The target
-/// architecture comes from the graph.
 pub(crate) struct OciImage<'a> {
     /// The image's `org.opencontainers.image.ref.name` annotation.
     pub name: &'a str,
@@ -32,8 +25,7 @@ pub(crate) struct OciImage<'a> {
 }
 
 impl OciImage<'_> {
-    /// Writes the image tarball to `w` and returns it, so a caller that
-    /// wrapped its sink can recover the wrapper.
+    /// Writes the image tarball to `w` and returns `w`.
     #[tracing::instrument(skip_all, err)]
     pub(crate) async fn write<W: std::io::Write>(
         &self,
@@ -54,10 +46,8 @@ impl OciImage<'_> {
 
         let mut layers = Vec::new();
 
-        // Create base layer with /lib64 symlink
         layers.push(create_base_layer().await?);
 
-        // Build all layers in parallel
         let tokio_runtime = tokio::runtime::Handle::current();
         let results =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(all_deps.len())));
@@ -95,8 +85,7 @@ impl OciImage<'_> {
                 });
             }
         });
-        // Threads finish in scheduler order; layer order is part of the
-        // manifest and therefore the image digest. Restore dep order.
+        // Layer order is part of the image digest, and threads finish in scheduler order.
         let mut results = std::sync::Arc::into_inner(results)
             .unwrap()
             .into_inner()
@@ -109,14 +98,9 @@ impl OciImage<'_> {
                 .collect::<Result<Vec<_>, _>>()?,
         );
 
-        // Required reading: https://github.com/opencontainers/image-spec/blob/main/spec.md
-        // index.json - entrypoint that points to a manifest descriptor
-        // blobs/sha256/<manifest-digest> - image manifest, points to a image config and also all the layers in order
-        // blobs/sha256/<image-config-digest> - image config, metadata about the image
-        // blobs/sha256/<layer-gzip-digest> - the tar.gz of a filesystem layer
+        // https://github.com/opencontainers/image-spec/blob/main/spec.md
         let mut tb = tar::Builder::new(w);
 
-        // ImageConfig - written as blob object by hash
         let target = opts.graph.target();
         let arch = match target.arch() {
             common::target::Arch::Arm64 => "arm64",
@@ -150,9 +134,7 @@ impl OciImage<'_> {
                         cb = cb.cmd(cmd.to_vec());
                     };
                     if !self.vars.is_empty() {
-                        // Env order is part of the config blob and therefore
-                        // the image digest; a BTreeMap iterates in key order,
-                        // so the blob is stable from run to run.
+                        // Env order is part of the image digest. A BTreeMap iterates in key order.
                         cb = cb.env(
                             self.vars
                                 .iter()
@@ -174,7 +156,6 @@ impl OciImage<'_> {
         th.set_cksum();
         tb.append(&th, image_config_bytes.as_slice())?;
 
-        // Image manifest - written out as blob object by hash
         let image_manifest_bytes = serde_json_lenient::to_vec(
             &ImageManifestBuilder::default()
                 .schema_version(SCHEMA_VERSION)
@@ -205,7 +186,6 @@ impl OciImage<'_> {
         th.set_cksum();
         tb.append(&th, image_manifest_bytes.as_slice())?;
 
-        // Image index - index.json
         let image_index = ImageIndexBuilder::default()
             .schema_version(SCHEMA_VERSION)
             .media_type(MediaType::ImageIndex)
@@ -238,7 +218,6 @@ impl OciImage<'_> {
         th.set_cksum();
         tb.append(&th, image_index_b)?;
 
-        // OCI Layout description - oci-layout
         let layout_b = "{\"imageLayoutVersion\": \"1.0.0\"}".as_bytes();
         let mut th = tar::Header::new_gnu();
         th.set_path("oci-layout").unwrap();
@@ -247,7 +226,6 @@ impl OciImage<'_> {
         th.set_cksum();
         tb.append(&th, layout_b)?;
 
-        // Finally we write out each layer at "blobs/sha256/<sha256-hex>"
         for layer in layers {
             let mut th = tar::Header::new_gnu();
             th.set_mode(0o444);
@@ -260,7 +238,6 @@ impl OciImage<'_> {
             tb.append(&th, layer.targz)?;
         }
 
-        // `into_inner` finishes the archive and hands the sink back.
         Ok(tb.into_inner()?)
     }
 }
@@ -294,7 +271,6 @@ async fn create_base_layer() -> anyhow::Result<BuiltLayer> {
     tar.finish()?;
     let mut tar_file = tar.into_inner()?.finish()?;
 
-    // Calculate digests
     let (sha256, compressed_len): ([u8; 32], _) = {
         let mut hasher = common::HashWriter(sha2::Sha256::new());
         tar_file.seek(std::io::SeekFrom::Start(0))?;
@@ -340,14 +316,12 @@ async fn create_layer_from_cache(
 
     let cache_dir = cache_entry.path();
 
-    // Create tar.gz backed by temporary file
     let enc = GzEncoder::new(tempfile::tempfile()?, Compression::best());
     let mut tar = tar::Builder::new(enc);
     common::archive::add_dir_to_tar(&mut tar, cache_dir, ".", match_globs)?;
     tar.finish()?;
     let mut tar_file = tar.into_inner()?.finish()?;
 
-    // Calculate digests
     let (sha256, compressed_len): ([u8; 32], _) = {
         let mut hasher = common::HashWriter(sha2::Sha256::new());
         tar_file.seek(std::io::SeekFrom::Start(0))?;

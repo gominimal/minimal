@@ -1,0 +1,18 @@
+[package]
+name = "fv-cert"
+description = "The certificate checker: accepts an explorer's graph only if it is exactly a model's reachable set, and judges properties on it."
+version = "0.0.1"
+rust-version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+fv-model = { path = "../fv-model" }
+
+# The checker reads no explorer. Its tests check graphs that one wrote.
+[dev-dependencies]
+fv-explore = { path = "../fv-explore" }
+
+[lints]
+workspace = true

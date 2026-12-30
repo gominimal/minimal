@@ -1,10 +1,6 @@
-//! The staged daemon-socket probe for `min bug`.
-//!
-//! The network *mechanics* — listening tables, interfaces, routes — live in
-//! [`diagnostics::net`] and are collected for the host as a whole. What lives
-//! here is the one network question only the CLI can ask: can this machine
-//! actually reach the daemon behind `providers/<name>/ssh.sock`, and if not,
-//! at which step does contact break?
+//! The staged daemon-socket probe for `min bug`: can this machine reach the daemon behind
+//! `providers/<name>/ssh.sock`, and if not, at which step does contact break? Host-wide network
+//! collection lives in [`diagnostics::net`].
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -14,12 +10,10 @@ use serde::Serialize;
 
 use diagnostics::{BundleWriter, Redaction};
 
-/// Deadline for the `GetVersion` RPC once the connection is handshaken. A
-/// healthy daemon answers in milliseconds; this only bounds the case where it
-/// accepted, authenticated, and then stopped answering.
+/// Deadline for the `GetVersion` RPC once the connection is handshaken. It only bounds a daemon
+/// that accepted, authenticated, and then stopped answering.
 const GET_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Result of one probe stage: what happened and how long it took.
 #[derive(Debug, Serialize)]
 pub struct Stage {
     outcome: String,
@@ -47,35 +41,24 @@ impl Stage {
     }
 }
 
-/// A staged connection-health record for one host's daemon socket.
-///
-/// Reaching the daemon has four steps, each a prerequisite for the next:
-/// `stat()` the socket file, `connect()`, complete the SSH handshake + auth,
-/// then issue a `GetVersion` RPC. The probe attempts them in order and records
-/// how far it got — the *failing* stage is the diagnosis: no socket file
-/// (daemon never ran / cleaned up), connect refused (stale socket after a
-/// crash), handshake timeout (wedged guest behind libkrun's always-accepting
-/// bridge), RPC failure (daemon up but unhealthy).
+/// The probe attempts four steps in order and records how far it got. The failing stage is the
+/// diagnosis: no socket file (daemon never ran or was cleaned up), connect refused (stale socket
+/// after a crash), handshake timeout (wedged guest behind libkrun's always-accepting bridge), RPC
+/// failure (daemon up but unhealthy).
 #[derive(Debug, Serialize)]
 pub struct SocketProbe {
     socket_path: String,
-    /// `stat()` the socket file.
     stat: Stage,
-    /// One raw `connect()` attempt — no retries; we are probing, not waiting
-    /// for a boot.
+    /// One raw `connect()` attempt with no retries, because this probes and does not wait for a
+    /// boot.
     connect: Stage,
-    /// Full SSH handshake + auth (bounded by the client's own deadline).
     handshake: Stage,
-    /// `GetVersion` RPC over the handshaken connection.
     get_version: Stage,
     version: Option<minimald_rpc::GetVersionResponse>,
 }
 
-/// Probes `sock_path` stage by stage, never failing — every outcome is data.
-///
-/// Returns the probe record and, when the handshake succeeded, the live client
-/// so the caller can reuse the connection for the guest-bundle download
-/// instead of handshaking again (R7.1).
+/// Never fails, because every outcome is data. When the handshake succeeded it also returns the
+/// live client, so the caller can reuse the connection for the guest-bundle download.
 pub async fn probe_socket(sock_path: &Path) -> (SocketProbe, Option<crate::client::Client>) {
     let mut probe = SocketProbe {
         socket_path: sock_path.display().to_string(),
@@ -111,21 +94,18 @@ pub async fn probe_socket(sock_path: &Path) -> (SocketProbe, Option<crate::clien
     }
 
     let t = Instant::now();
-    // Deliberately not version-gated: a support bundle has to describe the
-    // daemon that is actually running, and a skew is one of the faults it is
-    // collected to reveal — refusing to probe would erase the evidence.
+    // Not version-gated: a support bundle has to describe the daemon that is running, and a skew
+    // is one of the faults it reveals.
     let mut client = match crate::client::Client::connect(sock_path).await {
         Ok(client) => {
             probe.handshake = Stage::run(t, Ok(()));
             client
         }
         Err(e) => {
-            // `Client::connect` opens its own connection rather than adopting
-            // the one probed above, so a daemon that died in between fails
-            // *here* — and filing that as a handshake fault is precisely the
-            // misdiagnosis this staged probe exists to prevent. Re-test the
-            // cheaper layer to tell "stopped accepting" from "accepted but
-            // would not handshake".
+            // `Client::connect` opens its own connection, so a daemon that died since the probe
+            // above fails here, and filing that as a handshake fault would be a misdiagnosis.
+            // Re-test the connect layer to tell "stopped accepting" from "accepted but would not
+            // handshake".
             match tokio::net::UnixStream::connect(sock_path).await {
                 Ok(_) => probe.handshake = Stage::run(t, Err(format!("{e:#}"))),
                 Err(again) => {
@@ -163,7 +143,6 @@ pub async fn probe_socket(sock_path: &Path) -> (SocketProbe, Option<crate::clien
     (probe, Some(client))
 }
 
-/// Records `probe` as `providers/<host>/socket-probe.json`.
 pub async fn add_probe(
     w: &mut BundleWriter,
     host: &str,
@@ -191,9 +170,6 @@ mod tests {
         assert!(client.is_none());
     }
 
-    /// A socket file that nothing is listening on (stale after a daemon
-    /// crash) must fail at the connect stage — the signature of the
-    /// stale-socket failure class.
     #[tokio::test]
     async fn probe_reports_stale_socket_at_the_connect_stage() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -207,8 +183,6 @@ mod tests {
         assert!(client.is_none());
     }
 
-    /// An accepting-but-mute listener (wedged guest behind the libkrun
-    /// bridge) must fail at the handshake stage, not hang.
     #[tokio::test(start_paused = true)]
     async fn probe_reports_mute_listener_at_the_handshake_stage() {
         let tmp = tempfile::TempDir::new().unwrap();

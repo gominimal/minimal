@@ -170,7 +170,7 @@ NETWORK = ("        requires wf(*self),\n        ensures r as int == spec_networ
 FLOOR_PROOF = "            assert(addrs@.take(i as int + 1).last() == addrs@[i as int]);\n"
 LEMMA_BODY = "    theorem_rb1_ordinary_name_reaches_no_box(plan, a, deny, allow, own);\n}\n"
 IN_FIXED = "pub open spec fn in_fixed(a: u32) -> bool {\n    a >> 16 == 0xa9feu32 || a >> 24 == 127u32\n}\n"
-V3 = "        !admits(row_spec(plan, rules, alias_open, Dest::V4 { dst, proto, port })),\n{\n"
+V3 = "        in_fixed(dst),\n    ensures\n        !admits(row_spec(plan, rules, alias_open, Dest::V4 { dst, proto, port })),\n{\n"
 KANI_ASSERT = "        assert!(reserved[i] != reserved[j]);\n"
 KANI_HARNESS = "    #[kani::proof]\n    #[kani::unwind(8)]\n    fn kani_plan_a1() {\n"
 GATEWAY = "    let gateway = dst == plan.gateway();\n"
@@ -194,7 +194,7 @@ ATTACKS = [
     ("weaken an ensures on a shipped function", "src/row.rs", DECIDE_ENSURES, "        true,\n", "changed"),
     ("delete a requires", "src/plan.rs", NETWORK, NETWORK.replace("        requires wf(*self),\n", ""), "changed"),
     ("change a specification function's body", "src/row.rs", IN_FIXED, IN_FIXED.replace("127u32", "126u32"), "changed"),
-    ("change a theorem's statement", "src/row.rs", V3, "        true,\n{\n", "changed"),
+    ("change a theorem's statement", "src/row.rs", V3, "        in_fixed(dst),\n    ensures\n        true,\n{\n", "changed"),
     ("make a predicate opaque", "src/row.rs", IN_FIXED, "#[verifier::opaque]\n" + IN_FIXED, "changed"),
     ("remove opacity", "src/frame.rs", "#[verifier::opaque]\npub open spec fn spec_be16(", "pub open spec fn spec_be16(", "changed"),
     ("assume(false) in a proof block", "src/rebind.rs", FLOOR_PROOF, "            assume(false);\n", "refused"),

@@ -1,25 +1,26 @@
-//! The `[network]` section of a box spec: its modes, their legacy
-//! spellings, and the flat egress keys.
+//! The `[network]` section of a box spec: its modes, their legacy spellings, and the flat egress
+//! keys.
 //!
-//! [`canonicalize`] runs on an expanded spec, after [`crate::expand::expand`].
-//! It rewrites a legacy `mode` spelling to the current value (BOX-079) and
-//! moves each flat egress key to its nested `egress.*` key (BOX-157). Each
-//! rewrite returns one hint for the caller to print. The spec then carries
-//! only the canonical form, so its bytes and its projection never hold a
-//! legacy spelling. It also refuses `mode = "none"` with any egress key
-//! (BOX-080). It checks that `egress` and `bep` are tables and that
-//! `ingress` is a list, as `box.toml` writes them.
-//! Their contents pass to the daemon unchanged.
+//! [`canonicalize`] runs on an expanded spec. It rewrites a legacy `mode` spelling to the current
+//! value and moves each flat egress key to its nested `egress.*` key, returning one hint for each
+//! rewrite, so the spec never holds a legacy spelling. It refuses `mode = "none"` with any egress
+//! key, and checks that `egress` and `bep` are tables and `ingress` is a list. Their contents pass
+//! to the daemon unchanged.
 //!
 //! The `--network` flag of `min` takes its hint from [`legacy_mode_hint`],
 //! so the flag and the table print the same line for the same spelling.
+//!
+//! From [`crate::legacy::REFUSING_RELEASE`] on, [`canonicalize_at`] refuses each legacy mode
+//! spelling and each flat egress key with an error that names the spelling to use.
 
 use std::fmt;
+
+use crate::legacy::LegacyTable;
 
 /// The `[network] mode` values, in their current spelling.
 pub const MODES: [&str; 3] = ["none", "host_ip", "own_ip"];
 
-/// The legacy `mode` spellings (NET-037) and the current value of each.
+/// The legacy `mode` spellings and the current value of each.
 pub const LEGACY_MODES: [(&str, &str); 3] = [
     ("no-net", "none"),
     ("host-net", "host_ip"),
@@ -27,7 +28,7 @@ pub const LEGACY_MODES: [(&str, &str); 3] = [
 ];
 
 /// The flat `[network]` egress keys and the nested `egress.*` key that
-/// each one is written as (BOX-157).
+/// each one is written as.
 pub const FLAT_EGRESS_KEYS: [(&str, &str); 3] = [
     ("egress_allow_dns", "allow_dns_hosts"),
     ("egress_allow_subnets", "allow_subnets"),
@@ -69,6 +70,16 @@ pub fn flat_egress_hint(flat: &str) -> Option<String> {
     ))
 }
 
+/// The refusal of a legacy `--network` spelling from
+/// [`crate::legacy::REFUSING_RELEASE`] on. `None` for a current spelling.
+#[must_use]
+pub fn legacy_mode_refusal(raw: &str) -> Option<String> {
+    let (legacy, current) = LEGACY_MODES.iter().find(|(legacy, _)| *legacy == raw)?;
+    Some(format!(
+        "{legacy} is now called {current}. Use --network {current}."
+    ))
+}
+
 /// A `[network]` section that the spec cannot carry. Each one exits 3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkError {
@@ -82,9 +93,12 @@ pub enum NetworkError {
     /// `mode = "none"` with an egress key. Carries the first egress key,
     /// as `network.egress.<key>`.
     ModeNoneWithEgress { key: String },
-    /// `uses` names a service the Service Library does not hold
-    /// (gominimal/arch#209). Carries the name as written.
+    /// `uses` names a service the Service Library does not hold.
+    /// Carries the name as written.
     UnknownService(String),
+    /// A legacy mode spelling or a flat egress key, which the release
+    /// refuses.
+    Legacy(LegacyTable),
 }
 
 impl NetworkError {
@@ -121,7 +135,13 @@ impl fmt::Display for NetworkError {
                 f,
                 "[network] uses the service {name:?}, which Minimal does not know. \
                  Its services are {}. Fix the name, or remove it from uses.",
-                boxes::core::services::service_names().join(", ")
+                boxtypes::core::services::service_names().join(", ")
+            ),
+            NetworkError::Legacy(legacy) => write!(
+                f,
+                "this release no longer reads {}. {}",
+                legacy.what(),
+                legacy.change()
             ),
         }
     }
@@ -129,17 +149,30 @@ impl fmt::Display for NetworkError {
 
 impl std::error::Error for NetworkError {}
 
+/// [`canonicalize_at`] for the release this build reports.
+///
+/// # Errors
+///
+/// The errors of [`canonicalize_at`].
+pub fn canonicalize(spec: &mut toml::Table) -> Result<Vec<String>, NetworkError> {
+    canonicalize_at(spec, crate::legacy::this_release())
+}
+
 /// Rewrites the `network` table of an expanded `spec` to its canonical
 /// form, and checks it. Returns one hint for each legacy spelling that it
 /// rewrote, in the order it found them: the mode first, then the flat
 /// egress keys in the order of [`FLAT_EGRESS_KEYS`]. A spec with no
-/// `network` table is left as it is.
+/// `network` table is left as it is. From
+/// [`crate::legacy::REFUSING_RELEASE`] on, `release` refuses each legacy
+/// spelling instead.
 ///
 /// # Errors
 ///
 /// A [`NetworkError`] for a mode that is not a mode, a value of the wrong
-/// shape, or `mode = "none"` with an egress key.
-pub fn canonicalize(spec: &mut toml::Table) -> Result<Vec<String>, NetworkError> {
+/// shape, `mode = "none"` with an egress key, or a legacy spelling when
+/// `release` is past the grace window.
+pub fn canonicalize_at(spec: &mut toml::Table, release: &str) -> Result<Vec<String>, NetworkError> {
+    let refuse = crate::legacy::past_grace(release);
     let mut hints = Vec::new();
     let Some(toml::Value::Table(network)) = spec.get_mut("network") else {
         return Ok(hints);
@@ -150,14 +183,26 @@ pub fn canonicalize(spec: &mut toml::Table) -> Result<Vec<String>, NetworkError>
         let raw = value.as_str().ok_or(NetworkError::ModeNotString)?;
         let current =
             canonical_mode(raw).ok_or_else(|| NetworkError::UnknownMode(raw.to_owned()))?;
-        if let Some(hint) = legacy_mode_hint(raw) {
-            hints.push(hint);
+        if let Some((legacy, _)) = LEGACY_MODES.iter().find(|(legacy, _)| *legacy == raw) {
+            if refuse {
+                return Err(NetworkError::Legacy(LegacyTable::NetworkMode {
+                    legacy,
+                    current,
+                }));
+            }
+            hints.extend(legacy_mode_hint(raw));
             *value = toml::Value::String(current.to_owned());
         }
         mode = Some(current);
     }
 
     for (flat, nested) in FLAT_EGRESS_KEYS {
+        if refuse && network.contains_key(flat) {
+            return Err(NetworkError::Legacy(LegacyTable::FlatEgressKey {
+                flat,
+                nested,
+            }));
+        }
         let Some(value) = network.remove(flat) else {
             continue;
         };
@@ -212,7 +257,6 @@ pub fn canonicalize(spec: &mut toml::Table) -> Result<Vec<String>, NetworkError>
         }
     }
 
-    // gominimal/arch#209: `uses` is a list of the Service Library's names.
     if let Some(uses) = network.get("uses") {
         let toml::Value::Array(names) = uses else {
             return Err(NetworkError::WrongShape {
@@ -227,7 +271,7 @@ pub fn canonicalize(spec: &mut toml::Table) -> Result<Vec<String>, NetworkError>
                     expected: "a list of service names",
                 });
             };
-            if boxes::core::services::service(name).is_none() {
+            if boxtypes::core::services::service(name).is_none() {
                 return Err(NetworkError::UnknownService(name.to_owned()));
             }
         }
@@ -252,10 +296,88 @@ mod tests {
     use super::*;
     use crate::entry::read_entries;
     use crate::expand::{Expansion, Layers, expand};
+    use crate::legacy::releases::{IN_GRACE, READING, REFUSING};
+
+    #[test]
+    fn legacy_network_spellings_are_refused_after_grace_release() {
+        for release in REFUSING {
+            for (legacy, current) in LEGACY_MODES {
+                let file = format!("[sessions.dev]\nnetwork = {{ mode = \"{legacy}\" }}\n");
+                let (_, err) = expand_network_at(&file, "dev", release);
+                let err = err.expect_err("a legacy mode is refused");
+                assert_eq!(
+                    err,
+                    NetworkError::Legacy(LegacyTable::NetworkMode { legacy, current })
+                );
+                assert_eq!(err.exit_code(), 3);
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "this release no longer reads `mode = \"{legacy}\"` under [network]. \
+                         Set `mode = \"{current}\"` under [network] in minimal.toml."
+                    )
+                );
+                assert_eq!(
+                    legacy_mode_refusal(legacy).expect("a legacy spelling is refused"),
+                    format!("{legacy} is now called {current}. Use --network {current}.")
+                );
+            }
+            for (flat, nested) in FLAT_EGRESS_KEYS {
+                let file = format!(
+                    "[sessions.dev.network]\nmode = \"own_ip\"\n{flat} = [\"10.0.0.0/8\"]\n"
+                );
+                let (_, err) = expand_network_at(&file, "dev", release);
+                let err = err.expect_err("a flat egress key is refused");
+                assert_eq!(
+                    err,
+                    NetworkError::Legacy(LegacyTable::FlatEgressKey { flat, nested })
+                );
+                assert_eq!(err.exit_code(), 3);
+                let text = err.to_string();
+                assert!(
+                    text.contains(flat)
+                        && text.contains(nested)
+                        && text.contains("[network.egress]"),
+                    "{text}"
+                );
+            }
+            let (_, ok) = expand_network_at(
+                "[sessions.dev.network]\nmode = \"own_ip\"\n\
+                 [sessions.dev.network.egress]\nallow_subnets = [\"10.0.0.0/8\"]\n",
+                "dev",
+                release,
+            );
+            assert_eq!(
+                ok,
+                Ok(Vec::new()),
+                "the current spellings read at {release}"
+            );
+        }
+        for release in READING {
+            let (_, hints) = expand_network_at(
+                "[sessions.dev.network]\nmode = \"own-ip\"\negress_allow_dns = [\"a.example\"]\n",
+                "dev",
+                release,
+            );
+            assert_eq!(hints.expect("read with hints").len(), 2, "{release}");
+        }
+        for current in MODES {
+            assert_eq!(legacy_mode_refusal(current), None);
+        }
+    }
 
     /// Expands the entry `name` of `file` with no other layers, then
     /// canonicalizes its network table.
     fn expand_network(file: &str, name: &str) -> (Expansion, Result<Vec<String>, NetworkError>) {
+        expand_network_at(file, name, IN_GRACE)
+    }
+
+    /// [`expand_network`] at `release`.
+    fn expand_network_at(
+        file: &str,
+        name: &str,
+        release: &str,
+    ) -> (Expansion, Result<Vec<String>, NetworkError>) {
         let entries = read_entries(file.as_bytes()).expect("entries read");
         let entry = entries
             .iter()
@@ -267,14 +389,10 @@ mod tests {
             &BTreeSet::new(),
         );
         let mut expansion = expand(entry, &layers).expect("the entry expands");
-        let result = canonicalize(&mut expansion.spec);
+        let result = canonicalize_at(&mut expansion.spec, release);
         (expansion, result)
     }
 
-    // gominimal/arch#209: `uses` names services of the Service Library. A
-    // known name passes and stays for the client to resolve, an unknown
-    // name is refused with exit 3 and names the library's services, and a
-    // value that is not a list of names is the wrong shape.
     #[test]
     fn network_uses_names_library_services() {
         let file = |uses: &str| {
@@ -297,8 +415,6 @@ mod tests {
         assert!(text.contains("github"), "{text}");
     }
 
-    // BOX-079: a legacy mode spelling prints one hint naming the new value,
-    // and the expanded spec, and its bytes, carry only the new value.
     #[test]
     fn network_mode_legacy_spelling_hint_and_canonical_value() {
         for (legacy, current) in LEGACY_MODES {
@@ -337,8 +453,6 @@ mod tests {
         assert_eq!(err.exit_code(), 3);
     }
 
-    // BOX-080: `mode = "none"` with any egress key exits 3, whether the
-    // key is nested or flat.
     #[test]
     fn mode_none_with_egress_exit3() {
         let cases = [
@@ -367,7 +481,6 @@ mod tests {
             assert!(text.contains(key) && text.contains("none"), "{text}");
         }
 
-        // `none` with no egress key, and `own_ip` with one, are accepted.
         let (_, ok) = expand_network("[sessions.dev]\nnetwork = { mode = \"none\" }\n", "dev");
         assert_eq!(ok, Ok(Vec::new()));
         let (_, ok) = expand_network(
@@ -378,9 +491,6 @@ mod tests {
         assert_eq!(ok, Ok(Vec::new()));
     }
 
-    // BOX-157: each flat egress key prints one hint naming the nested key,
-    // and the expanded spec carries only the nested key. BOX-080: the
-    // other `[network]` sections pass through unchanged.
     #[test]
     fn flat_egress_keys_hint_and_canonical_nested_keys() {
         let file = "[sessions.dev.network]\n\
@@ -447,8 +557,6 @@ mod tests {
             })
         );
 
-        // `ingress` is a list of tables, as `box.toml` writes it. A table
-        // `ingress` exits 3 naming `network.ingress`.
         let (_, err) = expand_network(
             "[sessions.dev.network.ingress]\nports = [\"8080:80\"]\n",
             "dev",

@@ -5,7 +5,7 @@ owner: norrietaylor
 epic: gominimal/inbox#625
 arch: https://github.com/gominimal/arch/blob/5c1201517ba07347344fb9725efb06ee39d5c03e/specs/authn-authz/gatehouse-spec.md
 arch_sha: "5c1201517ba07347344fb9725efb06ee39d5c03e"
-updated: 2026-12-02
+updated: 2026-12-08
 ---
 
 # BEP — Local Box Egress Proxy — sealed GitHub credentials and host-store secrets without Gatehouse
@@ -88,7 +88,7 @@ A box can name a service in `[network] uses`, and a loadout can name one too
 hosts of each service and at most one secret form, so a user writes the name
 and not the hostnames. A box holds a credential only in a project that the user
 approved for it (BEP-105 to BEP-108). The user policy file records the
-approval. The expansion of a loadout's network is in spec 29 (BOX-239 to
+approval as Cedar rules (spec 32). The expansion of a loadout's network is in spec 29 (BOX-239 to
 BOX-244).
 
 ## Users and stories
@@ -267,7 +267,7 @@ Steering and the interception CA
   - WHERE a box declares a credentialed upstream that is in effect for its network mode, and its steering is `proxy_env` or `both` or its `[network.bep] proxy_env` is true, WHEN the box is created THE SYSTEM SHALL set `NODE_USE_ENV_PROXY` to `1` in the box environment.
     tier:   T0
     verify: ./scripts/session-e2e.sh bep_proxy_env_sets_node_use_env_proxy
-    <!-- Node's built-in `fetch` ignores `HTTPS_PROXY` unless this variable is set, so a Node client that uses it connects directly and its handle reaches the upstream unsubstituted; measured in docs/spikes/2026-10-20-sealed-handle-bearer-clients.md; Node reads the variable from v22.21.0 on the 22.x line and from v24.0.0, and an older Node ignores it: under `dns` or `both` steering the box resolver still sends its credentialed names to the proxy, and under `proxy_env` alone it connects directly and the upstream refuses the unsubstituted handle, so a box that runs an older Node client uses `both` -->
+    <!-- Node's built-in `fetch` ignores `HTTPS_PROXY` unless this variable is set, so a Node client that uses it connects directly and its handle reaches the upstream unsubstituted; measured with mcp-remote 0.15.1 on Node 26.0.0: without the variable it resolved the name itself and no request reached the proxy, and with it every request went through the proxy; Node reads the variable from v22.21.0 on the 22.x line and from v24.0.0, and an older Node ignores it: under `dns` or `both` steering the box resolver still sends its credentialed names to the proxy, and under `proxy_env` alone it connects directly and the upstream refuses the unsubstituted handle, so a box that runs an older Node client uses `both` -->
 
 - **BEP-013** WHEN a box connects to an admitted credentialed hostname through the proxy THE SYSTEM SHALL present a leaf certificate for that hostname that chains through the host's one signing CA to the host root CA, whose name constraints equal the union of the configured modules' host sets and the authorities the operator's `[secret-store-rules]` register, less the fixed deny set.
   tier:     T1
@@ -402,6 +402,10 @@ Steering and the interception CA
     tier:   T0
     verify: cargo nextest run -p minimald grant_box_git_credential_helper_answers_for_grant_hosts
     <!-- Gatehouse §6.4 (line 718): the helper is the sole helper, with `store` and `cache` disabled; the launch sets the helper's entries at command scope (`GIT_CONFIG_COUNT`), which git reads after `~/.gitconfig` and the repository configuration, as an empty `helper` that clears the list and then the shipped helper; the host set is `bep::module::GITHUB`'s (Gatehouse §6.10 line 851); no git configuration file in the box is changed; the test puts a `store` helper in `~/.gitconfig` and in a repository configuration, and `git credential fill` and `git credential approve` for each grant host write nothing to `~/.git-credentials` -->
+  - WHILE a box does not hold a sealed GitHub member, WHEN git asks for a credential for a host in the GitHub module's host set and the credential helpers that the box configures do not give one, THE SYSTEM SHALL leave the credential empty and tell the person, in the error output of git, that the box does not hold a GitHub token, and what gives a new box one.
+    tier:   T0
+    verify: cargo nextest run -p minimald no_grant_box_git_credential_helper_prints_the_hint
+    <!-- printed text; the condition is a failed GitHub access, which shows only when git needs a credential: a public clone prints nothing. The launch appends a hint helper after every helper the box configures and clears none, so a helper of the box's own that answers keeps the hint from printing. The message names `min auth login` and `network.uses`, the two acts that give a new box the grant (BEP-102 to BEP-104). A restart does not add a grant, so the message speaks of a new box. The exact text is pinned in the test -->
 
 - **BEP-016** WHERE a box spec declares a credentialed upstream and no `steering` THE SYSTEM SHALL resolve `steering` to `dns`.
   tier:     T0
@@ -450,7 +454,7 @@ Steering and the interception CA
     <!-- unwanted; the BEP-029 refusal applied to the path with no CONNECT line: the SNI is the only authority the connection names -->
   - WHILE a box declares a credentialed upstream THE SYSTEM SHALL admit its TCP connections to the proxy's address on port 443 and on the listener's port, and on no other port or protocol.
     tier:   T0
-    verify: cargo nextest run -p boxes proxy_lane_admits_tls_443_and_listener_port_only
+    verify: cargo nextest run -p netcore the_proxy_admits_only_a_laned_row_on_tcp_at_its_two_ports
     <!-- NET-134 widened by one (address, port, protocol) triple; UDP 443 toward the steered address stays rejected (BEP-018) -->
 
 - **BEP-081** WHERE the host runs its boxes in a VM THE SYSTEM SHALL admit `dns` and `both` steering for `own_ip` and `host_ip` boxes.
@@ -737,16 +741,16 @@ Store references
   tier:     T0
   verify:   cargo nextest run -p boxes ask_rule_without_tty_denies
 
-- **BEP-094** THE SYSTEM SHALL read a store item's consent, `allow`, `ask` or `deny`, from the user policy file as well as from the `action` of a `[secret-store-rules]` rule. In the user policy file the consent is a `[credential-rules]` rule that names the item and no project, and it is `ask` or `deny`.
+- **BEP-094** THE SYSTEM SHALL read a store item's consent, `allow`, `ask` or `deny`, from the user policy file as well as from the `action` of a `[secret-store-rules]` rule. In the user policy file the consent is a rule on `accessBoxCredential` for `BoxCredential::"store:<store>:<item>"` with no principal scope: a `forbid` for `deny`, and a `forbid` with `@effect("ask")` for `ask` (spec 32, UPOL-183, UPOL-188).
   tier:     T0
   verify:   cargo nextest run -p boxes store_consent_is_read_from_user_policy_file
-  <!-- ubiquitous; decided 2026-12-01: a user's consent is policy and the rule is registration. The table is `[credential-rules]` (BEP-106). A rule with no project may only ask or deny, so a user cannot allow an item in every project -->
+  <!-- ubiquitous; decided 2026-12-01: a user's consent is policy and the rule is registration. Spec 32 states the rule (BEP-106). A user states a consent for a pattern of items with a `like` condition on `resource.item`, and a `permit` with no principal scope allows an item in every project -->
   - IF the user configuration sets `action` in a `[secret-store-rules]` rule THEN THE SYSTEM SHALL refuse every command that reads the client configuration. The message SHALL name the key and the file, say the user configuration does not support the key, and tell the person to set the consent in the user policy file first and then remove the key. The message SHALL also say that the consent of the item then comes from the user policy file and from the organization configuration, and that a consent of `ask` or `deny` in either applies.
     tier:   T0
     verify: cargo nextest run -p client-config user_config_action_key_is_refused
-    <!-- unwanted; printed text. Nightly builds carry the key, and BEP-106 gives the policy file a table that holds the consent, so the refusal applies. The organization configuration keeps `action`, so the refusal covers the user configuration only. The message names the key and the file and no command. Every command that reads the client configuration fails, which includes create, `min box spec` and the secret commands -->
+    <!-- unwanted; printed text. Nightly builds carry the key, and spec 32 gives the policy file a rule that holds the consent, so the refusal applies. The organization configuration keeps `action`, so the refusal covers the user configuration only. The message names the key and the file and no command. Every command that reads the client configuration fails, which includes create, `min box spec` and the secret commands -->
 
-- **BEP-097** THE SYSTEM SHALL apply to a store item the strictest consent that the organization's `action`, the user's `action` or the consent in the user policy file gives, with `deny` stricter than `ask`, and `ask` stricter than `allow`.
+- **BEP-097** THE SYSTEM SHALL apply to a store item the strictest consent that the organization's `action`, the user's `action` or the consent in the user policy file gives, with `deny` stricter than `ask`, and `ask` stricter than `allow`, at creation, at each restart and resume, and at each redemption of the item by a running box.
   tier:     T0
   verify:   cargo nextest run -p boxes strictest_store_consent_wins_across_org_user_and_policy_file
   <!-- ubiquitous; decided 2026-12-01. Today `merge_store_rules` and `keep_read_actions` keep the stricter action of the organization and user files. Moving the user's consent must not drop the organization's. The consent of an item is not the approval of a project. A box holds the item only in a project that BEP-105 approves, so an item with no consent still asks for that approval -->
@@ -761,7 +765,7 @@ Store references
   - WHERE no organization `action`, user `action` or policy-file consent sets a consent for a store item THE SYSTEM SHALL treat a reference to the item as `allow`.
     tier:   T0
     verify: cargo nextest run -p boxes store_item_without_consent_is_allowed
-    <!-- state-driven; this keeps today's behaviour, where a rule with no `action` asks for nothing (`store_consent` in `crates/client-config`). `min secret list` shows `none` for such an item (BEP-052) -->
+    <!-- state-driven; this keeps today's behaviour, where a rule with no `action` asks for nothing (`store_consent` in `crates/client-config`). `min secret list` shows `no` under ASKS FIRST for such an item, and `min secret list -v` shows that no consent is set (BEP-052) -->
 
 - **BEP-036** IF a box spec declares a store reference whose registered upstream is not admitted by the box's egress THEN THE SYSTEM SHALL refuse expansion with exit 3 naming the missing host.
   tier:     T1
@@ -870,6 +874,12 @@ Review, audit and revocation
     tier:   T0
     verify: ./scripts/session-e2e.sh bep_destroy_with_proxy_down_refuses_by_attachment
     <!-- unwanted; Gatehouse §6.10 v1.24 makes the host-side creator's attachment facts (NET-133) a v1 conformance requirement, so a destroyed box's values arrive from no live box and BEP-020 refuses them whether or not the record was written; a proxy that is down redeems nothing meanwhile; the record adds nothing the withdrawal lacks for a box id that never returns, and a revocation is never a reason to leave a box the operator asked to remove -->
+  - WHEN a box whose spec sets `lifetime = "until_complete"` reaches `exited`, or reaches `stopped` because the start of its first process failed, THE SYSTEM SHALL record a revocation naming the box's id, as a destroy records one, and keep the box's record.
+    tier:   T0
+    verify: cargo nextest run -p minimald an_ended_run_revokes_its_lane_and_an_until_stopped_box_keeps_it
+    verify: cargo nextest run -p minimald a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start
+    verify: cargo nextest run -p minvmd an_ended_run_of_a_grant_box_revokes_its_id
+    <!-- event-driven; a task box that ends on its own is not destroyed, and keeps its record for `min task rm` and its logs. Without this, its sealed values stay redeemable by a co-resident box until the box is removed or the values expire. The box host reports the end to the VM host daemon, which revokes the box's lane only when it holds one. A box that runs until it is stopped keeps its lane when its entrypoint returns. A stop revokes nothing, so a restart brings the lane back -->
 
 - **BEP-044** WHEN `min auth logout` is run THE SYSTEM SHALL delete the sign-in item from the host keychain and refuse every sign-in reference to it at its next request.
   tier:     T0
@@ -954,10 +964,14 @@ Setting secrets
     verify: cargo nextest run -p minimal secret_set_refuses_when_proxy_binary_absent
     <!-- unwanted; the keychain resolves a trusted application from a path that has to exist -->
 
-- **BEP-052** WHEN `min secret list [--store <s>]` is run THE SYSTEM SHALL output, for each stored identifier: its store; the authorities and the injection form the matching `[secret-store-rules]` rule registers for it; its consent that applies (BEP-097), or `none`; and whether the item's access control carries the entry `set` created for the proxy's process identity; and output no value.
+- **BEP-052** WHEN `min secret list [--store <s>]` is run THE SYSTEM SHALL output a table with one row for each stored identifier, under the columns NAME, SENT TO, AS and ASKS FIRST: its identifier; the authorities the matching `[secret-store-rules]` rule registers for it; the injection form that rule registers; and whether its consent that applies (BEP-097) asks before a box gets the value; then a footer that names `-v`; and output no value.
   tier:     T0
-  verify:   cargo nextest run -p minimal secret_list_shows_metadata_without_values
-  <!-- in Secret Service the proxy's process identity is the user, so every item admits it, and the listing says that every program of the user reads the item -->
+  verify:   cargo nextest run -p minimal secret_list_table_matches_the_proposal
+  <!-- gominimal/minimal#4006 (RC3 output pass): the store and the proxy access moved to `-v`; a secret no rule registers reads `nowhere yet` under SENT TO; the footer names no store, because on Linux a secret can stay in the encrypted file store after Secret Service comes up -->
+  - WHEN `min secret list -v [--store <s>]` is run THE SYSTEM SHALL output, for each stored identifier: its store; the authorities and the injection form the matching `[secret-store-rules]` rule registers for it; its consent that applies (BEP-097), or that none is set; and whether the item's access control carries the entry `set` created for the proxy's process identity; and output no value.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_list_shows_metadata_without_values
+    <!-- in Secret Service the proxy's process identity is the user, so every item admits it, and the listing says that every program of the user reads the item -->
 
 - **BEP-053** WHEN `min secret rm <id> [--store <s>]` completes THE SYSTEM SHALL have removed the item from that store.
   tier:     T0
@@ -1078,43 +1092,42 @@ Setting secrets
   tier:     T0
   verify:   cargo nextest run -p bep replaced_secret_is_injected_on_next_request
 
-- **BEP-079** WHEN `min secret set <id>` is run with `--authority <authority>` and an injection form, `--header <name>` with an optional `--prefix <text>` or `--basic-auth <field>`, or with `--service <name>` THE SYSTEM SHALL write the `[secret-store-rules]` rule for `<id>` with those fields to the user-level client configuration, and SHALL give a rule it writes where none was there no consent `action`.
+- **BEP-079** WHEN `min secret set <id>` is run with `--authority <authority>` and an injection form, `--header <name>` with an optional `--prefix <text>` or `--basic-auth <field>`, or with an `<id>` that names a stored-secret entry of the Service Library THE SYSTEM SHALL write the `[secret-store-rules]` rule for `<id>` with those fields to the user-level client configuration, and SHALL give a rule it writes where none was there no consent `action`.
   tier:     T0
   verify:   cargo nextest run -p minimal secret_set_writes_user_level_store_rule
   <!-- the rule is client-owned (BEP-037), so the verb writes the one file the operator owns; consent stays a hand-set field, in the organization configuration's rule or in the user policy file (BEP-094, BEP-097) -->
   - THE SYSTEM SHALL write store rules from `min secret set` to the user-level client configuration alone, and to no project `minimal.toml` and no organization configuration.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_writes_no_project_or_org_config
-  - THE SYSTEM SHALL resolve `--service <name>` to a copy of the authorities and injection form of the Service Library's entry: `anthropic-api-key` to `api.anthropic.com` with header `x-api-key` and no prefix, `anthropic-oauth-token` to `api.anthropic.com` with header `Authorization` and prefix `Bearer `, `cloudflare-api-token` to `api.cloudflare.com` with header `Authorization` and prefix `Bearer `, `linear-api-key` to `api.linear.app` with header `Authorization` and no prefix, and `sentry-auth-token` to `sentry.io`, `us.sentry.io` and `de.sentry.io` with header `Authorization` and prefix `Bearer `.
+  - THE SYSTEM SHALL resolve an `<id>` that names a stored-secret entry of the Service Library to a copy of the authorities and injection form of the Service Library's entry: `anthropic-api-key` to `api.anthropic.com` with header `x-api-key` and no prefix, `claude-code-oauth-token` to `api.anthropic.com` with header `Authorization` and prefix `Bearer `, `cloudflare-api-token` to `api.cloudflare.com` with header `Authorization` and prefix `Bearer `, `linear-api-key` to `api.linear.app` with header `Authorization` and no prefix, and `sentry-auth-token` to `sentry.io`, `us.sentry.io` and `de.sentry.io` with header `Authorization` and prefix `Bearer `.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_services_resolve_to_their_rules
     <!-- Owner ruling, Karl, 2026-12-01 (not an arch#209 ruling): each stored-secret entry is named for its provider and the form of its credential, and gives the API hosts that the clients of its environment variable call. The variables are `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLOUDFLARE_API_TOKEN`, `LINEAR_API_KEY` and `SENTRY_AUTH_TOKEN`, and `GH_TOKEN` for the `github` entry. The entries for the MCP hosts `mcp.cloudflare.com`, `mcp.linear.app` and `mcp.sentry.dev` are not in 0.8, and the `Sentry-Bearer` scheme is gone. arch#209 started the library from the five presets of the 0.8 development line and the GitHub module, whose entry has the module's host set and the sign-in as its secret. -->
     <!-- Owner ruling, Karl, 2026-12-03: the roster drops `anthropic-auth-token`. `ANTHROPIC_AUTH_TOKEN` is mostly used with `ANTHROPIC_BASE_URL` pointing at a gateway, so a library entry sending it to `api.anthropic.com` serves few users; such a user writes a rule for the gateway's host with `--authority`. Agreed with Norrie. -->
-    <!-- Owner ruling, Karl, 2026-12-02: the roster adds `anthropic-oauth-token`, the OAuth token of a Claude subscription, under the variable `CLAUDE_CODE_OAUTH_TOKEN`, sent to `api.anthropic.com` as `Authorization: Bearer`. The 0.8 development line's `anthropic` preset gave that form, and the retired `--preset anthropic` names this service. `anthropic-api-key` and `anthropic-oauth-token` share the authority `api.anthropic.com`, so each marks the other as an alternate form of one provider (gominimal/arch#209), and `service_library_matches_the_reviewed_list` pins the roster. Each secret-holding entry carries its variable as `env` in the library (Karl, 2026-12-02: "env now", ahead of `uses`), and `service_library_env_names_are_valid_unique_and_not_runtime` checks arch#209's rules on it: a name a `[secrets]` entry may have, unique in the library, and no runtime variable (`PATH`, `LD_*`, the proxy and trust variables, `GIT_*`). -->
+    <!-- Owner ruling, Karl, 2026-12-02: the roster adds `anthropic-oauth-token`, the OAuth token of a Claude subscription, under the variable `CLAUDE_CODE_OAUTH_TOKEN`, sent to `api.anthropic.com` as `Authorization: Bearer`. The 0.8 development line's `anthropic` preset gave that form, and the retired `--preset anthropic` names this service. `anthropic-api-key` and `claude-code-oauth-token` share the authority `api.anthropic.com`, so each marks the other as an alternate form of one provider (gominimal/arch#209), and `service_library_matches_the_reviewed_list` pins the roster. Each secret-holding entry carries its variable as `env` in the library (Karl, 2026-12-02: "env now", ahead of `uses`), and `service_library_env_names_are_valid_unique_and_not_runtime` checks arch#209's rules on it: a name a `[secrets]` entry may have, unique in the library, and no runtime variable (`PATH`, `LD_*`, the proxy and trust variables, `GIT_*`). -->
+    <!-- Owner ruling, Karl, 2026-12-04: that entry is named `claude-code-oauth-token`, after the `CLAUDE_CODE_OAUTH_TOKEN` variable that `claude setup-token` gives. Its variable, hosts and injection are unchanged. -->
     <!-- Provider documentation: Anthropic sends `Authorization: Bearer` or `x-api-key` to `api.anthropic.com` (platform.claude.com/docs/en/api/overview), and Claude Code sends `ANTHROPIC_AUTH_TOKEN` as a bearer token and `ANTHROPIC_API_KEY` in `x-api-key` (code.claude.com/docs/en/env-vars). Cloudflare takes `Authorization: Bearer <API_TOKEN>` at `api.cloudflare.com` (developers.cloudflare.com/fundamentals/api/how-to/make-api-calls). Linear takes a personal API key as `Authorization: <API_KEY>` at `api.linear.app` (linear.app/developers/graphql). Sentry takes `Authorization: Bearer <TOKEN>` (docs.sentry.io/api/auth), at `sentry.io` and the region domains `us.sentry.io` and `de.sentry.io` (docs.sentry.io/organization/data-storage-location). -->
     <!-- Owner ruling, Karl, 2026-12-03: the roster adds two entries that give hosts only and hold no secret. `claude-code` is `api.anthropic.com` and `platform.claude.com`, which a `/login` inside a box and Remote Control need: the token exchange and refresh go to `platform.claude.com/v1/oauth/token`, and inference, account information and Remote Control go to `api.anthropic.com`. `claude-ai-connectors` is `mcp-proxy.anthropic.com`, kept apart and opt-in because the connectors reach the user's Drive, Slack and Notion data. Out of the library: `claude.ai`, which a box never contacted because the sign-in pages open on the host, and `storage.googleapis.com`. A box that gets its token from `claude setup-token` needs only `anthropic-oauth-token`. Telemetry and the updater need no host: the package's wrapper sets `DISABLE_AUTOUPDATER=1`, and a refused telemetry call does no harm. Evidence: two probes of a box on 0.8.0-dev.778 with a real token, run on the macOS host (gominimal/inbox#1328). A `/login` in a box leaves its credentials unsealed in `~/.claude/.credentials.json`; sealing them is gominimal/arch#214. -->
     <!-- Owner ruling, Karl, 2026-12-03 (#3972): the `github` entry adds `release-assets.githubusercontent.com` as a host with no credential, because a release download on github.com redirects there with a pre-signed URL that needs no token. The GitHub module's host set, to which the proxy sends the token, does not change. `service_library_module_entries_name_a_module` checks that a module's entry lists none of the module's own hosts. -->
     <!-- fixed-token upstreams only; an upstream whose client signs in through OAuth with expiring tokens needs a module (Non-goals) -->
-  - IF `--service` does not name an entry of the Service Library, or names an entry whose secret is a deep module's sign-in or an entry without a secret, THEN THE SYSTEM SHALL refuse the command before reading the value. The refusal of an unknown name prints the names the library holds. The refusal of a sign-in names `min auth login`. The refusal of an entry without a secret names `network.uses` and `--allow-service`.
+  - IF `<id>` names an entry of the Service Library whose secret is a deep module's sign-in, or an entry without a secret, and no rule is given, THEN THE SYSTEM SHALL refuse the command before reading the value. The refusal of a sign-in names `min auth login`. The refusal of an entry without a secret names `network.uses` and `--allow-service`.
     tier:   T0
-    verify: cargo nextest run -p minimal secret_set_service_refusals_and_retired_preset
-  - IF `min secret set` is run with `--preset` THEN THE SYSTEM SHALL refuse it as a usage error, exit 2, that names `--service`.
+    verify: cargo nextest run -p minimal secret_set_library_name_refusals
+  - IF `<id>` names an entry of the Service Library, whatever its secret, and a rule is given, `--authority` with `--header` or `--basic-auth`, THEN THE SYSTEM SHALL refuse the command before reading the value, with exit 3, and name the flags, say that the library sets the entry's rule, and tell the person to store a rule of their own under another name.
     tier:   T0
-    verify: cargo nextest run -p minimal secret_set_service_refusals_and_retired_preset
+    verify: cargo nextest run -p minimal secret_set_library_name_refusals
+    <!-- unwanted; printed text. A rule flag given without the flags it needs (`--authority` alone, or `--header` without `--authority`) is a usage error, exit 2, for any name, before this check. -->
+    <!-- Owner ruling, Karl, 2026-12-05, agreed with Norrie and Mike: `min secret set` has no `--service`. A name of a stored-secret entry gets that entry's rule, and the entry's name is the item the derived grant references (BEP-103). A library name with rule flags is refused, so one name never carries two rules. -->
   - WHEN `min secret list` lists an item whose identifier is the name of a stored-secret service THE SYSTEM SHALL name the service and say whether the item's rule sends the value only to the entry's authorities, in the entry's injection form, with header names compared in any case.
     tier:   T0
     verify: cargo nextest run -p minimal secret_list_marks_service_items
-  - IF `--service` names an entry that holds hosts only THEN THE SYSTEM SHALL refuse the command before reading the value and say that the service has no secret.
+  - IF `<id>` names an entry that holds hosts only THEN THE SYSTEM SHALL refuse the command before reading the value and say that the service has no secret.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_service_without_secret_refused
-  - IF `--service` is given with `--store` naming a store other than the host's native store THEN THE SYSTEM SHALL refuse the command before reading the value, and say that a service resolves to an item of the native store.
+  - IF `<id>` names an entry of the Service Library and `--store` names a store other than the host's native store THEN THE SYSTEM SHALL refuse the command before reading the value, and say that a service resolves to an item of the native store.
     tier:   T0
-    verify: cargo nextest run -p minimal secret_set_service_refuses_non_native_store
+    verify: cargo nextest run -p minimal secret_set_library_name_refuses_non_native_store
     <!-- unwanted; printed text. The derived grant references the item in the default store of `min secret` (BEP-103), so a rule for an item in another store would be unused -->
-  - IF `--service <name>` is given and `<id>` is not `<name>` THEN THE SYSTEM SHALL refuse the command before reading the value, and tell the person to run `min secret set <name> --service <name>`.
-    tier:   T0
-    verify: cargo nextest run -p minimal secret_set_service_requires_id_equal_to_service_name
-    <!-- unwanted; printed text. A service resolves to the item whose identifier is its name (BEP-103). A rule under another identifier would store a value that no box uses, and the command would report success. I chose to refuse, and the author can change it -->
   - IF a rule flag is given and `<id>` holds `*`, `?`, `[`, `{` or `\` THEN THE SYSTEM SHALL refuse the command before reading the value, and say that the identifier holds a character that a rule cannot name.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_rule_refuses_id_with_glob_character
@@ -1218,7 +1231,7 @@ Setting secrets
   - THE SYSTEM SHALL mark an authority that two entries share, in both entries, as an alternate form of one provider.
     tier:   T0
     verify: cargo nextest run -p client-config service_library_marks_shared_authority_as_alternate_form
-    <!-- ubiquitous; `anthropic-oauth-token` and `anthropic-api-key` share `api.anthropic.com`, so a user who registers one sees the other as the same provider -->
+    <!-- ubiquitous; `claude-code-oauth-token` and `anthropic-api-key` share `api.anthropic.com`, so a user who registers one sees the other as the same provider -->
   - THE SYSTEM SHALL require the host set and the injection form of every entry to match a reviewed list of those values for each name, so that a change to an entry shows in review.
     tier:   T0
     verify: cargo nextest run -p client-config service_library_matches_reviewed_list
@@ -1232,7 +1245,7 @@ Setting secrets
     verify: cargo nextest run -p client-config service_library_variable_is_valid_and_unique
     <!-- the runtime variables are `PATH`, the `LD_` variables, the proxy and trust variables and the `GIT_` variables -->
 
-- **BEP-101** THE SYSTEM SHALL include in the library an entry for each of `github`, `anthropic-api-key`, `anthropic-oauth-token`, `cloudflare-api-token`, `linear-api-key` and `sentry-auth-token`.
+- **BEP-101** THE SYSTEM SHALL include in the library an entry for each of `github`, `anthropic-api-key`, `claude-code-oauth-token`, `cloudflare-api-token`, `linear-api-key` and `sentry-auth-token`.
   tier:     T0
   verify:   cargo nextest run -p client-config service_library_ships_the_named_roster
   <!-- ubiquitous; the roster of 0.8.0 is owner ruling, Karl, 2026-12-02 and 2026-12-03, in BEP-079's comments. The authorities, header, prefix and variable of each stored-secret entry are in BEP-079, and the roster changes only by an owner ruling. The two Anthropic entries differ in the header, as Claude Code sends the two credentials in different headers -->
@@ -1241,10 +1254,14 @@ Setting secrets
     verify: cargo nextest run -p client-config service_library_github_entry_names_module_and_no_host
     <!-- ubiquitous; the host set of a deep module stays the module's own (Gatehouse §6.10), and the service takes it from there -->
 
-- **BEP-102** WHEN a box names a service in `[network] uses` THE SYSTEM SHALL add each name of the host set of that service to the `egress.allow_dns_hosts` of the expanded spec, unless the egress of the box already admits the name.
+- **BEP-102** WHEN a box names a service in `[network] uses` THE SYSTEM SHALL add each name of the host set of that service to the `egress.allow_dns_hosts` of the expanded spec, whatever the user policy decides about the name, and unless the egress of the box already admits the name. The user policy decides each name as a `setBoxEgress` request (spec 32, UPOL-203), and the verdict marks it (UPOL-216).
   tier:     T0
   verify:   cargo nextest run -p mfile uses_adds_service_hosts_to_allow_dns_hosts
   <!-- event-driven; gominimal/arch#209 (Named services). The host set is the hosts of the entry and the authorities of its secret. The name resolves on the client after the last layer, so the expanded spec, the projection and the proxy hold literal hosts and no service name -->
+  - WHERE the user policy gives a host of the service the outcome Ignored, THE SYSTEM SHALL keep the host in the expanded spec and send it to the daemon as an Ignored verdict, and the daemon SHALL leave out that host only. The other hosts and the grant of the service stay unless their own decisions leave them out (spec 32, UPOL-205, UPOL-226).
+    tier:   T0
+    verify: cargo nextest run -p minimal uses_ignored_host_sent_as_ignored_verdict
+    <!-- event-driven; a host that the egress does not yet admit is a `setBoxEgress` request of the project or the loadout that names the service. The grant has its own request (BEP-105 to BEP-108) -->
   - WHERE the egress of the box admits every name, THE SYSTEM SHALL add no host and write no egress rule.
     tier:   T0
     verify: cargo nextest run -p mfile uses_adds_nothing_where_egress_admits_every_name
@@ -1264,6 +1281,10 @@ Setting secrets
   tier:     T0
   verify:   cargo nextest run -p mfile uses_derives_one_grant_per_service_secret
   <!-- event-driven; a derived grant is a requirement as a declared one is, so every refusal for a grant applies to it. The grant is a broker grant with the scopes and mode of the entry when the secret is a deep module's, and otherwise a store reference to the item whose identifier is the service name, in the default store of `min secret`. The authorities and injection form come from the rule for the item, as for any store reference -->
+  - WHEN the `github` entry derives a grant THE SYSTEM SHALL give the grant `mode = "user"`, whatever the type of the box.
+    tier:   T0
+    verify: cargo nextest run -p mfile github_service_gives_the_derived_grant_its_mode
+    <!-- event-driven; the service supplies the mode, not the Box Type, so a box of the type `box`, which gives a grant no mode, holds a grant it can redeem. A declared grant of the same variable replaces the derived one, so its own `mode` wins -->
   - WHERE `[secrets]` holds a `broker` or `store` entry of the same variable name, THE SYSTEM SHALL derive no grant and still add the hosts of the service.
     tier:   T0
     verify: cargo nextest run -p mfile declared_grant_beats_derived_grant
@@ -1278,62 +1299,89 @@ Setting secrets
 - **BEP-104** IF the grant that a service derives needs a sign-in, an item or a rule that the user does not hold THEN THE SYSTEM SHALL refuse the creation with exit 3 and name the command that supplies it.
   tier:     T0
   verify:   cargo nextest run -p minimal derived_grant_without_credential_names_command
-  <!-- unwanted; printed text. The command is `min auth login` for `github`, and `min secret set <name> --service <name>` for a stored secret. BEP-092 already refuses a store reference whose item the store lacks, and this requirement extends it to the sign-in and the rule. A rule that registers other authorities or another injection form than the entry is refused the same way, so an item that is registered for other hosts never counts as the service's secret. The message states the situation and one command, as the AGENTS.md rule asks -->
+  <!-- unwanted; printed text. The command is `min auth login` for `github`, and `min secret set <name>` for a stored secret. BEP-092 already refuses a store reference whose item the store lacks, and this requirement extends it to the sign-in and the rule. A rule that registers other authorities or another injection form than the entry is refused the same way, so an item that is registered for other hosts never counts as the service's secret. The message states the situation and one command, as the AGENTS.md rule asks -->
   - WHERE the rule for the item lacks an authority that the entry has, THE SYSTEM SHALL use the rule as written and tell the person which authority is missing.
     tier:   T0
     verify: cargo nextest run -p minimal derived_grant_uses_rule_as_written_and_names_missing_authority
     <!-- optional-feature; the rule is the user's own, and the hint is the only effect -->
+  - IF the grant that a service of the box's own `network.uses` derives is the GitHub sign-in, and the user does not hold a GitHub sign-in or the host cannot register the box with a proxy, THEN THE SYSTEM SHALL leave the grant out, add the hosts of the service, and create the box.
+    tier:   T0
+    verify: cargo nextest run -p mfile uses_derives_no_github_grant_without_a_sign_in_or_a_proxy
+    <!-- unwanted; `min init` writes `uses = ["github"]` for a repository on github.com, so every contributor's box names the service, and one who never signed in still gets a box. The box starts with no token and no message before its shell. When git then needs a GitHub credential, BEP-015's hint names `min auth login`. A declared `[secrets]` grant keeps the refusal, as the user wrote it. A loadout's service follows the next requirement. -->
+  - IF the grant that a service of a selected loadout's `network.uses` derives is the GitHub sign-in, and the user does not hold a GitHub sign-in or the host cannot register the box with a proxy, THEN THE SYSTEM SHALL leave the grant out, add the hosts of the service, and create the box.
+    tier:   T0
+    verify: cargo nextest run -p mfile loadout_github_service_takes_hosts_without_a_sign_in
+    <!-- unwanted; `min` writes a `default` loadout that names `github` into an empty loadouts directory, so every new user's box names the service through a loadout, and one who never signed in still gets a box. It decides the grant as the requirement above decides it for the box's own `uses`. A host that no proxy serves still leaves the loadout's service out whole (BOX-241) -->
+  - IF the GitHub sign-in grant comes only from the service of a selected loadout, and a rule or default denies the sign-in for the project, the person declines it at the question, or the creation cannot ask and nothing decides it, THEN THE SYSTEM SHALL leave the grant out, add the hosts of the service, and create the box.
+    tier:   T0
+    verify: cargo nextest run -p minimal loadout_github_grant_is_left_out_unless_approved
+    <!-- unwanted; printed text, on stderr of a start that cannot ask, and in the log at a terminal or under `min dash`. The default loadout names `github`, so a person who never asked for the token in this project must not lose the box over it. The question is asked before the expansion, so a no changes the grant and not the start; a yes is not asked again at the approval. For an undecided sign-in the printed lines give the rule that approves it, unless a rule asks at every creation or no rule can name the project path. The box's own `uses` and a declared `[secrets]` grant keep the approval's refusals, as the project wrote them. The exact text is pinned in the test -->
 
 - **BEP-105** THE SYSTEM SHALL create a box that holds a `[secrets]` credential only in a project that the user approved for that credential.
   tier:     T0
   verify:   cargo nextest run -p minimal box_holds_credential_only_in_approved_project
   <!-- ubiquitous; gominimal/inbox#1327, gominimal/arch#209 (Approval of a credential for a project). The grant puts a credential into the hands of the code that runs in the box, so the project matters and the file that asked for the grant does not. It covers a sealed grant and a `client_env` value, from the project, from a loadout and from a service. An `[env_vars]` variable that inherits a client value is not a `[secrets]` entry, and the user policy lists for client variables decide it. Today a project grant needs no approval, so this requirement changes every creation that holds a credential. Where no rule and no default speaks, the creation asks, and off a terminal it is refused (BEP-107, BEP-108). The rollout is an open question below -->
 
-- **BEP-106** THE SYSTEM SHALL record the approval in `[credential-rules]` of the user policy file and of the organization configuration, and read both, and never read it from a project file.
+- **BEP-106** THE SYSTEM SHALL record the user's approval as rules on `accessBoxCredential` in the user policy file (spec 32), and the organization's approval in `[credential-rules]` of the organization configuration, and read both, and never read either from a project file.
   tier:     T0
   verify:   cargo nextest run -p client-config credential_rules_are_read_from_user_policy_and_org_only
-  <!-- ubiquitous; the user policy file keeps the user's table, and an organization's table is in its client configuration until an organization has a policy file of its own. A rule names one credential, one action and at most one project, so that it can map to one rule of a Cedar policy later. Spec 32 does not yet state that rule, and a change to spec 32 owns it. gominimal/inbox#1327 puts the table in the user `config.toml`. The architecture of 2026-12-02 puts it in the policy file, because it is policy and not registration. I followed the architecture -->
+  <!-- ubiquitous; the user policy file keeps the user's rules, and an organization's table is in its client configuration until an organization has a policy file of its own. Spec 32 states the user's rule (UPOL-188 to UPOL-192). gominimal/inbox#1327 puts the table in the user `config.toml`. The architecture of 2026-12-02 puts it in the policy file, because it is policy and not registration. I followed the architecture -->
   - IF a project file contains `[credential-rules]` THEN THE SYSTEM SHALL ignore it and warn.
     tier:   T0
     verify: cargo nextest run -p client-config project_credential_rules_ignored_with_warning
     <!-- unwanted; AT7. A cloned spec must not approve its own credential -->
-  - THE SYSTEM SHALL name a project in a rule by one exact absolute path, with `~` as the home directory, and compare it with the root of the project after it resolves symbolic links.
+  - THE SYSTEM SHALL name a project in a rule of the organization's table by one exact absolute path, with `~` as the home directory, and compare it with the root of the project after it resolves symbolic links.
     tier:   T0
     verify: cargo nextest run -p client-config credential_rule_project_is_exact_resolved_path
-  - IF a rule names a project with a pattern or a relative path THEN THE SYSTEM SHALL refuse the configuration with exit 3.
+  - IF a rule of the organization's table names a project with a pattern or a relative path THEN THE SYSTEM SHALL refuse the configuration with exit 3.
     tier:   T0
     verify: cargo nextest run -p client-config credential_rule_pattern_or_relative_project_refused
-    <!-- unwanted; either form would approve whatever is cloned there later -->
-  - IF a rule has `action = "allow"` and names no project THEN THE SYSTEM SHALL refuse the configuration with exit 3.
+    <!-- unwanted; either form would approve whatever is cloned there later. The user's policy file has no such limit (the next sub-bullet) -->
+  - IF a rule of the organization's table has `action = "allow"` and does not name a project THEN THE SYSTEM SHALL refuse the configuration with exit 3.
     tier:   T0
     verify: cargo nextest run -p client-config credential_rule_allow_without_project_refused
     <!-- unwanted; a rule with no project speaks for every project and may only ask or deny. No rule then approves a credential for whatever is cloned next -->
+  - THE SYSTEM SHALL apply a rule of the user policy file on `accessBoxCredential` as it applies any other rule of that file, with no limit on the principal of the rule.
+    tier:   T0
+    verify: cargo nextest run -p minimal user_policy_credential_rule_has_no_principal_limit
+    <!-- ubiquitous; decided 2026-12-07 with spec 32. The policy does not single out one action. The user owns the risk that a pattern approves whatever is cloned there later, and the user-policy reference page warns of it (UPOL-223). The organization's table keeps its limits above -->
 
-- **BEP-107** THE SYSTEM SHALL decide the action for a credential in a project from every table that speaks for it. A `deny` SHALL hold against everything. Otherwise an `ask` of a rule SHALL hold, and otherwise an `allow` of a rule.
+- **BEP-107** THE SYSTEM SHALL decide the action for a credential in a project from the outcome of the user's policy (spec 32) and from the organization's `[credential-rules]` table. A `deny` of either SHALL hold against everything. Otherwise an `ask` of either SHALL hold, and otherwise an `allow` of either. A request that no rule of the user's policy matches SHALL NOT count as a vote. The `action_for_unspecified` of the organization's table SHALL count as the table's vote wherever no rule of the table speaks, so a default of `ask` holds against a rule of the user's policy that allows.
   tier:     T0
   verify:   cargo nextest run -p client-config credential_decision_deny_then_ask_then_allow
-  <!-- ubiquitous; the architecture's Deciding a credential. In each table the rules that speak are the rule for this project, the rule that covers it as a worktree, and any rule that names no project -->
+  <!-- ubiquitous; the architecture's Deciding a credential, with the user's table replaced by the Cedar policy of spec 32. There a plain `forbid` is a deny, a `forbid` with `@effect("ask")` is an ask and a `permit` is an allow. A plain `forbid` beats an ask rule, an ask rule beats an ignore rule, and an ignore rule beats a `permit` (UPOL-183). In the organization's table the rules that speak are the rule for this project and any rule that names no project -->
   - THE SYSTEM SHALL match a rule to a credential exactly, at the breadth that the box would hold, so that an approval of a narrowed credential does not cover a wider one.
     tier:   T0
     verify: cargo nextest run -p client-config credential_rule_matches_exact_breadth
-    <!-- ubiquitous; gominimal/arch#209. An un-narrowed GitHub grant is a different credential from a narrowed one, as the scopes and mode differ. A wider scope is a new question. This matters when an entry sets its own `[secrets]` and an inherited `uses = ["github"]` derives the un-narrowed grant (BOX-242) -->
-  - WHERE no rule of a table speaks, THE SYSTEM SHALL add the `action_for_unspecified` of that table. A default SHALL count only when no rule of its own table speaks, so that a rule of that table is an exception to its default. Where no rule and no default exists, THE SYSTEM SHALL ask.
+    <!-- ubiquitous; gominimal/arch#209. An un-narrowed GitHub grant is a different credential from a narrowed one, as the scopes and mode differ. A wider scope is a new question. This matters when an entry sets its own `[secrets]` and an inherited `uses = ["github"]` derives the un-narrowed grant (BOX-242). In spec 32 the two have different `BoxCredential` ids (UPOL-188) -->
+  - WHERE the user's policy gives a credential the outcome Ignored THE SYSTEM SHALL leave the credential out, unless the organization's table denies it. An `ask` of the organization's table does not change an Ignored outcome, but it holds against an `allow` of the user's policy.
+    tier:   T0
+    verify: cargo nextest run -p minimal ignored_credential_left_out_unless_org_denies
+  - WHERE no rule of the organization's table speaks, THE SYSTEM SHALL add the `action_for_unspecified` of that table. Where nothing speaks, neither the user's policy nor the organization's table, THE SYSTEM SHALL ask. Where only the organization's table speaks with an `allow`, the credential is allowed and the user is not asked.
     tier:   T0
     verify: cargo nextest run -p client-config credential_decision_defaults_then_ask
-    <!-- optional-feature; a `deny` holds against everything (BEP-107), so a default of `deny` in one table holds against an `allow` rule of another table. A rule of the same table is an exception to its own default: a table that denies by default and has one rule that asks for a credential has that credential asked for. A default of `ask` gives way to a remembered answer of any table (gominimal/arch#209, Deciding a credential) -->
-  - THE SYSTEM SHALL treat a worktree that a rule's repository lists as the project of the rule, and where a table holds a rule that names the root itself, THE SYSTEM SHALL use that rule and not the rules that cover the root as a worktree.
+    <!-- optional-feature; the user's policy has no table default. A default of `ask` is the lack of a rule, and a user who wants a default of `allow` writes a `permit` with no principal scope. A `deny` of the organization's table holds against an `allow` of the user's policy -->
+  - THE SYSTEM SHALL treat a linked worktree as a project of its own, with its own root and its own decision.
     tier:   T0
-    verify: cargo nextest run -p client-config credential_rule_covers_linked_worktrees_of_its_repository
-    <!-- ubiquitous; gominimal/inbox#1327 and open gap 30. A worktree made for a task is not a new question. `min` reads the list that the repository keeps, and what the `.git` of the current root says of itself decides nothing, so a directory cannot claim its way into an approval. A separate clone is in no such list and asks. A rule that names the root itself excludes the covering rules of its table before BEP-107's precedence applies, as the architecture says ("the rule for this project, the one that names the root itself, or else one that covers it"). So a user can allow a repository and deny one worktree, or deny a repository and allow one worktree. A `deny` of another table still holds -->
+    verify: cargo nextest run -p client-config credential_worktree_is_its_own_project
+    <!-- ubiquitous; decided 2026-12-07 with spec 32, which identifies a project by its canonical root (UPOL-017). This replaces the coverage that BEP-107 gave a worktree of a rule's repository. A new worktree asks once, and the trust choice of spec 32 makes the answer cheap. A later change can give the project an attribute that a rule matches to cover worktrees -->
 
-- **BEP-108** WHEN the decision of BEP-107 for a credential of a creation is `ask`, whether a rule, a default or the lack of both gives it, a terminal is attached and `--no-input` is not given, THE SYSTEM SHALL ask once for each project root and credential, and offer to remember the answer.
+- **BEP-108** WHEN the decision of BEP-107 for a credential of a creation is `ask`, whether a rule or the lack of a rule gives it, a terminal is attached, and neither `--no-input` nor `--no-prompt` is given, THE SYSTEM SHALL ask once for each project root and credential, and offer to remember the answer as a rule of the user policy file (spec 32, UPOL-086).
   tier:     T0
   verify:   cargo nextest run -p minimal undecided_credential_asks_once_and_can_remember
-  <!-- event-driven; the action `ask` comes from a rule, from `action_for_unspecified`, or from no rule and no default (BEP-107). A remembered answer is a write to the user policy file, so spec 33 applies to it when the file is read-only. A remembered answer is a rule that names the resolved root -->
-  - IF the decision of BEP-107 for a credential of a creation is `ask`, and no terminal is attached or `--no-input` is given, THEN THE SYSTEM SHALL refuse the creation with exit 2, name the `[credential-rules]` rule to add, and ask nothing.
+  <!-- event-driven; the action `ask` comes from a rule or from no rule (BEP-107). A remembered answer is a write to the user policy file, so spec 33 applies to it when the file is read-only. It is a rule that names the resolved root. A project that the user trusts under spec 32 (UPOL-099) has a `permit` for every action, and is not asked. Under a rule with `@effect("ask")` the question offers no permanent allow (UPOL-184) -->
+  - IF the decision of BEP-107 for a credential of a creation is `ask`, and no terminal is attached or `--no-input` or `--no-prompt` is given, THEN THE SYSTEM SHALL refuse the creation with exit 2 and ask nothing. WHERE a rule with `@effect("ask")` of the user's policy holds the decision, THE SYSTEM SHALL name that rule and print no rule to add (UPOL-186, UPOL-187). WHERE the `ask` of the organization's table holds it, THE SYSTEM SHALL name that rule or default of the table and print no rule to add, because a rule of the user's policy cannot change it. Otherwise THE SYSTEM SHALL print the rule to add to the user policy file (spec 32, UPOL-108).
     tier:   T0
     verify: cargo nextest run -p minimal undecided_credential_off_terminal_refuses_exit2
-    <!-- unwanted; AGENTS.md: a prompt off a terminal is an immediate error. An agent that runs unattended needs a rule, or a default, ahead of the creation -->
+    <!-- unwanted; AGENTS.md: a prompt off a terminal is an immediate error. An agent that runs unattended needs a rule ahead of the creation. Under a rule with `@effect("ask")` the refusal names the rule and prints none to add (UPOL-186, UPOL-187) -->
+  - IF the creation of a box whose spec has `pty_enabled = false` cannot ask, and every variable that holds a credential whose decision of BEP-107 is `ask` comes from a service that a selected loadout names or a service of the box's own `network.uses`, THEN THE SYSTEM SHALL create the box without the grants of that credential, keep the hosts of the service, and print a note on stderr.
+    tier:   T0
+    verify: cargo nextest run -p minimal a_run_that_cannot_ask_leaves_out_an_undecided_grant_it_did_not_declare
+    <!-- unwanted; the condition reads the spec and not the command that creates the box. A box with no terminal has no box shell to paint over the lines of its creation, so the note stays on screen. `min task run` and `min box run` create such a box. The note names the credential, what gave it, and why it is undecided, and gives the rule that approves it unless a rule asks at every creation or no rule can name the project path. A credential that the entry's own table or the project's `[secrets]` declares keeps the exit-2 refusal above, as the project wrote it. The left-out grant is out of the checks, the mint and the stored spec alike (BOX-244). The exact text is pinned in the test -->
+  - WHEN the decision of BEP-107 is `ask` because the organization's table says `ask`, and no rule with `@effect("ask")` of the user's policy matches, THE SYSTEM SHALL offer only allow once, ignore once, abort and deny permanently.
+    tier:   T0
+    verify: cargo nextest run -p minimal organization_ask_offers_no_permanent_allow
+    <!-- event-driven; spec 32, UPOL-235. A `permit` that the user remembers would not change the outcome, because the organization's `ask` still holds -->
   - THE SYSTEM SHALL check that the user holds the credential of a grant, by BEP-104, before it asks or refuses under BEP-108.
     tier:   T0
     verify: cargo nextest run -p minimal missing_credential_refuses_before_approval_is_asked
@@ -1349,11 +1397,11 @@ Setting secrets
   - WHERE the person chooses to remember the answer, THE SYSTEM SHALL tell the person in the question that the answer applies to later creations in that project for that credential, and that `min` writes it to the user policy file.
     tier:   T0
     verify: cargo nextest run -p minimal approval_question_states_where_remembered_answer_is_kept
-  - THE SYSTEM SHALL NOT let `--yes` answer the question.
+  - THE SYSTEM SHALL NOT let `--yes` answer the question, and SHALL refuse the creation with exit 2 as it does with no terminal.
     tier:   T0
     verify: cargo nextest run -p minimal yes_flag_does_not_approve_a_credential
     <!-- ubiquitous; the flag would approve a credential for the project of any script -->
-  - IF a table denies the credential THEN THE SYSTEM SHALL refuse the creation with exit 5 and name the rule or the default that denies it.
+  - IF the user's policy or the organization's table denies the credential THEN THE SYSTEM SHALL refuse the creation with exit 5 and name the rule or the default that denies it, by its `@id` or its position in the file.
     <!-- unwanted; gominimal/arch#209: a `deny` refuses with exit 5, and an `ask` with no terminal refuses with exit 2. The architecture does not say what the exit code is when the person answers no at the question, and that is an open question below -->
     tier:   T0
     verify: cargo nextest run -p minimal denied_credential_refuses_exit5_and_names_rule
@@ -1369,7 +1417,7 @@ Setting secrets
   - IF the user holds no credential for a service of a loadout, or a type constraint, a policy or the mint refuses the grant, THEN THE SYSTEM SHALL refuse the creation as for any other grant.
     tier:   T0
     verify: cargo nextest run -p minimal loadout_grant_missing_credential_refuses_creation
-  - WHERE a loadout names a service that has no secret form, THE SYSTEM SHALL add its hosts, ask no question, and say so in the creation output.
+  - WHERE a loadout names a service that has no secret form, THE SYSTEM SHALL add its hosts without a credential question, and say so in the creation output. Each host is a request under the user policy (spec 32, UPOL-203) and asks only when the policy has not decided it.
     tier:   T0
     verify: cargo nextest run -p minimal loadout_hosts_only_service_adds_hosts_and_asks_nothing
 
@@ -1391,7 +1439,7 @@ Setting secrets
 - A node-local proxy on a SharedLinux host, inside the escape boundary: Gatehouse §6.10, SharedLinux paragraph.
 - The execution-facade lane: a separate design.
 - Multi-user hosts: the degraded-mode profile assumes a single-operator host (networking design §7.1).
-- Separate users for gvproxy and the VM (formerly BEP-047): [gominimal/inbox#1184](https://github.com/gominimal/inbox/issues/1184). That epic runs gvproxy and the VM as dedicated unprivileged users and moves the egress gate into its own process. Its design is `docs/design/2026-10-25-split-user-vmm-provider-dir.md`. Today the proxy, gvproxy and the VM all run as the operator's login user. A compromised VMM or gvproxy also runs as that user.
+- Separate users for gvproxy and the VM (formerly BEP-047): [gominimal/inbox#1184](https://github.com/gominimal/inbox/issues/1184). That epic runs gvproxy and the VM as dedicated unprivileged users and moves the egress gate into its own process. The user, mode and opening users of each socket and directory are in the table at `crates/minvmd/testdata/socket-ownership.md`, which a unit test in `crates/minvmd/src/sock.rs` checks. Today the proxy, gvproxy and the VM all run as the operator's login user. A compromised VMM or gvproxy also runs as that user.
 
 ## Non-functional requirements
 
@@ -1620,9 +1668,8 @@ then stores a key and says where the proxy sends it. The alternative was a
 rule the operator edits by hand. We set it aside because a missing or mistyped
 rule leaves a stored key that no box can use. The verb writes only the
 user-level configuration. The organization configuration is not the
-operator's, and the proxy ignores a project rule (BEP-037). `--service` copies
-an entry of the Service Library, which replaced the presets of the 0.8
-development line. A stored-secret entry covers only a service that takes a
+operator's, and the proxy ignores a project rule (BEP-037). `min secret set <name>`
+copies the entry of the Service Library that has that name. A stored-secret entry covers only a service that takes a
 fixed token. A service that signs in through OAuth needs a renewal that no
 stored value can give. An entry's name gives its provider and the form of
 its credential, because the form decides the header. Anthropic has two entries
@@ -1632,7 +1679,7 @@ give the API hosts that a client of the credential's environment variable
 calls. The presets gave MCP hosts, which a client of that variable never
 calls, so Karl ruled them out of 0.8.
 
-**One name, one approval, and the loadout.** Decided on 2026-12-02 by the architecture of gominimal/arch#209, in the owner rulings that gominimal/inbox#1327 and #1328 cite. Reaching a service took three acts. The user wrote a rule for its secret, a grant, and each of its hostnames. A library entry joins the three under one name (BEP-099 to BEP-104). The library is part of the `min` binary, so a user can rely on an entry as on the binary, and no project file or loadout can choose where a secret goes. A box that names a service gets its hosts, because the box named it. The first form of #1327 gave a loadout a grant and never a host. That worked only where the egress already admitted the hosts, so a loadout now brings the hosts of its service (BEP-109 and spec 29). A holder of a credential is a project, so one approval covers every layer that asks (BEP-105 to BEP-108). A table with no project may only ask or deny. Otherwise a cloned project could inherit an approval. The architecture puts the table in the user policy file, because it is policy, and the ticket puts it in `config.toml`. I followed the architecture, as the Cedar file of spec 32 replaces the policy file. An undecided loadout grant refuses the creation off a terminal, as a project grant does. The ticket says the grant is left out with a notice. I followed the architecture, and the author can change it. `--yes` never answers the approval, because a script would approve every project. The library sits in the `client-config` crate, which `mfile` and `bep` both depend on. Expansion resolves a service name in `mfile`, and `--service` copies an entry into a store rule, which `client-config` already holds. The deny set belongs to `bep`, so the checks take it as an argument, as the store rules do.
+**One name, one approval, and the loadout.** Decided on 2026-12-02 by the architecture of gominimal/arch#209, in the owner rulings that gominimal/inbox#1327 and #1328 cite. Reaching a service took three acts. The user wrote a rule for its secret, a grant, and each of its hostnames. A library entry joins the three under one name (BEP-099 to BEP-104). The library is part of the `min` binary, so a user can rely on an entry as on the binary, and no project file or loadout can choose where a secret goes. A box that names a service gets its hosts, because the box named it. The first form of #1327 gave a loadout a grant and never a host. That worked only where the egress already admitted the hosts, so a loadout now brings the hosts of its service (BEP-109 and spec 29). A holder of a credential is a project, so one approval covers every layer that asks (BEP-105 to BEP-108). An organization's table with no project may only ask or deny. Otherwise a cloned project could inherit an approval. The user's policy file has no such limit (spec 32). The architecture puts the approval in the user policy file, because it is policy, and the ticket puts it in `config.toml`. I followed the architecture, as the Cedar file of spec 32 replaces the policy file. An undecided loadout grant refuses the creation off a terminal, as a project grant does. The ticket says the grant is left out with a notice. I followed the architecture, and the author can change it. A run that cannot ask is the exception: it leaves out an undecided grant that only a loadout or a service of `network.uses` gives, with a note on stderr, because the project did not declare that grant and a run prints lines that stay. A grant the project declares still refuses the run.`--yes` never answers the approval, because a script would approve every project. The library sits in the `client-config` crate, which `mfile` and `bep` both depend on. Expansion resolves a service name in `mfile`, and `min secret set` copies an entry into a store rule, which `client-config` already holds. The deny set belongs to `bep`, so the checks take it as an argument, as the store rules do.
 
 **Prior art.** The `docs/spec-credential-lane` branch's policy gate, resolver
 seam, `min session credentials` review surface and the "tasks stop mapping
@@ -1782,7 +1829,9 @@ upstream module declaring a host set. GitHub and the host's native store are
 the only module and store this document binds. A second store needs only a
 resolver behind the same seam.
 
-**A user's consent moves to the user policy file. The organization keeps `action`.** Decided on 2026-12-01 and revised after review. A store rule has two kinds of data. Registration says where the value goes and how `min` injects it. Consent says whether a box can use the item. Consent is policy. Policy goes in the user policy file, which the Cedar policy replaces (spec 32). Registration is a lookup that the proxy reads, so it stays in the configuration. The review found that an administrator denies an item through the organization configuration today, and a user file cannot loosen it. One option kept `action` in the organization configuration. Another added an organization policy file. The third kept `action` in both files for now. The author chose to keep `action` in the organization configuration, and BEP-097 keeps the strictest consent. The author did not name the policy table. That stays an open question. gominimal/arch#209 proposes a table keyed by project, and the consent of a store item has no project. An item with no consent anywhere stays allowed, as a rule with no `action` is today. I chose that default to keep the current behaviour, and the author can change it. The options for the user configuration's `action` were to refuse it now or once the policy table exists. The author chose once the table exists. Nightly builds carry the key. Refusing it now means no file can hold `ask` or `deny`.
+**A user's consent moves to the user policy file. The organization keeps `action`.** Decided on 2026-12-01 and revised after review. A store rule has two kinds of data. Registration says where the value goes and how `min` injects it. Consent says whether a box can use the item. Consent is policy. Policy goes in the user policy file, which the Cedar policy replaces (spec 32). Registration is a lookup that the proxy reads, so it stays in the configuration. The review found that an administrator denies an item through the organization configuration today, and a user file cannot loosen it. One option kept `action` in the organization configuration. Another added an organization policy file. The third kept `action` in both files for now. The author chose to keep `action` in the organization configuration, and BEP-097 keeps the strictest consent. Spec 32 settles the form. It is a rule on `accessBoxCredential` for the item with no principal scope. The consent of a store item has no project, and gominimal/arch#209 proposes a table keyed by project. An item with no consent anywhere stays allowed, as a rule with no `action` is today. I chose that default to keep the current behaviour, and the author can change it. The options for the user configuration's `action` were to refuse it now or once the policy table exists. The author chose once the table exists. Nightly builds carry the key. Refusing it now means no file can hold `ask` or `deny`.
+
+**Spec 32 decides the user's side of the approval.** Decided on 2026-12-07. Spec 32 turns the user's policy into Cedar rules, so the user's `[credential-rules]` table gives way to rules on `accessBoxCredential`. Four things change the first form of BEP-106 to BEP-109. The user's rules have no limit on their principal, because the policy does not single out one action. A linked worktree is a project of its own, so BEP-107 no longer covers a worktree with the approval of its repository. The user's policy has no table default, because a request that no rule matches is already Undecided, and a user who wants a default writes a rule. A host that a service adds is a request under the policy, so a host-only service can ask. The organization's table keeps its limits, its default and its place. BEP-107 states how the two decide together. The options for the organization's side were to move it into a Cedar file too, and to leave BEP-107 as it was. Spec 32 leaves organization policy out of scope, and the second option leaves two tables with no stated order, so BEP-107 states the order.
 
 **`min secret set` asks before it stores an item without its rule.** Decided on 2026-12-02. The first ruling, on 2026-12-01, was to store what `min` can and print what to add by hand. A review found two problems. The item can have no rule. It can also have an old rule with different authorities, and that rule sends the new value to the old host. The open architecture change gominimal/arch#209 also says that `min` writes the item and its rule together or not at all. The author ruled that the command asks the person whether to store the item anyway. The question states the effect (BEP-095, BEP-096). Without a terminal, the command fails and names `--yes`, as it does for a changed rule today. For a differing rule, `--yes` does not answer the question. Otherwise a script that rotates a key to a new host sends the new value to the old host and sees a success. I chose that, as the architecture says `--yes` never answers a question about where a credential goes, and the author can change it. The cost is a question on a read-only configuration, and a script passes `--yes`. When storing the item fails, the command still puts the rule back. If that also fails, BEP-098 removes the item, so nothing remains that can send the old value to the new authorities. For that case, one option removed the item. Another reported and left it as it is. The third stored the value before writing the rule. The author chose to remove the item.
 
@@ -1871,8 +1920,8 @@ per-request Keychain access control.
   enforced by: the approval is read from the user policy file and the organization configuration only, and a project file that holds `[credential-rules]` is ignored with a warning.
   covered by: BEP-105, BEP-106
 
-- **Invariant:** THE SYSTEM SHALL let no rule that names no project allow a credential.
-  enforced by: configuration validation refuses `allow` without a project (exit 3), so that no rule approves a credential for whatever is cloned next.
+- **Invariant:** THE SYSTEM SHALL NOT let a rule of the organization's table that has no project allow a credential.
+  enforced by: configuration validation refuses `allow` without a project in the organization's table (exit 3), so that no organization rule approves a credential for whatever is cloned next. The user policy file has no such limit (BEP-106).
   covered by: BEP-106, BEP-107
 
 - **Invariant:** THE SYSTEM SHALL read the authorities and injection form of a service from the library in the `min` binary alone.
@@ -1884,12 +1933,11 @@ AT7 and AT25 (architecture threat model).
 
 ## Open questions
 
-- [NEEDS CLARIFICATION (MEDIUM): can a user still state a consent for a pattern of items, such as `payments/*`? Today a `[secret-store-rules]` rule states consent with an `id_glob`. A `[credential-rules]` rule names one exact `id` (BEP-106), so the pattern form of BEP-094 has no home in the policy file.]
 - [NEEDS CLARIFICATION (MEDIUM): what is the project of a box that starts outside a project, restarts, resumes, or that the daemon creates (BEP-105)? The approval is keyed to a project root, and the architecture does not say.]
 - [NEEDS CLARIFICATION (MEDIUM): what exit code does a creation return when the person answers no at the question of BEP-108? The architecture gives exit 5 for a `deny` and exit 2 for an `ask` that no terminal can answer.]
-- [NEEDS CLARIFICATION (MEDIUM): does the approval of BEP-105 need a rollout for unattended creations that hold a credential today, such as `scripts/session-e2e.sh`, which renders a demo project with grants, and any script or CI job that creates such a box? BEP-107 and BEP-108 refuse them with exit 2 until a rule or a default allows them. A runner can set `action_for_unspecified = "allow"`. The architecture states no transition.]
+- [NEEDS CLARIFICATION (MEDIUM): does the approval of BEP-105 need a rollout for unattended creations that hold a credential today, such as `scripts/session-e2e.sh`, which renders a demo project with grants, and any script or CI job that creates such a box? BEP-107 and BEP-108 refuse them with exit 2 until a rule or a default allows them. A runner can add a `permit` with no principal scope on `accessBoxCredential` to its policy. The architecture states no transition.]
 - [NEEDS CLARIFICATION (MEDIUM): where does the organization's `[credential-rules]` table live (BEP-106)? The architecture puts it in the organization-level client configuration until an organization has a policy file of its own.]
 - [NEEDS CLARIFICATION (MEDIUM): which rule applies to an item when several rules of the client configuration match it (gominimal/arch#212)? BEP-095 and BEP-096 say `the rule that applies`.]
 - [NEEDS CLARIFICATION (MEDIUM): When does local repository narrowing land? The path is recorded, the §6.4 scoped-token endpoint against the local App under the embedded client secret (Gatehouse §14.4 item 7), and until it does the member is `full` breadth and the T28 residual is the signed-in account's manifest-capped reach for the reference's life.]
-- [NEEDS CLARIFICATION (MEDIUM): Does every intended client accept the sealed handle as its bearer unmodified? Claude Code with an OAuth token and MCP clients send `Authorization: Bearer <value>`, which BEP-032 substitutes, but a client that validates token shape before sending, or sends the credential in a header the rule does not name, needs the harness adapter ([gominimal/inbox#345](https://github.com/gominimal/inbox/issues/345)); unmeasured, a plan spike.]
+- [NEEDS CLARIFICATION (MEDIUM): Does every intended client accept the sealed handle as its bearer unmodified? Claude Code with an OAuth token and MCP clients send `Authorization: Bearer <value>`, which BEP-032 substitutes, but a client that validates token shape before sending, or sends the credential in a header the rule does not name, needs the harness adapter ([gominimal/inbox#345](https://github.com/gominimal/inbox/issues/345)). A measurement against a stand-in proxy found that Claude Code 2.1.302, mcp-remote 0.15.1 and the Python MCP SDK 2.3.0 each sent a 484-character handle unmodified in the header set for it, with no shape check. Claude Code sends `ANTHROPIC_API_KEY` in `x-api-key` with no prefix, and `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` as `Authorization: Bearer <value>`.]
 - [NEEDS CLARIFICATION (MEDIUM): How long is the root valid ([gominimal/arch#85](https://github.com/gominimal/arch/issues/85))? Its remaining validity at mint is the expiry of every sign-in reference and store handle (BEP-005, BEP-063), so it is the ceiling on a box's credentialed life and on the T28 window of a stolen reference, and the point at which a running box has to be re-created.]

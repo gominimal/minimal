@@ -1,113 +1,61 @@
-//! The box-zone answer decision (NET-009, NET-124 – NET-128).
+//! The box-zone answer decision for `*.min.internal`: [`decide`] maps a [`Lookup`] and a
+//! [`ZoneView`] to a [`Verdict`].
 //!
-//! The box zone — `*.min.internal` — is answered for the host OS by an
-//! always-on loopback answerer, and by the same semantics in every
-//! deployment that runs one: a native host's daemon answers from its own
-//! registry, and a VM-backed host's host daemon answers from the
-//! host-authored table (NET-138). What must not drift between them is the
-//! *decision* — which lookup gets which answer class — and this module is
-//! that decision, pulled out as one pure function over the two inputs every
-//! answerer already has: the lookup ([`Lookup`] — a name, a record type,
-//! and where it came from) and the zone view ([`ZoneView`] — the held
-//! names, each with the host-answerable address a lookup may be told and
-//! whether its namespace is running). Nothing here knows about sockets,
-//! DNS wire formats, registries, or clocks, which is what lets both
-//! daemons share it and the test below pin it.
+//! It is a pure function with no knowledge of sockets, DNS wire formats, registries or clocks, so
+//! every answerer shares it. The answerer builds the wire reply, its SOA and its TTL, which is at
+//! most [`ANSWER_TTL_SECS`].
 //!
-//! The decision, in full:
+//! The zone never says NXDOMAIN for a box that exists and never hands out an address nothing is
+//! answering on. Every in-zone negative is authoritative and carries the zone's SOA so the host
+//! resolver caches it (RFC 2308).
 //!
-//! | Lookup | Verdict |
-//! |---|---|
-//! | from off this machine | [`Verdict::Silent`] |
-//! | a name outside the box zone | [`Verdict::Refused`] (NXDOMAIN, root-owned SOA) |
-//! | the apex `min.internal` | [`Verdict::Nodata`] |
-//! | in-zone, held, live, A, with an address | [`Verdict::Address`] |
-//! | in-zone, held — any other shape | [`Verdict::Nodata`] |
-//! | in-zone, held by no name | [`Verdict::Nxdomain`] |
-//!
-//! The three NODATA shapes are the ones the requirements name separately
-//! and the view answers together: a name held **without an address** — a
-//! box's address the host may not be told, or a shared address held by a
-//! namespace that stopped — a **non-A record type**, and a name whose
-//! namespace is **not live** (NET-124, NET-127, NET-128). All three are
-//! *held*: the zone never says NXDOMAIN for a box that exists, and never
-//! hands out an address nothing is answering on.
-//!
-//! Every in-zone negative — NODATA and NXDOMAIN — is a negative the
-//! answerer is authoritative for, so it carries the zone's SOA in the
-//! reply's authority section for the host resolver to cache (NET-124,
-//! RFC 2308). An out-of-zone name ([`Verdict::Refused`]) is a namespace that
-//! is not ours. The native answerer and the relays answer it NXDOMAIN,
-//! not authoritative, citing the root-owned [`out_of_zone_soa`] (NET-079).
-//! It is not REFUSED: glibc reads REFUSED as a temporary failure. The VM
-//! host daemon's answerer still answers it REFUSED, with no SOA. The SOA, and
-//! the records the A answers come in, are wire things: the answerer that
-//! calls this decision builds them, at a TTL of at most
-//! [`ANSWER_TTL_SECS`] (NET-126).
+//! The module also holds the one definition of the lines on the box-name channel, from
+//! [`Hello`] to [`RegistrationReply`], which every node and every answerer reads and writes.
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
-/// The zone every decision here is authoritative for, and nothing else:
-/// `min.internal` (design §7.1). The daemon registries key their zone
-/// names under this suffix; the decision matches lookup names against it
-/// and treats every other name as out of zone.
+use serde::{Deserialize, Serialize};
+
+/// The zone every decision here is authoritative for, and nothing else: `min.internal`. Every
+/// other name is out of zone.
 pub const ZONE_APEX: &str = "min.internal";
 
-/// The ceiling on the TTL of any record a zone answer carries (NET-126):
-/// answers are for boxes that come and go with sessions, so no host
-/// resolver may cache one past this. The answerer that builds the reply's
-/// records uses this constant for every record it emits, answers and the
-/// SOA alike, so no number the zone puts on the wire can exceed it.
+/// The ceiling on the TTL of any record a zone answer carries, answers and SOA alike. Boxes come
+/// and go with sessions, so no host resolver may cache one past this.
 pub const ANSWER_TTL_SECS: u32 = 15;
 
-/// The ceiling restated as a compile-time fact, so a value that drifts
-/// past NET-126's bound fails the build rather than a test run.
 const _: () = assert!(ANSWER_TTL_SECS <= 15);
 
-/// The answerer channel's protocol version. A node daemon's hello carries
-/// this number, and the installed answerer refuses a node whose number
-/// differs from its own. Both daemons read it here, so the VM host daemon,
-/// the installed answerer built from it and the native daemon speak the
-/// same version within one release.
+/// The answerer channel's protocol version. The installed answerer refuses a node whose hello
+/// carries a different number.
 ///
-/// Bump it whenever a line on the channel changes shape. That includes an
-/// added optional field, because an installed answerer from an earlier
-/// release ignores a field it does not know and misreads the line. The
-/// wire snapshot test beside the VM host daemon's channel types fails when
-/// they change while this number stays the same.
+/// Bump it whenever a line on the channel changes shape, including an added optional field,
+/// because an installed answerer from an earlier release ignores a field it does not know and
+/// misreads the line. The VM host daemon's wire snapshot test fails when a channel message in this
+/// module changes while this number stays the same.
 pub const CHANNEL_PROTOCOL_VERSION: u32 = 4;
 
-/// The label of the host's node row (NET-003): the row the switch and
-/// the DNS gate resolve for the host itself, whose zone name is
-/// [`HOST_ROW_NAME`]. The store's reserved session names include this
-/// label, so a session cannot take the host row's name.
+/// The label of the host's node row, whose zone name is [`HOST_ROW_NAME`]. The store's reserved
+/// session names include it, so a session cannot take the host row's name.
 pub const HOST_ROW_LABEL: &str = "host";
 
-/// The zone name of the host's node row (NET-003): the label under
-/// [`ZONE_APEX`] that the switch resolves for the host itself. The
-/// switch reads its spelling here rather than keeping a second one.
+/// The zone name of the host's node row, its label under [`ZONE_APEX`].
 pub const HOST_ROW_NAME: &str = "host.min.internal";
 
-/// The label of the managed-node row the box registry keys its node
-/// zones under. The store's reserved session names include this label,
-/// so a session cannot take a node's name.
+/// The label of the managed-node row the box registry keys its node zones under. The store's
+/// reserved session names include it, so a session cannot take a node's name.
 pub const NODE_ROW_LABEL: &str = "minimald";
 
-/// Every node-row label the zone defines. A new node row's label goes
-/// here; the store's tests read this list, so a label added without a
-/// matching reserved session name fails them.
+/// Every node-row label the zone defines. The store's tests read this list, so a label added
+/// without a matching reserved session name fails them.
 pub const NODE_ROW_LABELS: [&str; 2] = [HOST_ROW_LABEL, NODE_ROW_LABEL];
 
-/// The record type of one lookup, as the decision classifies it: A is the
-/// only type the zone answers with data, and every other type — AAAA,
-/// TXT, SRV, anything a resolver asks besides A — is NODATA on a held
-/// name (NET-124). The answerer maps its wire type onto this; the decision
-/// does not know the wire's vocabulary.
+/// The record type of one lookup. A is the only type the zone answers with data, and every other
+/// type is NODATA on a held name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordType {
-    /// An A lookup: the one type a held, live name can answer with an
-    /// address.
+    /// An A lookup.
     A,
     /// Every other record type.
     Other,
@@ -121,11 +69,9 @@ impl RecordType {
     }
 }
 
-/// Where a lookup originated: the zone answers only the machine its
-/// answerer runs on (NET-006), and a lookup from anywhere else gets
-/// *nothing* — not even a refusal, which would tell a scanner a DNS
-/// server is here. The answerer classifies the datagram's source into
-/// this; the decision turns it into [`Verdict::Silent`].
+/// Where a lookup originated. The zone answers only the machine its answerer runs on, and a
+/// lookup from anywhere else gets nothing, not even a refusal, which would tell a scanner a DNS
+/// server is here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     /// The lookup originated on this machine.
@@ -142,11 +88,7 @@ impl Origin {
     }
 }
 
-/// One box-zone lookup: the name as asked, the record type it asks for,
-/// and where it came from. The name is the full zone name — `web.min.internal`,
-/// the apex `min.internal`, or a name outside the zone entirely — and the
-/// decision normalizes it, so the caller may pass it exactly as the wire
-/// rendered it.
+/// One box-zone lookup. The name is the full name as asked, and the decision normalizes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lookup {
     /// The name the lookup asks for, in any letter case, root dot or not.
@@ -157,20 +99,14 @@ pub struct Lookup {
     pub origin: Origin,
 }
 
-/// One held name in the zone view: the address a lookup may be told, and
-/// whether the name's namespace is running.
+/// One held name in the zone view.
 ///
-/// `address` is the **host-answerable** address (NET-127): the address the
-/// name publishes at, or `None` when there is none the host may be told —
-/// an address outside the local ones, or a shared address held by a
-/// namespace that stopped (NET-128). The view's builder applies that gate;
-/// the decision never sees an address it should refuse, it sees the
-/// absence of one.
+/// `address` is the host-answerable address, `None` when there is none the host may be told: an
+/// address outside the local ones, or a shared address held by a stopped namespace. The view's
+/// builder applies that gate.
 ///
-/// `live` is whether the namespace the name names is running: a name
-/// stays held while its namespace is stopped — a stopped box is never
-/// mistaken for one that never existed — and answers NODATA until it runs
-/// again (NET-128).
+/// A name stays held while its namespace is stopped, so a stopped box is never mistaken for one
+/// that never existed, and answers NODATA until `live` is true again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZoneRow {
     /// The host-answerable address an A lookup gets, if there is one.
@@ -179,16 +115,9 @@ pub struct ZoneRow {
     pub live: bool,
 }
 
-/// The held names of one zone, as one owned view: what the answering
-/// daemon's registry holds, resolved into the shape the decision needs.
-/// The view is a snapshot, never a live handle — the answerer builds one
-/// per lookup (its registry may resolve a name against state the view
-/// cannot express, such as a deprecated name form), or once per datagram
-/// from a table it owns outright.
+/// A snapshot of the held names of one zone, never a live handle.
 ///
-/// Names are held in the decision's canonical form — lower-case, no root
-/// dot — and [`ZoneView::hold`] puts them there, so a builder passes
-/// whatever form it has.
+/// Names are held lower-case with no root dot, and [`ZoneView::hold`] normalizes them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ZoneView {
     rows: BTreeMap<String, ZoneRow>,
@@ -202,16 +131,12 @@ impl ZoneView {
         Self::default()
     }
 
-    /// Holds one name with the row the registry resolved it to, replacing
-    /// any row already held under that name. The name is normalized here,
-    /// so the builder passes it in whatever form it holds.
+    /// Holds one name, replacing any row already held under it.
     pub fn hold(&mut self, name: impl Into<String>, row: ZoneRow) {
         self.rows.insert(normalize(&name.into()), row);
     }
 
-    /// Every held name with its row, in name order — the zone table a
-    /// daemon's state dump writes (one row per held name, its address and
-    /// its liveness), which is the same rows the answers come from.
+    /// Every held name with its row, in name order.
     pub fn rows(&self) -> impl Iterator<Item = (&str, &ZoneRow)> {
         self.rows.iter().map(|(name, row)| (name.as_str(), row))
     }
@@ -228,70 +153,45 @@ impl ZoneView {
     }
 }
 
-/// What the answerer replies for one lookup. The verdict carries the
-/// reply's *class* — which rcode, which section, which record — and the
-/// answerer builds the wire reply from it; the SOA every negative cites
-/// and the TTL every record carries are the answerer's to emit.
+/// The class of reply for one lookup: which rcode, section and record. The SOA every negative
+/// cites and the TTL every record carries are the answerer's to emit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// No reply at all: the lookup did not originate on this machine
-    /// (NET-006). The zone leaves the machine with *nothing*, not even a
-    /// refusal.
+    /// No reply at all: the lookup did not originate on this machine.
     Silent,
-    /// Out of zone: the name is outside the box zone, and this answerer is
-    /// authoritative for the zone and nothing else. The native answerer
-    /// replies NXDOMAIN, not authoritative, citing the root-owned
-    /// [`out_of_zone_soa`] (NET-079), never the zone's SOA: that SOA
-    /// certifies the zone's own negatives only. The variant keeps its old
-    /// name. The VM host daemon's answerer still replies REFUSED.
+    /// Out of zone. The native answerer replies NXDOMAIN, not authoritative, citing the
+    /// root-owned [`out_of_zone_soa`] and not the zone's SOA, which certifies the zone's own
+    /// negatives only. It is not REFUSED because glibc reads REFUSED as a temporary failure. The
+    /// VM host daemon's answerer replies REFUSED.
     Refused,
-    /// NODATA: the name is held — or is the apex, which carries the SOA —
-    /// and there is no record to give. The reply is authoritative and
-    /// carries the zone's SOA (NET-124).
+    /// NODATA: the name is held, or is the apex, and there is no record to give. The reply is
+    /// authoritative and carries the zone's SOA.
     Nodata,
-    /// NXDOMAIN: an in-zone name nothing holds. The reply is authoritative
-    /// and carries the zone's SOA (NET-125).
+    /// NXDOMAIN: an in-zone name nothing holds. The reply is authoritative and carries the zone's
+    /// SOA.
     Nxdomain,
-    /// An A record for the address, at a TTL of at most
-    /// [`ANSWER_TTL_SECS`] (NET-126, NET-127).
+    /// An A record for the address.
     Address(Ipv4Addr),
 }
 
-/// The answer one zone gives one lookup: the whole of the answerer's
-/// decision, over the lookup and the zone's held names.
+/// The answer one zone gives one lookup.
 ///
-/// Off-machine lookups come first — the zone says nothing to them whatever
-/// they ask — then the zone's own boundary: the apex is held (it carries
-/// the SOA every negative cites, so it is NODATA, never NXDOMAIN —
-/// answering that the zone does not exist while citing its SOA in the same
-/// reply would contradict itself), a name outside the zone is out of zone
-/// ([`Verdict::Refused`], answered NXDOMAIN with the root-owned SOA), and
-/// a name inside is decided by the view: held, and held live with an
-/// address for an A lookup, answers the address; held in any other shape —
-/// non-A, no address, or a namespace that is stopped — is NODATA; held by
-/// no name is NXDOMAIN (NET-124, NET-125, NET-128).
+/// The apex is NODATA, never NXDOMAIN, because its reply cites the zone's SOA and saying the zone
+/// does not exist would contradict that. A held name answers the address only for a live A lookup
+/// with an address. Any other held shape is NODATA.
 #[must_use]
 pub fn decide(lookup: &Lookup, view: &ZoneView) -> Verdict {
-    // Off this machine: nothing at all, whatever the name asks (NET-006).
     if !lookup.origin.on_machine() {
         return Verdict::Silent;
     }
     let name = normalize(&lookup.name);
-    // The apex is held by the answerer itself: it is the record every
-    // negative cites, so it answers, never "does not exist".
     if name == ZONE_APEX {
         return Verdict::Nodata;
     }
     if !in_zone(&name) {
-        // Authoritative for the box zone and nothing else: a name that
-        // strayed in is out of zone, with no SOA of ours attached.
         return Verdict::Refused;
     }
     match view.held(&name) {
-        // Held, and the shape the row carries decides: live with an
-        // address answers an A lookup; a stopped namespace, a name with no
-        // address to tell, or a non-A type all answer NODATA — held, so
-        // never NXDOMAIN for a box that exists (NET-124, NET-128).
         None => Verdict::Nxdomain,
         Some(row) => match (row.address, lookup.record) {
             (Some(address), RecordType::A) if row.live => Verdict::Address(address),
@@ -300,14 +200,10 @@ pub fn decide(lookup: &Lookup, view: &ZoneView) -> Verdict {
     }
 }
 
-/// The fields of the SOA record that an NXDOMAIN for a name outside the
-/// box zone cites in its authority section (NET-141, NET-079). The owner is
-/// the root, `.`, so the record covers every name it can be cited for. A
-/// resolver caches the negative for the lesser of `ttl` and `minimum`
-/// (RFC 2308), and both are [`ANSWER_TTL_SECS`], so a refused name is
-/// cached no longer than a positive zone answer. The other timers are inert
-/// (there are no secondaries) and carry the same value, so no number on
-/// the wire exceeds the ceiling. Names are absolute, with the root dot.
+/// The SOA fields an NXDOMAIN for a name outside the box zone cites. The owner is the root, so
+/// the record covers every name. A resolver caches the negative for the lesser of `ttl` and
+/// `minimum` (RFC 2308), both [`ANSWER_TTL_SECS`]. The other timers are inert and carry the same
+/// value, so no number on the wire exceeds the ceiling. Names are absolute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutOfZoneSoa {
     /// The record's owner: the root, `.`.
@@ -330,8 +226,7 @@ pub struct OutOfZoneSoa {
     pub ttl: u32,
 }
 
-/// The one SOA that every out-of-zone NXDOMAIN cites, the relay's and the
-/// in-VM listener's alike (NET-141, NET-079). See [`OutOfZoneSoa`].
+/// The one SOA that every out-of-zone NXDOMAIN cites. See [`OutOfZoneSoa`].
 #[must_use]
 pub const fn out_of_zone_soa() -> OutOfZoneSoa {
     OutOfZoneSoa {
@@ -347,25 +242,174 @@ pub const fn out_of_zone_soa() -> OutOfZoneSoa {
     }
 }
 
-/// The canonical form of a zone name: lower-case, no root dot — the form
-/// the view holds names in and the decision compares. DNS names are
-/// case-insensitive, and the wire renders them as FQDNs with the root dot
-/// (`Web.Min.Internal.`); both normalizations are total, so a caller may
-/// pass the name exactly as the wire rendered it.
+/// The canonical form of a zone name: lower-case, no root dot. DNS names are case-insensitive and
+/// the wire renders them with the root dot (`Web.Min.Internal.`).
 fn normalize(name: &str) -> String {
     let lowered = name.to_ascii_lowercase();
     lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
 }
 
-/// Whether `name` is inside the box zone: `web.min.internal` is, the apex
-/// and `example.com` are not. The decision looks the name up as given —
-/// the view holds full zone names — so this is only the boundary. An empty
-/// label — the bare suffix `.min.internal` — is not a name and is not in
-/// zone.
+/// Whether `name` is inside the box zone. The apex and the bare suffix `.min.internal`, an empty
+/// label, are not.
 fn in_zone(name: &str) -> bool {
     let suffix = format!(".{ZONE_APEX}");
     name.strip_suffix(&suffix)
         .is_some_and(|label| !label.is_empty())
+}
+
+/// The `holder` a hello's reply names when the installed host service holds the answerer.
+pub const SERVICE_HOLDER: &str = "service";
+
+/// The `holder` a hello's reply names when a daemon holds the answerer in the interim.
+pub const DAEMON_HOLDER: &str = "daemon";
+
+/// One zone row on the channel. The holder re-applies the address gate as it folds the row in, so
+/// no registration can put an address in the zone that the host may not be told.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredRow {
+    /// The row's full zone name, such as `web.min.internal`.
+    pub name: String,
+    /// The address the name answers at. A live row with no address is a held name with nothing
+    /// to tell (NODATA), not a dead one.
+    pub address: Option<Ipv4Addr>,
+    /// Whether the row's box is running.
+    pub live: bool,
+    /// A dormant creation's row, whose box is away and may resume at the address. It answers
+    /// nothing and never takes a name from another node's row. Absent on the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub address_only: bool,
+    /// A running host-address box's name, which answers at the node's own address that every such
+    /// box on the node shares. Such a row claims nothing in the address book, so one box's end
+    /// never frees the node's address. Absent on the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub node_address: bool,
+}
+
+/// The first line a node sends on the channel. A version other than [`CHANNEL_PROTOCOL_VERSION`]
+/// is the one reason a healthy channel refuses a node outright.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Hello {
+    /// The node's id: its canonical state directory and VM name, joined by `#`.
+    pub node: String,
+    /// The channel protocol version the node speaks.
+    pub version: u32,
+}
+
+/// One publish line: a whole table's zone rows.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PublishRequest {
+    /// Every row of the node's table.
+    pub rows: Vec<RegisteredRow>,
+}
+
+/// Asks the answerer for an address of the box range. The answerer picks the lowest free address,
+/// so co-resident nodes never self-assign. Asking again for the same box returns the same address.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AllocateRequest {
+    /// The box name the address is for.
+    pub allocate: String,
+    /// The address the box was created at, when a resume asks. The answerer returns it while no
+    /// other box holds it, so a resume never moves the box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Ipv4Addr>,
+}
+
+/// Gives back the address an [`AllocateRequest`] handed out for a box.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReleaseAddressRequest {
+    /// The box name whose address is released.
+    pub release: String,
+}
+
+/// Any line a node sends after its hello. The line carries no tag, so each variant's fields
+/// tell it apart.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum NodeLine {
+    /// A [`PublishRequest`].
+    Publish(PublishRequest),
+    /// An [`AllocateRequest`].
+    Allocate(AllocateRequest),
+    /// A [`ReleaseAddressRequest`].
+    Release(ReleaseAddressRequest),
+}
+
+/// A published row the answerer did not take, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedRow {
+    /// The row's zone name.
+    pub name: String,
+    /// Why the answerer did not take it.
+    pub reason: String,
+}
+
+/// The answerer's reply to every line a node sends.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RegistrationReply {
+    /// Whether the answerer accepted the line.
+    pub ok: bool,
+    /// Why the answerer refused the line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The published rows the answerer did not take.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<RefusedRow>,
+    /// [`SERVICE_HOLDER`] or [`DAEMON_HOLDER`]. Present only on a hello's reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    /// The address an [`AllocateRequest`] was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<Ipv4Addr>,
+}
+
+impl RegistrationReply {
+    /// The reply that accepts a hello, naming who holds the answerer.
+    #[must_use]
+    pub fn hello(holder: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            refused: Vec::new(),
+            holder: Some(holder.into()),
+            address: None,
+        }
+    }
+
+    /// The reply that accepts a publish, with the rows it did not take.
+    #[must_use]
+    pub fn published(refused: Vec<RefusedRow>) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            refused,
+            holder: None,
+            address: None,
+        }
+    }
+
+    /// The reply that hands out `address` to an [`AllocateRequest`].
+    #[must_use]
+    pub fn allocated(address: Ipv4Addr) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            refused: Vec::new(),
+            holder: None,
+            address: Some(address),
+        }
+    }
+
+    /// The reply that refuses a line for `reason`.
+    #[must_use]
+    pub fn refused(reason: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error: Some(reason.into()),
+            refused: Vec::new(),
+            holder: None,
+            address: None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -375,7 +419,6 @@ mod tests {
         Verdict, ZONE_APEX, ZoneRow, ZoneView, decide, in_zone, normalize, out_of_zone_soa,
     };
 
-    /// An A lookup for `name` from this machine.
     fn a_lookup(name: &str) -> Lookup {
         Lookup {
             name: name.to_string(),
@@ -384,8 +427,6 @@ mod tests {
         }
     }
 
-    /// A view holding one live name at `address`, the shape every
-    /// answerer's common case takes.
     fn held(name: &str, address: Option<std::net::Ipv4Addr>) -> ZoneView {
         let mut view = ZoneView::new();
         view.hold(
@@ -398,19 +439,11 @@ mod tests {
         view
     }
 
-    /// The decision matches the answer contract the two answerers share:
-    /// every arm of the answer table, over both zones of it — the classes
-    /// a lookup gets, and the held shapes that all fall to NODATA. The
-    /// contract is the requirement set this decision exists to serve
-    /// (NET-006, NET-124 – NET-128), so a regression here is a regression
-    /// in both daemons at once.
     #[test]
     fn zone_answer_decision_matches_contract() {
         let address = std::net::Ipv4Addr::new(127, 0, 64, 7);
         let view = held("web.min.internal", Some(address));
 
-        // Off this machine: nothing at all, whatever the name and type
-        // (NET-006) — held or not, in zone or not.
         for name in ["web.min.internal", ZONE_APEX, "example.com"] {
             assert_eq!(
                 decide(
@@ -426,16 +459,12 @@ mod tests {
             );
         }
 
-        // A held, live name answers an A lookup with its address.
         assert_eq!(
             decide(&a_lookup("web.min.internal"), &view),
             Verdict::Address(address),
             "a held live name answers A with its address"
         );
 
-        // A non-A type is NODATA on a held name, never NXDOMAIN and never
-        // an address (NET-124) — the answer is for the name's shape, not
-        // the address's.
         assert_eq!(
             decide(
                 &Lookup {
@@ -449,8 +478,6 @@ mod tests {
             "a non-A type on a held name is NODATA"
         );
 
-        // A held name without an address — a box's switch lease the host
-        // may not be told — is NODATA (NET-124, NET-127).
         assert_eq!(
             decide(
                 &a_lookup("shared.min.internal"),
@@ -460,10 +487,6 @@ mod tests {
             "a held name with no address to tell is NODATA"
         );
 
-        // A stopped namespace keeps its name held and answers NODATA, not
-        // the address it would answer with were it live (NET-128): the
-        // shared-address shape the requirement names, and the own-address
-        // one beside it.
         let mut stopped = ZoneView::new();
         stopped.hold(
             "web.min.internal",
@@ -478,7 +501,6 @@ mod tests {
             "a stopped namespace answers NODATA, held"
         );
 
-        // An in-zone name nothing holds is NXDOMAIN (NET-125).
         assert_eq!(
             decide(&a_lookup("gone.min.internal"), &view),
             Verdict::Nxdomain,
@@ -490,16 +512,12 @@ mod tests {
             "an empty zone holds nothing: every in-zone name is NXDOMAIN"
         );
 
-        // A name outside the box zone is out of zone, whatever it asks —
-        // authoritative for the zone and nothing else.
         assert_eq!(
             decide(&a_lookup("example.com"), &view),
             Verdict::Refused,
             "an out-of-zone name is out of zone"
         );
 
-        // The apex is held: it carries the SOA every negative cites, so it
-        // answers NODATA, never NXDOMAIN — whatever the type.
         for record in [RecordType::A, RecordType::Other] {
             assert_eq!(
                 decide(
@@ -515,24 +533,13 @@ mod tests {
             );
         }
 
-        // The decision normalizes what the wire renders: case and the root
-        // dot never change an answer.
         assert_eq!(
             decide(&a_lookup("Web.Min.Internal."), &view),
             Verdict::Address(address),
             "letter case and the root dot do not change the answer"
         );
-
-        // The TTL ceiling the answerers emit every record at is a
-        // compile-time fact of this module (the `const` assertion beside
-        // [`ANSWER_TTL_SECS`]), and the wire TTL each answerer puts on the
-        // records it builds is what its own tests pin (NET-126).
     }
 
-    /// The zone's name grammar: the suffix is the boundary, and neither the
-    /// apex itself, nor the bare suffix, nor a name that stops before the
-    /// boundary is in zone. Names arrive here already normalized —
-    /// [`decide`] normalizes before it asks.
     #[test]
     fn zone_name_grammar_matches_the_suffix_only() {
         assert!(in_zone("web.min.internal"));
@@ -543,9 +550,6 @@ mod tests {
         assert_eq!(normalize("min.internal"), ZONE_APEX);
     }
 
-    /// The view holds names in the decision's canonical form whatever the
-    /// builder passes, and iterates them in name order — the order the
-    /// state dump's zone table writes.
     #[test]
     fn zone_view_holds_and_orders_its_rows() {
         let mut view = ZoneView::new();
@@ -577,11 +581,6 @@ mod tests {
         );
     }
 
-    /// The node-row names are the labels under the apex: the host row's
-    /// zone name is its label suffixed with the apex, and the managed
-    /// node's label under the apex spells the name the box registry
-    /// keys its node zones under. A label that outgrows this shape
-    /// stops matching the registries that consume it.
     #[test]
     fn node_row_names_are_labels_under_the_apex() {
         assert_eq!(
@@ -595,8 +594,6 @@ mod tests {
             "the managed node's label under the apex spells its zone name"
         );
     }
-    /// The SOA an out-of-zone NXDOMAIN cites (NET-141, NET-079) is owned by
-    /// the root and caches the negative no longer than a positive answer.
     #[test]
     fn out_of_zone_soa_is_root_owned_with_zone_minimum() {
         let soa = out_of_zone_soa();
@@ -624,5 +621,73 @@ mod tests {
         for name in [soa.owner, soa.mname, soa.rname] {
             assert!(name.ends_with('.'), "{name} is absolute");
         }
+    }
+
+    /// Every channel type in the pinned wire document, as both forms, read and written again
+    /// byte for byte, so a `default` taken off a field fails on the minimal form.
+    #[test]
+    fn box_name_messages_round_trip() {
+        use super::{
+            AllocateRequest, CHANNEL_PROTOCOL_VERSION, Hello, NodeLine, PublishRequest, RefusedRow,
+            RegisteredRow, RegistrationReply, ReleaseAddressRequest,
+        };
+        use serde::Serialize;
+        use serde::de::DeserializeOwned;
+        use serde_json_lenient::Value;
+
+        fn round_trips<T: Serialize + DeserializeOwned>(types: &Value, ty: &str) {
+            let forms = types[ty]
+                .as_object()
+                .unwrap_or_else(|| panic!("the wire document has no {ty}"));
+            for (form, json) in forms {
+                let parsed: T = serde_json_lenient::from_value(json.clone())
+                    .unwrap_or_else(|error| panic!("the {form} {ty} does not parse: {error}"));
+                assert_eq!(
+                    &serde_json_lenient::to_value(&parsed).expect("the value serializes"),
+                    json,
+                    "the {form} {ty} changes when it is read and written again"
+                );
+            }
+        }
+
+        let document: Value = serde_json_lenient::from_str(include_str!(
+            "../../../minvmd/tests/golden/answerer_channel.json"
+        ))
+        .expect("the wire document is JSON");
+        assert_eq!(document["version"], CHANNEL_PROTOCOL_VERSION);
+        let types = &document["types"];
+        assert_eq!(
+            types.as_object().map(serde_json_lenient::Map::len),
+            Some(7),
+            "the wire document pins a type this test does not read"
+        );
+        round_trips::<Hello>(types, "Hello");
+        round_trips::<RegisteredRow>(types, "RegisteredRow");
+        round_trips::<PublishRequest>(types, "PublishRequest");
+        round_trips::<AllocateRequest>(types, "AllocateRequest");
+        round_trips::<ReleaseAddressRequest>(types, "ReleaseAddressRequest");
+        round_trips::<RefusedRow>(types, "RefusedRow");
+        round_trips::<RegistrationReply>(types, "RegistrationReply");
+
+        let node_line = |ty: &str, form: &str| -> NodeLine {
+            serde_json_lenient::from_value(types[ty][form].clone())
+                .unwrap_or_else(|error| panic!("the {form} {ty} is not a node line: {error}"))
+        };
+        assert!(matches!(
+            node_line("PublishRequest", "full"),
+            NodeLine::Publish(_)
+        ));
+        assert!(matches!(
+            node_line("AllocateRequest", "full"),
+            NodeLine::Allocate(_)
+        ));
+        assert!(matches!(
+            node_line("AllocateRequest", "minimal"),
+            NodeLine::Allocate(_)
+        ));
+        assert!(matches!(
+            node_line("ReleaseAddressRequest", "full"),
+            NodeLine::Release(_)
+        ));
     }
 }
