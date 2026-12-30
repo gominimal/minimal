@@ -140,6 +140,7 @@ impl<'a, SF: crate::SourceFetcher> Runnable for PatchedBuild<'a, SF> {
             cpu_weight: None,
             build_box: self.build_box.clone(),
             patched: true,
+            needs_decide: false,
             action_key_layers: None,
         }
         .run(opts)
@@ -479,6 +480,7 @@ mod tests {
             cpu_weight: None,
             build_box: None,
             patched: false,
+            needs_decide: false,
             action_key_layers: None,
         }
         .run(&opts)
