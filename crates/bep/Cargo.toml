@@ -79,12 +79,14 @@ libc.workspace = true
 # Secret Service over D-Bus (`secret_items`).
 # rt-default: zbus runs on its own executor, which each call drives on the
 # calling thread until the call ends, so no tokio runtime is involved.
+# That executor is zruntime's, so `zruntime` here is the version zbus itself
+# depends on: with another one zbus no longer runs on the calling thread.
 # crypto-rust: the encrypted session that Secret Service providers offer
 # (dh-ietf1024-sha256-aes128-cbc-pkcs7), with no OpenSSL.
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "6.0.0", optional = true, default-features = false, features = ["rt-default", "crypto-rust"] }
 zbus = { version = "6", optional = true, default-features = false, features = ["default-rt"] }
-zruntime = { version = "0.2", optional = true, default-features = false, features = ["helper"] }
+zruntime = { version = "0.3", optional = true, default-features = false, features = ["helper"] }
 # The TPM that seals the file store's key (`sealed_tpm`): the encoding of
 # TPM 2.0 commands and responses. It has no dependencies and links no system
 # library, so the static release build carries it.
