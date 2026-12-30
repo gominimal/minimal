@@ -115,6 +115,19 @@ defines the types of a build spec.
 | `prebuilt` | Bool | The package is not built. It is the unpacked files of its `Source`. Its `build_deps` must hold exactly one entry, a `Source`. A prebuilt spec cannot set the build commands (`cmd` or `cmds`) or `replace_on_cycle`. |
 | `replace_on_cycle` | BuildSpec | An inline build spec that takes this package's place where its dependencies form a cycle. It is usually a `prebuilt` spec. Name it `<name> (prebuilt)`. `mip check` reports a cycle breaker with another name. |
 
+### Development dependencies {#dev-deps}
+
+`attrs.dev_deps` lists, by name, the packages a person needs to change this package but its build does not use. An
+example is the generator of files that the source archive already ships: a Bison release holds the scanners Flex
+generated, so only someone who edits a scanner needs Flex.
+
+```ncl
+attrs.dev_deps = ["flex"],
+```
+
+A development dependency is not in the build box, and a change to it never rebuilds the package. A patch that edits the
+input of a generator therefore carries the regenerated files too. `mip check` reports a name that is not a package.
+
 ## Build boxes
 
 A package build for a box runs in a build box, a box that `min` makes for

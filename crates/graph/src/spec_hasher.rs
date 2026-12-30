@@ -776,6 +776,29 @@ mod tests {
         });
     }
 
+    /// Changing a development dependency must not rebuild the package.
+    #[test]
+    fn dev_deps_are_not_hashed() {
+        let digests = |attrs: &str| {
+            let layer = Layer::new_for_test(format!(
+                "let {{BuildSpec, ..}} = import \"minimal.ncl\" in
+                {{ name = \"p\", build_deps = [], cmd = \"\", attrs = {{{attrs}}} }} | BuildSpec"
+            ))
+            .unwrap_or_else(|e| {
+                e.report_to_stderr();
+                panic!("spec parsing failed");
+            });
+            let g = Graph::new().ingest(layer).unwrap();
+            let p = g.top_levels[0];
+            assert_eq!(
+                g.get(&p).unwrap().attrs.len(),
+                usize::from(!attrs.is_empty())
+            );
+            (SpecHasher::hash(&g, &p), own_spec_digest(&g, &p))
+        };
+        assert_eq!(digests(""), digests("dev_deps = [\"flex\"]"));
+    }
+
     #[test]
     fn spec_tree() {
         let layer = Layer::new_for_test(
