@@ -1979,6 +1979,7 @@ mod tests {
                 iat: 1,
                 exp: u64::MAX,
                 jti: "jti".to_owned(),
+                github: None,
             },
         )
     }

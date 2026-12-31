@@ -347,7 +347,9 @@ top. A separate clone is a different project.
 | `broker` | `mode`, `scopes` | A grant with this `mode`, `user` or `installation`, and these scopes, in any order |
 
 A rule matches a credential only at the breadth the box would hold. A rule
-for one grant does not match a wider or narrower grant. Your whole GitHub
+for one grant does not match a wider or narrower grant. GitHub scopes match
+by the token they ask for, so upper and lower case in an owner or a
+repository name makes no difference. Your whole GitHub
 sign-in is `mode = "user"` with `scopes = ["github:user-token"]`.
 
 ### How the tables decide

@@ -152,8 +152,7 @@ impl HostExposuresTable {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SecretsConfig {
-    /// Accepts a GitHub grant whose scopes are narrower than `full` on an un-enrolled host, and
-    /// mints it `full`. Read from the user and organization configuration only, never a project.
+    /// Has no effect. It is read so that a `config.toml` that sets it loads.
     #[serde(default)]
     pub acknowledge_full_breadth_unenrolled: bool,
 }

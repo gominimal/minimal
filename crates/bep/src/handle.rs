@@ -11,6 +11,7 @@ use std::fmt;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+pub use client_config::github_scope::Narrowing;
 use client_config::store_rules::{StoreAction, StoreRuleConfig};
 use p256::ecdsa::signature::{Signer as _, Verifier as _};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
@@ -73,6 +74,10 @@ pub struct Claims {
     pub exp: u64,
     /// The audit uses it to correlate records.
     pub jti: String,
+    /// For a sign-in reference of `narrow` breadth, the repositories and
+    /// permissions of the token the proxy gets for it. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<Narrowing>,
 }
 
 impl Claims {
@@ -405,6 +410,8 @@ pub struct Read {
     /// The handle's `jti`, or `None` when the handle does not parse.
     pub jti: Option<String>,
     pub handle: Handle<String, Inject>,
+    /// The narrowing the handle names, when its signature verifies.
+    pub narrowing: Option<Narrowing>,
 }
 
 struct Origin<'a> {
@@ -456,6 +463,7 @@ fn read<R: Rules + ?Sized>(
                 inject: None,
                 rule: None,
             },
+            narrowing: None,
         };
     };
     let rule = match origin.kind {
@@ -509,10 +517,18 @@ fn read<R: Rules + ?Sized>(
             "store handle checked"
         );
     }
+    // Only a handle whose signature verifies says what the token reaches.
+    let identifier = claims.identifier();
+    let narrowing = if verified.is_ok() {
+        claims.github
+    } else {
+        None
+    };
     Read {
-        identifier: Some(claims.identifier()),
+        identifier: Some(identifier),
         jti: Some(claims.jti),
         handle,
+        narrowing,
     }
 }
 
@@ -611,6 +627,7 @@ mod tests {
             iat: 0,
             exp: 2_000,
             jti: "jti-store".into(),
+            github: None,
         }
     }
 
@@ -868,6 +885,7 @@ mod tests {
             iat: 0,
             exp: 2_000,
             jti: "jti-signin".into(),
+            github: None,
         }
     }
 
