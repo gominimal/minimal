@@ -509,14 +509,14 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
     })
 }
 
-/// The most bytes of one ref file the digests read: far above any real
+/// The most bytes [`read_untrusted_file`] reads: far above any real
 /// `packed-refs`, and a bound on a file the box made endless.
-const REF_FILE_MAX: u64 = 256 * 1024 * 1024;
+const UNTRUSTED_FILE_MAX: u64 = 256 * 1024 * 1024;
 
 /// The bytes of the file at `path` in a box's `.git`, read as untrusted
 /// input: the box wrote it. `Ok(None)` when nothing is there. `Err` when it is not a
 /// regular file (a link, a FIFO, a device), is larger than
-/// [`REF_FILE_MAX`], or cannot be read: such a file cannot be compared.
+/// [`UNTRUSTED_FILE_MAX`], or cannot be read.
 /// The open does not follow a link and does not wait on a FIFO.
 pub(crate) fn read_untrusted_file(path: &Path) -> Result<Option<Vec<u8>>, ()> {
     use std::io::Read as _;
@@ -536,10 +536,10 @@ pub(crate) fn read_untrusted_file(path: &Path) -> Result<Option<Vec<u8>>, ()> {
         return Err(());
     }
     let mut contents = Vec::new();
-    file.take(REF_FILE_MAX + 1)
+    file.take(UNTRUSTED_FILE_MAX + 1)
         .read_to_end(&mut contents)
         .map_err(|_| ())?;
-    if contents.len() as u64 > REF_FILE_MAX {
+    if contents.len() as u64 > UNTRUSTED_FILE_MAX {
         return Err(());
     }
     Ok(Some(contents))
