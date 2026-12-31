@@ -601,9 +601,7 @@ dependencies = [
  "camino",
  "client-config",
  "common",
- "globset",
  "indoc",
- "nutype",
  "paths",
  "proptest",
  "serde",
@@ -613,7 +611,6 @@ dependencies = [
  "toml",
  "tracing",
  "uuid",
- "walkdir 3.1.1",
 ]
 
 [[package]]
@@ -4111,7 +4108,6 @@ dependencies = [
  "dirs",
  "futures",
  "getrandom 0.4.3",
- "graph",
  "hex",
  "hickory-proto",
  "inquire",
@@ -4191,7 +4187,6 @@ name = "minimald"
 version = "0.9.0"
 dependencies = [
  "anyhow",
- "args",
  "async-compression",
  "async-dialog",
  "async-tar",
@@ -4311,7 +4306,6 @@ dependencies = [
  "client-config",
  "common",
  "diagnostics",
- "fd-lock",
  "hickory-proto",
  "libc",
  "minimald-rpc",

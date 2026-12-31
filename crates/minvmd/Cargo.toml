@@ -24,7 +24,6 @@ test-support = ["zoneanswerer/test-support"]
 anyhow.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
-fd-lock.workspace = true
 libc.workspace = true
 serde = { workspace = true }
 thiserror.workspace = true
