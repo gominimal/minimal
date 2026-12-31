@@ -131,11 +131,17 @@ impl From<lzma_rs::error::Error> for ArchiveError {
 }
 
 /// Compresses files in the given directory into a .tar.zst, returning the compressed file + its sha256.
+///
+/// A symlink to a directory is written as a link when its target stays inside `dir`, as a symlink
+/// to a file always is, so the extracted tree has the links `dir` has. A link to a directory
+/// outside `dir` would be skipped at extraction ([`extract_compressed_tar`]), so the files it
+/// leads to are written in its place.
 pub fn compress_dir<P: AsRef<Path>>(
     dir: P,
     override_level: Option<i32>,
     match_globs: &Option<globset::GlobSet>,
 ) -> Result<(std::fs::File, [u8; 32]), std::io::Error> {
+    let root = std::fs::canonicalize(dir.as_ref())?;
     let mut tar_file = tempfile::tempfile()?;
     let mut hasher = super::HashWriter(Sha256::new());
     {
@@ -144,7 +150,13 @@ pub fn compress_dir<P: AsRef<Path>>(
         let mut tar_builder = tar::Builder::new(encoder);
         tar_builder.mode(tar::HeaderMode::Deterministic);
         tar_builder.follow_symlinks(false);
-        add_dir_to_tar(&mut tar_builder, dir.as_ref(), ".", match_globs)?;
+        add_tree(
+            &mut tar_builder,
+            dir.as_ref(),
+            ".",
+            match_globs,
+            DirLinks::KeepInner(&root),
+        )?;
         tar_builder.into_inner()?.finish()?;
     }
     use std::io::Seek;
@@ -153,7 +165,72 @@ pub fn compress_dir<P: AsRef<Path>>(
     Ok((tar_file, hasher.0.finalize().into()))
 }
 
+/// What becomes of a symlink to a directory when a tree is written to a tarball.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirLinks<'a> {
+    /// A link that leads to the same directory in the extracted tree as in the tree at this
+    /// canonical path is written as a link. Any other is followed, and so is every link beneath
+    /// it: what it leads to moves to the link's place, where a relative target means another path.
+    KeepInner(&'a Path),
+    /// Every one is followed: a directory is written with the files the link leads to.
+    Follow,
+}
+
+/// Whether the symlink to a directory at `link`, packed as `tar_path`, leads to the same directory
+/// of the tree at `root` (a canonical path) once extracted. Extraction reads the target by its
+/// text alone, so the path the text gives has to be the one the filesystem gives.
+fn link_stays_inside(link: &Path, tar_path: &Path, root: &Path) -> std::io::Result<bool> {
+    let target = std::fs::read_link(link)?;
+    let base = tar_path.parent().unwrap_or_else(|| Path::new(""));
+    let Some(by_text) = normalize_within_root(&base.join(target)) else {
+        return Ok(false);
+    };
+    let real = std::fs::canonicalize(link)?;
+    Ok(real.starts_with(root)
+        && std::fs::canonicalize(root.join(by_text)).is_ok_and(|path| path == real))
+}
+
+/// Gives the files and directories under `dir` the permissions and the files the modification time
+/// that [`compress_dir`] writes and [`extract_compressed_tar`] restores: `0o755` for a directory or
+/// a file its owner can execute, `0o644` for any other file, and one fixed time.
+///
+/// A tree that has been through this looks the same to a build as the tree fetched from the cache
+/// after it was packed. `dir` itself is left as it is. The files must not be hard links of files
+/// elsewhere, which would change with them.
+pub fn settle_tree(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mtime =
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(tar::DETERMINISTIC_TIMESTAMP);
+
+    for entry in super::walk::new(dir).min_depth(1) {
+        let entry = entry.map_err(super::walk::io_error)?;
+        let file_type = entry.file_type();
+        if !file_type.is_file() && !file_type.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let mode = std::fs::symlink_metadata(path)?.permissions().mode();
+        let settled = if file_type.is_dir() || mode & 0o100 != 0 {
+            0o755
+        } else {
+            0o644
+        };
+        // The mode first: a file its owner cannot read could not be opened to set its time.
+        if mode & 0o7777 != settled {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(settled))?;
+        }
+        if file_type.is_file() {
+            std::fs::File::open(path)?.set_times(std::fs::FileTimes::new().set_modified(mtime))?;
+        }
+    }
+    Ok(())
+}
+
 /// Recursively adds the specified directory to the given tarball.
+///
+/// A symlink to a directory is followed: the tarball gets a directory with the files it leads to.
+/// An image layer relies on that, because a link in one layer would replace a directory of the
+/// same path in the layers below it.
 ///
 /// Arguments:
 ///  * `tar_prefix` should be the "." or a prefix to prepend to all entries being written.
@@ -166,6 +243,16 @@ pub fn add_dir_to_tar<W: Write>(
     src_dir: &Path,
     tar_prefix: &str,
     match_globs: &Option<globset::GlobSet>,
+) -> std::io::Result<()> {
+    add_tree(tar, src_dir, tar_prefix, match_globs, DirLinks::Follow)
+}
+
+fn add_tree<W: Write>(
+    tar: &mut tar::Builder<W>,
+    src_dir: &Path,
+    tar_prefix: &str,
+    match_globs: &Option<globset::GlobSet>,
+    dir_links: DirLinks<'_>,
 ) -> std::io::Result<()> {
     let mut entries: Vec<_> = std::fs::read_dir(src_dir)?
         .map(|e| match e {
@@ -183,17 +270,35 @@ pub fn add_dir_to_tar<W: Write>(
             PathBuf::from(tar_prefix).join(name)
         };
 
-        if path.is_dir() {
-            tar.append_dir(&tar_path, &path)?;
-            add_dir_to_tar(tar, &path, &tar_path.to_string_lossy(), match_globs)?;
-        } else {
-            let matched = match_globs
-                .as_ref()
-                .map(|gs| gs.is_match(&tar_path))
-                .unwrap_or(true);
-            if matched {
-                tar.append_path_with_name(&path, &tar_path)?;
+        let matched = match_globs
+            .as_ref()
+            .map(|gs| gs.is_match(&tar_path))
+            .unwrap_or(true);
+        // A link no glob matches is followed, since a glob may name files beneath it.
+        let is_dir = path.is_dir();
+        let is_dir_link = is_dir && entry.file_type()?.is_symlink();
+        let keep_link = match dir_links {
+            DirLinks::KeepInner(root) => {
+                is_dir_link && matched && link_stays_inside(&path, &tar_path, root)?
             }
+            DirLinks::Follow => false,
+        };
+
+        if is_dir && !keep_link {
+            tar.append_dir(&tar_path, &path)?;
+            add_tree(
+                tar,
+                &path,
+                &tar_path.to_string_lossy(),
+                match_globs,
+                if is_dir_link {
+                    DirLinks::Follow
+                } else {
+                    dir_links
+                },
+            )?;
+        } else if matched {
+            tar.append_path_with_name(&path, &tar_path)?;
         }
     }
     Ok(())
@@ -1248,5 +1353,141 @@ mod tests {
         assert!(!buffer.is_empty());
 
         Ok(())
+    }
+
+    /// Packs `dir` as a cache entry is packed and unpacks it elsewhere.
+    fn packed_and_extracted(dir: &Path) -> tempfile::TempDir {
+        let (archive, _) = super::compress_dir(dir, None, &None).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        extract_compressed_tar(archive, Compression::Zstd, out.path(), None).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_link_to_a_directory_inside_the_tree_stays_a_link() {
+        use std::os::unix::fs::symlink;
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("usr/lib/tool")).unwrap();
+        std::fs::write(src.path().join("usr/lib/libx.so.1"), b"lib").unwrap();
+        symlink("lib", src.path().join("usr/lib64")).unwrap();
+        // A link back to a directory it is in, which a walk that follows links never leaves.
+        symlink("..", src.path().join("usr/lib/tool/up")).unwrap();
+
+        let out = packed_and_extracted(src.path());
+
+        let link = |rel: &str| std::fs::read_link(out.path().join(rel)).unwrap();
+        assert_eq!(link("usr/lib64"), Path::new("lib"));
+        assert_eq!(link("usr/lib/tool/up"), Path::new(".."));
+        assert_eq!(
+            std::fs::read(out.path().join("usr/lib64/libx.so.1")).unwrap(),
+            b"lib"
+        );
+    }
+
+    #[test]
+    fn a_link_to_a_directory_outside_the_tree_is_followed() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("shared.txt"), b"shared").unwrap();
+        let src = tempfile::tempdir().unwrap();
+        symlink(outside.path(), src.path().join("shared")).unwrap();
+
+        let out = packed_and_extracted(src.path());
+
+        let dir = out.path().join("shared");
+        assert!(std::fs::symlink_metadata(&dir).unwrap().is_dir());
+        assert_eq!(std::fs::read(dir.join("shared.txt")).unwrap(), b"shared");
+    }
+
+    #[test]
+    fn a_link_whose_target_would_change_is_followed() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("pkg")).unwrap();
+        std::fs::create_dir(outside.path().join("dep")).unwrap();
+        std::fs::write(outside.path().join("dep/file"), b"outside").unwrap();
+        symlink("../dep", outside.path().join("pkg/dep")).unwrap();
+
+        let src = tempfile::tempdir().unwrap();
+        // The tree has a `dep` of its own, which a kept link would lead to instead.
+        std::fs::create_dir(src.path().join("dep")).unwrap();
+        std::fs::write(src.path().join("dep/file"), b"inside").unwrap();
+        symlink(outside.path().join("pkg"), src.path().join("imported")).unwrap();
+        symlink("imported/../dep", src.path().join("alias")).unwrap();
+
+        let out = packed_and_extracted(src.path());
+
+        for rel in ["imported/dep/file", "alias/file"] {
+            assert_eq!(
+                std::fs::read(out.path().join(rel)).unwrap(),
+                b"outside",
+                "{rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn add_dir_to_tar_follows_a_link_to_a_directory() {
+        use std::os::unix::fs::symlink;
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir(src.path().join("lib")).unwrap();
+        std::fs::write(src.path().join("lib/a"), b"a").unwrap();
+        symlink("lib", src.path().join("lib64")).unwrap();
+
+        let mut tar = tar::Builder::new(Vec::new());
+        add_dir_to_tar(&mut tar, src.path(), ".", &None).unwrap();
+        let bytes = tar.into_inner().unwrap();
+
+        let mut archive = tar::Archive::new(&bytes[..]);
+        let paths: Vec<_> = archive
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().into_owned())
+            .collect();
+        assert!(paths.contains(&PathBuf::from("lib64/a")), "{paths:?}");
+    }
+
+    #[test]
+    fn a_settled_tree_has_the_modes_and_times_of_a_fetched_one() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+        let built = tempfile::tempdir().unwrap();
+        let root = built.path();
+        std::fs::create_dir_all(root.join("share/private")).unwrap();
+        for (rel, mode) in [
+            ("tool", 0o4711),
+            ("share/readme", 0o444),
+            ("share/private/key", 0o000),
+        ] {
+            std::fs::write(root.join(rel), rel).unwrap();
+            std::fs::set_permissions(root.join(rel), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
+        std::fs::set_permissions(
+            root.join("share/private"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        symlink("missing", root.join("link")).unwrap();
+
+        settle_tree(root).unwrap();
+
+        let (archive, _) = super::compress_dir(root, None, &None).unwrap();
+        let fetched = tempfile::tempdir().unwrap();
+        extract_compressed_tar(archive, Compression::Zstd, fetched.path(), None).unwrap();
+        for rel in ["tool", "share/readme", "share/private/key"] {
+            let a = std::fs::metadata(root.join(rel)).unwrap();
+            let b = std::fs::metadata(fetched.path().join(rel)).unwrap();
+            assert_eq!(a.mode(), b.mode(), "mode of {rel}");
+            assert_eq!(a.mtime(), b.mtime(), "mtime of {rel}");
+        }
+        for rel in ["share", "share/private"] {
+            let a = std::fs::metadata(root.join(rel)).unwrap();
+            let b = std::fs::metadata(fetched.path().join(rel)).unwrap();
+            assert_eq!(a.mode(), b.mode(), "mode of {rel}");
+        }
+        assert_eq!(
+            std::fs::read_link(root.join("link")).unwrap(),
+            Path::new("missing")
+        );
     }
 }
