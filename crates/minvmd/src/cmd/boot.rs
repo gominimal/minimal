@@ -141,7 +141,10 @@ fn run_boot(foreground: bool) -> Result<()> {
         let _ = std::fs::remove_file(&sock_path_clone);
     });
 
-    match rx.recv_timeout(ready_timeout) {
+    let deadline = std::time::Instant::now() + ready_timeout;
+    // A failed poll reads as a live child, so the wait still ends at the deadline.
+    let vmm_exit = || child.try_wait().ok().flatten();
+    match crate::cmd::recv_until_vmm_exit(&rx, deadline, vmm_exit) {
         Ok(Ok(crate::cmd::BootBeacon::Ready)) => {
             println!("vm-up");
             // By READY, libkrun has created the bridge socket, with default permissions.
@@ -190,16 +193,16 @@ fn run_boot(foreground: bool) -> Result<()> {
             crate::cmd::discard_fresh_volume_image(&volume_path, volume_preexisted);
             bail!("boot failed: {e}");
         }
-        Err(_timeout) => {
+        Err(ended) => {
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_file(&marker_sock_path);
             crate::cmd::discard_fresh_volume_image(&volume_path, volume_preexisted);
-            bail!(
-                "boot timed out waiting for READY marker after {} s (raise {} to wait longer)",
-                ready_timeout.as_secs(),
-                crate::cmd::READY_TIMEOUT_ENV,
-            );
+            return Err(crate::cmd::no_beacon_error(
+                &ended,
+                ready_timeout,
+                &crate::cmd::boot_log_path(),
+            ));
         }
     }
 

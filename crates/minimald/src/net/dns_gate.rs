@@ -3826,6 +3826,207 @@ pub(crate) mod tests {
         );
     }
 
+    /// The bytes of one question as a client's stub resolver writes it: no compression, `flags` as the header's
+    /// second word, and an OPT record advertising `edns_udp` bytes when the resolver sends one.
+    fn client_query(
+        id: u16,
+        flags: u16,
+        name: &str,
+        rtype: RecordType,
+        edns_udp: Option<u16>,
+    ) -> Vec<u8> {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&id.to_be_bytes());
+        wire.extend_from_slice(&flags.to_be_bytes());
+        wire.extend_from_slice(&1u16.to_be_bytes());
+        wire.extend_from_slice(&[0, 0, 0, 0]);
+        wire.extend_from_slice(&u16::from(edns_udp.is_some()).to_be_bytes());
+        for label in name.split('.') {
+            wire.push(label.len() as u8);
+            wire.extend_from_slice(label.as_bytes());
+        }
+        wire.push(0);
+        wire.extend_from_slice(&u16::from(rtype).to_be_bytes());
+        wire.extend_from_slice(&1u16.to_be_bytes());
+        if let Some(size) = edns_udp {
+            wire.extend_from_slice(&[0x00, 0x00, 0x29]);
+            wire.extend_from_slice(&size.to_be_bytes());
+            wire.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        }
+        wire
+    }
+
+    /// The lookup one client makes for one allowed host: the resolver library it reaches the network through, the
+    /// source port its socket has, and each question that library sends, in order.
+    struct ClientLookup {
+        client: &'static str,
+        resolver: &'static str,
+        host: &'static str,
+        port: u16,
+        address: Ipv4Addr,
+        questions: Vec<Vec<u8>>,
+    }
+
+    /// The questions `curl`, `git`, `npm` and `pip` send through the stub resolvers a box runs. glibc's
+    /// `getaddrinfo` with `AF_UNSPEC` asks A then AAAA with RD set and no OPT record, and with `options edns0
+    /// trust-ad` in `resolv.conf` it adds a 1200-byte OPT record and sets AD. musl asks A and AAAA with RD set and
+    /// no OPT record. c-ares, which a curl built with `--enable-ares` uses, adds a 1232-byte OPT record and asks
+    /// HTTPS beside A and AAAA. Each is one question per query, as every one of these libraries sends.
+    fn recorded_client_lookups() -> Vec<ClientLookup> {
+        const RD: u16 = 0x0100;
+        const RD_AD: u16 = 0x0120;
+        let plain = |id: u16, host: &str| {
+            vec![
+                client_query(id, RD, host, RecordType::A, None),
+                client_query(id + 1, RD, host, RecordType::AAAA, None),
+            ]
+        };
+        vec![
+            ClientLookup {
+                client: "curl",
+                resolver: "glibc getaddrinfo",
+                host: "raw.githubusercontent.com",
+                port: 41001,
+                address: Ipv4Addr::new(185, 199, 108, 133),
+                questions: plain(0x3c10, "raw.githubusercontent.com"),
+            },
+            ClientLookup {
+                client: "curl",
+                resolver: "c-ares",
+                host: "codeload.github.com",
+                port: 41002,
+                address: Ipv4Addr::new(140, 82, 112, 10),
+                questions: vec![
+                    client_query(0x9e01, RD, "codeload.github.com", RecordType::A, Some(1232)),
+                    client_query(
+                        0x9e02,
+                        RD,
+                        "codeload.github.com",
+                        RecordType::AAAA,
+                        Some(1232),
+                    ),
+                    client_query(
+                        0x9e03,
+                        RD,
+                        "codeload.github.com",
+                        RecordType::HTTPS,
+                        Some(1232),
+                    ),
+                ],
+            },
+            ClientLookup {
+                client: "git",
+                resolver: "glibc getaddrinfo with edns0 trust-ad",
+                host: "github.com",
+                port: 41003,
+                address: Ipv4Addr::new(140, 82, 112, 3),
+                questions: vec![
+                    client_query(0x51f0, RD_AD, "github.com", RecordType::A, Some(1200)),
+                    client_query(0x51f1, RD_AD, "github.com", RecordType::AAAA, Some(1200)),
+                ],
+            },
+            ClientLookup {
+                client: "npm",
+                resolver: "musl getaddrinfo",
+                host: "registry.npmjs.org",
+                port: 41004,
+                address: Ipv4Addr::new(104, 16, 1, 34),
+                questions: plain(0x7a40, "registry.npmjs.org"),
+            },
+            ClientLookup {
+                client: "npm",
+                resolver: "glibc getaddrinfo",
+                host: "registry.npmjs.org",
+                port: 41005,
+                address: Ipv4Addr::new(104, 16, 0, 34),
+                questions: plain(0x7a50, "registry.npmjs.org"),
+            },
+            ClientLookup {
+                client: "pip",
+                resolver: "glibc getaddrinfo",
+                host: "pypi.org",
+                port: 41006,
+                address: Ipv4Addr::new(151, 101, 0, 223),
+                questions: plain(0x2b70, "pypi.org"),
+            },
+            ClientLookup {
+                client: "pip",
+                resolver: "musl getaddrinfo",
+                host: "files.pythonhosted.org",
+                port: 41007,
+                address: Ipv4Addr::new(151, 101, 64, 223),
+                questions: plain(0x2b80, "files.pythonhosted.org"),
+            },
+        ]
+    }
+
+    #[test]
+    fn recorded_client_questions_are_answered() {
+        let gate = gate_for(&toolchain_hosts_egress());
+        let resolver = SocketAddrV4::new(RESOLVER, 53);
+        let now = Instant::now();
+        for lookup in recorded_client_lookups() {
+            let who = format!(
+                "{} through {} looking up {}",
+                lookup.client, lookup.resolver, lookup.host
+            );
+            for datagram in &lookup.questions {
+                let query = Message::from_vec(datagram)
+                    .unwrap_or_else(|error| panic!("{who}: the recorded question parses: {error}"));
+                let rtype = query.queries[0].query_type();
+                let id = query.metadata.id;
+                match gate.intercept_query(&resolver, datagram) {
+                    None => {
+                        assert_eq!(
+                            rtype,
+                            RecordType::A,
+                            "{who}: the {rtype} question (id {id:#06x}) is forwarded, but only A is"
+                        );
+                        gate.record_question(&resolver, lookup.port, datagram, now);
+                        let mut reply = query.clone();
+                        reply.metadata.message_type = MessageType::Response;
+                        reply.add_answer(Record::from_rdata(
+                            query.queries[0].name().clone(),
+                            60,
+                            RData::A(A(lookup.address)),
+                        ));
+                        let reply = reply.to_vec().expect("the resolver's reply encodes");
+                        gate.observe_response(&resolver, lookup.port, &reply, now);
+                        assert!(
+                            gate.admits_destination(lookup.address.octets(), now),
+                            "{who}: the resolver's answer {} to the A question (id {id:#06x}) admits nothing",
+                            lookup.address
+                        );
+                    }
+                    Some(reply) => {
+                        let reply = Message::from_vec(&reply).unwrap_or_else(|error| {
+                            panic!(
+                                "{who}: the relay's reply to the {rtype} question parses: {error}"
+                            )
+                        });
+                        assert_eq!(
+                            reply.metadata.response_code,
+                            ResponseCode::NoError,
+                            "{who}: the {rtype} question (id {id:#06x}) is not answered NOERROR"
+                        );
+                        assert_eq!(
+                            reply.metadata.id, id,
+                            "{who}: the reply to the {rtype} question does not carry its id"
+                        );
+                        assert_eq!(
+                            reply.queries, query.queries,
+                            "{who}: the reply to the {rtype} question (id {id:#06x}) does not echo it"
+                        );
+                        assert!(
+                            matches!(rtype, RecordType::AAAA | RecordType::HTTPS),
+                            "{who}: the {rtype} question (id {id:#06x}) is answered at the relay, not forwarded"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     const UNSTEERED_HOST: &str = "example.org";
 
     const STEERED_HOSTS: &[&str] = &[

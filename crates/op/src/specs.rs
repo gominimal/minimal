@@ -48,6 +48,11 @@ pub struct SpecBuild<'a, SF: crate::SourceFetcher> {
     /// A patched build (`override_deps` that a person chose): it always gets
     /// the network, and it counts as workspace.
     pub patched: bool,
+
+    /// The tree digest of each layer in `override_deps`, by [LayerName]. When set, the build logs
+    /// its box manifest and action key ([crate::action_key]) once its box is configured, with
+    /// the layers in the order the sandbox links them. Shadow only: nothing reads the key.
+    pub action_key_layers: Option<std::collections::HashMap<LayerName, String>>,
 }
 
 impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
@@ -335,32 +340,9 @@ pub(crate) fn stripped_url(url: &str) -> Option<String> {
     common::stripped_url(url)
 }
 
-/// `text` with each URL in it stripped as `stripped_url` strips one. A URL
-/// runs from its scheme to the next space, quote, bracket or parenthesis.
-/// One that does not parse is replaced whole, so no credential in it stays.
+/// `text` with each URL in it stripped as `stripped_url` strips one.
 pub(crate) fn strip_urls(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("://") {
-        let start = rest[..at]
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-            .map_or(0, |i| i + 1);
-        let end = rest[at..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')'))
-            .map_or(rest.len(), |i| at + i);
-        out.push_str(&rest[..start]);
-        if start == at {
-            out.push_str(&rest[start..end]);
-        } else {
-            match stripped_url(&rest[start..end]) {
-                Some(url) => out.push_str(&url),
-                None => out.push_str("<url>"),
-            }
-        }
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
+    common::strip_urls(text)
 }
 
 impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
@@ -500,6 +482,17 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
             needs_internet,
             opts.daemon_id.as_ref(),
         )?;
+        if let Some(layers) = &self.action_key_layers {
+            crate::action_key::box_manifest(
+                &config,
+                layers,
+                build.target.as_ref(),
+                graph::own_spec_digest(opts.graph, self.spec),
+                needs_dns,
+                needs_internet,
+            )
+            .log(&build.name);
+        }
         let mut sandbox = config
             .build(&opts.exec_base, channel)
             .instrument(info_span!("build.box.setup"))
@@ -513,9 +506,9 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
             .await?;
         let build_ms = Instant::now().duration_since(start).as_millis() as usize;
 
-        // Nothing below awaits, so the entered span is never held across an
+        // Exited before the await below, so the entered span is never held across an
         // await point.
-        let _commit = info_span!("build.outputs.commit").entered();
+        let commit = info_span!("build.outputs.commit").entered();
 
         let out_dir = opts
             .cache
@@ -579,6 +572,17 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
             }
         }
 
+        // The builds that mount this output in this run see what they would see had it been
+        // fetched from the cache. The outputs are copies, so nothing else changes with them.
+        // The walk blocks, so it leaves the async worker.
+        let commit = commit.exit();
+        let out_dir = tokio::task::spawn_blocking(move || {
+            commit.in_scope(|| common::archive::settle_tree(out_dir.path()))?;
+            Ok::<_, std::io::Error>(out_dir)
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+
         sandbox.keep_dir(false);
         build_op.set_done();
         Ok(SpecBuildResult {
@@ -615,26 +619,6 @@ mod tests {
     use lcache::Cache;
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
-
-    #[test]
-    fn failed_fetch_line_strips_urls() {
-        assert_eq!(
-            strip_urls(
-                "error sending request for url \
-                 (https://user:secret@downloads.example.org/a.tar.gz?token=t0k#f): \
-                 could not connect to downloads.example.org:443: refused"
-            ),
-            "error sending request for url \
-             (https://downloads.example.org/a.tar.gz): \
-             could not connect to downloads.example.org:443: refused"
-        );
-        assert_eq!(strip_urls("no scheme ://here"), "no scheme ://here");
-        assert_eq!(strip_urls("bad http://user:pw@[::1 end"), "bad <url> end");
-        assert_eq!(
-            stripped_url("http://u:p@example.org/x?y=1").as_deref(),
-            Some("http://example.org/x")
-        );
-    }
 
     /// A [`SourceFetcher`] that must never be called.
     #[derive(Debug)]
@@ -706,6 +690,7 @@ mod tests {
             cpu_weight: None,
             build_box: None,
             patched: false,
+            action_key_layers: None,
         }
     }
 
@@ -885,6 +870,7 @@ mod tests {
             cpu_weight: None,
             build_box: None,
             patched: false,
+            action_key_layers: None,
         };
         let opts = Options {
             cache: cache.clone(),

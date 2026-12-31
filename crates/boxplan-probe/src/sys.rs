@@ -20,8 +20,8 @@ pub enum Status {
     Unsupported,
     /// The probe could not run: a setting it needs is absent, a tool missing.
     Skip,
-    /// The probe did not answer in time, or ended without an answer: nothing
-    /// is known of the axiom here.
+    /// The probe could not be started, did not answer in time, or ended
+    /// without an answer: nothing is known of the axiom here.
     NoResult,
 }
 

@@ -22,7 +22,6 @@ use russh::{
     server::{Msg, Session},
 };
 use std::collections::VecDeque;
-use tempfile::TempDir;
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -50,6 +49,7 @@ use crate::{
 
 mod bridge;
 mod git;
+mod git_dir;
 mod process;
 mod run;
 

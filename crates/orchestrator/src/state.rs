@@ -613,26 +613,6 @@ mod tests {
                     dependencies: vec![],
                 },
                 DeliverableInner::Build {
-                    bsr: *dp.by_name("top").unwrap(),
-                    spec_hash: dp.spec_hash(dp.by_name("top").unwrap()),
-                    full_build: false,
-                    cost: 1,
-                    dependencies: vec![
-                        *state
-                            .s
-                            .get_built(None, dp.by_name("no deps").unwrap())
-                            .unwrap()
-                            .next()
-                            .unwrap(),
-                        *state
-                            .s
-                            .get_built(None, dp.by_name("breaker").unwrap())
-                            .unwrap()
-                            .next()
-                            .unwrap(),
-                    ],
-                },
-                DeliverableInner::Build {
                     bsr: *dp.by_name("self ref").unwrap(),
                     spec_hash: dp.spec_hash(dp.by_name("self ref").unwrap()),
                     full_build: false,
@@ -641,26 +621,6 @@ mod tests {
                         *state
                             .s
                             .get_built(None, dp.by_name("breaker").unwrap())
-                            .unwrap()
-                            .next()
-                            .unwrap(),
-                    ],
-                },
-                DeliverableInner::Build {
-                    bsr: *dp.by_name("top").unwrap(),
-                    spec_hash: dp.spec_hash(dp.by_name("top").unwrap()),
-                    full_build: true,
-                    cost: 1,
-                    dependencies: vec![
-                        *state
-                            .s
-                            .get_built(None, dp.by_name("no deps").unwrap())
-                            .unwrap()
-                            .next()
-                            .unwrap(),
-                        *state
-                            .s
-                            .get_built(None, dp.by_name("self ref").unwrap())
                             .unwrap()
                             .next()
                             .unwrap(),
@@ -677,6 +637,27 @@ mod tests {
                             .get_built(None, dp.by_name("self ref").unwrap())
                             .unwrap()
                             .next()
+                            .unwrap(),
+                    ],
+                },
+                // outside the cycle, so it is built once, from the final build of "self ref"
+                DeliverableInner::Build {
+                    bsr: *dp.by_name("top").unwrap(),
+                    spec_hash: dp.spec_hash(dp.by_name("top").unwrap()),
+                    full_build: true,
+                    cost: 1,
+                    dependencies: vec![
+                        *state
+                            .s
+                            .get_built(None, dp.by_name("no deps").unwrap())
+                            .unwrap()
+                            .next()
+                            .unwrap(),
+                        *state
+                            .s
+                            .get_built(None, dp.by_name("self ref").unwrap())
+                            .unwrap()
+                            .last()
                             .unwrap(),
                     ],
                 },
