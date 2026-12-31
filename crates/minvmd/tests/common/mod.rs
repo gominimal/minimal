@@ -54,6 +54,18 @@ pub fn kill_group(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// The boot line the VMM child of `local-minvmd0` logged, under the state dir `state`. The child
+/// logs plain text to stderr, which a detached supervisor sends to `run.log`.
+pub fn logged_boot_line(state: &Path) -> String {
+    let path = state.join("minimal/providers/local-minvmd0/run.log");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    text.lines()
+        .find_map(|l| l.split_once("composed the guest boot line cmdline="))
+        .map(|(_, line)| line.trim_end().to_owned())
+        .unwrap_or_else(|| panic!("no boot line in {}:\n{text}", path.display()))
+}
+
 /// `None` when the harness should skip: neither `MINVMD_GVPROXY_BIN` nor `MINVMD_E2E=1` is set.
 ///
 /// Under `MINVMD_E2E=1` the SHA-256 must match `vendor/gvproxy/gvproxy.lock`. Outside E2E an

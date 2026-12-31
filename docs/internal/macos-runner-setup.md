@@ -134,9 +134,9 @@ Log in as the runner's user for every step from here on.
    The CI `e2e` job does not.
 
 The job installs `cargo-nextest` itself (into `~/.install-action`) and
-downloads the pinned `gvproxy` on every run. Do not install Rust or libkrun on
-a CI-only Mac: the e2e uses the libkrun library in the testbed. Only the
-signing Mac builds from source, and it needs `rustup`.
+downloads the pinned `gvproxy` on every run. Do not install Rust on a CI-only
+Mac: the e2e runs the binaries in the testbed, and `minvmd` carries libkrun. Only
+the signing Mac builds from source, and it needs `rustup`.
 
 ## 5. Register the runner
 
@@ -215,10 +215,12 @@ Macs keep taking jobs.
 
 ## Troubleshooting
 
-- **A boot fails with `EINVAL` from `krun_start_enter`:** `minvmd` lost its
-  hypervisor entitlement. The job signs it in the step **Codesign minvmd
-  (hypervisor entitlement)**. Check that the step ran and that nothing rebuilt
-  the binary after it.
+- **Every VM fails to start right after the codesign step:** read the startup
+  error in the job log first, because a missing kernel or rootfs also stops
+  every VM. If both files are in place, `minvmd` may have lost its hypervisor
+  entitlement. The job signs it in the step **Codesign minvmd (hypervisor
+  entitlement)**. Check that the step ran and that nothing rebuilt the binary
+  after it.
 - **Every boot after a cancelled run fails:** a leftover `__krun-vmm` or
   `gvproxy` holds the bridge socket. The next run's cleanup step stops them.
   To clear it by hand, run `pkill -f __krun-vmm; pkill -f gvproxy` as the

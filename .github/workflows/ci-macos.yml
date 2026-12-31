@@ -83,7 +83,7 @@ jobs:
                         - "Cargo.lock"
                         # The toolchain pin: a rustc bump must re-run the Rust lanes.
                         - "rust-toolchain.toml"
-                        # The guest pin: a kernel / rootfs / libkrun bump must
+                        # The guest pin: a kernel / rootfs bump must
                         # boot the VM on HVF (parity with the KVM lane's filter).
                         - ".minimal/minimal.toml"
                         - ".github/workflows/ci-macos.yml"
@@ -93,10 +93,7 @@ jobs:
                         # Composite actions this lane's setup runs through — without
                         # these, a composite-only edit would skip this lane and
                         # break it post-merge.
-                        - ".github/actions/setup-libkrun-macos/**"
                         - ".github/actions/materialize/**"
-                        # The libkrun pin: a bump must rebuild + re-run the e2e.
-                        - "vendor/libkrun/**"
 
     artifacts:
         needs: [changes]
@@ -216,7 +213,7 @@ jobs:
         # mini COMPILES NOTHING (the KVM lane's build→test split, podman
         # pattern): kernel/rootfs/initramfs come from the `artifacts` job, and
         # every host binary — minvmd, min, the test harnesses in the nextest
-        # archive, libkrun.1.dylib in the shipped bin/../lib layout — comes
+        # archive, with libkrun compiled into each — comes
         # prebuilt in the `unit` job's darwin testbed. This runner only
         # downloads, codesigns, and runs, so the shared mini spends its time
         # exclusively on the hypervisor and a flake rerun replays only this
@@ -224,9 +221,9 @@ jobs:
         #
         # GATING: green on the runner — raw kernel load (KRUN_KERNEL_FORMAT_RAW),
         # initramfs boot (minimald as `/init`, pid-1), minimald mounting the ext4
-        # rootfs (/dev/vda via krun_add_disk2) + chrooting, the guest READY
+        # rootfs (/dev/vda, a virtio-blk disk) + chrooting, the guest READY
         # connect-out on vsock 7350, and the full vsock session round-trip
-        # (direct run_on_vsock; needs libkrun >= 1.19.0). The Session E2E step
+        # (direct run_on_vsock). The Session E2E step
         # boots the same kernel/rootfs/initramfs through the same HVF path as the
         # retired standalone boot test and goes further (russh auth + exec,
         # stdout + exit status), so a passing session gates the boot. The
@@ -322,7 +319,7 @@ jobs:
               # Artifact transfer strips exec bits on the sidecar binaries;
               # restore them (the nextest archive preserves its own). The
               # Mach-O contents round-trip byte-for-byte, so the build-time
-              # ad-hoc signatures on min and libkrun.1.dylib stay valid;
+              # ad-hoc signature on min stays valid;
               # minvmd is re-signed with the hypervisor entitlement below.
               # MINVMD_BIN points the harnesses at the testbed minvmd (their
               # baked CARGO_BIN_EXE path only exists on the build runner);
@@ -339,28 +336,15 @@ jobs:
                   } >> "$GITHUB_ENV"
             - name: Codesign minvmd (hypervisor entitlement)
               run: codesign --entitlements crates/minvmd/minvmd.entitlements --force -s - "$TESTBED/bin/minvmd"
-            - name: FFI smoke against real libkrun (no VM boot)
-              # Exercises create_ctx -> set_vm_config -> set_exec through the
-              # safe wrappers via the krun_smoke_child helper. No kernel/rootfs
-              # env is set, so it takes the bring-up-only path: no
-              # krun_start_enter, so the unentitled archive binary suffices —
-              # unlike the full-boot harnesses below (which boot via the
-              # codesigned minvmd subprocess), it boots in-process, which is
-              # why it is excluded from the kernel-env harness step.
-              #
-              # DYLD_FALLBACK_LIBRARY_PATH resolves the archive binaries'
-              # @rpath/libkrun.1.dylib load command from the testbed: their
-              # baked rpaths (@loader_path + the build runner's
-              # LIBKRUN_PREFIX) don't exist on this machine. Exported inside
-              # the script — SIP strips DYLD_* from the environment of
-              # Apple-signed shells, so a step-level `env:` entry may never
-              # reach the test processes. (The testbed minvmd needs no such
-              # help: its rewritten @loader_path/../lib rpath finds the
-              # bundled dylib.)
+            - name: Bring-up smoke against real libkrun (no VM boot)
+              # Exercises create_ctx -> set_vm_config through the
+              # wrapper via the krun_smoke_child helper. It starts no VM, so
+              # the unentitled archive binary suffices — unlike the full-boot
+              # harnesses below, which boot via the codesigned minvmd
+              # subprocess.
               env:
                   MINVMD_E2E: "1"
               run: |
-                  export DYLD_FALLBACK_LIBRARY_PATH="$TESTBED/lib"
                   cargo-nextest nextest run \
                     --archive-file "$TESTBED/nextest-archive.tar.zst" \
                     --workspace-remap "$GITHUB_WORKSPACE" --profile vm \
@@ -369,8 +353,8 @@ jobs:
             - name: VM integration harnesses (auto-discovered from the archive)
               # Run every full-boot harness the archive carries by the `_integration`
               # convention — `binary(/_integration$/)` minus the `_root_integration` harnesses
-              # (Linux-only; empty here) and minus krun_smoke_integration (the kernel-less
-              # FFI smoke run above; the other unit binaries the archive also
+              # (Linux-only; empty here) and minus krun_smoke_integration (the
+              # bring-up smoke run above; the other unit binaries the archive also
               # carries (the justfile's darwin `scope`) don't match the
               # filterset — their tier ran on the hosted `unit` job). Currently boot_integration, minimald_session_integration,
               # and volume_quiesce_integration; a new *_integration.rs joins with no yaml. Each
@@ -380,8 +364,7 @@ jobs:
               # minvmd subprocess (MINVMD_BIN, set at unpack). `--run-ignored all`
               # runs the #[ignore] bodies; `--no-tests=fail` reds a filterset that
               # matches nothing. profile vm is serial with fail-fast, so a failed
-              # boot preserves its hvc0 console in boot.log. Needs libkrun >= 1.19.0.
-              # In-script DYLD export: see the FFI smoke above.
+              # boot preserves its hvc0 console in boot.log.
               env:
                   MINVMD_E2E: "1"
                   MINVMD_KERNEL_PATH: ${{ runner.temp }}/kernel/vmlinuz
@@ -389,7 +372,6 @@ jobs:
                   MINVMD_INITRAMFS: ${{ runner.temp }}/initramfs/initramfs.cpio
                   MINVMD_BOOT_LOG: ${{ runner.temp }}/boot.log
               run: |
-                  export DYLD_FALLBACK_LIBRARY_PATH="$TESTBED/lib"
                   cargo-nextest nextest run \
                     --archive-file "$TESTBED/nextest-archive.tar.zst" \
                     --workspace-remap "$GITHUB_WORKSPACE" --profile vm \
@@ -462,6 +444,19 @@ jobs:
                   export MINVMD_BOOT_LOG="$RUNNER_TEMP/cli-e2e-boot.log"
                   export MINVMD_GVPROXY_BIN="$RUNNER_TEMP/gvproxy"
                   E2E_VM=1 E2E_PROJECT_DIR=/tmp ./scripts/session-e2e.sh
+            - name: Bulk host-to-guest upload
+              # libkrun does not bound outstanding vsock packets, so a large
+              # upload can reset the guest's vsock connection. Five session
+              # starts of a 49 MiB compressible project (~13 MB on the wire)
+              # prove it does not under HVF. The nightly Linux soak proves the
+              # same under KVM.
+              run: |
+                  export MINVMD_KERNEL_PATH="$RUNNER_TEMP/kernel/vmlinuz"
+                  export MINVMD_ROOTFS_PATH="$RUNNER_TEMP/rootfs/rootfs.img"
+                  export MINVMD_INITRAMFS="$RUNNER_TEMP/initramfs/initramfs.cpio"
+                  export MINVMD_BOOT_LOG="$RUNNER_TEMP/bulk-boot.log"
+                  export MINVMD_GVPROXY_BIN="$RUNNER_TEMP/gvproxy"
+                  E2E_VM=1 ./scripts/bulk-upload-e2e.sh 5
             - name: Upload guest boot console logs
               # Capture hvc0 output for diagnosing a stuck/failed boot (e.g. a missing
               # virtio driver in the kernel). Always runs so a red boot is debuggable.
@@ -473,6 +468,7 @@ jobs:
                       ${{ runner.temp }}/boot.log
                       ${{ runner.temp }}/boot-daemon.log
                       ${{ runner.temp }}/cli-e2e-boot.log
+                      ${{ runner.temp }}/bulk-boot.log
                   if-no-files-found: ignore
             - name: Reap this run's VM processes
               # Always, so a failed or cancelled run does not leave the next
@@ -483,18 +479,16 @@ jobs:
               run: scripts/reap-vms.sh --root "$RUNNER_TEMP"
 
     unit:
-        # GitHub-hosted Apple Silicon (macos-latest is arm64). minvmd links
-        # libkrun (`#[link(name = "krun")]`) and only compiles the real impl on
-        # macOS — the Linux CI builds it as a stub — so its clippy/unit tier
-        # needs a mac, but NOT the hypervisor: everything hypervisor-backed
-        # (the krun_smoke FFI smoke, VM boots) lives in the `e2e` job on the
-        # self-hosted runner.
+        # GitHub-hosted Apple Silicon (macos-latest is arm64). minvmd's macOS
+        # code, and libkrun's Hypervisor.framework backend with it, compiles
+        # only for macOS, so its clippy/unit tier needs a mac, but NOT the
+        # hypervisor: the VM boots live in the `e2e` job on the self-hosted
+        # runner.
         #
         # This job is ALSO the mac lane's BUILD phase (the KVM lane's
         # build-linux → test-kvm split, podman pattern): the one compile of
         # the macOS-sensitive crates produces the nextest archive AND the
-        # darwin testbed (minvmd, min, libkrun.1.dylib in the shipped
-        # bin/../lib layout) that the mini's e2e job downloads, codesigns,
+        # darwin testbed (minvmd, min) that the mini's e2e job downloads, codesigns,
         # and runs — the mini itself compiles nothing. Scoped to the
         # macOS-sensitive crates; widen to --workspace once the tree is
         # mac-buildable. Kept lean (private repo: macOS minutes bill at 10x).
@@ -524,8 +518,6 @@ jobs:
                   # LRU-evict the main-branch caches (same policy as the
                   # setup-rust composite).
                   save-if: ${{ github.ref == 'refs/heads/main' }}
-            - name: Provision libkrun (pinned own build)
-              uses: ./.github/actions/setup-libkrun-macos
             - name: Install nextest
               # just too: the test steps below call justfile recipes, so the
               # crate list lives only in the justfile's `scope` variable.
@@ -578,27 +570,34 @@ jobs:
                     printf '%s\n' "$bad" >&2
                     exit 1
                   fi
-            - name: Stage the darwin testbed (shipped bin/../lib layout)
-              # Everything the mini runs, in the layout the installer drops:
-              # bin/minvmd beside lib/libkrun.1.dylib, with the release
-              # pipeline's @rpath rewrite applied so minvmd resolves
-              # @rpath/libkrun.1.dylib via @loader_path/../lib. The rewrite
-              # script also VERIFIES the result (rpath retargeted, only system
-              # libs otherwise), so a broken ship layout reds the PR here — and
-              # the e2e then BOOTS that exact layout, replacing the old static
-              # check on a throwaway copy. The archive carries every minvmd
+            - name: Stage the darwin testbed
+              # Everything the mini runs. libkrun is compiled into minvmd, so
+              # the testbed carries no dylib: minvmd must link only system
+              # libraries (the Hypervisor framework among them), which is
+              # checked here so a stray non-system dependency reds the PR and
+              # not the boot on the mini. The archive carries every minvmd
               # test binary, so the mini's harnesses are selected by the
               # `_integration` convention with no per-test list — a new
               # crates/minvmd/tests/*_integration.rs is picked up with no yaml.
               # The archived crates are the justfile's darwin `scope`.
               run: |
                   set -euo pipefail
-                  mkdir -p testbed/bin testbed/lib
+                  mkdir -p testbed/bin
                   just test-archive testbed/nextest-archive.tar.zst
                   cp target/debug/minvmd testbed/bin/minvmd
                   cp target/debug/min testbed/bin/min
-                  cp "$LIBKRUN_PREFIX/libkrun.1.dylib" testbed/lib/libkrun.1.dylib
-                  scripts/rewrite-macos-linkage.sh testbed/bin/minvmd
+                  otool -L testbed/bin/minvmd
+                  bad="$(otool -L testbed/bin/minvmd | tail -n +2 | awk '{print $1}' \
+                    | grep -vE '^(/usr/lib/|/System/)' || true)"
+                  if [ -n "$bad" ]; then
+                    echo "::error::minvmd links non-system libraries:" >&2
+                    printf '%s\n' "$bad" >&2
+                    exit 1
+                  fi
+                  # The release job's stub check, run here on every PR so the
+                  # check itself is proven on a real macOS minvmd before a
+                  # release depends on it.
+                  scripts/check-minvmd-libkrun.sh testbed/bin/minvmd
             - name: Upload darwin testbed
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
               with:

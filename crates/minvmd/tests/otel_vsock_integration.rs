@@ -229,24 +229,7 @@ fn the_guest_daemons_records_reach_the_host_spool_and_endpoint_over_vsock() {
     };
     assert_eq!(forwarded.0, "/v1/traces");
     assert_eq!(forwarded.1, "application/json");
-    let logs_dir = state.path().join("minimal/logs");
-    let cmdline = std::fs::read_dir(&logs_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("minvmd.log"))
-        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-        .flat_map(|text| {
-            text.lines()
-                .filter_map(|l| {
-                    l.split_once("\"cmdline\":\"")
-                        .and_then(|(_, rest)| rest.split_once('"'))
-                        .map(|(line, _)| line.to_owned())
-                })
-                .collect::<Vec<_>>()
-        })
-        .next()
-        .unwrap_or_else(|| panic!("no kernel command line logged under {}", logs_dir.display()));
+    let cmdline = common::logged_boot_line(state.path());
     // The log names each telemetry token by its key only.
     assert!(
         cmdline.contains("MINIMAL_OTEL_FORWARD=…"),

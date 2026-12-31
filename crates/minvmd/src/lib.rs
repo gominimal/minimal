@@ -1,8 +1,8 @@
 //! The host daemon that boots a Linux microVM via libkrun and bridges a host UDS to a vsock port.
 //!
-//! The `krun` module links libkrun and compiles only under the `minvmd_libkrun` cfg, which the
-//! build script sets on macOS and on Linux when libkrun is installed. Without it the crate builds
-//! a stub that bails at runtime.
+//! The `krun` module drives libkrun and compiles only under the `minvmd_libkrun` cfg. The build
+//! script sets it when the `libkrun` feature is on and the target is Linux on x86_64 or aarch64, or
+//! macOS on aarch64. Without it the crate builds a stub that bails at runtime.
 
 pub mod bep_attach;
 pub mod box_registry;

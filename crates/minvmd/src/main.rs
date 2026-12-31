@@ -3,7 +3,7 @@
 use anyhow::{Context as _, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
-use tracing_subscriber::{EnvFilter, fmt, prelude::*};
+use tracing_subscriber::{EnvFilter, fmt, fmt::writer::BoxMakeWriter, prelude::*};
 
 #[derive(Parser)]
 #[command(name = "minvmd", version = version::VERSION, long_version = version::LONG_VERSION)]
@@ -122,8 +122,9 @@ fn main() -> Result<()> {
     }
 
     // The VMM child hands the process to libkrun, which never returns.
-    let telemetry = !matches!(cli.command, Command::KrunVmm | Command::Completions { .. });
-    if let Some(log_guard) = init_tracing(telemetry)? {
+    let vmm_child = matches!(cli.command, Command::KrunVmm);
+    let telemetry = !vmm_child && !matches!(cli.command, Command::Completions { .. });
+    if let Some(log_guard) = init_tracing(telemetry, vmm_child)? {
         minvmd::control::set_log_flusher(log_guard);
     }
 
@@ -188,25 +189,61 @@ fn dispatch(command: Command, root: tracing::Span) -> Result<i32> {
     }
 }
 
+/// Let libkrun's records through at the level `MINVMD_KRUN_LOG` names (see
+/// [`minvmd::krun::log_directive`]). With it unset, libkrun logs its errors only, and `RUST_LOG`
+/// can filter those out but not ask for more.
+#[cfg(minvmd_libkrun)]
+fn krun_log_filter(filter: EnvFilter) -> EnvFilter {
+    match minvmd::krun::log_directive().and_then(|d| d.parse().ok()) {
+        Some(directive) => filter.add_directive(directive),
+        None => filter,
+    }
+}
+
+/// The stub runs no VM, so there are no libkrun records to let through.
+#[cfg(not(minvmd_libkrun))]
+fn krun_log_filter(filter: EnvFilter) -> EnvFilter {
+    filter
+}
+
 /// Foreground processes log to stdout. Detached supervisors ([`minvmd::DETACHED_ENV`]) write to
 /// `<state_dir>/logs/minvmd.log`. Dropping the returned guard flushes pending records.
 ///
+/// The VMM child logs to stderr, which is `run.log` under a detached supervisor. libkrun ends the
+/// child with `_exit`, which would drop the records that a background writer still holds, and the
+/// child's file appender would interleave with the supervisor's.
+///
 /// `RUST_LOG` filters the console or file layer alone. As a global filter it would also gate the
 /// OTel layers, which carry their own `MINIMAL_OTEL_FILTER` (default `info`).
-fn init_tracing(telemetry: bool) -> Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
+fn init_tracing(
+    telemetry: bool,
+    vmm_child: bool,
+) -> Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let filter = mlog::otel::quiet(filter);
+    let filter = mlog::otel::quiet(krun_log_filter(filter));
     if telemetry {
         mlog::otel::init("minvmd");
     }
 
-    if std::env::var_os(minvmd::DETACHED_ENV).is_none() {
+    if vmm_child || std::env::var_os(minvmd::DETACHED_ENV).is_none() {
         // Piped output must stay plain text so `grep vm=` works.
         use std::io::IsTerminal as _;
+        let (writer, ansi) = if vmm_child {
+            (
+                BoxMakeWriter::new(std::io::stderr),
+                std::io::stderr().is_terminal(),
+            )
+        } else {
+            (
+                BoxMakeWriter::new(std::io::stdout),
+                std::io::stdout().is_terminal(),
+            )
+        };
         tracing_subscriber::registry()
             .with(
                 fmt::layer()
-                    .with_ansi(std::io::stdout().is_terminal())
+                    .with_writer(writer)
+                    .with_ansi(ansi)
                     .with_filter(filter),
             )
             .with(mlog::otel::span_layer())

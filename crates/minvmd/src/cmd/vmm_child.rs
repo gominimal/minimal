@@ -1,8 +1,8 @@
 //! `minvmd __krun-vmm` hidden subcommand: the VMM child spawned by `minvmd boot`. It configures a
-//! libkrun context from the `MINVMD_*` environment and calls `krun_start_enter`, which exits the
-//! process with the guest workload's exit code.
+//! libkrun VM from the `MINVMD_*` environment and starts it. libkrun then runs the VM on this
+//! thread and exits the process with the guest's exit status.
 //!
-//! Without libkrun this subcommand bails immediately with a "no libkrun" error.
+//! In a minvmd built without VM support this subcommand bails immediately.
 
 use anyhow::{Result, bail};
 
@@ -12,7 +12,7 @@ pub fn run() -> Result<()> {
     return run_vmm();
 
     #[cfg(not(minvmd_libkrun))]
-    bail!("`minvmd __krun-vmm` requires libkrun (macOS, or Linux with libkrun installed)");
+    bail!("cannot run a VM: {}", super::NO_VM_SUPPORT);
 }
 
 #[cfg(minvmd_libkrun)]
@@ -35,7 +35,7 @@ fn run_vmm() -> Result<()> {
         format!("reading {MARKER_SOCK_ENV}: VMM child must be spawned by `minvmd boot`")
     })?;
 
-    let mut ctx = Context::create().context("krun_create_ctx")?;
+    let mut ctx = Context::create().context("creating the libkrun configuration")?;
     let mut cfg = VmConfig::new(
         crate::cmd::effective_vcpus(),
         crate::cmd::effective_ram_mib(),
@@ -72,8 +72,8 @@ fn run_vmm() -> Result<()> {
         }
     }
 
-    // The plain `krun_add_vsock_port` is `krun_add_vsock_port2(.., listen=false)`: the parent
-    // listens on `marker_sock` and libkrun bridges the guest's connection to it.
+    // `add_vsock_port` is `add_vsock_port2(.., listen = false)`: the parent listens on
+    // `marker_sock` and libkrun bridges the guest's connection to it.
     ctx.add_vsock_port(VSOCK_MARKER_PORT, &marker_sock)
         .context("registering READY-marker vsock port")?;
 
@@ -107,12 +107,12 @@ fn run_vmm() -> Result<()> {
     tracing::info!(
         port = VSOCK_MARKER_PORT,
         sock = %marker_sock,
-        "initramfs boot + READY-marker vsock port set; calling krun_start_enter"
+        "initramfs boot + READY-marker vsock port set; starting the VM"
     );
 
     // On success libkrun exit()s the process and never returns.
     let err = ctx.start_enter();
-    bail!("krun_start_enter returned unexpectedly: {err}");
+    bail!("the VM did not start: {err}");
 }
 
 /// The child inherits a 256-fd soft limit, but each `min session exec` opens a vsock connection

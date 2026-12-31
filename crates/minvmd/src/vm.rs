@@ -65,16 +65,16 @@ const BASE_KERNEL_CMDLINE: &str = "console=hvc0 ipv6.disable=1";
 /// It is 2048 on both arm64 and x86_64.
 const COMMAND_LINE_SIZE: usize = 2048;
 
-/// Bytes libkrun appends to the line minvmd hands `krun_set_kernel`, so [`BOOT_LINE_BUDGET`] keeps
-/// the whole line inside [`COMMAND_LINE_SIZE`].
+/// Bytes libkrun appends to the line minvmd hands it, so [`BOOT_LINE_BUDGET`] keeps the whole line
+/// inside [`COMMAND_LINE_SIZE`].
 ///
-/// For libkrun v1.19.8 and the context minvmd builds, libkrun appends `krun_env` (6 bytes),
-/// `tsi_hijack` (11 bytes) and the ` -- ` epilog (5 bytes), 22 bytes in all. On aarch64 its
-/// capacity is 2048 and it panics inside `krun_start_enter` past that. On x86_64 its capacity is
-/// 64 KiB, but it also inserts one ` virtio_mmio.device=4K@0x........:NN` token of up to 36 bytes
-/// per device, and the guest kernel truncates at its own 2048 bytes. This boot registers six
-/// devices (balloon, rng, console, root disk, data disk, vsock), so 22 + 6 × 36 = 238 bytes. 256
-/// leaves 18 bytes of slack, and a seventh device (274) needs the reserve raised.
+/// libkrun 2.0.0 appends nothing of its own to an external kernel's line for the VM minvmd builds
+/// (no socket impersonation, no libkrun init). On aarch64 its capacity is 2048 and it panics
+/// while building the VM past that. On x86_64 its capacity is 64 KiB, but it inserts one
+/// ` virtio_mmio.device=4K@0x........:NN` token of up to 36 bytes per device, and the guest kernel
+/// truncates at its own 2048 bytes. This boot registers six devices (console, rng, balloon,
+/// vsock, root disk, data disk), so 6 × 36 = 216 bytes. 256 leaves 40 bytes of slack, and an
+/// eighth device (288) needs the reserve raised.
 const LIBKRUN_CMDLINE_RESERVE: usize = 256;
 
 /// The most bytes minvmd's own part of the boot line may hold:
@@ -278,7 +278,7 @@ impl VmConfig {
             &self.kernel_path,
             crate::image::kernel_format(),
             Some(&self.initramfs),
-            Some(cmdline.as_ref()),
+            cmdline.as_ref(),
         )?;
         ctx.add_disk(
             "root",
@@ -349,7 +349,7 @@ impl VmConfig {
 /// A value must be exactly one token to both readers of the line:
 ///
 /// - libkrun's `Cmdline` accepts only `' '..='~'` and `unwrap`s the insert, so any other char
-///   panics inside `krun_start_enter` and aborts minvmd (libkrun v1.19.8).
+///   panics while libkrun builds the VM and aborts minvmd (libkrun 2.0.0).
 /// - The kernel's `next_arg` (`lib/cmdline.c`) splits on `isspace` outside quotes, toggles quote
 ///   state on every `"`, and strips a quote pair around a value. Whitespace splits a value into
 ///   further tokens, and a `"` merges every later token into this one or unquotes it.
@@ -1268,7 +1268,7 @@ mod tests {
     }
 
     /// Without the budget, `RUST_LOG` filters of 1600 to 1760 bytes panicked libkrun inside
-    /// `krun_start_enter`. 1600 bytes cross and 1760 are skipped.
+    /// the VM build. 1600 bytes cross and 1760 are skipped.
     #[test]
     fn kernel_cmdline_decides_the_filter_lengths_the_lab_probe_crashed_on() {
         for (port, generation) in [(None, None), (Some(u16::MAX), Some(u64::MAX))] {

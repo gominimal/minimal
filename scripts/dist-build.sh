@@ -29,16 +29,6 @@
 #   FEATURES        Comma-separated cargo features for the guest minimald,
 #                   the same convention as scripts/build-initramfs.sh. Empty
 #                   by default; the shipped release build passes none.
-#   LIBKRUN_PREFIX  Prefix holding libkrun, consumed by crates/minvmd/build.rs.
-#                   REQUIRED for *-linux-musl targets: it must contain
-#                   libkrun.a (build it with scripts/build-libkrun-linux.sh).
-#                   A default-features minvmd REQUESTS the KVM backend, and
-#                   without libkrun build.rs silently compiles a STUB that
-#                   compiles, links, and then bails at VM boot — so this
-#                   script fails loudly instead of shipping one. For
-#                   *-linux-gnu targets it is optional: when unset, build.rs
-#                   scans the standard library dirs, and a miss is still a
-#                   build error (MINVMD_REQUIRE_LIBKRUN=1), never a stub.
 #   COMPLETIONS_DIR Where the generated completions are written (default:
 #                   .scratch/dist-completions). Generated only when the
 #                   target's OS+arch runs on this host — a cross-built `min`
@@ -71,7 +61,6 @@ TARGET="$1"
 [ "$#" -le 1 ] || die "unexpected argument: $2 (usage: dist-build.sh <target-triple>)"
 
 FEATURES="${FEATURES:-}"
-LIBKRUN_PREFIX="${LIBKRUN_PREFIX:-}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 COMPLETIONS_DIR="${COMPLETIONS_DIR:-$ROOT/.scratch/dist-completions}"
 BIN_DIR="$ROOT/target/$TARGET/release"
@@ -107,29 +96,12 @@ else
     cargo build --release --locked --target "$TARGET" --package minimald
 fi
 
-# minvmd: demand the KVM backend its default features request, per link model.
-case "$TARGET" in
-    *-linux-musl)
-        # The shipped model: the static archive, no rpath, one self-contained
-        # binary. Check before the build so a missing archive fails here with
-        # the fix named, instead of after the whole dependency tree compiles.
-        [ -n "$LIBKRUN_PREFIX" ] || die "minvmd for a musl target needs a static libkrun.a: build it with scripts/build-libkrun-linux.sh <prefix> $TARGET and set LIBKRUN_PREFIX=<prefix>"
-        [ -f "$LIBKRUN_PREFIX/libkrun.a" ] || die "LIBKRUN_PREFIX=$LIBKRUN_PREFIX has no libkrun.a (build it with scripts/build-libkrun-linux.sh; see the LIBKRUN_PREFIX section of this header)"
-        # MINVMD_REQUIRE_LIBKRUN=static re-proves the static link inside
-        # build.rs, so a regression there is a build error, not a stub.
-        MINVMD_REQUIRE_LIBKRUN=static cargo build --release --locked --target "$TARGET" --package minvmd --bin minvmd
-        ;;
-    *-linux-gnu)
-        # Dynamic link against a system or prefix libkrun; MINVMD_REQUIRE_LIBKRUN
-        # still turns a miss into a build error rather than a silent stub.
-        MINVMD_REQUIRE_LIBKRUN=1 cargo build --release --locked --target "$TARGET" --package minvmd --bin minvmd
-        ;;
-    *)
-        # Any other platform (e.g. a macOS native build): build.rs always links
-        # libkrun, and a missing one is a hard link error — nothing to demand.
-        cargo build --release --locked --target "$TARGET" --package minvmd --bin minvmd
-        ;;
-esac
+# minvmd: demand the VMM its default features request. libkrun is a Rust
+# dependency compiled into minvmd, so there is nothing to stage first, and
+# the binary is self-contained on every target. A build that would fall back
+# to the runtime-bailing stub (a target libkrun does not run on, the feature
+# dropped) is a build error here, never a shipped stub.
+MINVMD_REQUIRE_LIBKRUN=1 cargo build --release --locked --target "$TARGET" --package minvmd --bin minvmd
 
 # minzoned: its OWN invocation, never beside `-p minvmd` and never
 # through a `--workspace` build, for the feature-unification reason the

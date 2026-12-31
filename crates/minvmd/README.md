@@ -15,8 +15,8 @@ The guest boots from three files:
 - The initramfs is `minimald`, built as a static musl binary and packed as
   `/init` by `scripts/build-initramfs.sh`. `minimald` runs as pid 1.
 - The rootfs is the `minvmd-rootfs` output, a generic ext4 image with no
-  Minimal binaries in it. `minvmd` attaches it as `/dev/vda` with
-  `krun_add_disk2`.
+  Minimal binaries in it. `minvmd` attaches it as `/dev/vda`, a
+  virtio-blk disk.
 
 The kernel command line starts with `console=hvc0 ipv6.disable=1`. It has
 no `root=` or `init=`, because the root is the initramfs. `minimald` as pid 1
@@ -27,9 +27,7 @@ port 7350. `minvmd boot` prints `vm-up` when it reads that marker.
 Box state lives on a separate writable ext4 volume, `/dev/vdb`, which the
 guest formats on first boot and mounts at `/var/lib/minimal`.
 
-`minimald` in the guest serves SSH directly on the bridged vsock port. This
-needs libkrun 1.19.0 or later, because the vsock device in 1.18.1 can stall a
-session.
+`minimald` in the guest serves SSH directly on the bridged vsock port.
 
 ## Running it
 
@@ -66,20 +64,21 @@ the same three path variables set.
 
 ## Host requirements and quirks
 
-- On macOS, install libkrun with `brew install slp/krun/libkrun`. On Linux,
-  `just minvmd-build` builds a static libkrun from the vendored pin.
-- Without libkrun, `build.rs` builds a stub whose commands fail at run time.
-  `MINVMD_REQUIRE_LIBKRUN` turns a missing libkrun into a build error.
+- libkrun is a Rust dependency (the `libkrun` crate, pinned in `Cargo.lock`)
+  compiled into `minvmd`, so there is nothing to install on either OS.
+- With the `libkrun` feature off, or on a target libkrun does not run on,
+  `build.rs` builds a stub whose commands fail at run time.
+  `MINVMD_REQUIRE_LIBKRUN` turns a stub build into a build error.
 - On macOS the binary needs the hypervisor entitlement
   (`minvmd.entitlements`). `codesign` must be the last step that touches
   it, because any later cargo call that relinks `minvmd` removes the
-  signature and `krun_start_enter` then fails with `EINVAL`. The recipes
+  signature and the VM then fails to start. The recipes
   sign last.
 - On Linux the user needs write access to `/dev/kvm` through membership in
   the `kvm` group. `sg kvm -c '<command>'` uses a new membership without a
   new login.
 - `just artifacts` fetches the kernel and rootfs on either OS.
-  `scripts/fetch-artifact.sh` and `scripts/fetch-libkrun.sh` fetch the same
+  `scripts/fetch-artifact.sh` fetches the same
   packages through `mip` and run only on Linux, because package
   materialization runs only there. On macOS use `just artifacts`.
 - `minvmd boot` does not write `minvmd.toml`, so `minvmd status` and

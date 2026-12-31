@@ -137,13 +137,6 @@ check_macos() {
     for t in codesign otool install_name_tool; do
         if have "$t"; then ok "$t"; else fail "$t" "xcode-select --install"; fi
     done
-    local prefix
-    prefix="$(brew --prefix 2>/dev/null || echo /opt/homebrew)"
-    if [ -e "$prefix/lib/libkrun.dylib" ]; then
-        ok "libkrun"
-    else
-        fail "libkrun" "brew install slp/krun/libkrun"
-    fi
     tool jq jq jq
     tool zstd zstd zstd
     tool cpio cpio cpio

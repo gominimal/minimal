@@ -501,7 +501,7 @@ meet the policy yet.
 | `minzoned` (every platform that has `min`) | [`scripts/dist-build.sh`](../../scripts/dist-build.sh) runs the link gate ([`scripts/check-zoned-links.sh`](../../scripts/check-zoned-links.sh)) on the binary it built. The release workflow runs the gate again on every renamed and signed artifact before upload. On macOS it also checks the signature against the designated requirement that `min` uses. |
 | amd64 guest kernel, rootfs, and initramfs | `smoke-linux-kvm` boots them. |
 | arm64 guest kernel, rootfs, and initramfs | `smoke-macos` boots them. |
-| macOS arm64 `min`, `minvmd`, `libkrun.1.dylib`, `gvproxy-min` | `smoke-macos` runs the session e2e with the signed files in the installer layout. **Gap:** when the `RUN_MACOS_CI` variable is `false`, this job skips and the run counts the skip as a pass. |
+| macOS arm64 `min`, `minvmd`, `gvproxy-min` | `smoke-macos` runs the session e2e with the signed files in the installer layout. **Gap:** when the `RUN_MACOS_CI` variable is `false`, this job skips and the run counts the skip as a pass. |
 | Linux arm64 `min`, `minimald`, `minvmd`, `gvproxy-min` on a Linux host | **Gap.** No smoke job runs on a Linux arm64 host. |
 | Linux `mip`, amd64 and arm64 | **Gap.** `smoke-linux-kvm` downloads `mip`, but no job runs it. |
 | `install.sh` and the AppArmor profile installer | The `ci-shell-installer` lane tests both scripts on each PR that changes them. **Gap:** no release job installs the staged folder through `install.sh`. |
@@ -574,24 +574,22 @@ cannot drop back to an older line, before or after the newer line merges back.
 
 - `build-release-linux-{amd64,arm64}` builds static musl binaries of `mip`,
   `min` (package `minimal`), `minimald`, and `minvmd`. Each package has its
-  own cargo command, so the LTO links run one after another. `minvmd`
-  links a static `libkrun.a` from the vendored pin
-  ([`scripts/build-libkrun-linux.sh`](../../scripts/build-libkrun-linux.sh)).
-  The result is one binary with no `lib/` folder and no glibc requirement.
-  The job checks that each binary is static and that `minvmd` contains the
-  KVM backend.
+  own cargo command, so the LTO links run one after another. libkrun is a
+  Rust dependency compiled into `minvmd`, so the result is one binary with
+  no `lib/` folder and no glibc requirement. The job checks that each
+  binary is static and that `minvmd` contains libkrun and its KVM backend
+  ([`scripts/check-minvmd-libkrun.sh`](../../scripts/check-minvmd-libkrun.sh)).
 - `build-release-macos-arm64` runs on the self-hosted Apple Silicon runner
   when `RUN_MACOS_CI` is not `false`. It builds `minvmd`, `min`, and
-  `minzoned`, changes the libkrun link path in `minvmd` to `@rpath`
-  ([`scripts/rewrite-macos-linkage.sh`](../../scripts/rewrite-macos-linkage.sh)),
-  and checks that `min` and `minzoned` link only system libraries. It
+  `minzoned`, checks that all three link only system libraries, and checks
+  that `minvmd` contains libkrun
+  ([`scripts/check-minvmd-libkrun.sh`](../../scripts/check-minvmd-libkrun.sh)). It
   puts `minzoned` in an app bundle, `Minimal.app`. It signs `minvmd`, `min`,
   and the bundle with the Developer ID, the hardened runtime, and a
   timestamp. Then it notarizes all of them and staples the bundle. See the
   **The macOS app bundle** and **Notarization** paragraphs below.
-- `build-libkrun-macos-arm64` builds the `libkrun.1.dylib` for macOS users on
-  a hosted runner. `sign-macos-artifacts` signs it and the macOS `gvproxy`
-  with the Developer ID on the self-hosted runner.
+- `sign-macos-artifacts` signs the macOS `gvproxy` with the Developer ID on
+  the self-hosted runner.
 - `fetch-release-guest-artifacts` gets the guest kernel and the ext4 rootfs
   from the cache, and the pinned `gvproxy` binaries, for both guest
   architectures.
@@ -843,8 +841,7 @@ The step needs two things that the workflow cannot set up:
 - The repository variable `MACOS_NOTARY_PROFILE`, set to the profile name.
   If the variable is empty, the step fails before it submits anything.
 
-`libkrun.1.dylib` and the macOS `gvproxy`, which `sign-macos-artifacts`
-signs, are not notarized.
+The macOS `gvproxy`, which `sign-macos-artifacts` signs, is not notarized.
 
 **release job.** This job downloads all build outputs. It writes the release
 notes with `scripts/next-version.sh --notes` and generates shell completions
@@ -1209,9 +1206,8 @@ The components come from the `COMPONENTS` table in `stage-release.sh`:
   and the AppArmor profile, tunable, and loader under `data/`.
 - macOS arm64: `bin/min`, the `bin/Minimal.app` bundle that contains
   `minzoned`, `bin/minvmd`,
-  `bin/gvproxy-min`, `lib/libkrun.1.dylib`, the `git-remote-min` symlink, and
-  the same guest files. Only macOS has a `lib/` folder, because the Linux
-  `minvmd` links libkrun statically.
+  `bin/gvproxy-min`, the `git-remote-min` symlink, and the same guest files.
+  No platform has a `lib/` folder: libkrun is compiled into `minvmd`.
 
 `bin/minzoned` is the box-zone answerer binary that the session-start
 advisory copies into its root-owned service path. On macOS it is in

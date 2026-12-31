@@ -173,10 +173,10 @@ fi
 # here and its guest is arm64, so it consumes the arm64 guest artifacts; Linux
 # ships both arches.
 #
-# minvmd carries NO lib/ component on Linux, unlike darwin's libkrun.1.dylib:
-# it links libkrun statically (scripts/build-libkrun-linux.sh) and dlopens
-# nothing, so there is no sibling library to place, no RUNPATH to rewrite, and
-# no glibc floor. See gominimal/minimal#1065.
+# minvmd carries NO lib/ component on any platform: libkrun is compiled into
+# it (the crates.io libkrun crate) and it dlopens nothing, so there is no
+# sibling library to place, no RUNPATH or rpath to rewrite, and on Linux no
+# glibc floor. See gominimal/minimal#1065.
 #
 # The switch installs as `bin/gvproxy-min`, NOT `bin/gvproxy`: the bin prefix is
 # `~/.local/bin`, which is on PATH, and podman/crc ship their own `gvproxy`
@@ -265,11 +265,6 @@ COMPONENTS=(
     "bep-seal|darwin|arm64|file|bin/bep.app/Contents/_CodeSignature/CodeResources|bep-macos-arm64-CodeSignature"
     "bep-ticket|darwin|arm64|file|bin/bep.app/Contents/CodeResources|bep-macos-arm64-ticket"
     "bep|darwin|arm64|symlink|bin/bep|bep.app/Contents/MacOS/bep"
-    # The trimmed libkrun minvmd links against (built by the release workflow's
-    # build-libkrun-macos-arm64 job), staged into lib/ (ie: minvmd/../lib).
-    # Basename MUST be libkrun.1.dylib: minvmd's load command is @rpath/libkrun.1.dylib
-    # and the release job adds a @loader_path/../lib rpath.
-    "libkrun|darwin|arm64|file|lib/libkrun.1.dylib|libkrun-macos-arm64.dylib"
     "gvproxy-min|darwin|arm64|file|bin/gvproxy-min|gvproxy-darwin-arm64"
     "initramfs|darwin|arm64|file|data/initramfs.cpio|initramfs-arm64.cpio"
     "rootfs|darwin|arm64|file|data/rootfs.img|rootfs-arm64.img"

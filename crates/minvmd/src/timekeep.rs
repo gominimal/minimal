@@ -3,7 +3,7 @@
 //!
 //! libkrun's timesync worker sends AF_VSOCK datagrams, which the generic upstream guest kernel
 //! cannot receive, so the guest listens on a stream and the host dials in. libkrun registers vsock
-//! ports only by UDS path before `krun_start_enter`, so the channel is a socket file on disk.
+//! ports only by UDS path before the VM starts, so the channel is a socket file on disk.
 //! The registration is `listen = true`: libkrun binds the host UDS and bridges each accepted
 //! connection to the guest listener.
 
@@ -59,7 +59,7 @@ fn stamp_nanos(now: SystemTime) -> Option<u64> {
     u64::try_from(now.duration_since(UNIX_EPOCH).ok()?.as_nanos()).ok()
 }
 
-/// Spawn this before `krun_start_enter`, which never returns. The thread finds no socket for the
+/// Spawn this before starting the VM, a call that never returns. The thread finds no socket for the
 /// first tens of seconds and retries every [`TICK`]. It runs until libkrun `exit()`s the process,
 /// so the returned handle is safe to drop.
 ///

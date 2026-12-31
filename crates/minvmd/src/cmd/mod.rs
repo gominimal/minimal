@@ -8,6 +8,11 @@ pub mod status;
 pub mod stop;
 pub mod vmm_child;
 
+/// Why a `minvmd` built without the `libkrun` backend refuses to run a VM.
+#[cfg(not(minvmd_libkrun))]
+const NO_VM_SUPPORT: &str = "this minvmd was built without VM support, which needs Linux on \
+                             x86_64 or aarch64, or macOS on Apple Silicon";
+
 /// vsock port the guest's init writes `READY\n` to. libkrun forwards the connection to the host
 /// UNIX socket the parent registered before spawning the VMM child. It must match the guest
 /// rootfs's `vsock_port_ready` (`etc/microvm/manifest`).
@@ -377,7 +382,7 @@ pub fn effective_bep_per_box_cap() -> (usize, CapSource) {
 /// Verifies the host hypervisor backend is accessible before booting a VM.
 ///
 /// On Linux, libkrun drives KVM, so this probes `/dev/kvm` with an `O_RDONLY` open to fail fast
-/// with an actionable message instead of an opaque libkrun error from `krun_start_enter`.
+/// with an actionable message instead of an opaque libkrun error when the VM starts.
 ///
 /// On macOS, libkrun drives Hypervisor.framework, which a Mac that is itself a virtual machine
 /// without nested virtualization lacks. libkrun only finds that out in the VMM child, after the

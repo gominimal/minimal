@@ -2,7 +2,7 @@
 //! `READY\n` on a marker socket, then prints `vm-up`. With `--foreground` it stays alive until the
 //! VMM child exits and propagates its exit code.
 //!
-//! Without libkrun this subcommand bails immediately, so Linux CI without libkrun stays green.
+//! In a minvmd built without VM support this subcommand bails immediately.
 
 use anyhow::{Result, bail};
 
@@ -20,7 +20,7 @@ pub fn run(foreground: bool) -> Result<()> {
     #[cfg(not(minvmd_libkrun))]
     {
         let _ = foreground;
-        bail!("`minvmd boot` requires libkrun (macOS, or Linux with libkrun installed)");
+        bail!("cannot boot a VM: {}", super::NO_VM_SUPPORT);
     }
 }
 

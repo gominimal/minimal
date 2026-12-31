@@ -139,6 +139,19 @@ codegen-units = 16
 [profile.dev.package."*"]
 debug = "line-tables-only"
 
+# libkrun is compiled into minvmd, and it inflates the guest kernel image when
+# it loads it (the x86_64 bzImage holds a gzip member). Unoptimized, that costs
+# about 0.8 s of every VM boot from a debug build, and every VM test boots at
+# least one. Optimizing the inflate path alone gets that back.
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.zlib-rs]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+
 [workspace.dependencies]
 aes-gcm = "0.11"
 anyhow = "1.0"

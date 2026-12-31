@@ -7,26 +7,9 @@ use std::path::PathBuf;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum VmError {
-    /// A libkrun FFI call returned a negative errno. `op` names the libkrun function. `source`
-    /// carries the errno as an [`io::Error`] with the sign stripped.
+    /// A libkrun call failed. `op` names the call and `source` carries libkrun's own error.
     #[error("libkrun {op} failed: {source}")]
     Backend { op: &'static str, source: io::Error },
-
-    /// A path contained a NUL byte and cannot be passed to C. `what` names the parameter.
-    #[error(
-        "{what} path contains a NUL byte and cannot cross the FFI boundary: {}",
-        path.display()
-    )]
-    NulInPath { what: &'static str, path: PathBuf },
-
-    /// A string (an env var or argv entry) contained a NUL byte and cannot be passed to C.
-    #[error("{what} contains a NUL byte and cannot cross the FFI boundary: {value:?}")]
-    NulInString { what: &'static str, value: String },
-
-    /// `krun_start_enter` returned a non-negative value. On success libkrun exits the host
-    /// process, so it only returns on error. `ret` is the raw return.
-    #[error("krun_start_enter returned {ret} but libkrun's docs say it only returns on error")]
-    StartEnterReturnedUnexpectedly { ret: i32 },
 
     /// `MINVMD_KRUN_LOG` is not a libkrun log level (`off`, `error`, `warn`, `info`, `debug`,
     /// `trace` or `0` to `5`).
@@ -46,7 +29,7 @@ pub enum VmError {
         searched: Vec<SearchedDir>,
     },
 
-    /// An I/O error outside the libkrun FFI boundary.
+    /// An I/O error outside libkrun.
     #[error("I/O error: {source}")]
     Io { source: io::Error },
 
@@ -103,48 +86,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backend_preserves_errno_in_source() {
+    fn backend_keeps_the_libkrun_error_as_its_source() {
         let err = VmError::Backend {
-            op: "krun_create_ctx",
-            source: io::Error::from_raw_os_error(22),
+            op: "VmmBuilder::build",
+            source: io::Error::other("no hypervisor"),
         };
-        let VmError::Backend { source, .. } = &err else {
-            panic!("expected Backend, got {err:?}");
-        };
-        assert_eq!(
-            source.raw_os_error(),
-            Some(22),
-            "errno magnitude must be preserved"
-        );
         assert!(std::error::Error::source(&err).is_some());
     }
 
     #[test]
-    fn display_includes_op_and_errno() {
+    fn display_includes_op_and_cause() {
         let err = VmError::Backend {
-            op: "krun_set_vm_config",
-            source: io::Error::from_raw_os_error(12),
+            op: "VmmBuilder::build",
+            source: io::Error::other("no hypervisor"),
         };
         let s = format!("{err}");
-        assert!(s.contains("krun_set_vm_config"), "display: {s}");
-    }
-
-    #[test]
-    fn display_start_enter_returned_unexpectedly() {
-        let err = VmError::StartEnterReturnedUnexpectedly { ret: 0 };
-        let s = format!("{err}");
-        assert!(s.contains("krun_start_enter"), "display: {s}");
-        assert!(s.contains("only returns on error"), "display: {s}");
-    }
-
-    #[test]
-    fn display_nul_in_path() {
-        let err = VmError::NulInPath {
-            what: "rootfs",
-            path: PathBuf::from("/tmp/bad"),
-        };
-        let s = format!("{err}");
-        assert!(s.contains("rootfs"));
-        assert!(s.contains("/tmp/bad"));
+        assert!(s.contains("VmmBuilder::build"), "display: {s}");
+        assert!(s.contains("no hypervisor"), "display: {s}");
     }
 }
