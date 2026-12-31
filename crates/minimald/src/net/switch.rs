@@ -24,7 +24,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc;
@@ -62,6 +62,10 @@ const VSOCK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// gvproxy's `/connect` handler discards the bytes already in its read buffer when it hijacks the
 /// stream, so the announcement must not be written before the hijack.
 const ATTACH_ANNOUNCE_DELAY: Duration = Duration::from_millis(100);
+
+/// How much of the switch's stream a relay takes in one read. A frame is two reads without it, its
+/// length and its bytes, and over vsock each read costs far more than the copy it saves.
+const SWITCH_READ_BUFFER: usize = 256 * 1024;
 
 /// `struct ifreq` reduced to the fields `TUNSETIFF` reads, padded to the kernel's 40-byte size so
 /// `copy_from_user` never reads past the allocation.
@@ -3511,19 +3515,21 @@ fn udp_reply_frame(request: &[u8], pkt: &L4Packet, payload: &[u8]) -> Vec<u8> {
 }
 
 /// switch → tap: read a 2-byte LE length, then that many bytes of Ethernet frame, apply the inbound
-/// ingress gate, and write the frame to the tap device.
+/// ingress gate, and write the frame to the tap device. The stream is read through a buffer
+/// ([`SWITCH_READ_BUFFER`]). Each frame is gated on its own, when it is delivered.
 #[expect(
     clippy::indexing_slicing,
     reason = "every `frame[..n]` is bounded by the explicit `n > frame.len()` rejection above"
 )]
 async fn relay_switch_to_tap<R>(
-    mut sock: R,
+    sock: R,
     tap: Arc<AsyncFd<std::fs::File>>,
     gate: Option<Arc<BoxGate>>,
 ) -> io::Result<()>
 where
     R: AsyncReadExt + Unpin,
 {
+    let mut sock = BufReader::with_capacity(SWITCH_READ_BUFFER, sock);
     let mut len_buf = [0u8; 2];
     let mut frame = vec![0u8; max_frame()];
     loop {
@@ -7171,6 +7177,63 @@ pub(crate) mod tests {
                 "nothing follows the upgrade on a local-socket attach (gated: {gated})"
             );
         }
+    }
+
+    /// Hands out all the bytes it holds and counts how often it is asked.
+    struct CountedReads {
+        bytes: io::Cursor<Vec<u8>>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl tokio::io::AsyncRead for CountedReads {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            std::pin::Pin::new(&mut self.bytes).poll_read(cx, buf)
+        }
+    }
+
+    /// Frames that wait in the switch's stream together are taken in one read, and each reaches
+    /// the box whole, alone and in order. Two reads a frame slow every direction of a VM
+    /// box's traffic.
+    #[tokio::test]
+    async fn frames_waiting_together_are_taken_in_one_read() {
+        // Fewer than a datagram socket queues, so the relay ends before anything is read here.
+        let frames: Vec<Vec<u8>> = (1..=8u8).map(|i| vec![i; 60 + usize::from(i)]).collect();
+        let mut stream = Vec::new();
+        for frame in &frames {
+            stream.extend_from_slice(&(frame.len() as u16).to_le_bytes());
+            stream.extend_from_slice(frame);
+        }
+        let (tap, box_end) = std::os::unix::net::UnixDatagram::pair().expect("a datagram pair");
+        let tap = std::fs::File::from(OwnedFd::from(tap));
+        set_nonblocking(tap.as_raw_fd()).expect("a non-blocking tap");
+        // SAFETY: the `AsyncFd` owns the `File` for its whole life and nothing replaces its fd.
+        let tap = Arc::new(unsafe { AsyncFd::register(tap) }.expect("the tap registers"));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sock = CountedReads {
+            bytes: io::Cursor::new(stream),
+            reads: Arc::clone(&reads),
+        };
+
+        relay_switch_to_tap(sock, tap, None)
+            .await
+            .expect("the relay ends with its stream");
+
+        box_end
+            .set_nonblocking(true)
+            .expect("a non-blocking box end");
+        let mut buf = [0u8; 256];
+        for frame in &frames {
+            let n = box_end.recv(&mut buf).expect("the next frame");
+            assert_eq!(&buf[..n], &frame[..], "whole, alone and in order");
+        }
+        assert!(box_end.recv(&mut buf).is_err(), "nothing else is delivered");
+        // One read for the eight frames and one that finds the end.
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
     }
 
     /// A relay told to announce sends nothing inside its start delay, which carries it past
