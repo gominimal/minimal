@@ -123,6 +123,36 @@ jobs:
       - name: Run core workspace tests
         uses: ./.github/actions/core-tests
 
+  arm64-gnu:
+    # Linux arm64 against glibc, which is what a sandbox on an Apple Silicon
+    # Mac builds for. Every other arm64 build is musl (release.yml and the
+    # ci-macos.yml initramfs), and rustc accepts options there that it refuses
+    # here. The binaries prove that the tree builds; the tests are those of the
+    # two crates whose build and system calls depend on the target.
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.native == 'true'
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          shared-key: arm64-gnu
+      - name: Install nextest
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        with:
+          tool: nextest
+      - name: Enable unprivileged user namespaces
+        # The launcher's tests make boxes; Ubuntu restricts user namespaces
+        # via AppArmor by default.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Build minimal + minimald
+        run: cargo build -p minimald --bin minimald -p minimal --bin min --locked
+      - name: Run the init's and the launcher's tests
+        run: cargo nextest run -p boxinit -p boxlaunch --locked --profile ci --no-tests=fail
+
   native-daemon-e2e:
     # The unified session e2e (scripts/session-e2e.sh — the SAME proof every
     # target lane runs) against the NATIVE minimald (DM2): `min activate`
@@ -286,7 +316,7 @@ jobs:
   # path-skipped; red only on failure/cancellation.
   ci-linux-native-success:
     if: always()
-    needs: [changes, tests, native-daemon-e2e, minimald-root-integration, bep-tpm-integration]
+    needs: [changes, tests, arm64-gnu, native-daemon-e2e, minimald-root-integration, bep-tpm-integration]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
