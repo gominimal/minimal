@@ -1250,7 +1250,7 @@ fn an_init_passes_on_a_signal_sent_to_it_from_inside_the_box() {
 #[test]
 fn an_init_does_not_pass_on_a_signal_from_outside_the_box() {
     let name = "an_init_does_not_pass_on_a_signal_from_outside_the_box";
-    let spec = shell_spec("sleep 0.6; exit 7").with_init(None).unwrap();
+    let spec = shell_spec("sleep 2; exit 7").with_init(None).unwrap();
     let Some(mut launching) = start(name, &spec) else {
         return;
     };
@@ -1261,10 +1261,37 @@ fn an_init_does_not_pass_on_a_signal_from_outside_the_box() {
         "{events:?}"
     );
     let init = launching.first_pid().expect("the box's first process");
+    wait_until_the_init_waits(init);
     // SAFETY: kill with a pid and a signal touches no memory.
     assert_eq!(unsafe { libc::kill(init, libc::SIGTERM) }, 0);
     let exit = launching.wait().unwrap();
     assert_eq!(exit.code(), Some(7), "{exit:?}");
+}
+
+/// Waits until `init` catches SIGTERM, does not block it, and sleeps. A
+/// launch reads as started once the init's image runs, which is before it
+/// has its handlers, and a signal that arrives until then is passed on
+/// whoever sent it. The init sleeps only in the wait for its program.
+fn wait_until_the_init_waits(init: libc::pid_t) {
+    let started = Instant::now();
+    let term = 1u64 << (libc::SIGTERM - 1);
+    loop {
+        let status = std::fs::read_to_string(format!("/proc/{init}/status")).unwrap_or_default();
+        let line = |name: &str| status.lines().find_map(|line| line.strip_prefix(name));
+        let mask =
+            |name: &str| line(name).and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+        if mask("SigCgt:").is_some_and(|caught| caught & term != 0)
+            && mask("SigBlk:").is_some_and(|blocked| blocked & term == 0)
+            && line("State:").is_some_and(|state| state.trim().starts_with('S'))
+        {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{init} waits for its program: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// The init holds nothing: its standard streams and every descriptor of

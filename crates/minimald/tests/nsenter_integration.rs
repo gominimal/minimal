@@ -12,6 +12,9 @@
 //! util-linux's `ipcmk` and `ipcs` on the host:
 //! `MINIMALD_NSENTER_TEST=1 cargo test -p minimald --test nsenter_integration -- --include-ignored`
 //!
+//! The CI lane ci-linux-native runs them through `scripts/native-root-integration.sh`, the two
+//! that need root under sudo.
+//!
 //! The leaf-join proofs at the end run ungated: the shim refuses before it joins any namespace.
 #![cfg(target_os = "linux")]
 

@@ -109,9 +109,6 @@ pub struct Telemetry {
     launch: Span,
     /// The stage awaited, and its open span.
     awaited: Option<(Stage, Span)>,
-    /// Whether the status pipe's story is over: it closed, a stage failed,
-    /// or it carried something that is not a record.
-    over: bool,
 }
 
 impl Telemetry {
@@ -122,7 +119,6 @@ impl Telemetry {
         let mut telemetry = Self {
             launch: launch.clone(),
             awaited: None,
-            over: false,
         };
         telemetry.await_stage(Some(Stage::FIRST));
         telemetry
@@ -143,10 +139,9 @@ impl Telemetry {
     }
 
     /// Marks `span` and the launch span as failed.
-    fn failed(&mut self, span: &Span) {
+    fn failed(&self, span: &Span) {
         span.record("otel.status_code", "ERROR");
         self.launch.record("otel.status_code", "ERROR");
-        self.over = true;
     }
 
     /// A record arrived for `stage`, with `errno`.
@@ -199,7 +194,6 @@ impl Telemetry {
             }
             None => {}
         }
-        self.over = true;
     }
 
     /// The status pipe carried bytes that are not a record.
