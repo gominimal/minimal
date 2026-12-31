@@ -320,7 +320,7 @@ where
         Some(_) => planned_box.with_held_gate(),
         None => planned_box,
     };
-    let spawn_failed = |e: io::Error| StepFailed::wrap("starting the box's supervisor", e);
+    let spawn_failed = |e: io::Error| StepFailed::wrap("starting the box", e);
     let setup_failed = |e: io::Error| StepFailed::wrap("setting up the box", e);
     // Gone once this future is: a worker reads it before it opens the gate,
     // and opens it under the same lock, so the caller cannot go between.
@@ -715,6 +715,17 @@ fn written(input: &OwnedFd) -> io::Result<OwnedFd> {
     Ok(again.into())
 }
 
+/// Whether this process may read `terminal` and change its modes without the
+/// kernel stopping it: false in a background job of the terminal's session.
+fn in_foreground(terminal: BorrowedFd<'_>) -> bool {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: neither call takes a pointer.
+    let (foreground, own) = unsafe { (libc::tcgetpgrp(terminal.as_raw_fd()), libc::getpgrp()) };
+    // It has no answer for a terminal that is not this process's
+    // controlling terminal, and the kernel stops nobody over one.
+    foreground == -1 || foreground == own
+}
+
 /// Ends this process with `signal`, taken as the kernel takes it by default.
 fn end_by(signal: i32) {
     // SAFETY: `signal` and `raise` take no pointers; `SIG_DFL` is a
@@ -754,7 +765,7 @@ impl<C: Channel> Sandbox<C> {
         let input = own(io::stdin().as_fd())?;
         let output = own(io::stdout().as_fd())?;
         let error = own(io::stderr().as_fd())?;
-        let own_terminal = input.is_terminal();
+        let own_terminal = input.is_terminal() && in_foreground(input.as_fd());
         let end = self
             .run_launched_on(invocation, input, output, error)
             .await?;
@@ -777,11 +788,18 @@ impl<C: Channel> Sandbox<C> {
     /// three as they are and no controlling terminal. A sandbox with no
     /// id slot takes one of the process's ([`crate::config::take_id_slot`]).
     ///
+    /// A process in a background job of `input`'s terminal
+    /// (`mip run <task> &`) neither reads that terminal nor changes its
+    /// modes: the kernel would stop it. Its box's input is empty and its
+    /// other two streams are as they are.
+    ///
     /// What differs from the hakoniwa run on a terminal: the terminal's keys
     /// signal the box's program alone, where hakoniwa's box shares the
     /// caller's terminal and the keys signal the caller too. A program that
     /// handles the interrupt or quit key, or outlives a child the key
-    /// ended, runs on and its own end is the run's.
+    /// ended, runs on and its own end is the run's. In a background job, a
+    /// program that reads its input finds it at its end, where hakoniwa's
+    /// is stopped by the kernel.
     ///
     /// # Errors
     ///
@@ -797,6 +815,16 @@ impl<C: Channel> Sandbox<C> {
         if self.config.id_slot.is_none() {
             self.config.id_slot = crate::config::take_id_slot();
         }
+        // The box is in a session of its own, where the kernel stops no
+        // read of this terminal: with it, a background job's box would take
+        // what is typed to the shell.
+        let input = if input.is_terminal() && !in_foreground(input.as_fd()) {
+            let empty = fs::File::open("/dev/null")
+                .map_err(|e| Error::Run("opening an empty input for the box", e))?;
+            OwnedFd::from(empty)
+        } else {
+            input
+        };
         let shape = boxplan::streams::run_streams(
             input.is_terminal(),
             output.is_terminal(),

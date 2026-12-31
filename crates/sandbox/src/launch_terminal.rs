@@ -98,7 +98,7 @@ impl Claim {
         if RELAYING.swap(true, Ordering::AcqRel) {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
-                "a terminal relay already runs in this process",
+                "another run in this process has the terminal",
             ));
         }
         Ok(Self)

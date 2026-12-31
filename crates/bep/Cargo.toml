@@ -83,8 +83,8 @@ libc.workspace = true
 # (dh-ietf1024-sha256-aes128-cbc-pkcs7), with no OpenSSL.
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "6.0.0", optional = true, default-features = false, features = ["rt-default", "crypto-rust"] }
-zbus = { version = "6", optional = true, default-features = false, features = ["default-rt"] }
-zruntime = { version = "0.2", optional = true, default-features = false, features = ["helper"] }
+zbus = { workspace = true, optional = true }
+zruntime = { workspace = true, optional = true }
 # The TPM that seals the file store's key (`sealed_tpm`): the encoding of
 # TPM 2.0 commands and responses. It has no dependencies and links no system
 # library, so the static release build carries it.

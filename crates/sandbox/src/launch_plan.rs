@@ -5787,10 +5787,55 @@ int main(int argc, char **argv) {
         run_from_a_process_whose_input_is_a_terminal(name, script, cue, [None, None], then)
     }
 
+    /// The process of the tests here that run a box from a process of its
+    /// own ([`a_process_that_runs_on_its_own_terminal`]).
+    fn own_run() -> std::process::Command {
+        let mut process = std::process::Command::new(std::env::current_exe().unwrap());
+        process
+            .arg("launch_plan::tests::a_process_that_runs_on_its_own_terminal")
+            .args(["--exact", "--nocapture", "--test-threads=1"]);
+        process
+    }
+
+    /// [`own_run`] as a background job of a shell whose controlling terminal
+    /// is its standard input. The shell exits with the job's status.
+    fn own_run_in_the_background() -> std::process::Command {
+        use std::os::unix::process::CommandExt as _;
+        let run = own_run();
+        let mut shell = std::process::Command::new("/bin/sh");
+        shell
+            .args(["-c", "set -m; \"$0\" \"$@\" & wait $!; exit $?"])
+            .arg(run.get_program())
+            .args(run.get_args());
+        // SAFETY: setsid and ioctl are async-signal-safe, and TIOCSCTTY
+        // takes a number.
+        unsafe {
+            shell.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        shell
+    }
+
     /// As [`run_from_a_process_on_a_terminal`], with the process's output
     /// and error stream each the terminal or, where `files` names one, that
     /// file.
     fn run_from_a_process_whose_input_is_a_terminal(
+        name: &str,
+        script: &str,
+        cue: &str,
+        files: [Option<&Path>; 2],
+        then: impl FnOnce(&mut fs::File, &std::process::Child, &str),
+    ) -> Option<(std::process::ExitStatus, String, bool)> {
+        run_from(own_run(), name, script, cue, files, then)
+    }
+
+    /// As [`run_from_a_process_whose_input_is_a_terminal`], from `process`.
+    fn run_from(
+        mut process: std::process::Command,
         name: &str,
         script: &str,
         cue: &str,
@@ -5839,9 +5884,7 @@ int main(int argc, char **argv) {
         let to = |file: Option<&Path>| {
             file.map_or_else(stream, |path| Stdio::from(fs::File::create(path).unwrap()))
         };
-        let mut process = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("launch_plan::tests::a_process_that_runs_on_its_own_terminal")
-            .args(["--exact", "--nocapture", "--test-threads=1"])
+        let mut process = process
             .env(OWN_RUN_SCRIPT, script)
             .stdin(stream())
             .stdout(to(files[0]))
@@ -5944,6 +5987,34 @@ int main(int argc, char **argv) {
                 }
             }
         }
+    }
+
+    /// A run from a background job of a shell on the terminal runs to its
+    /// end: the kernel does not stop it, its program reads an empty input
+    /// and not what is typed to the shell, what it writes is shown, and the
+    /// terminal keeps its modes.
+    #[test]
+    fn a_run_in_a_background_job_ends_and_reads_nothing_typed() {
+        let name = "a_run_in_a_background_job_ends_and_reads_nothing_typed";
+        let script = "if [ -t 0 ]; then echo in-terminal; fi; \
+                      if [ -t 1 ]; then echo out-terminal; fi; \
+                      if read line; then echo got=$line; else echo no-input; fi; echo cue";
+        let Some((status, shown, restored)) = run_from(
+            own_run_in_the_background(),
+            name,
+            script,
+            "cue",
+            [None, None],
+            |_, _, _| {},
+        ) else {
+            return;
+        };
+        assert!(status.success(), "{status:?} {shown}");
+        for expected in ["out-terminal", "no-input"] {
+            assert!(shown.contains(expected), "{expected}: {shown}");
+        }
+        assert!(!shown.contains("in-terminal"), "{shown}");
+        assert!(restored);
     }
 
     /// A process a signal ends during its run on a terminal leaves the

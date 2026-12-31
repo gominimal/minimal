@@ -263,7 +263,13 @@ uuid = { version = "1.24", features = ["v4", "v7", "serde"] }
 vt100 = { version = "0.16.2" }
 # Reads and checks the CA certificates a box trusts (`mfile::trusted_ca`).
 x509-parser = "0.18"
+# D-Bus, for the desktop keyring (`bep`) and a build's CPU scope (`sandbox`).
+# It runs on its own executor, zruntime's, so the zruntime here is the version
+# zbus itself depends on: with another one zbus no longer runs on the calling
+# thread.
+zbus = { version = "6", default-features = false, features = ["default-rt"] }
 zeroize = "1"
+zruntime = { version = "0.2", default-features = false, features = ["helper"] }
 zstd = "0.14"
 
 memchr = "2"
