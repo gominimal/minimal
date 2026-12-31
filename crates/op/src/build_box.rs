@@ -362,7 +362,11 @@ impl BuildBox {
         opts: &crate::Options<'_>,
         op: &OpTracker,
     ) -> Result<PathBuf, Error> {
-        if let Some(cached) = fetcher.cached(filename, sha256).map_err(Error::Other)? {
+        if let Some(cached) = fetcher
+            .cached(filename, sha256)
+            .await
+            .map_err(Error::Other)?
+        {
             return Ok(cached);
         }
         let Some(network) = self.network().await else {
@@ -377,7 +381,7 @@ impl BuildBox {
         self.run_fetch(package, network, url, sha256, dir.path(), opts)
             .await?;
         drop(slot);
-        adopt_fetched(fetcher, filename, sha256, dir.path(), op)
+        adopt_fetched(fetcher, filename, sha256, dir.path(), op).await
     }
 
     #[cfg(target_os = "linux")]
@@ -467,7 +471,7 @@ fn fetch_invocation(url: &str, sha256: &str) -> sandbox::config::Invocation {
 /// Takes the file the fetch process wrote into `dir` into the download cache,
 /// after the hash check, and only then marks the fetch done. A fetch that
 /// ended well and wrote nothing says so.
-fn adopt_fetched<SF: crate::SourceFetcher>(
+async fn adopt_fetched<SF: crate::SourceFetcher>(
     fetcher: &SF,
     filename: &str,
     sha256: &str,
@@ -482,6 +486,7 @@ fn adopt_fetched<SF: crate::SourceFetcher>(
     }
     let adopted = fetcher
         .adopt(filename, sha256, &fetched)
+        .await
         .map_err(Error::Other)?;
     op.set_done();
     Ok(adopted)
@@ -931,32 +936,43 @@ mod tests {
             panic!("a build box never downloads from {bucket_id} itself")
         }
 
-        fn adopt(&self, filename: &str, _sha256: &str, from: &Path) -> anyhow::Result<PathBuf> {
+        async fn adopt(
+            &self,
+            filename: &str,
+            _sha256: &str,
+            from: &Path,
+        ) -> anyhow::Result<PathBuf> {
             anyhow::ensure!(std::fs::read(from)? == b"good", "hash mismatch");
             self.adopted.lock().unwrap().push(filename.to_string());
             Ok(from.with_file_name(filename))
         }
     }
 
-    #[test]
-    fn a_fetched_file_reaches_the_cache_only_through_its_hash_check() {
+    #[tokio::test]
+    async fn a_fetched_file_reaches_the_cache_only_through_its_hash_check() {
         let op = OpTracker::new_root();
         let fetcher = AdoptingFetcher::default();
         let dir = tempfile::tempdir().unwrap();
 
-        let err = adopt_fetched(&fetcher, "a.tar.gz", "aa", dir.path(), &op).unwrap_err();
+        let err = adopt_fetched(&fetcher, "a.tar.gz", "aa", dir.path(), &op)
+            .await
+            .unwrap_err();
         assert_eq!(
             err.to_string(),
             "other: the source fetch ended without writing the file"
         );
 
         std::fs::write(dir.path().join(FETCHED_FILE), b"tampered").unwrap();
-        let err = adopt_fetched(&fetcher, "a.tar.gz", "aa", dir.path(), &op).unwrap_err();
+        let err = adopt_fetched(&fetcher, "a.tar.gz", "aa", dir.path(), &op)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("hash mismatch"), "{err}");
         assert!(fetcher.adopted.lock().unwrap().is_empty());
 
         std::fs::write(dir.path().join(FETCHED_FILE), b"good").unwrap();
-        let adopted = adopt_fetched(&fetcher, "a.tar.gz", "aa", dir.path(), &op).unwrap();
+        let adopted = adopt_fetched(&fetcher, "a.tar.gz", "aa", dir.path(), &op)
+            .await
+            .unwrap();
         assert_eq!(adopted, dir.path().join("a.tar.gz"));
         assert_eq!(*fetcher.adopted.lock().unwrap(), ["a.tar.gz"]);
     }
