@@ -25,7 +25,7 @@ fn outside(starts_as: StartsAs, rearm: bool, mutant: Mut) -> Design {
 macro_rules! inductive_controls {
     ($($name:ident: $design:expr;)*) => {$(
         #[kani::proof]
-        #[kani::unwind(17)]
+        #[kani::unwind(18)]
         #[kani::should_panic]
         fn $name() {
             let d = $design;
@@ -85,6 +85,8 @@ impl kani::Arbitrary for Keyed<CredState> {
             gid_is_box: kani::any(),
             groups,
             capabilities: kani::any(),
+            permitted: kani::any(),
+            keep_capabilities: kani::any(),
             sets_cleared: kani::any(),
             bounding_dropped: kani::any(),
             no_new_privs: kani::any(),
@@ -240,7 +242,7 @@ fn a_good_launch_of_groups_kept_is_caught() {
 /// and the kernel's exec gate accepts what it then holds, for runs of any
 /// length.
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn self_mapped_clears_passes_the_exec_gate() {
     let d = outside(StartsAs::BoxUser, true, Mut::SelfMappedClears);
     let s = any_state();
@@ -257,7 +259,7 @@ fn any_instance() -> Design {
 
 /// (a) Every instance starts inside the strengthening.
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn the_strengthening_holds_at_init() {
     let d = any_instance();
     assert!(props::strengthening(&d, &init(&d)));
@@ -270,7 +272,7 @@ fn the_strengthening_holds_at_init() {
 
 /// (b) No step of any instance leaves it, from any state at all.
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn the_strengthening_is_inductive() {
     let d = any_instance();
     let s = any_state();
@@ -291,7 +293,7 @@ fn the_strengthening_is_inductive() {
 /// running program was exec'd from a state `creds::apply` accepts the exec
 /// in.
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn the_strengthening_gives_the_drop() {
     let d = any_instance();
     kani::assume(!props::drop_broken(&d));

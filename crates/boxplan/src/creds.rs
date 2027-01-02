@@ -32,6 +32,7 @@ pub open spec fn state_fully_dropped(state: CredState) -> bool {
     &&& state.gid_is_box
     &&& !(state.groups is Inherited)
     &&& !state.capabilities
+    &&& !state.permitted
     &&& state.sets_cleared
     &&& state.bounding_dropped
     &&& state.no_new_privs
@@ -60,7 +61,9 @@ pub open spec fn exec_only_when_dropped(state: CredState) -> bool {
     &&& (state.execed ==> state_fully_dropped(state) && state_inherits_nothing(state))
     &&& (state.own_keyring ==> state.uid_is_box)
     &&& (state.under_init ==> state.execed)
-    &&& (state.sets_cleared ==> state.undumpable && !state.capabilities)
+    &&& (state.sets_cleared ==> state.undumpable && !state.capabilities && !state.permitted)
+    &&& (state.capabilities ==> state.permitted)
+    &&& (state.uid_is_box ==> state.permitted || state.undumpable)
 }
 
 
@@ -96,6 +99,8 @@ pub open spec fn step_refused(state: CredState, step: DropStep) -> Option<Violat
                 Some(Violation::NeedsCapability(step))
             } else if !state.gid_is_box {
                 Some(Violation::UidBeforeGid)
+            } else if !state.keep_capabilities {
+                Some(Violation::UidWithoutKeptCapabilities)
             } else {
                 None
             },
@@ -117,6 +122,7 @@ pub open spec fn step_refused(state: CredState, step: DropStep) -> Option<Violat
                 None
             },
             DropStep::NoNewPrivs
+            | DropStep::KeepCapabilities
             | DropStep::ClearDumpable
             | DropStep::ArmParentDeathSignal
             | DropStep::SetLimits
@@ -146,8 +152,10 @@ pub open spec fn state_after(state: CredState, step: DropStep) -> CredState {
         } else {
             CredState { uid_is_box: true, capabilities: false, undumpable: false, parent_death_signal: false, ..state }
         },
+        DropStep::KeepCapabilities => CredState { keep_capabilities: true, ..state },
         DropStep::ClearDumpable => CredState { undumpable: true, ..state },
         DropStep::ClearCapabilitySets => CredState {
+            permitted: false,
             capabilities: false,
             sets_cleared: true,
             ..state
@@ -218,10 +226,22 @@ proof fn lemma_a_keyring_that_counts_stays_one_made_as_the_box_user(state: CredS
 proof fn lemma_cleared_sets_stay_undumpable(state: CredState, step: DropStep)
     ensures
         step_refused(state, step) is None ==> ((state.sets_cleared ==> state.undumpable
-            && !state.capabilities) ==> (state_after(state, step).sets_cleared ==> state_after(
+            && !state.capabilities && !state.permitted) ==> (state_after(state, step).sets_cleared
+            ==> state_after(state, step).undumpable && !state_after(state, step).capabilities
+            && !state_after(state, step).permitted)),
+{
+}
+
+/// C7 of one step: a process with the box uid stays one that holds its
+/// permitted set or is not dumpable.
+proof fn lemma_the_box_uid_stays_closed(state: CredState, step: DropStep)
+    ensures
+        step_refused(state, step) is None ==> ((state.capabilities ==> state.permitted) && (
+        state.uid_is_box ==> state.permitted || state.undumpable) ==> (state_after(
             state,
             step,
-        ).undumpable && !state_after(state, step).capabilities)),
+        ).capabilities ==> state_after(state, step).permitted) && (state_after(state, step).uid_is_box
+            ==> state_after(state, step).permitted || state_after(state, step).undumpable)),
 {
 }
 
@@ -251,6 +271,7 @@ proof fn lemma_the_invariant_is_kept(state: CredState, step: DropStep)
             ==> exec_only_when_dropped(state_after(state, step))),
 {
     lemma_cleared_sets_stay_undumpable(state, step);
+    lemma_the_box_uid_stays_closed(state, step);
     lemma_only_the_exec_execs(state, step);
     lemma_an_exec_is_fully_dropped(state, step);
     lemma_a_keyring_that_counts_stays_one_made_as_the_box_user(state, step);
@@ -293,6 +314,9 @@ pub proof fn lemma_one_step(state: CredState, step: DropStep)
         // C7: the capability sets are cleared only of a process that is not
         // dumpable.
         step is ClearCapabilitySets && step_result(state, step) is Ok ==> state.undumpable,
+        // C7: the uid is switched only with keep-caps set.
+        step is SetUid && step_result(state, step) is Ok && !state.uid_is_box
+            ==> state.keep_capabilities,
 {
     lemma_the_invariant_is_kept(state, step);
     lemma_only_the_exec_execs(state, step);
@@ -325,6 +349,8 @@ pub open spec fn initial_state(starts_as: StartsAs) -> CredState {
             gid_is_box: false,
             groups: Groups::Inherited,
             capabilities: true,
+            permitted: true,
+            keep_capabilities: false,
             sets_cleared: false,
             bounding_dropped: false,
             no_new_privs: false,
@@ -346,6 +372,8 @@ pub open spec fn initial_state(starts_as: StartsAs) -> CredState {
             gid_is_box: true,
             groups: Groups::DaemonsHeld,
             capabilities: true,
+            permitted: true,
+            keep_capabilities: false,
             sets_cleared: false,
             bounding_dropped: false,
             no_new_privs: false,
@@ -378,6 +406,7 @@ pub open spec fn planned_drop(starts_as: StartsAs) -> Seq<DropStep> {
             .push(DropStep::EnterWorkingDirectory)
             .push(DropStep::DropBoundingSet)
             .push(DropStep::ClearGroups)
+            .push(DropStep::KeepCapabilities)
             .push(DropStep::SetGid)
             .push(DropStep::SetUid)
             .push(DropStep::ClearDumpable)
@@ -519,6 +548,9 @@ pub enum DropStep {
     SetGid,
     /// Switch to the box uid.
     SetUid,
+    /// Set keep-caps: the permitted set then stays across the switch to the
+    /// box uid, until the step that clears the sets.
+    KeepCapabilities,
     /// Clear the dumpable flag: until the exec, no process of the same id
     /// opens this one's `/proc` files, its descriptors among them, or
     /// attaches to it. A change of id sets the flag to the machine's
@@ -559,12 +591,13 @@ pub enum DropStep {
 
 impl DropStep {
     /// Every step, for a harness that ranges over them.
-    pub const ALL: [DropStep; 18] = [
+    pub const ALL: [DropStep; 19] = [
         DropStep::NoNewPrivs,
         DropStep::DropBoundingSet,
         DropStep::ClearGroups,
         DropStep::SetGid,
         DropStep::SetUid,
+        DropStep::KeepCapabilities,
         DropStep::ClearDumpable,
         DropStep::ClearCapabilitySets,
         DropStep::ArmParentDeathSignal,
@@ -645,6 +678,7 @@ pub fn drop_plan(starts_as: StartsAs) -> &'static [DropStep] {
             DropStep::EnterWorkingDirectory,
             DropStep::DropBoundingSet,
             DropStep::ClearGroups,
+            DropStep::KeepCapabilities,
             DropStep::SetGid,
             DropStep::SetUid,
             DropStep::ClearDumpable,
@@ -709,6 +743,11 @@ pub struct CredState {
     pub groups: Groups,
     /// It holds capabilities in the box's namespace.
     pub capabilities: bool,
+    /// Its permitted set is not empty. A change of uid takes the effective
+    /// set and leaves this one where keep-caps is set.
+    pub permitted: bool,
+    /// Keep-caps is set.
+    pub keep_capabilities: bool,
     /// Its capability sets were cleared by the step that clears them. A
     /// change of uid is not counted: it clears the sets only of a process
     /// that leaves uid 0 of its namespace, and a box user may be that id.
@@ -771,6 +810,8 @@ impl CredState {
                 gid_is_box: false,
                 groups: Groups::Inherited,
                 capabilities: true,
+                permitted: true,
+                keep_capabilities: false,
                 sets_cleared: false,
                 bounding_dropped: false,
                 no_new_privs: false,
@@ -792,6 +833,8 @@ impl CredState {
                 gid_is_box: true,
                 groups: Groups::DaemonsHeld,
                 capabilities: true,
+                permitted: true,
+                keep_capabilities: false,
                 sets_cleared: false,
                 bounding_dropped: false,
                 no_new_privs: false,
@@ -824,6 +867,7 @@ impl CredState {
             && self.gid_is_box
             && !matches!(self.groups, Groups::Inherited)
             && !self.capabilities
+            && !self.permitted
             && self.sets_cleared
             && self.bounding_dropped
             && self.no_new_privs
@@ -861,6 +905,10 @@ pub enum Violation {
     NeedsCapability(DropStep),
     /// The uid was switched before the gid, which the kernel then refuses.
     UidBeforeGid,
+    /// The uid was switched without keep-caps: the process would then hold
+    /// the box uid and no capability while a change of id counts it
+    /// dumpable.
+    UidWithoutKeptCapabilities,
     /// The supplementary groups were to be cleared in a namespace that
     /// denies `setgroups` for good, which the kernel refuses (A38).
     SetgroupsDenied,
@@ -888,12 +936,13 @@ pub enum Violation {
 ///   needs one whatever they are, and is refused for good in a namespace
 ///   that denies `setgroups`.
 /// * A change of uid or gid clears the parent-death signal.
-/// * Leaving the namespace's root for another uid clears the capability
-///   sets (the launcher never sets keep-caps).
+/// * Leaving the namespace's root for another uid clears the effective
+///   set, and the permitted set too unless keep-caps is set.
 /// * A filter needs `no_new_privs` or a capability.
-/// * A dumpable process with no capability is open to every process of its
-///   id in its namespaces, through `/proc`; a change of id may make a
-///   process dumpable again.
+/// * A dumpable process with an empty permitted set is open to every
+///   process of its id in its namespaces, through `/proc`; one whose
+///   permitted set the other's does not hold is not. A change of id may
+///   make a process dumpable again.
 /// * A session keyring belongs to the id that made it: one made as the
 ///   namespace's root is not the box user's.
 /// * Once the box's filter is installed it judges every system call, the
@@ -933,7 +982,10 @@ pub enum Violation {
 /// process of the box with the launch's id does not reach its descriptors
 /// through `/proc`. An accepted change of id leaves the process counted as
 /// dumpable (`lemma_a_change_of_id_makes_it_dumpable`, of one step), so the
-/// flag is cleared after the last one.
+/// flag is cleared after the last one. Before the sets are cleared, a
+/// process with the box uid holds its permitted set or is not dumpable: the
+/// uid is switched only with keep-caps set, so no state of any run is one
+/// a process of the box reaches.
 ///
 /// # Errors
 ///
@@ -993,6 +1045,8 @@ fn refused(state: CredState, step: DropStep) -> Option<Violation> {
                     Some(Violation::NeedsCapability(step))
                 } else if !state.gid_is_box {
                     Some(Violation::UidBeforeGid)
+                } else if !state.keep_capabilities {
+                    Some(Violation::UidWithoutKeptCapabilities)
                 } else {
                     None
                 }
@@ -1021,6 +1075,7 @@ fn refused(state: CredState, step: DropStep) -> Option<Violation> {
                 }
             }
             DropStep::NoNewPrivs
+            | DropStep::KeepCapabilities
             | DropStep::ClearDumpable
             | DropStep::ArmParentDeathSignal
             | DropStep::SetLimits
@@ -1078,11 +1133,16 @@ fn after(state: CredState, step: DropStep) -> CredState {
                 }
             }
         }
+        DropStep::KeepCapabilities => CredState {
+            keep_capabilities: true,
+            ..state
+        },
         DropStep::ClearDumpable => CredState {
             undumpable: true,
             ..state
         },
         DropStep::ClearCapabilitySets => CredState {
+            permitted: false,
             capabilities: false,
             sets_cleared: true,
             ..state
@@ -1310,6 +1370,7 @@ mod tests {
                 DropStep::DropBoundingSet,
                 DropStep::ClearGroups,
                 DropStep::ArmParentDeathSignal,
+                DropStep::KeepCapabilities,
                 DropStep::SetGid,
                 DropStep::SetUid,
                 DropStep::ClearDumpable,
@@ -1369,7 +1430,12 @@ mod tests {
     fn a_keyring_made_before_the_id_switch_does_not_count() {
         let early = run(
             CredState::initial(StartsAs::NamespaceRoot),
-            &[DropStep::NewKeyring, DropStep::SetGid, DropStep::SetUid],
+            &[
+                DropStep::NewKeyring,
+                DropStep::KeepCapabilities,
+                DropStep::SetGid,
+                DropStep::SetUid,
+            ],
         )
         .unwrap();
         assert!(early.uid_is_box && !early.own_keyring);
@@ -1498,7 +1564,12 @@ mod tests {
         }
         let early = run(
             CredState::initial(StartsAs::NamespaceRoot),
-            &[DropStep::ClearDumpable, DropStep::SetGid, DropStep::SetUid],
+            &[
+                DropStep::ClearDumpable,
+                DropStep::KeepCapabilities,
+                DropStep::SetGid,
+                DropStep::SetUid,
+            ],
         )
         .unwrap();
         assert!(!early.undumpable);
@@ -1519,6 +1590,43 @@ mod tests {
         )
         .unwrap();
         assert!(own.undumpable);
+    }
+
+    /// C7: the uid is switched only with keep-caps set, so the process holds
+    /// its permitted set from the switch to the step that clears the sets,
+    /// and at every step of both plans it holds that set or is not dumpable
+    /// once its uid is the box's.
+    #[test]
+    fn a_process_with_the_box_uid_holds_its_permitted_set_or_is_not_dumpable() {
+        let ready = run(
+            CredState::initial(StartsAs::NamespaceRoot),
+            &[DropStep::SetGid],
+        )
+        .unwrap();
+        assert_eq!(
+            apply(ready, DropStep::SetUid),
+            Err(Violation::UidWithoutKeptCapabilities)
+        );
+        let switched = run(ready, &[DropStep::KeepCapabilities, DropStep::SetUid]).unwrap();
+        assert!(switched.uid_is_box && !switched.capabilities);
+        assert!(switched.permitted && !switched.undumpable);
+        let cleared = run(
+            switched,
+            &[DropStep::ClearDumpable, DropStep::ClearCapabilitySets],
+        )
+        .unwrap();
+        assert!(!cleared.permitted && cleared.undumpable);
+        for starts_as in [StartsAs::NamespaceRoot, StartsAs::BoxUser] {
+            let plan = drop_plan(starts_as);
+            for done in 0..=plan.len() {
+                let state = run(CredState::initial(starts_as), &plan[..done]).unwrap();
+                assert!(
+                    !state.uid_is_box || state.permitted || state.undumpable,
+                    "{starts_as:?} after {:?}",
+                    &plan[..done]
+                );
+            }
+        }
     }
 }
 
@@ -1597,20 +1705,21 @@ mod kani_proofs {
         }
     }
 
-    /// C2 to C8: whatever nineteen steps are run, in whatever order, a
+    /// C2 to C8: whatever twenty steps are run, in whatever order, a
     /// process that has exec'd was fully dropped, signal included, had
     /// replaced everything it was born with, took no step after its filter
     /// but the exec, and holds the groups its start fixes; and one whose
-    /// capability sets were cleared is not dumpable. Nineteen is more than
-    /// the eighteen distinct steps, so every order of every subset with
+    /// capability sets were cleared is not dumpable, and one with the box
+    /// uid holds its permitted set or is not dumpable. Twenty is more than
+    /// the nineteen distinct steps, so every order of every subset with
     /// repeats up to that length is covered.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn no_order_of_steps_execs_before_the_full_drop() {
         let starts_as = any_starts_as();
         let mut state = CredState::initial(starts_as);
         let mut taken = 0;
-        while taken < 19 {
+        while taken < 20 {
             let step = any_step();
             let before = state;
             match apply(state, step) {
@@ -1621,6 +1730,8 @@ mod kani_proofs {
                     assert!(!next.own_keyring || next.uid_is_box);
                     // C7.
                     assert!(!next.sets_cleared || (next.undumpable && !next.capabilities));
+                    assert!(!next.sets_cleared || !next.permitted);
+                    assert!(!next.uid_is_box || next.permitted || next.undumpable);
                     if next.execed {
                         assert!(before.fully_dropped());
                         assert!(before.inherits_nothing());

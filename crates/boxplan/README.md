@@ -29,7 +29,7 @@ Verus on this crate alone, from this directory, with the Verus release `scripts/
 verus --edition=2024 --crate-type=lib --rlimit 10 --no-cheating src/lib.rs
 ```
 
-It ends `verification results:: 213 verified, 0 errors`.
+It ends `verification results:: 214 verified, 0 errors`.
 
 The probe is for Linux. Run it as root for the full set. It writes no system setting but one of a network namespace it makes for itself:
 

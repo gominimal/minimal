@@ -98,7 +98,7 @@ fn found_for_core(d: &Design, s: &S, a_running_program_has_cut_3: bool) -> bool 
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn core_start() {
     let d = design();
     assert!(found_for_core(&d, &init(&d), true));
@@ -106,7 +106,7 @@ fn core_start() {
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn core_step() {
     let d = design();
     let s = any_state();
@@ -123,7 +123,7 @@ fn core_step() {
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn core_goal() {
     let d = design();
     let s = any_state();
@@ -135,7 +135,7 @@ fn core_goal() {
 /// The control: without "a running program has cut 3" the predicate does
 /// not give the property.
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn core_control() {
     let d = design();
     let s = any_state();
@@ -147,7 +147,7 @@ fn core_control() {
 /// descriptors unmarked the same predicate does not give `core`, which
 /// holds the exec to the kernel's whole gate.
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn core_control_descriptors_kept() {
     let d = DESCRIPTORS_KEPT;
     let s = any_state();
@@ -198,7 +198,7 @@ fn found_for_orphan(
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn orphan_start() {
     let d = design();
     assert!(found_for_orphan(&d, &init(&d), true));
@@ -206,7 +206,7 @@ fn orphan_start() {
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn orphan_step() {
     let d = design();
     let s = any_state();
@@ -223,7 +223,7 @@ fn orphan_step() {
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn orphan_goal() {
     let d = design();
     let s = any_state();
@@ -238,7 +238,7 @@ fn orphan_goal() {
 /// The control: without "a box alive past its daemon means the supervisor
 /// was killed" the predicate does not give the property.
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn orphan_control() {
     let d = design();
     let s = any_state();
@@ -255,7 +255,7 @@ fn found_for_safety(d: &Design, s: &S, the_kernel_ends_the_box: bool) -> bool {
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn safety_start() {
     let d = AUTOKILL;
     assert!(found_for_safety(&d, &init(&d), true));
@@ -263,7 +263,7 @@ fn safety_start() {
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn safety_step() {
     let d = AUTOKILL;
     let s = any_state();
@@ -280,7 +280,7 @@ fn safety_step() {
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn safety_goal() {
     let d = AUTOKILL;
     let s = any_state();
@@ -292,7 +292,7 @@ fn safety_goal() {
 /// The control: without "the kernel ends the box with its supervisor" the
 /// predicate does not give the property.
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(18)]
 fn safety_control() {
     let d = AUTOKILL;
     let s = any_state();
