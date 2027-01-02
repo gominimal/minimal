@@ -191,7 +191,7 @@ lzma-rs = "0.3"
 # LALRPOP grammar pre-generated, while a git checkout regenerates it in the
 # build script on every cold build (minutes, far longer under emulated cross
 # builds). Prefer waiting for a release over pinning a git rev again.
-nickel-lang-core = { version = "0.19", default-features = false, features = ["format"] }
+nickel-lang-core = { version = "0.20", default-features = false, features = ["format"] }
 
 opentelemetry-semantic-conventions = "0.33"
 # OTLP export (spec 25, telemetry); all opt-in at runtime.
@@ -222,7 +222,7 @@ prost-types = "0.14"
 # Property testing (dev-dependency only; NET-071 proxy parity is the first consumer).
 proptest = "1"
 resolv-conf = "0.7"
-russh = { version = "0.66", default-features = false, features = ["aws-lc-rs", "flate2"] }
+russh = { version = "0.67", default-features = false, features = ["aws-lc-rs", "flate2"] }
 russh-sftp = "2.4"
 serde_json = { version = "1" }
 serde_json_lenient = { version = "0.2" }
