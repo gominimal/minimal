@@ -65,7 +65,6 @@ tracing-subscriber.workspace = true
 # The shared network decision kernel, asked beside the relay's own verdict.
 netcore.workspace = true
 
-args.workspace = true
 async-dialog.workspace = true
 # The GitHub module: the git credential helper reads `bep::module::GITHUB`,
 # and its host set is the names a `dns` or `both` box's DNS gate steers to

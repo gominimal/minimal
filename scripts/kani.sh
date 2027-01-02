@@ -356,11 +356,14 @@ covered() { # set... : how many of the file's harnesses in these sets carry a co
 kani_names() { # crate [cargo kani arguments]: the harnesses Kani lists for the crate, sorted
     # Kani 0.68's `list` takes no -p of its own (and a -p before it takes the
     # word `list` as a package), so it runs in the crate's directory, where
-    # it writes kani-list.json.
+    # it writes kani-list.json. Kani 0.69 writes that under the target
+    # directory unless `--output` names another one, which 0.68 does not know.
     dir="$ws/crates/$1"
     shift
     rm -f "$dir/kani-list.json"
-    (cd "$dir" && cargo kani "$@" list --format json >/dev/null)
+    into=""
+    if cargo kani list --help 2>/dev/null | grep -q -e '--output'; then into="$dir"; fi
+    (cd "$dir" && cargo kani "$@" list --format json ${into:+--output "$into"} >/dev/null)
     python3 -I -c '
 import json, sys
 doc = json.load(open(sys.argv[1]))

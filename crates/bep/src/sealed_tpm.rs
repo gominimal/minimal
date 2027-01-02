@@ -551,6 +551,7 @@ impl TpmSeal for HostTpm {
             .map_err(|err| TpmFailure::Failed(format!("the random source failed: {err}")))?;
 
         let (mut session, parent, created) = self.create(auth.as_slice(), key)?;
+        let private = created.out_private.to_vec();
         // The TPM is usable when it also loads and unseals what it made.
         let opened = session.unseal(
             auth.as_slice(),
@@ -580,7 +581,7 @@ impl TpmSeal for HostTpm {
         }
         blob.extend_from_slice(auth.as_slice());
         put_sized(&mut blob, writer.as_bytes())?;
-        blob.extend_from_slice(&created.out_private);
+        blob.extend_from_slice(&private);
         Ok(blob)
     }
 
