@@ -8180,6 +8180,9 @@ pub(crate) async fn activate_box(
                 paths::HostAbsPath::try_new(utf8_path.clone()).context("Invalid project path")?;
 
             let (port_mappings, egress) = flag_network_overrides(&args)?;
+            // A user policy that does not load stops the start here, before a daemon starts or a
+            // file is read for the box.
+            config::load_cedar_user_policy(global)?;
             Ok::<_, anyhow::Error>((utf8_path, abs_path, port_mappings, egress))
         })
         .await?;
@@ -10312,6 +10315,79 @@ mod tests {
             refuse_ingress_off_own_ip(network, false).expect("no ingress mapping is never refused");
         }
         refuse_ingress_off_own_ip(OwnIp, true).expect("an own-IP box keeps its ingress mapping");
+    }
+
+    #[tokio::test]
+    async fn upol_invalid_policy_fails_activation() {
+        let project = tempfile::tempdir().expect("project dir");
+        let config = tempfile::tempdir().expect("config dir");
+        let state = tempfile::tempdir().expect("state dir");
+        let policy = config.path().join("minimal").join("user_policy.cedar");
+        std::fs::create_dir_all(policy.parent().unwrap()).expect("mkdir");
+        let global = GlobalArgs {
+            config_dir: Some(config.path().to_path_buf()),
+            minimal_dir: Some(state.path().to_path_buf()),
+            ..Default::default()
+        };
+        let args = || ActivateArgs {
+            name: Some("policy-box".into()),
+            path: Some(project.path().to_string_lossy().into_owned()),
+            skip_upload: false,
+            network: None,
+            ingress: Vec::new(),
+            dynamic_ingress: None,
+            dynamic_range: None,
+            egress: crate::EgressArgs::default(),
+            credentialed_upstream: false,
+            loadout: Vec::new(),
+            no_loadouts: true,
+            no_hooks: true,
+            no_prompt: true,
+            attach: false,
+        };
+        for (text, line, problem) in [
+            (
+                "permit(principal, action, resource);\nforbid(principal, action, resource)\n",
+                2,
+                "unexpected end of input",
+            ),
+            (
+                "forbid(principal, action == Action::\"readHostFile\", resource)\n\
+                 \x20 when { resource.name == \"x\" };\n",
+                2,
+                "attribute `name` on entity type `HostFile` not found",
+            ),
+            (
+                "@effect(\"deny\")\nforbid(principal, action, resource);\n",
+                1,
+                "@effect(\"deny\")",
+            ),
+        ] {
+            std::fs::write(&policy, text).expect("write the policy");
+            let err = activate_box(&global, BoxCreate::session(args(), false))
+                .await
+                .expect_err("a policy that does not load stops the box");
+            let load = err
+                .downcast_ref::<user_policy::LoadError>()
+                .unwrap_or_else(|| panic!("the policy load error: {err:#}"));
+            assert_eq!(load.path(), policy);
+            let message = format!("{err:#}");
+            assert!(
+                message.starts_with(&format!(
+                    "the user policy {} has an error on line {line}: ",
+                    policy.display()
+                )),
+                "{message}"
+            );
+            assert!(message.contains(problem), "{message}");
+            assert!(
+                std::fs::read_dir(state.path())
+                    .expect("state dir")
+                    .next()
+                    .is_none(),
+                "nothing was spawned or created before the refusal"
+            );
+        }
     }
 
     #[tokio::test]

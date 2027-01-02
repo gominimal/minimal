@@ -438,6 +438,9 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     {
         return 3;
     }
+    if e.downcast_ref::<user_policy::LoadError>().is_some() {
+        return 3;
+    }
     if e.downcast_ref::<minimal::SpecFileInvalid>().is_some() {
         return minimal::SpecFileInvalid::EXIT_CODE;
     }
@@ -1883,6 +1886,19 @@ mod tests {
         );
         let e = anyhow::Error::new(invalid).context("starting the box");
         assert_eq!(failure_exit_code(&e), 3);
+    }
+
+    #[test]
+    fn upol_invalid_policy_fails_activation_with_exit_3() {
+        let path = std::path::Path::new("/home/u/.config/minimal/user_policy.cedar");
+        let parse = user_policy::parse(path, "permit(principal, action, resource)\n")
+            .expect_err("the policy does not parse");
+        assert_eq!(failure_exit_code(&anyhow::Error::new(parse)), 3);
+        let read = user_policy::LoadError::Read {
+            path: path.to_path_buf(),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        };
+        assert_eq!(failure_exit_code(&anyhow::Error::new(read)), 3);
     }
 
     #[test]
